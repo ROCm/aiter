@@ -33,14 +33,7 @@ The ``[rows, hc * hidden]`` result of the up GEMM does not go to memory.
 stored up GEMM result is rounded.
 
 Each program owns a ``BLOCK_M``-row tile and one ``BLOCK_H``-column slice of
-each branch. It streams the activation and the branch slices of the weight
-through ``STAGES`` LDS buffers into MFMA, and adds the branches in registers.
-When the hidden tiles divide over the XCDs, each XCD reads one contiguous range
-of weight slices.
-
-Changes from TokenSpeed and ATOM: the XCD count comes from the device, and
-the XCD layout is off when the hidden tiles do not divide over the XCDs. The
-tile sizes come from the config file.
+each branch, and adds the branches in registers.
 """
 
 from triton.experimental import gluon
@@ -183,7 +176,9 @@ def _hc_mix_up_kernel(
 
     a_r = gl.arange(0, BLOCK_M, gl.SliceLayout(1, a_layout))
     a_mask = gl.expand_dims(a_r < tile_rows, 1)
-    a_offs = gl.expand_dims(a_r * stride_act_m, 1) + gl.expand_dims(
+    # The wrapper checks that row strides are multiples of 8 (16 bytes), which
+    # the async copy needs. Triton infers this only for multiples of 16.
+    a_offs = gl.expand_dims(gl.multiple_of(a_r * stride_act_m, 8), 1) + gl.expand_dims(
         gl.arange(0, BLOCK_K, gl.SliceLayout(0, a_layout)), 0
     )
     # Tile column c is hidden column h_tile * BLOCK_H + c % BLOCK_H of branch
@@ -209,9 +204,10 @@ def _hc_mix_up_kernel(
         0, BLOCK_H, gl.SliceLayout(0, gl.SliceLayout(1, branch))
     )
     rows3 = gl.expand_dims(gl.expand_dims(e_r, 1), 2)
+    e_offs = gl.multiple_of(e_r * stride_normed_m, 8)
     normed = cdna4.buffer_load(
         normed_ptr,
-        rows3 * stride_normed_m
+        gl.expand_dims(gl.expand_dims(e_offs, 1), 2)
         + gl.expand_dims(gl.expand_dims(e_b * H, 0), 2)
         + gl.expand_dims(gl.expand_dims(e_h, 0), 1),
         mask=rows3 < tile_rows,
@@ -250,6 +246,7 @@ def _hc_mix_up_kernel(
     cdna4.buffer_store(
         mixed.to(out_ptr.dtype.element_ty),
         out_ptr,
-        gl.expand_dims(o_r * stride_out_m, 1) + gl.expand_dims(o_h, 0),
+        gl.expand_dims(gl.multiple_of(o_r * stride_out_m, 8), 1)
+        + gl.expand_dims(o_h, 0),
         mask=gl.expand_dims(o_r < tile_rows, 1),
     )

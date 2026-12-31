@@ -1,22 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Hyper-connection up projection with the gated branch mean, in one launch.
-
-The two-launch path is an up GEMM that writes ``up = act @ up_weight.T`` as
-``[rows, hc * hidden]``, then a gated mean that reads ``up`` again. This op
-does both in one gfx950 Gluon launch, and ``up`` does not go to memory.
-
-Why this is a new op: ``flydsl_up_gate_mix_norm`` (the K2 kernel of the
-FlyDSL gated-residual op) can compute this op. Pass the normalized streams as
-``r2``, ``rrms = 1`` and ``norm_weight = 0``. But K2 takes BF16 only, and it
-needs a row count that is a multiple of 64, so other row counts need a padded
-copy of the inputs. From 160 rows, K2 is 1.3x to 1.9x slower than this op. At
-160 rows or less, the existing paths (K2, or tgemm.mm and a gated mean) are as
-fast or faster, so keep them there.
-``hc_mix`` (FlyDSL) covers up to 128 rows only.
+"""Hyper-connection up projection with the gated branch mean, in one gfx950
+Gluon launch: the ``[rows, hc * hidden]`` up GEMM result does not go to
+memory. Use it for prefill batches of more than 160 rows. For smaller batches,
+the existing paths are as fast or faster.
 """
 
+import contextlib
 import functools
 
 import torch
@@ -37,8 +28,8 @@ HC_MIX_UP_REQUIREMENT = (
     "gfx950, a Triton with the Gluon CDNA4 buffer API, operands on one GPU, 2 or "
     "4 branches, BF16 or FP16 operands of one dtype, a hidden size that is a multiple of BLOCK_H, "
     "a rank that is a multiple of BLOCK_K with at least STAGES K steps, a "
-    "contiguous up_weight, unit inner strides, 16-byte aligned rows and 32-bit "
-    "offsets inside one row tile"
+    "contiguous up_weight, unit inner strides, 16-byte aligned rows, fewer than "
+    "2**31 rows and 32-bit offsets inside one row tile"
 )
 
 _DTYPES = (torch.bfloat16, torch.float16)
@@ -63,11 +54,7 @@ def _num_xcds(hidden_tiles: int) -> int:
 
 
 def _row_aligned(t: torch.Tensor) -> bool:
-    return (
-        t.stride(1) == 1
-        and t.stride(0) % _VECTOR == 0
-        and t.storage_offset() % _VECTOR == 0
-    )
+    return t.stride(1) == 1 and t.stride(0) % _VECTOR == 0 and t.data_ptr() % 16 == 0
 
 
 def _fits_int32(row_stride: int, row_width: int, block_m: int, element_size: int):
@@ -83,20 +70,22 @@ def hc_mix_up_supported(
 ) -> tuple[bool, str]:
     """Return ``(ok, reason)``: whether ``hc_mix_up`` takes these operands
     (see ``HC_MIX_UP_REQUIREMENT``). On False, use the two-launch path."""
+    if not act.is_cuda or not act.device == up_weight.device == normed.device:
+        return False, "act, up_weight and normed must be on one GPU"
     if _gluon is None or not _gluon.GLUON_RUNTIME_OK:
         return False, "this Triton has no Gluon CDNA4 buffer API"
     if arch_info.get_arch() != "gfx950":
         return False, f"the Gluon kernel is for gfx950 only, got {arch_info.get_arch()}"
     if hc not in _BRANCHES:
         return False, f"hc must be one of {_BRANCHES}, got {hc}"
-    if not act.is_cuda or not act.device == up_weight.device == normed.device:
-        return False, "act, up_weight and normed must be on one GPU"
     if act.ndim != 2 or up_weight.ndim != 2 or normed.ndim != 2:
         return False, "act, up_weight and normed must be 2-D"
     if not act.dtype == up_weight.dtype == normed.dtype or act.dtype not in _DTYPES:
         return False, "act, up_weight and normed must all be bfloat16 or float16"
     rows, width = normed.shape
     rank = act.shape[1]
+    if rows > _INT32_MAX:
+        return False, f"rows must be less than 2**31, got {rows}"
     if width % hc != 0:
         return False, f"normed width {width} is not a multiple of hc={hc}"
     hidden = width // hc
@@ -113,7 +102,7 @@ def hc_mix_up_supported(
             f"expected act [{rows}, {rank}] and up_weight [{width}, {rank}], got "
             f"{tuple(act.shape)} and {tuple(up_weight.shape)}"
         )
-    if not up_weight.is_contiguous() or up_weight.storage_offset() % _VECTOR != 0:
+    if not up_weight.is_contiguous() or up_weight.data_ptr() % 16 != 0:
         return False, "up_weight must be contiguous with a 16-byte aligned start"
     if not (_row_aligned(act) and _row_aligned(normed)):
         return False, "act and normed need unit inner strides and 16-byte aligned rows"
@@ -151,17 +140,17 @@ def hc_mix_up(
         normed: ``[rows, hc * hidden]`` normalized streams, branch-major.
         hc: number of branches (streams), 2 or 4.
         out: optional ``[rows, hidden]`` output with the dtype of ``normed``,
-            a unit inner stride and 16-byte aligned rows. It can be a view of
-            a larger buffer.
+            a unit inner stride and 16-byte aligned rows that do not overlap.
+            It can be a view of a larger buffer. It must not overlap the
+            inputs: the op does not check this, because the check costs more
+            host time than a small launch.
 
     Returns:
         ``[rows, hidden]`` in the dtype of ``normed``: ``out`` if given.
 
     Limits: see ``HC_MIX_UP_REQUIREMENT``. Check a call with
-    ``hc_mix_up_supported`` first. An unsupported call raises RuntimeError.
-    The tile sizes come from
-    ``configs/gfx950/gluon/fusions/hc_mix_up/DEFAULT.json``, which was tuned
-    for 4 BF16 streams of 2560 at rank 320 and 193 to 8192 rows.
+    ``hc_mix_up_supported`` first. An unsupported call raises RuntimeError,
+    and a bad ``out`` raises ValueError.
     """
     ok, reason = hc_mix_up_supported(act, up_weight, normed, hc)
     if not ok:
@@ -177,11 +166,12 @@ def hc_mix_up(
         or out.dtype != normed.dtype
         or out.device != normed.device
         or not _row_aligned(out)
+        or (rows > 1 and out.stride(0) < hidden)
         or not _fits_int32(out.stride(0), hidden, cfg["BLOCK_M"], out.element_size())
     ):
         raise ValueError(
             f"out must be [{rows}, {hidden}] {normed.dtype} on {normed.device} with "
-            "a unit inner stride and 16-byte aligned rows, got "
+            "a unit inner stride and 16-byte aligned rows that do not overlap, got "
             f"{tuple(out.shape)} {out.dtype} strides {tuple(out.stride())}"
         )
     _LOGGER.info(
@@ -195,25 +185,32 @@ def hc_mix_up(
         return out
     hidden_tiles = hidden // cfg["BLOCK_H"]
     row_tiles = -(-rows // cfg["BLOCK_M"])
-    _gluon._hc_mix_up_kernel[(row_tiles * hidden_tiles,)](
-        act,
-        up_weight,
-        normed,
-        out,
-        rows,
-        act.stride(0),
-        normed.stride(0),
-        out.stride(0),
-        R=rank,
-        H=hidden,
-        HC=hc,
-        BLOCK_M=cfg["BLOCK_M"],
-        BLOCK_H=cfg["BLOCK_H"],
-        BLOCK_K=cfg["BLOCK_K"],
-        STAGES=cfg["STAGES"],
-        WARPS_M=cfg["WARPS_M"],
-        WARPS_N=cfg["WARPS_N"],
-        NUM_XCDS=_num_xcds(hidden_tiles),
-        num_warps=cfg["WARPS_M"] * cfg["WARPS_N"],
+    # Triton launches on the current GPU, so make the GPU of the operands current.
+    device = (
+        contextlib.nullcontext()
+        if act.device.index == torch.cuda.current_device()
+        else torch.cuda.device(act.device)
     )
+    with device:
+        _gluon._hc_mix_up_kernel[(row_tiles * hidden_tiles,)](
+            act,
+            up_weight,
+            normed,
+            out,
+            rows,
+            act.stride(0),
+            normed.stride(0),
+            out.stride(0),
+            R=rank,
+            H=hidden,
+            HC=hc,
+            BLOCK_M=cfg["BLOCK_M"],
+            BLOCK_H=cfg["BLOCK_H"],
+            BLOCK_K=cfg["BLOCK_K"],
+            STAGES=cfg["STAGES"],
+            WARPS_M=cfg["WARPS_M"],
+            WARPS_N=cfg["WARPS_N"],
+            NUM_XCDS=_num_xcds(hidden_tiles),
+            num_warps=cfg["WARPS_M"] * cfg["WARPS_N"],
+        )
     return out

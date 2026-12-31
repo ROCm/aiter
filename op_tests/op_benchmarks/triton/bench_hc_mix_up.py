@@ -4,11 +4,6 @@
 """Benchmark for hc_mix_up: the hyper-connection up projection with the gated
 branch mean (gfx950 Gluon).
 
-It also times ``flydsl_up_gate_mix_norm`` (FlyDSL K2), the existing aiter op
-for the same math. K2 gets the normalized streams as ``r2``, ``rrms = 1`` and
-``norm_weight = 0``, and rows padded to a multiple of 64. The padding copy is
-not timed. K2 is left out for FP16 and when FlyDSL is not available.
-
 The default shape is Qwen3.8-Flash-Next: 4 streams of 2560 at rank 320.
 
 Usage:
@@ -38,18 +33,10 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
 
-try:
-    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
-        flydsl_up_gate_mix_norm,
-    )
-except ImportError:
-    flydsl_up_gate_mix_norm = None
-
 arg_to_torch_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}
 
 # Decode, MTP verify batches and prefill chunks of Qwen3.8-Flash-Next.
 _ROWS = (1, 16, 64, 128, 160, 193, 256, 512, 1024, 2048, 4096, 7211, 8192)
-_K2_ROW_TILE = 64
 
 
 def _generate_inputs(M, hc, hidden, rank, dtype):
@@ -58,18 +45,6 @@ def _generate_inputs(M, hc, hidden, rank, dtype):
     normed = torch.randn((M, hc * hidden), dtype=dtype, device="cuda")
     out = torch.empty((M, hidden), dtype=dtype, device="cuda")
     return act, up_weight, normed, out
-
-
-def _generate_k2_inputs(M, hc, hidden, rank, dtype):
-    """The inputs of hc_mix_up, with rows padded to a multiple of 64 for K2."""
-    padded = -(-M // _K2_ROW_TILE) * _K2_ROW_TILE
-    act, up_weight, normed, _ = _generate_inputs(padded, hc, hidden, rank, dtype)
-    act[M:] = 0
-    normed[M:] = 0
-    rrms = torch.ones((padded, hc), dtype=torch.float32, device="cuda")
-    norm_weight = torch.zeros((hidden,), dtype=dtype, device="cuda")
-    out = torch.empty((padded, hidden), dtype=dtype, device="cuda")
-    return act, normed, rrms, norm_weight, up_weight, out
 
 
 def _bench_hc_mix_up(bencher, M, hc, hidden, rank, dtype):
@@ -89,32 +64,13 @@ def _bench_hc_mix_up(bencher, M, hc, hidden, rank, dtype):
     return bencher.bench(_run)
 
 
-def _bench_k2(bencher, M, hc, hidden, rank, dtype):
-    gen = functools.partial(_generate_k2_inputs, M, hc, hidden, rank, dtype)
-    bencher.build_pool(
-        [gen], [["lora", "r2", "rrms", "norm_weight", "w_up", "block_input"]]
-    )
-
-    def _run(lora, r2, rrms, norm_weight, w_up, block_input):
-        flydsl_up_gate_mix_norm(
-            lora, r2, rrms, norm_weight, w_up, hc, block_input=block_input
-        )
-
-    try:
-        return bencher.bench(_run)
-    except ValueError as error:
-        logger.warning("K2 does not take this shape: %s", error)
-        return float("nan")
-
-
-def bench_hc_mix_up_fn(M, provider, metric, args):
+def bench_hc_mix_up_fn(M, metric, args):
     dtype = arg_to_torch_dtype[args.dtype]
     hc, hidden, rank = args.hc, args.hidden, args.rank
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
     )
-    run = _bench_k2 if provider == "k2" else _bench_hc_mix_up
-    ms = run(bencher, M, hc, hidden, rank, dtype)
+    ms = _bench_hc_mix_up(bencher, M, hc, hidden, rank, dtype)
     size = torch.finfo(dtype).bits // 8
     flops = 2 * M * hc * hidden * rank
     mem = (M * rank + hc * hidden * rank + M * hc * hidden + M * hidden) * size
@@ -129,15 +85,13 @@ def bench_hc_mix_up_fn(M, provider, metric, args):
 
 def run_benchmark(args):
     unit = {"time": "us", "throughput": "TFLOPS", "bandwidth": "GB/s"}[args.metric]
-    # K2 takes BF16 only.
-    with_k2 = flydsl_up_gate_mix_norm is not None and args.dtype == "bf16"
     benchmark = triton.testing.Benchmark(
         x_names=["M"],
         x_vals=[args.M] if args.M else list(_ROWS),
         line_arg="provider",
-        line_vals=["hc_mix_up", "k2"][: 2 if with_k2 else 1],
-        line_names=["hc_mix_up", "FlyDSL K2"][: 2 if with_k2 else 1],
-        styles=[("red", "-"), ("blue", "-")][: 2 if with_k2 else 1],
+        line_vals=["hc_mix_up"],
+        line_names=["hc_mix_up"],
+        styles=[("red", "-")],
         ylabel=unit,
         plot_name=get_caller_name_no_ext()
         + f"_hc{args.hc}_h{args.hidden}_r{args.rank}_{args.dtype}",
@@ -146,7 +100,7 @@ def run_benchmark(args):
 
     @triton.testing.perf_report([benchmark])
     def bench_fn(M, provider):
-        return bench_hc_mix_up_fn(M, provider, args.metric, args)
+        return bench_hc_mix_up_fn(M, args.metric, args)
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
 
