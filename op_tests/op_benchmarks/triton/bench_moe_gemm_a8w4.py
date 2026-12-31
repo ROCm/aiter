@@ -33,8 +33,8 @@ Both static scales are calibrated from the data they quantize (max / 448),
 outside the timed region; the layer-2 one needs layer 1's output magnitude, so
 it costs one extra untimed bf16 call at setup.
 
-For padded layers, as in vLLM, --unpadded-shape gives the model sizes and FLOPs
-count only these. For gpt-oss-120b:
+For padded layers, as in vLLM, --unpadded-shape gives the model sizes. FLOPs and
+weight bytes count only these. For gpt-oss-120b:
 `--shape 3072 6144 --unpadded-shape 2880 5760 --experts 128 4
 --activation swiglu --bias --gammas`.
 

@@ -437,9 +437,7 @@ def moe_gemm_a8w4(
     if unpadded_N and (
         block_m == 16 or (not use_gluon and not out_mx_quant and get_arch() == "gfx950")
     ):
-        assert 0 < unpadded_N <= padded_N, (
-            "unpadded_N must be within the padded width"
-        )
+        assert 0 < unpadded_N <= padded_N, "unpadded_N must be within the padded width"
         N = unpadded_N
     if unpadded_K and block_m == 16:
         K = unpadded_K
