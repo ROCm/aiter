@@ -116,7 +116,7 @@ def make_megakernel(
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
-    arrival=False,
+    arrival=0,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -144,10 +144,10 @@ def make_megakernel(
     of local MXFP8 SiLU (or SwiGLU-OAI) shared FFNs (SharedExperts' layout, ``tokens`` rows each)
     the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
     ``external_add``: read one already-ready BF16 plane from ``sh_out``.
-    ``arrival`` (slots): two sets of rows, by launch parity, and, without
-    ``shared_experts``, a reduce that takes each token chunk as it lands in
-    ``off_comb_inp`` instead of waiting for every peer's close.
     It participates only in the reduce, never in shared task scheduling.
+    ``arrival`` (slots): the rows are two sets, by launch parity; its value 2
+    also has the reduce take each token chunk as it lands in ``off_comb_inp``
+    instead of waiting for every peer's close.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
     reduce, before the shared outputs are added.
     A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
@@ -698,7 +698,7 @@ def make_megakernel(
         PEER_CLOSE=(2 if SPLIT else 1) if (EP4 and not IS_EP16) or NARROW_24 else 0,
         RED_GROUP=2 if COMPACT else (5 if NARROW_24 else 10),
         PARITY_ROWS=bool(arrival),
-        ARRIVAL=bool(arrival) and not SE,
+        ARRIVAL=int(arrival) == 2,
         CAP=CAP,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,

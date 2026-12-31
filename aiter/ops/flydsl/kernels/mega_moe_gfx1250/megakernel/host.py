@@ -356,8 +356,12 @@ class MegaKernel:
     def _build(self, stage1_act, placed, shared, routed_scale=1.0, external_add=False):
         config, arena = self.config, self.res.arena
         geo = config.geometry
-        # In-kernel shared experts keep the gated reduce (and comb_inp).
-        on_arrival = self.tile.get("arrival") and not shared
+        on_arrival = self.tile.get("arrival")
+        if shared and not (self.tile.get("m31_decode") and self.tile["tile_m"] < 64):
+            # In-kernel shared experts keep the gated reduce (and comb_inp), but
+            # for EP8 decode's short steps. With its 64-row tile (120 tokens a
+            # rank) reducing on arrival took 86.2 us a layer against 82.8.
+            on_arrival = False
         return make_megakernel(
             rank=config.rank,
             npes=config.world_size,
@@ -391,7 +395,11 @@ class MegaKernel:
             external_add=external_add,
             routed_scale=float(routed_scale),
             seg_cols=stream_seg_cols(config) if self.stream else 4,
-            **dict({"producers": STREAM_PRODUCERS}, **self.pipeline_tile()),
+            **{
+                "producers": STREAM_PRODUCERS,
+                **self.pipeline_tile(),
+                "arrival": 2 if on_arrival else int(bool(self.tile.get("arrival"))),
+            },
         )
 
     def _pipeline_ladder(self) -> list:

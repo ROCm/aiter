@@ -79,7 +79,7 @@ SH_SLOTS_TILE = {
     (6144, 3072): (16, (64, 256), (64, 128, 128, 3, 1)),  # MiniMax-M3.1
 }
 #: The smallest tile_m shared_tile can return: the counter block is sized for it.
-SH_MIN_TILE_M = 64
+SH_MIN_TILE_M = 32
 #: CTAs (the top block ids, a multiple of NXCC) that run the shared items
 #: first, beside the others' GEMM items; 0: every CTA but 0 runs them while
 #: its plan is pending.
@@ -139,10 +139,20 @@ def shared_tile(
     32..512 tokens a rank (DSV4.1 Flash, Kimi-K3), within run-to-run noise.
     """
     if m31_decode and (hidden, inter) == (6144, 3072) and 0 < slots_tokens <= 128:
-        # One M tile per local FFN. Spread a short step over 48 CTAs.
-        # On longer steps give the routed queue 24 of those CTAs back.
+        # One M tile per local FFN. A short step's gate/up and down tiles run
+        # one after the other on 96 CTAs, which join the routed queue after.
+        # Their time is the K loop's round trips to memory, so narrow tiles
+        # spend the LDS on depth: 1280 or 768 of K in flight instead of 256.
+        # Simulated EP8 (EP4, -e 64, 16 experts a rank), recorded expert
+        # loads, MoE alone, us a layer, medians of three, 64 x 128 x 128 x 3
+        # on 48 CTAs and the gated reduce -> these and reducing on arrival
+        # (host._build): 8 tokens a rank 60.0 -> 54.0, 16 62.1 -> 58.2, 24
+        # 65.4 -> 62.0, 32 67.8 -> 65.7, 48 69.0 -> 66.8, 64 71.8 -> 69.8.
+        # On longer steps give the routed queue 24 CTAs back.
+        if slots_tokens <= 32:
+            return (32, 64, 256, 6, 1)
         if slots_tokens <= 64:
-            return (64, 128, 128, 3, 1)
+            return (64, 64, 256, 4, 1)
         # The shared FFN uses local tokens even for a padded receive bound.
         cut = M31_IOD_M32_TOKENS if m31_iod else M31_M32_TOKENS
         return (128, 128 if slots_tokens <= cut else 256, 128, 3, 2)

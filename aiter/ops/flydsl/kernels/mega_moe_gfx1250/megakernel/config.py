@@ -793,8 +793,8 @@ def slots_variants(config) -> list:
         # W1 prefetch -> _slots_tile's EP8 tiles, reduced on arrival. Routed
         # only: 8 tokens per rank 59.4 -> 48.2, 16 60.7 -> 52.6, 24 64.4 ->
         # 56.7, 32 65.7 -> 59.2, 48 67.7 -> 61.1, 64 70.0 -> 64.3. One FP8
-        # shared expert (gated reduce on both sides): 16 66.6 -> 62.7, 24 69.8
-        # -> 64.1, 48 74.5 -> 69.4. Not timed on 8 GPUs.
+        # shared expert (gated reduce on both sides, before shared_tile's
+        # present tiles): 16 66.6 -> 62.7, 24 69.8 -> 64.1, 48 74.5 -> 69.4.
         steps = ((11, 16), (m32_rows, 32), (rows, 64), (None, None if placed else 64))
     if _m31_ep16(config):
         # A hot expert fills a 16-row tile twice from about 5 mean rows (10

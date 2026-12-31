@@ -687,7 +687,7 @@ def _check_m31_variants(ctx):
         # A receive bound of 8 * 120 can be concentrated on one rank.
         # The direct shared schedule must cover both projections, even
         # when the local tile changes at 64 or 256 tokens.
-        for tokens in (1, 48, 64, 65, 92, 93, 120, 128, 129, 256, 257, 480, 960):
+        for tokens in (1, 32, 33, 64, 65, 92, 93, 120, 128, 129, 256, 257, 480, 960):
             tile = sh.shared_tile(6144, 3072, tokens, 16, m31_decode=True)
             ctas, direct = sh.shared_set(
                 6144, 3072, 8, tokens, 1, tile, m31_decode=True
@@ -695,7 +695,8 @@ def _check_m31_variants(ctx):
             items = -(-tokens // tile[0]) * (6144 // tile[1])
             if tokens <= 128:
                 check(tile[0] >= tokens, "shared weights should be read once")
-                check(ctas == (48 if tokens <= 92 else 24), "shared CTA count")
+                want = 96 if tokens <= 64 else 48 if tokens <= 92 else 24
+                check(ctas == want, "shared CTA count")
             if direct:
                 check(ctas >= items, f"missing shared tiles at {tokens}")
                 check(ctas % sh.NXCC == 0, "partial shared CTA group")
@@ -734,7 +735,8 @@ def _check_m31_variants(ctx):
                 6144, 3072, 8, tokens, 1, tile, m31_decode=True
             )
             check(direct and tile[0] >= tokens, f"IOD shared coverage at {tokens}")
-            check(ctas == (48 if tokens <= 108 else 24), f"IOD CTAs at {tokens}")
+            want = 96 if tokens <= 64 else 48 if tokens <= 108 else 24
+            check(ctas == want, f"IOD CTAs at {tokens}")
             check(ctas * tile[1] == 6144, f"IOD shared columns at {tokens}")
         check(not mk.compact_variants(config(8, 128)), "decode-only compact allocation")
         for limit in (129, 256, 8191, 8192, 16384):

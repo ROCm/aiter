@@ -2069,6 +2069,11 @@ def reduce_arrival(kc):
         shared = create_buffer_resource_from_addr(
             fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, kc.sh_args[8])))
         )
+    if const_expr(kc.SE):
+        # The in-kernel shared experts' rows are this rank's own: one flag.
+        sh_wait_done = kc.sh_wait_done
+        if kc.wave_gid < tok * fx.Int32(RED_CH):
+            sh_wait_done()
     for w in range(kc.wave_gid, tok * fx.Int32(RED_CH), G * 4):
         t = w // fx.Int32(RED_CH)
         ch = w - t * fx.Int32(RED_CH)
@@ -2136,9 +2141,13 @@ def reduce_arrival(kc):
                 accs[j] = accs[j] * fx.Float32(kc.RED_SCALE)
             res = accs[j].to(fx.BFloat16)
             o_dw = t * fx.Int32(H // 2) + col + fx.Int32(j * WAVE * 4)
-            if const_expr(kc.RED_SHARED):
+            for e in range_constexpr(kc.RED_SHARED):
                 raw = buffer_load(
-                    shared, o_dw, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_DEV
+                    shared,
+                    o_dw + fx.Int32(e * H // 2) * tok,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=SCOPE_DEV,
                 )
                 res = (
                     res.to(fx.Float32)
