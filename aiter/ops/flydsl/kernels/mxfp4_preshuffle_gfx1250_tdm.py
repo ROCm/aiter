@@ -4141,7 +4141,7 @@ def _launch_gemm_a8w4_tdm(
                     shared_worker = (shared_worker == 0).select(
                         shared_tasks, shared_worker - 1
                     )
-                    shared_stride = persistent_workers - 1
+                    shared_stride = shared_stride - 1
                 for shared_task_id in range(shared_worker, shared_tasks, shared_stride):
                     run_shared(shared_task_id)
         else:
