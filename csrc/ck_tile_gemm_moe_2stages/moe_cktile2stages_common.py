@@ -535,7 +535,8 @@ def get_instance_arch() -> str:
     """The arch whose kernel lists this build uses.
 
     get_gfx() is only the last GPU_ARCHS entry. The FP4 instances are built only
-    when gfx950 is a target, so use its lists wherever it is in GPU_ARCHS.
+    when gfx950 is a target, so use its lists wherever it is in GPU_ARCHS. All
+    other archs share one set of lists, so their order does not matter.
     """
     return "gfx950" if "gfx950" in get_gfx_list() else get_gfx()
 

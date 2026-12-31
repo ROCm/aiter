@@ -579,6 +579,9 @@ _expanded_950 = append_expanded(
     expand_blockpercu(kernels_list_950), kernels_list_950_rowcol_wp_v2
 )
 # Every target counts: get_gfx() is only the last GPU_ARCHS entry.
+# Unlike blockscale and MoE, the gfx950 lists are the default here, and only a
+# gfx942 build uses the gfx942 ones. Checking for gfx950 instead would change the
+# kernels of builds for gfx90a or gfx1250 alone.
 if all(arch == "gfx942" for arch in get_gfx_list()):
     kernels_list = _expanded_942
     default_kernels_dict = default_kernels_dict_942

@@ -60,6 +60,16 @@ def test_kernels_do_not_depend_on_arch_order(tmp_path, generator):
         assert _generate(tmp_path, command, archs) == expected, archs
 
 
+@pytest.mark.parametrize("generator", _GENERATORS)
+@pytest.mark.parametrize("other", ["gfx90a", "gfx1250"])
+def test_order_does_not_matter_without_gfx950(tmp_path, generator, other):
+    command = _GENERATORS[generator]
+    expected = _generate(tmp_path, command, f"gfx942;{other}")
+
+    assert expected
+    assert _generate(tmp_path, command, f"{other};gfx942") == expected
+
+
 def test_moe_cktile_has_no_instances_without_gfx950(tmp_path):
     files = _generate(tmp_path, _MOE_CKTILE, "gfx942;gfx1250")
 

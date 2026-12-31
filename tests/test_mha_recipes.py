@@ -59,11 +59,24 @@ def test_ck_targets_flag_passes_all_archs_in_any_order(monkeypatch, build_archs)
 
 
 @pytest.mark.parametrize("build_archs", [RuntimeError("no GPU"), ["cpu"]])
-def test_ck_targets_flag_keeps_default_when_detection_fails(monkeypatch, build_archs):
+def test_ck_targets_flag_warns_and_keeps_default_without_arch(monkeypatch, build_archs):
     # For example, GPU_ARCHS=native on a host without a GPU.
     _stub_chip_info(monkeypatch, build_archs)
+    warnings = []
+    monkeypatch.setattr(
+        mha_recipes.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
 
     assert mha_recipes._ck_targets_flag() == ""
+    assert len(warnings) == 1
+    assert "No build arch found" in warnings[0]
+
+
+def test_ck_targets_flag_does_not_hide_other_errors(monkeypatch):
+    _stub_chip_info(monkeypatch, ValueError("bug"))
+
+    with pytest.raises(ValueError, match="bug"):
+        mha_recipes._ck_targets_flag()
 
 
 def test_config_fmha_commands_pass_targets():

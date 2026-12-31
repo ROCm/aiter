@@ -1,3 +1,9 @@
+import logging
+import os
+
+logger = logging.getLogger("aiter")
+
+
 def _ck_targets_flag() -> str:
     """Return the ``--targets`` option for ck-tile's fmha ``generate.py``.
 
@@ -8,23 +14,30 @@ def _ck_targets_flag() -> str:
     GPU_ARCHS, so the instances of the other archs would be missing.
 
     The archs are sorted so that the order of GPU_ARCHS does not change the
-    generated sources. When the arch detection fails, return "" to keep the
-    ``generate.py`` default.
+    generated sources. When no arch is found, log a warning and return "" to
+    keep the ``generate.py`` default.
 
     Do not use this for ``-d batch_prefill``: that generator returns an empty
     kernel set when any target is not gfx9.
     """
-    try:
-        if __package__:
-            from .chip_info import get_gfx_list
-        else:  # Standalone build scripts load these modules directly.
-            from chip_info import get_gfx_list
+    if __package__:
+        from .chip_info import get_gfx_list
+    else:  # Standalone build scripts load these modules directly.
+        from chip_info import get_gfx_list
 
+    try:
         build_archs = get_gfx_list()
-    except Exception:  # noqa: BLE001
-        return ""
+    except RuntimeError:  # GPU_ARCHS names no arch.
+        build_archs = []
     targets = sorted({arch for arch in build_archs if arch.startswith("gfx")})
-    return " --targets " + ",".join(targets) if targets else ""
+    if not targets:
+        logger.warning(
+            "No build arch found (GPU_ARCHS=%r). CK FMHA kernels are generated only "
+            "for the generate.py default, gfx9 and gfx950.",
+            os.getenv("GPU_ARCHS"),
+        )
+        return ""
+    return " --targets " + ",".join(targets)
 
 
 def compose_mha_fwd_variant_suffix_and_filter(
