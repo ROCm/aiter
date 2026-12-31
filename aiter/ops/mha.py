@@ -6439,6 +6439,53 @@ def mha_batch_prefill(
     )
 
 
+def mha_batch_prefill_deterministic_supported(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    dropout_p=0.0,
+    logits_soft_cap=0.0,
+    alibi_slopes=None,
+    sink_ptr=None,
+    sink_size=0,
+    return_lse=False,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+    kv_block_descale=None,
+) -> bool:
+    """Whether mha_batch_prefill_func(deterministic=True) covers this call.
+
+    When it does, the bits of an output row depend only on that row's query,
+    its keys and the window: not on the other rows of the batch, not on
+    max_seqlen_q / max_seqlen_k, and not on how many of the request's tokens
+    are in the call. A token therefore has the same bits as part of a whole
+    prefill, of a prefill tail, and as a single-token decode row, with or
+    without a causal sliding window. A batch of single-token rows is served
+    with the query heads of each KV head grouped in one workgroup.
+    Only the dtype, the head size and the rank of q, k and v are read, so
+    empty tensors of the right shape can be passed.
+    """
+    return (
+        get_gfx_runtime() == "gfx942"
+        and _FLYDSL_AVAILABLE
+        and q.dtype == k.dtype == v.dtype == dtypes.bf16
+        and q.size(-1) == k.size(-1) == v.size(-1) == 128
+        and k.dim() == v.dim()
+        and k.dim() in (3, 4)
+        and dropout_p == logits_soft_cap == 0
+        and alibi_slopes is None
+        and sink_ptr is None
+        and sink_size <= 0
+        and not return_lse
+        and q_descale is None
+        and k_descale is None
+        and v_descale is None
+        and kv_block_descale is None
+    )
+
+
 def mha_batch_prefill_func(
     q,
     k,
@@ -6536,9 +6583,16 @@ def mha_batch_prefill_func(
             kv_block_descale=kv_block_descale,
             sink_ptr=sink_ptr,
             sink_size=sink_size,
+            deterministic=deterministic,
         )
         if _flydsl_result is not None:
             return _flydsl_result
+    if deterministic:
+        # Only the FlyDSL launch is sized independently of the batch.
+        raise NotImplementedError(
+            "deterministic batch prefill is not available for this call; check "
+            "mha_batch_prefill_deterministic_supported() first"
+        )
     out_padded, softmax_lse, S_dmask, _rng_state = _mha_batch_prefill_cpp(
         maybe_contiguous(q),
         k,

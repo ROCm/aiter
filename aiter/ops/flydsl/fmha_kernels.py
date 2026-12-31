@@ -1098,8 +1098,13 @@ def flydsl_mha_batch_prefill(
     zero_tensors: bool = False,
     gen: torch.Generator | None = None,
     return_raw: bool = False,
+    deterministic: bool = False,
 ):
     """Run gfx942/gfx950 paged attention, returning None for ASM or a different arch.
+
+    deterministic=True sizes the launch independently of the batch and of
+    max_seqlen_q / max_seqlen_k, so a row keeps its bits in any batch and
+    wherever a prefill is cut (see mha_batch_prefill_deterministic_supported).
 
     SGLang supplies a packed list of page IDs with cumulative page counts and
     last-page lengths. vLLM supplies a strided matrix of page IDs and token
@@ -1249,7 +1254,33 @@ def flydsl_mha_batch_prefill(
     softsign = bool(
         softcap and int(os.getenv("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
     )
-    left, right = (int(w) if 0 <= w < max_seqlen_k else -1 for w in window_size[:2])
+    if deterministic:
+        # The window is the layer's, whatever the longest row of this batch.
+        left, right = (int(w) if w >= 0 else -1 for w in window_size[:2])
+    else:
+        left, right = (
+            int(w) if 0 <= w < max_seqlen_k else -1 for w in window_size[:2]
+        )
+    # A batch of single-token rows: one workgroup per (request, KV head) takes
+    # the query heads of that KV head as its query rows, every row at the last
+    # key position. Each KV head is read once, and the window stays exact.
+    grouped = bool(
+        deterministic
+        and max_seqlen_q == 1
+        and total_q == cu_seqlens_q.numel() - 1
+        and num_heads > num_kv_heads
+        and num_heads // num_kv_heads <= 32
+        and not vectorized
+        and alibi_slopes is None
+        and sink_ptr is None
+        and sink_size <= 0
+        and not return_lse
+        and not return_attn_probs
+        and not dropout_p
+    )
+    if grouped:
+        causal = False
+        right = -1
     if max_seqlen_q == 1 and alibi_slopes is None and sink_ptr is None:
         causal = False
     if causal:
@@ -1391,6 +1422,11 @@ def flydsl_mha_batch_prefill(
         return strides[:3]
 
     blocks_128 = batch * num_heads * ((max_seqlen_q + 127) // 128)
+    if deterministic:
+        # Tile, key split and block sizes below follow the number of
+        # workgroups. Size every launch as a large one so that they do not
+        # change with the batch or the query length: no key split.
+        blocks_128 = _INT32_MAX
     cus = get_cu_num_device(device.index)
     small = blocks_128 < 0.8 * cus
     block_m = 128 if head_dim <= 128 and not small else 64
@@ -1483,6 +1519,7 @@ def flydsl_mha_batch_prefill(
         softsign=softsign,
         dropout_p=float(dropout_p),
         store_rand=rand is not None and dropout_p > 0,
+        **({"grouped": True} if grouped else {}),
     )
     # Unused pointer slots take a valid device pointer. Every tensor argument
     # is passed as a raw pointer. All layout and feature modes key the factory.
