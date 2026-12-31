@@ -172,6 +172,8 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
             "q_dtype_w": str(dtypes.fp4x2),
             "q_type": "QuantType.per_1x32",
             "ep_fused": "",
+            # A row names its tile; one that does not is no row (the test below).
+            "tile_m": "64",
             "us": "0",
         }
         row.update(overrides)
@@ -231,6 +233,20 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
         largest = self.add_row(16384)
         self.assertIsNone(self.lookup(8192))
         self.assertIs(self.lookup(32768), largest)
+
+    def test_a_row_that_names_no_tile_is_no_row(self):
+        # Blank as written by hand, "nan" as the tuner's astype(str) writes it.
+        tiled = self.add_row(8192)
+        for blank in ("", "nan"):
+            with self.subTest(tile_m=blank):
+                self.rows[:] = [tiled]
+                self.add_row(16384, tile_m=blank)
+                _find_grouped_config.cache_clear()
+                self.assertIs(self.lookup(8192), tiled)
+                # Its own token and, through the cap, every wider one keep the
+                # caller's defaults.
+                self.assertIsNone(self.lookup(16384))
+                self.assertIsNone(self.lookup(32768))
 
     def test_scatter_specificity_is_preserved(self):
         for topk in (6, -1):
