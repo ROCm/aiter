@@ -642,6 +642,8 @@ def _check_m31_variants(ctx):
             (t,) = [t for lo, hi, t in variants if lo < n * 8 <= hi]
             check(t["tile_m"] == m and t.get("m31_decode"), f"EP8 at {n}")
             check((t["tile_n2"], t["tile_k2"]) == (256, 256), "EP8 GEMM2")
+            check(t["tile_k"] == (512 if m < 64 else 256), f"EP8 GEMM1 at {n}")
+            check(t.get("arrival"), f"EP8 reduce on arrival at {n}")
         check(not variants[-1][2].get("m31_decode"), "EP8 above 120")
         variants = mk.slots_variants(config(16, 16384))
         for n, m in ((8, 16), (10, 16), (11, 32), (24, 32), (46, 32), (47, 64)):
@@ -651,27 +653,31 @@ def _check_m31_variants(ctx):
             check(narrow == (m < 64), f"EP16 GEMM tiles at {n}")
             check(t.get("arrival"), f"EP16 reduce on arrival at {n}")
         # Each kernel's rows, one set per launch parity, follow the last's.
-        end = 0
-        for (cap, first), (_, hi, t) in zip(
-            mk.slots_arrival_layout(config(16, 16384)), variants
+        for world in (8, 16):
+            cfg = config(world, 16384)
+            end = 0
+            for (cap, first), (_, hi, t) in zip(
+                mk.slots_arrival_layout(cfg), mk.slots_variants(cfg)
+            ):
+                check(cap >= hi and cap % t["tile_m"] == 0, f"EP{world} slots to {hi}")
+                check(first == end, f"EP{world} first row to {hi}")
+                end = first + 2 * (128 // world) * cap
+            regions = mk.slots_regions(cfg)
+            check(regions["slots_rowmap"] == end * 8, f"EP{world} slots region")
+            check(
+                regions["slots_comb"]
+                == mk.slots_recv_cap(cfg) * 4 * cfg.combine_slot_stride_for(0),
+                f"EP{world} combine region",
+            )
+        with patch(
+            "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+            return_value="placed",
         ):
-            check(cap >= hi and cap % t["tile_m"] == 0, f"EP16 slots to {hi}")
-            check(first == end, f"EP16 first row to {hi}")
-            end = first + 2 * 8 * cap
-        regions = mk.slots_regions(config(16, 16384))
-        check(regions["slots_rowmap"] == end * 8, "EP16 slots region")
-        check(
-            regions["slots_comb"]
-            == mk.slots_recv_cap(config(16, 16384))
-            * 4
-            * config(16, 16384).combine_slot_stride_for(0),
-            "EP16 combine region",
-        )
-        check(
-            mk.slots_arrival_layout(config(8, 16384)) is None
-            and "slots_comb" not in mk.slots_regions(config(8, 16384)),
-            "EP8 keeps the gated reduce",
-        )
+            check(
+                mk.slots_arrival_layout(config(8, 16384)) is None
+                and "slots_comb" not in mk.slots_regions(config(8, 16384)),
+                "EP8 with placed weights keeps the gated reduce",
+            )
         variants = mk.slots_variants(config(16, 16384, experts=256))
         check(
             all(t["tile_k"] == 256 for _, _, t in variants)

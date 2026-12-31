@@ -148,6 +148,14 @@ def _m31_ep16(config) -> bool:
     )
 
 
+def _on_arrival(config) -> bool:
+    """Decode that sums a token once its slots hold data (slots_arrival_layout).
+    EP8 with placed weights keeps the gated reduce: it was not measured."""
+    from ..s1f_ctl import iod_placement_reason
+
+    return _m31_ep16(config) or (_m31_decode(config) and iod_placement_reason() is None)
+
+
 def _dsv_recipe(config, *worlds) -> bool:
     """The specialized protocols require the full 384 routed experts."""
     return (
@@ -530,12 +538,15 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         # CTAs busy than 12 wide tiles. The 256 x 256 reader consumes
         # the 512 x 128 placed W2 by pairing adjacent K tiles.
         tile.update(tile_n2=256, tile_k2=256, num_buffers2=3, m31_decode=True)
+        if tile["tile_m"] < 64 and not placed:
+            # Half the K tiles to hand over. Two 64-row ones do not fit the LDS.
+            tile.update(tile_k=512, num_buffers=2)
     if tile["tile_m"] < 64 and _m31_ep16(config):
         # 8 experts per rank make only 96 GEMM2 items of 512 columns. Split
         # W2 into 24 columns and read W1 in 512-deep K tiles.
         tile.update(tile_k=512, num_buffers=2)
         tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
-    if _m31_ep16(config):
+    if _on_arrival(config):
         tile["arrival"] = True
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
         tile["ep4"] = "iod"
@@ -776,6 +787,14 @@ def slots_variants(config) -> list:
         # expert. A local placement miss must not change the collective cut.
         m32_tokens = M31_IOD_M32_TOKENS if placed else M31_M32_TOKENS
         m32_rows = m32_tokens * config.topk // config.experts_per_rank
+        # Simulated EP8 (EP4, -e 64, 16 experts a rank), unplaced, routes drawn
+        # from recorded M3.1 expert loads, MoE alone, us a layer, medians of
+        # three: gated reduce, claim before the item, 256-deep K tiles and no
+        # W1 prefetch -> _slots_tile's EP8 tiles, reduced on arrival. Routed
+        # only: 8 tokens per rank 59.4 -> 48.2, 16 60.7 -> 52.6, 24 64.4 ->
+        # 56.7, 32 65.7 -> 59.2, 48 67.7 -> 61.1, 64 70.0 -> 64.3. One FP8
+        # shared expert (gated reduce on both sides): 16 66.6 -> 62.7, 24 69.8
+        # -> 64.1, 48 74.5 -> 69.4. Not timed on 8 GPUs.
         steps = ((11, 16), (m32_rows, 32), (rows, 64), (None, None if placed else 64))
     if _m31_ep16(config):
         # A hot expert fills a 16-row tile twice from about 5 mean rows (10
@@ -834,7 +853,7 @@ def slots_arrival_layout(config) -> list | None:
     its peers, whose next rows must not land on the ones it still reads: every
     kernel has rows of its own, twice, by launch parity. ``cap`` covers the
     kernel's own receive bound only."""
-    if not _m31_ep16(config):
+    if not _on_arrival(config):
         return None
     out, first = [], 0
     for _, hi, t in slots_variants(config):

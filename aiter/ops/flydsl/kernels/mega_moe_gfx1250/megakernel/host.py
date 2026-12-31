@@ -147,9 +147,11 @@ class MegaKernel:
             self.a2 = torch.empty((rows, inter // 2), dtype=torch.uint8, device=device)
             self.a2_scale = torch.empty(scale_shape, dtype=torch.uint8, device=device)
         else:
-            self.a2, scales = slots_workspace
-            # Same number of bytes, different WMMA row grouping per tile.
-            self.a2_scale = scales.view(scale_shape)
+            # The largest kernel's rows: this one takes the first of them. The
+            # scales' WMMA row grouping differs per tile, their bytes do not.
+            a2, scales = slots_workspace
+            self.a2 = a2[:rows]
+            self.a2_scale = scales[: rows * (inter // 32)].view(scale_shape)
         self.ctas_per_cu = compact_ctas if compact else SLOTS_CTAS_PER_CU
         self.workers = int(get_cu_num()) * self.ctas_per_cu
         self._m31_iod = False
@@ -805,16 +807,25 @@ class SlotsMegaSet(CompactMegaSet):
     (slots_arrival_layout)."""
 
     def __init__(self, config, res, device):
+        import torch
+
         # M3.1 decode splits the same slots capacity across up to four
         # kernels. Only one runs per step on this arena. Its local GEMM1
         # rewrites the active rows before GEMM2 reads them via g1_ready.
         # Share only this scratch, keeping every control block independent.
         self.variants = []
         workspace = None
-        for i, v in enumerate(slots_variants(config)):
+        variants = slots_variants(config)
+        if variants[0][2].get("m31_decode"):
+            arrival = slots_arrival_layout(config)
+            cap = max(c for c, _ in arrival) if arrival else slots_cap(config)
+            rows, inter = config.experts_per_rank * cap, config.geometry.inter_dim
+            workspace = tuple(
+                torch.empty(shape, dtype=torch.uint8, device=device)
+                for shape in ((rows, inter // 2), (rows * (inter // 32),))
+            )
+        for i, v in enumerate(variants):
             mk = SlotsMega(
                 config, res, device, v, slots_ctl_region(i), slots_workspace=workspace
             )
             self.variants.append(mk)
-            if i == 0 and mk.tile.get("m31_decode"):
-                workspace = (mk.a2, mk.a2_scale)

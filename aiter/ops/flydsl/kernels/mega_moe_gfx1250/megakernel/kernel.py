@@ -607,7 +607,11 @@ def make_megakernel(
     from .config import SLOTS_PREFETCH_MIN_TOK, by_shape
 
     PREF_MIN_TOK = by_shape(SLOTS_PREFETCH_MIN_TOK, H, I, npes)
-    pref_limit = (96 if NARROW_24 else 256) * 1024
+    pref_limit = (96 if NARROW_24 or m31_decode else 256) * 1024
+    if m31_decode:
+        # HBM is idle for the first 15 us or so, until the rows land. 160 KiB
+        # a CTA gave the same times as 96.
+        PREF_MIN_TOK = 0
     PREF_B = 0 if (COMPACT or b_placed1) else min(pref_limit, int(tile_n) * (H // 2))
     # Every CTA of the grid must be resident: a 4-wave CTA puts one wave on
     # each SIMD, so ctas_per_cu CTAs need that many waves per EU, which caps

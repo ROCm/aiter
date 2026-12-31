@@ -1401,10 +1401,10 @@ def gemm_queue(kc, n_mt):
     # projections finish. Each group of eight contains four CTAs per
     # domain under every launch rotation. Let these CTAs join by claim.
     shared_claim = bool(SLOC and kc.M31_DECODE and NSH)
-    # The placed M3.1 decode queue is only a few items deep per CTA.
+    # The M3.1 EP8 decode queue is only a few items deep per CTA.
     # Preclaiming can pin a ready tile behind a slow item or a G1_READY
     # wait. Leave the next tile to the first CTA that finishes its work.
-    claim_after = SLOC and kc.M31_DECODE
+    claim_after = kc.M31_DECODE
     DQ = SLOC or CLOC
     X1S = int(getattr(kc, "X1S", 0)) if DQ else 0
     if const_expr(DQ):
