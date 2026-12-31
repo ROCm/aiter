@@ -120,12 +120,31 @@ def assert_wheel_build_cache_and_deps_wiring(text: str) -> None:
         )
 
 
+def assert_flydsl_snapshot_policy(text: str) -> None:
+    standard = job_body(text, "standard")
+    producer = "github.event_name == 'schedule' && github.ref == 'refs/heads/main'"
+    guards = {
+        "Pack FlyDSL snapshot": producer,
+        "Publish FlyDSL snapshot": producer
+        + " && steps.flydsl_pack.outcome == 'success'",
+        "Download FlyDSL snapshot": "github.event_name == 'pull_request' && env.FLYDSL_RUN != ''",
+    }
+    for name, expected in guards.items():
+        step = standard.split(f"- name: {name}\n", 1)[1].split("- name:", 1)[0]
+        guard = step.split("if:", 1)[1].split("continue-on-error:", 1)[0]
+        if " ".join(guard.replace(">-", "").split()) != expected:
+            raise AssertionError(f"unexpected {name} guard: {guard.strip()}")
+    if "pattern: flydsl-v1-${{ matrix.label }}-*" not in standard:
+        raise AssertionError("restore must include all FlyDSL shards for this GPU")
+
+
 def main() -> int:
     text = WORKFLOW.read_text(encoding="utf-8")
 
     for job_name in ("detect_aiter_test_scope", "ci-gate"):
         assert_job_gates_non_aiter_labels(text, job_name)
     assert_wheel_build_cache_and_deps_wiring(text)
+    assert_flydsl_snapshot_policy(text)
 
     expected = {
         ("opened", ""): True,

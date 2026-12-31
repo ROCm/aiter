@@ -1401,9 +1401,6 @@ class FlyDSLAotCache:
         obj = found.with_suffix(".o")
         try:
             kernel = _load_module(obj)
-            if not prebuild and os.environ.get("CI_FLYDSL_MEASURE") == "1":
-                with open("/tmp/loaded-objects", "a", encoding="utf-8") as log:
-                    print(obj, file=log)
             meta = json.loads(found.with_suffix(".json").read_text())
             baked = meta["baked"]
         except Exception as e:  # whatever a bad object makes the loader raise
