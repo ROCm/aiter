@@ -17,3 +17,7 @@ scan:
     - dist
     - node_modules
     - __pycache__
+  skip-files:
+    # Documentation-only helper image for the ISA optimization guide. It is
+    # not published or used as a production/runtime image.
+    - docs/examples/isa_optimization/Dockerfile

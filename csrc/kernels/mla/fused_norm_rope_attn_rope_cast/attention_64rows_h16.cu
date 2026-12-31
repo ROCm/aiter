@@ -11,6 +11,7 @@
 namespace fused_mla_h16 {
 using namespace opus;
 using namespace opus_mla_v41_prefill_a8w8_16mx1_16nx4;
+using fused_norm_rope_attn_rope_cast_fwd::load_dwords;
 
 // Keep the full-tile store paired with make_layout_rv's half-vector swizzle.
 template <class T, class S, class V, class U>
@@ -28,27 +29,17 @@ __device__ inline void store_v(S& s_kv, const V& v_kv, const U& u_sk, int lane_i
     });
 }
 
-template <class D>
-__device__ __forceinline__ auto load16(const D* ptr)
-{
-    vector_t<D, 16> out;
-    __builtin_memcpy(&out, __builtin_assume_aligned(ptr, 4), 16);
-    return out;
-}
-
 template <class T, class L>
 __device__ __forceinline__ auto load_values(const typename T::D_ATTN* ptr, const L& layout)
 {
     constexpr int n    = layout_load_traits<L, 16>::r_elem.value;
     const auto offsets = layout_to_offsets<16>(layout);
-    vector_t<typename T::D_ATTN, n * 16> out;
+    vector_t<uint32_t, n * 4> out;
     static_for<n>([&](auto i) {
-        set_slice(out,
-                  load16(ptr + offsets[i.value]),
-                  number<i.value * 16>{},
-                  number<(i.value + 1) * 16>{});
+        const auto words = load_dwords<16>(ptr + offsets[i.value]);
+        set_slice(out, words, number<i.value * 4>{}, number<(i.value + 1) * 4>{});
     });
-    return out;
+    return __builtin_bit_cast(vector_t<typename T::D_ATTN, n * 16>, out);
 }
 
 template <class T, class V, class S>
@@ -86,6 +77,8 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
     const auto* cs      = static_cast<const bf16_t*>(a.cos_ptr) + pos * 32;
     const auto* sn      = static_cast<const bf16_t*>(a.sin_ptr) + pos * 32;
     unsigned scale_word = 0;
+    // Assemble q from dwords; see load_dwords for the clang 24 reason.
+    vector_t<uint32_t, sizeof(V) / 4> qw;
     static_for<Cooperative ? 1 : 4>([&](auto ek) {
         const int chunk = Cooperative ? warp : ek.value;
         unsigned codes[2];
@@ -123,10 +116,13 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
                 *reinterpret_cast<vector_t<opus::fp8_t, 16>*>(
                     smem + ((warp * 2 + piece.value) * 64 + lane) * 16) = quant;
             else
-                set_slice(q,
-                          __builtin_bit_cast(vector_t<::fp8_t, 16>, quant),
-                          number<ek.value * 32 + piece.value * 16>{},
-                          number<ek.value * 32 + (piece.value + 1) * 16>{});
+            {
+                constexpr int w = ek.value * 8 + piece.value * 4;
+                set_slice(qw,
+                          __builtin_bit_cast(vector_t<uint32_t, 4>, quant),
+                          number<w>{},
+                          number<w + 4>{});
+            }
             codes[piece.value] = e + 127;
         });
         const unsigned pair = codes[0] | (codes[1] << 8);
@@ -144,18 +140,17 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
         __builtin_amdgcn_s_barrier();
         static_for<4>([&](auto ek) {
             static_for<2>([&](auto piece) {
-                const auto value = *reinterpret_cast<const vector_t<::fp8_t, 16>*>(
+                constexpr int w  = ek.value * 8 + piece.value * 4;
+                const auto value = *reinterpret_cast<const vector_t<uint32_t, 4>*>(
                     smem + ((ek.value * 2 + piece.value) * 64 + lane) * 16);
-                set_slice(q,
-                          value,
-                          number<ek.value * 32 + piece.value * 16>{},
-                          number<ek.value * 32 + (piece.value + 1) * 16>{});
+                set_slice(qw, value, number<w>{}, number<w + 4>{});
             });
         });
         scale_word = reinterpret_cast<const unsigned*>(smem + 8192)[lane];
         s_waitcnt_lgkmcnt(0_I);
         __builtin_amdgcn_s_barrier();
     }
+    q = __builtin_bit_cast(V, qw);
     return static_cast<int>(scale_word);
 }
 
@@ -302,15 +297,14 @@ accumulate(const FusedNormRopeAttnRopeCastParams& a,
     int live     = is_live(kv_page);
     s_waitcnt_vmcnt(0_I);
     auto v_k   = load_values<T>(data(kv_page), u_rk);
-    auto v_scl = load16(scales(kv_page));
+    auto v_scl = load_dwords<T::D_SCALE_SIZE>(scales(kv_page));
     kv_page    = load_kv_page(1);
 
     for(int tile_idx = 0; tile_idx < num_kv_tiles; ++tile_idx)
     {
-        const auto k_scl_w = std::bit_cast<vector_t<u32_t, T::D_SCALE_SIZE / 4>>(v_scl);
-        const int scale_k  = static_cast<int>(
-            __builtin_amdgcn_perm(__builtin_amdgcn_perm(k_scl_w[3], k_scl_w[2], scale_sel),
-                                  __builtin_amdgcn_perm(k_scl_w[1], k_scl_w[0], scale_sel),
+        const int scale_k = static_cast<int>(
+            __builtin_amdgcn_perm(__builtin_amdgcn_perm(v_scl[3], v_scl[2], scale_sel),
+                                  __builtin_amdgcn_perm(v_scl[1], v_scl[0], scale_sel),
                                   0x05040100u));
 
         constexpr index_t k_step = vector_traits<typename decltype(mfma0)::vtype_a>::size();
@@ -332,7 +326,7 @@ accumulate(const FusedNormRopeAttnRopeCastParams& a,
         static_for<k_len / 4>([&](auto d) {
             constexpr int ek  = d.value / 8;
             constexpr int h   = (d.value / 4) % 2;
-            const u32_t e8m0  = __builtin_amdgcn_ubfe(k_scl_w[ek], h ? scale_sh1 : scale_sh0, 8);
+            const u32_t e8m0  = __builtin_amdgcn_ubfe(v_scl[ek], h ? scale_sh1 : scale_sh0, 8);
             const float scale = std::bit_cast<float>(e8m0 << 23);
             k_bf16_pk[d.value * 2 + 0] =
                 __builtin_amdgcn_cvt_scalef32_pk_bf16_fp8(k_w[d.value], scale, false);
@@ -343,7 +337,7 @@ accumulate(const FusedNormRopeAttnRopeCastParams& a,
 
         const int next_live = is_live(kv_page);
         v_k                 = load_values<T>(data(kv_page), u_rk);
-        v_scl               = load16(scales(kv_page));
+        v_scl               = load_dwords<T::D_SCALE_SIZE>(scales(kv_page));
         kv_page             = load_kv_page(tile_idx + 2);
 
         constexpr D_ACC RESCALE_THRESHOLD = D_ACC(8.0f);
@@ -411,8 +405,14 @@ fused_norm_rope_attn_rope_cast_h16_body(FusedNormRopeAttnRopeCastParams a)
     namespace fused = fused_norm_rope_attn_rope_cast_fwd;
     namespace small = fused_mla_h16;
     fused::specialize_heads<Heads>(a);
-    const int token = blockIdx.x, lane = threadIdx.x % 64, warp = threadIdx.x / 64;
-    const int head_start = Heads == 16 ? 0 : blockIdx.y * 16;
+    constexpr bool whole_h32 = Heads == 32 && !Split;
+    // Interleave both head tiles within a group of eight queries.
+    const int token = whole_h32 ? (blockIdx.x / 16) * 8 + blockIdx.x % 8 : blockIdx.x;
+    if(whole_h32 && token >= a.N)
+        return;
+    const int lane = threadIdx.x % 64, warp = threadIdx.x / 64;
+    const int head_group = whole_h32 ? blockIdx.x / 8 % 2 : blockIdx.y;
+    const int head_start = Heads == 16 ? 0 : head_group * 16;
     // Q preparation reuses this scratch; OPUS's separate Q staging is not needed.
     constexpr int smem_bytes = T::KV_TILE_SIZE * T::SMEM_KV_ROW * sizeof(bf16_t) +
                                T::T_N * T::W_M * (sizeof(float) + T::W_N * sizeof(bf16_t)) + 256;
@@ -423,7 +423,7 @@ fused_norm_rope_attn_rope_cast_h16_body(FusedNormRopeAttnRopeCastParams a)
     char* sum_smem = p_smem + 2048;
     vector_t<::fp8_t, 128> q;
     int scale_q;
-    scale_q = small::prepare_q<Heads == 16>(a, q, token, lane, head_start, warp, kv_smem);
+    scale_q = small::prepare_q<Heads == 16 || whole_h32>(a, q, token, lane, head_start, warp, kv_smem);
     vector_t<float, 32> output{};
     float m = -__FLT_MAX__, l = 0.0f, true_max = -__builtin_inff();
     constexpr float LOG2_E = 1.44269504089f, LN_2 = 0.69314718056f;
@@ -551,7 +551,15 @@ hipError_t
 run_fused_norm_rope_attn_rope_cast_h32_tile16_attention(const FusedNormRopeAttnRopeCastParams& args,
                                                         hipStream_t stream)
 {
-    const dim3 grid(args.N, 2, args.num_splits);
-    fused_norm_rope_attn_rope_cast_h16_kernel<32, true><<<grid, 256, 0, stream>>>(args);
+    if(args.num_splits == 1)
+    {
+        const int blocks = ((args.N + 7) / 8) * 16;
+        fused_norm_rope_attn_rope_cast_h16_kernel<32, false><<<blocks, 256, 0, stream>>>(args);
+    }
+    else
+    {
+        const dim3 grid(args.N, 2, args.num_splits);
+        fused_norm_rope_attn_rope_cast_h16_kernel<32, true><<<grid, 256, 0, stream>>>(args);
+    }
     return hipGetLastError();
 }
