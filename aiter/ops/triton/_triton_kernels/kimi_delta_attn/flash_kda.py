@@ -64,6 +64,7 @@ import triton.language as tl
 
 from aiter.ops.triton._triton_kernels.common.fp16_range import scale_to_fp16_range
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
+from aiter.ops.triton._triton_kernels.common.tensor_copy import copy_into
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils import (
     CHUNK_DELTA_ATTN_TRITON_AUTOTUNE,
     autotune_cache_kwargs,
@@ -2037,7 +2038,13 @@ def flash_kda_fwd(
             # Without v |u| <= 1 (unit-norm keys, beta and decay <= 1): no redo.
             return _segment_fast[grid](W=W, **launch_args)
         # The second launch redoes, scaled, only the programs the first flagged,
-        # so the first keeps main's occupancy.
+        # so the first keeps main's occupancy. It reads v after the first wrote out.
+        v_in, out = launch_args["v_input"], launch_args["out"]
+        if (
+            out is not None
+            and out.untyped_storage().data_ptr() == v_in.untyped_storage().data_ptr()
+        ):
+            launch_args["v_input"] = copy_into(torch.empty_like(v_in), v_in)
         flags = torch.empty(
             triton.cdiv(W, _K2_MIN_BW) * num_segs * H, dtype=torch.int32, device=dev
         )
@@ -2144,13 +2151,6 @@ def flash_kda_fwd(
         h_in = None if paged else h0
 
     # Pass C: re-run each segment from its true incoming state, writing outputs.
-    # Pass C's redo launch reads v after the first launch wrote out: an out that
-    # shares v's memory needs v copied first. The gfx1250 Gluon pass C runs once
-    # (it scales every chunk) and may read v in place at its own stride.
-    if o.untyped_storage().data_ptr() == v.untyped_storage().data_ptr() and not (
-        use_gluon_k2c and _IS_GFX1250_FAMILY
-    ):
-        v = v.clone()
     _log_route(
         use_gluon_k1, use_gluon_k2a if segmented else None, use_gluon_k2c, C, K, V
     )
