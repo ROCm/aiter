@@ -56,23 +56,28 @@ def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
     # For RGB, a block shares a spatial strip across output channels.
     if c == 3 and ow % 16 == 0 and co % 2 == 0:
         return (16, 2, 64, 1, single), 1
-    # A wider strip reuses the OIDHW filter at stride one.
-    # For channels-last filters or stride two, reduce across a full wave.
     if single and c % 32 == 0 and co % 64 == 0 and ow % 16 == 0:
+        # One wave reuses an OIDHW filter row across 32 pixels. Use two
+        # adjacent strips per channel tile and loop over the filter rows.
         if sw == 1 and not weight_last:
-            # On gfx1150, each wave reuses one OIDHW filter row across
-            # 32 pixels. Two waves cover adjacent strips per channel tile.
-            if arch == "gfx1150" and ow % 32 == 0:
-                return (32, 4, 256, 64, False), 32
+            if ow % 32 == 0:
+                threads = 128 if arch == "gfx1100" and ow % 64 == 0 else 256
+                return (32, 4, threads, 64, False), 32
+            if arch == "gfx1201" and ow == 16:
+                return (16, 8, 256, 64, False), 16
             return (16, 4, 64, 32, True), 16
-        # Keep the smaller tile on both gfx1150 CU counts for narrow
-        # downsampling with channels-last filters.
-        if arch == "gfx1150" and sw == 2 and weight_last and ow == 16:
-            return (8, 8, 64, 32, False), 16
+        # A narrow downsample has fewer strips to distribute across waves.
+        if sw == 2 and ow == 16:
+            if arch == "gfx1150" and weight_last:
+                return (8, 8, 64, 32, False), 16
+            if arch != "gfx1150" and not weight_last:
+                if arch == "gfx1201":
+                    return (16, 8, 512, 32, False), 16
+                return (16, 8, 256, 64, False), 16
         return (16, 8, 64, 32, False), 32
-    # A full plane reuses each filter across a wider strip. Adjacent lanes
-    # can read contiguous filter channels together for channels-last weights.
-    # Bound the output channels for the smallest grid capacity below.
+    # For full convolutions keep the grid within the smallest channel
+    # capacity below. Channels-last weights allow a full wave to read
+    # adjacent input channels from both tensors.
     if (
         not single
         and sw == 1
@@ -81,16 +86,30 @@ def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
         and ow % 16 == 0
         and co <= 65535 * 4
     ):
-        wide = ow % 32 == 0
-        if arch == "gfx1201":
-            split = 32 if weight_last else (8 if wide else 16)
-            return (16, 8, 64, 32, True), split
-        if arch == "gfx1100" and wide and not weight_last:
-            return (16, 4, 32, 32, True), 32
-        if wide:
-            nx, nk = (16, 8) if weight_last else (32, 4)
-            return (nx, nk, 64, 32, arch != "gfx1150"), 32
-        return (16, 4, 64, 32, True), 32 if weight_last else 16
+        if ow % 32 == 0:
+            if arch == "gfx1201":
+                if weight_last:
+                    return (16, 8, 64, 32, True), 32
+                # Three wave pairs cover three groups of output channels.
+                return (16, 8, 192, 64, True), 16
+            if arch == "gfx1100" and not weight_last:
+                return (16, 4, 32, 32, True), 32
+            if not weight_last:
+                return (32, 4, 256, 64, False), 32
+            if arch == "gfx1151" and co >= 256:
+                return (16, 8, 256, 64, True), 32
+            return (16, 8, 64, 32, arch != "gfx1150"), 32
+        # A 16-pixel output row has only one full strip.
+        if ow == 16:
+            if arch == "gfx1151":
+                if weight_last:
+                    return (16, 4, 256, 64, True), 32
+                return (8, 8, 32, 32, True), 8
+            if not weight_last and arch in ("gfx1100", "gfx1201"):
+                threads = 256 if arch == "gfx1100" else 128
+                return (16, 8, threads, 64, True), 16
+        nk = 8 if arch == "gfx1201" else 4
+        return (16, nk, 64, 32, True), 32 if weight_last else 16
     nx = 1 if c % 2 else min(8, ow & -ow)
     unroll = single and sw == 1 and c % 2 == 0
     nk = min(4 if unroll else 8, co & -co)
