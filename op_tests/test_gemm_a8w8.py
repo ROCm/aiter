@@ -1230,8 +1230,21 @@ def _sample_flydsl_fp8_rows(rows):
         ["required", "coverage"], ascending=False, kind="stable"
     )
     selected = ranked.drop_duplicates(group)
-    # Restore CSV order and keep all INT8 rows.
-    return rows[~fp8 | rows.index.isin(selected.index)]
+    # Keep CSV order, all INT8 rows, and a replayable warm-up per weight.
+    selected_weights = pd.MultiIndex.from_frame(selected[nk])
+    row_weights = pd.MultiIndex.from_frame(rows[nk])
+    warmed_weights = pd.MultiIndex.from_frame(
+        rows.loc[fp8 & rows.index.isin(selected.index) & (rows["M"] > 1), nk]
+    )
+    warmups = rows.loc[
+        fp8
+        & (rows["M"] > 1)
+        & row_weights.isin(selected_weights)
+        & ~row_weights.isin(warmed_weights)
+    ].drop_duplicates(nk)
+    return rows[
+        ~fp8 | rows.index.isin(selected.index) | rows.index.isin(warmups.index)
+    ]
 
 
 def _iter_flydsl_csv_cases(compare_hipblaslt=False):
