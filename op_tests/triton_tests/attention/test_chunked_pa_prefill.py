@@ -17,9 +17,10 @@ DTYPES = [torch.float16]
 SLIDING_WINDOW = [0, 256, 1024]
 KV_CACHE_DTYPES = ["auto", "fp8e4m3"]
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA/HIP device required"
-)
+
+@pytest.fixture(autouse=True)
+def _require_gpu():
+    assert torch.cuda.is_available(), "chunked_pa_prefill tests need a GPU"
 
 
 def context_attention_fwd_torch(
@@ -179,6 +180,29 @@ def seed_everything(seed):
     torch.manual_seed(seed)
 
 
+def _pack_kv_cache(
+    k_cache: torch.Tensor, v_cache: torch.Tensor, block_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transpose K and V caches to the layouts the kernel reads."""
+    num_kv_heads = k_cache.shape[2]
+    head_size = k_cache.shape[3]
+    # K_cache[num_blocks, block_size, num_kv_heads, head_size]
+    # -> K_cache[num_blocks, num_kv_heads, head_size/8, block_size, 8]
+    k_packed = (
+        k_cache.view(-1, block_size, num_kv_heads, head_size // 8, 8)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+    )
+    # V_cache[num_blocks, block_size, num_kv_heads, head_size]
+    # -> V_cache[num_blocks, num_kv_heads, head_size, block_size]
+    v_packed = (
+        v_cache.view(-1, block_size, num_kv_heads, head_size)
+        .permute(0, 2, 3, 1)
+        .contiguous()
+    )
+    return k_packed, v_packed
+
+
 def input_helper(
     BS,
     MAX_SEQ_LEN,
@@ -276,20 +300,7 @@ def input_helper(
             )
             cur_ctx += block_size
             block_id += 1
-    # transpose K_cache[num_blocks, block_size, num_kv_heads, head_size]
-    # to K_cache[num_blocks, num_kv_heads, head_size/8, block_size, 8]
-    k_cache = (
-        k_cache.view(-1, block_size, num_kv_heads, head_size // 8, 8)
-        .permute(0, 2, 3, 1, 4)
-        .contiguous()
-    )
-    # transpose V_cache[num_blocks, block_size, num_kv_heads, head_size]
-    # to V_cache[num_blocks, num_kv_heads, head_size, block_size]
-    v_cache = (
-        v_cache.view(-1, block_size, num_kv_heads, head_size)
-        .permute(0, 2, 3, 1)
-        .contiguous()
-    )
+    k_cache, v_cache = _pack_kv_cache(k_cache, v_cache, block_size)
     k_scale = v_scale = torch.tensor(1.0, dtype=torch.float32, device=device)
 
     if use_alibi_slope:
@@ -513,16 +524,7 @@ def _decode_case(
     )
     k_full[0, :seq_len].copy_(key_ctx)
     v_full[0, :seq_len].copy_(value_ctx)
-    k_cache = (
-        k_full.view(-1, block_size, num_kv_heads, head_size // 8, 8)
-        .permute(0, 2, 3, 1, 4)
-        .contiguous()
-    )
-    v_cache = (
-        v_full.view(-1, block_size, num_kv_heads, head_size)
-        .permute(0, 2, 3, 1)
-        .contiguous()
-    )
+    k_cache, v_cache = _pack_kv_cache(k_full, v_full, block_size)
     key = torch.zeros((1, num_kv_heads, head_size), dtype=query.dtype, device=device)
     value = torch.zeros_like(key)
     output = torch.empty_like(query)
