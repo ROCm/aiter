@@ -129,7 +129,12 @@ jobs:
                 additions: Number(file.additions || 0),
                 deletions: Number(file.deletions || 0),
                 changes: Number(file.changes || 0),
-                patch: file.patch || '',
+                // A base update can shift hunk start lines without changing the patch.
+                // Keep the line counts, context, and added and deleted lines.
+                patch: (file.patch || '').replace(
+                  /^@@ -\d+(,\d+)? \+\d+(,\d+)? @@(?= |$)/gm,
+                  '@@ -0$1 +0$2 @@',
+                ),
               })).sort((left, right) => {
                 const leftKey = `${left.filename}\0${left.previous_filename}\0${left.status}`;
                 const rightKey = `${right.filename}\0${right.previous_filename}\0${right.status}`;

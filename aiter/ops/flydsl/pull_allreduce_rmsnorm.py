@@ -66,8 +66,8 @@ def _f32_bits(v: float) -> int:
     return struct.unpack("<i", struct.pack("<f", v))[0]
 
 
-# One launcher object per device: `_run_compiled` keeps a single device-bound handle in the object, so
-# engines of two GPUs in one process must not share one.
+# One launcher object per device: `preload_launcher` and `launcher_loaded` use the builds of the object
+# itself, not of `_run_compiled`'s copy for a further GPU, so engines of two GPUs must not share one.
 @functools.cache
 def _oneshot_kernel(device: int, mxfp8: bool = False):
     return K.make_oneshot_ack_kernel(mxfp8)
