@@ -317,10 +317,12 @@ def check_refusals():
 def check_tuned_builds_bitwise(dev="cuda"):
     """The M3.1 D builds of both kernels (``index_score_decode._TUNED``: the
     scorer's XCD placement and short store tail, the selector's rank cut and
-    atomic survivor list) against the 12-08 builds, bit for bit: the written
-    plane, ids, table rows and context lengths. D's shapes (1-12 requests of 8
-    rows x 4 index heads at 160K / 300K, the 4096-column plane of a 512K
-    model) and the odd ones of ``main``."""
+    atomic survivor list), and those with the XCD-placed selector
+    (``_SELECT_XCD``, ``AITER_M3_SELECT_XCD``), against the 12-08 builds, bit
+    for bit: the written plane, ids, table rows and context lengths. D's shapes
+    (1-12 requests of 8 rows x 4 index heads at 160K / 300K, the 4096-column
+    plane of a 512K model) and the odd ones of ``main`` (5 x 3 rows x 5 heads:
+    75 pairs, which the XCD placement leaves in plain order)."""
     import aiter.ops.flydsl.index_score_decode as op
 
     cells = [
@@ -337,6 +339,7 @@ def check_tuned_builds_bitwise(dev="cuda"):
         (request_lens(44, 20000, True), 8, 4, 16, (1, 1), (1, 1), 0),
     ]
     tuned = op._TUNED, op._SCORE_TAIL, op._SELECT_TUNED
+    select_xcd = op._SELECT_XCD
     for lens, query_len, heads, topk, pins, emit, width in cells:
         q, payload, scale, bt, seq_lens = make_inputs(lens, query_len, heads, dev)
         if width:  # the graph's block table: max_model_len / 128 columns
@@ -345,10 +348,11 @@ def check_tuned_builds_bitwise(dev="cuda"):
             bt = wide
         rows = len(lens) * query_len
         outs = []
-        for on in (False, True):
+        for arm in ("12-08", "tuned", "xcd"):
             op._TUNED, op._SCORE_TAIL, op._SELECT_TUNED = (
-                tuned if on else (False, False, {})
+                tuned if arm != "12-08" else (False, False, {})
             )
+            op._SELECT_XCD = arm == "xcd"
             score = op.index_topk_decode_score_plane(heads, rows, bt.shape[1], dev)
             score.fill_(float("nan"))
             ids = torch.full((heads, rows, topk), -7, dtype=torch.int32, device=dev)
@@ -376,8 +380,12 @@ def check_tuned_builds_bitwise(dev="cuda"):
                 + [kw[k] for k in ("sparse_bt", "sparse_ctx") if k in kw]
             )
         op._TUNED, op._SCORE_TAIL, op._SELECT_TUNED = tuned
-        for name, a, b in zip(("plane", "ids", "table", "ctx"), *outs):
-            assert torch.equal(a, b), f"{name} differs, lens {lens[:4]}..x{len(lens)}"
+        op._SELECT_XCD = select_xcd
+        for name, a, *rest in zip(("plane", "ids", "table", "ctx"), *outs):
+            for b in rest:
+                assert torch.equal(
+                    a, b
+                ), f"{name} differs, lens {lens[:4]}..x{len(lens)}"
     aiter.logger.info("tuned decode indexer builds: bit for bit the 12-08 ones")
 
 
