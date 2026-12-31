@@ -28,7 +28,7 @@ from aiter.ops.triton.moe.reduce import (
     scatter_grouped,
     validate_reduce_out,
 )
-from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_cdna4
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
@@ -435,7 +435,7 @@ def moe_gemm_a8w4(
     block_m = routing_data.block_m
     # Above block_m 16, a partial K tile costs speed, so skip only the N padding.
     if unpadded_N and (
-        block_m == 16 or (not use_gluon and not out_mx_quant and get_arch() == "gfx950")
+        block_m == 16 or (not use_gluon and not out_mx_quant and is_cdna4())
     ):
         assert 0 < unpadded_N <= padded_N, "unpadded_N must be within the padded width"
         N = unpadded_N
