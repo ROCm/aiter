@@ -167,6 +167,9 @@ _QKV_FRONT = (
 _GFX950_A16W16_GEMM = (
     "kernels/gemm_a16w16_gfx950_utils.py",
     "kernels/gemm_a8w8_splitk_reduce_gfx1250.py",
+    "kernels/dpp_utils.py",
+    "kernels/quant_utils.py",
+    "../../utility/mx_types.py",
 )
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",

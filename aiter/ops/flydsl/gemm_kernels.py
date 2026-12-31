@@ -13,7 +13,9 @@ from torch import Tensor
 
 from aiter import logger
 from aiter.aot.flydsl.aot_launch import aot_factory
-from aiter.jit.utils.chip_info import get_gfx_runtime, get_num_xcds
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, get_num_xcds
+from aiter.utility import dtypes
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_band import band_stream_name_supported, gemm_a16w16_band
@@ -27,6 +29,7 @@ from .kernels.gemm_a16w16_gfx950 import (
     GEMM_A16W16_DTYPE_BF16,
     SPLIT_K_SEMAPHORE_MAX_LEN,
     gemm_a16w16,
+    gemm_a16w16_fused_mxfp8_quant,
     validate_gemm_a16w16_candidate,
 )
 from .kernels.gemm_a16w16_skinny_gfx950 import gemm_a16w16_skinny
@@ -36,6 +39,7 @@ from .kernels.gemm_a16w16_small_m import (
     gemm_a16w16_small_m,
     small_m_name_error,
 )
+from .kernels.kernels_common import ceildiv
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
@@ -45,6 +49,8 @@ __all__ = [
     "SMALL_M_POLICIES",
     "SPLIT_K_SEMAPHORE_MAX_LEN",
     "flydsl_hgemm",
+    "flydsl_hgemm_fused_mxfp8_quant",
+    "flydsl_hgemm_fused_mxfp8_quant_supported",
     "flydsl_hgemm_kernel_name",
     "flydsl_preshuffle_gemm_a8",
     "get_flydsl_hgemm_kernel_params",
@@ -735,6 +741,110 @@ def flydsl_hgemm(
         layout="nt",
         out_dtype=out_dtype,
     )
+
+
+# Tiles of flydsl_hgemm_fused_mxfp8_quant in order of size, for 256 compute units.
+_FUSED_MXFP8_QUANT_CUS = 256
+_TILE_FIELDS = "block_m block_n block_k stages m_waves n_waves group_m"
+_FUSED_MXFP8_QUANT_TILES = [
+    dict(zip(_TILE_FIELDS.split(), tile))
+    for tile in (
+        (32, 64, 64, 8, 1, 4, 4),
+        (48, 64, 64, 8, 1, 4, 0),
+        (64, 64, 64, 4, 2, 4, 0),
+        (64, 96, 64, 4, 2, 2, 0),
+        (64, 128, 64, 4, 2, 4, 4),
+        (128, 96, 64, 4, 4, 2, 0),
+        (96, 128, 64, 4, 2, 4, 4),
+        (128, 128, 64, 3, 4, 4, 4),
+        (192, 128, 64, 4, 4, 4, 4),
+        (128, 256, 64, 3, 4, 4, 4),
+        (192, 192, 64, 3, 3, 4, 0),
+    )
+]
+
+
+def fused_mxfp8_quant_tile(m: int, n: int) -> dict | None:
+    """The smallest tile that covers ``[m, n]`` in one round of workgroups.
+
+    One round means at most one workgroup per compute unit. A larger output needs a
+    second round. There, a GEMM and a separate quantizer are faster than one launch.
+    """
+    for tile in _FUSED_MXFP8_QUANT_TILES:
+        workgroups = ceildiv(m, tile["block_m"]) * ceildiv(n, tile["block_n"])
+        if workgroups <= _FUSED_MXFP8_QUANT_CUS:
+            return tile
+    return None
+
+
+def flydsl_hgemm_fused_mxfp8_quant_supported(
+    m: int, n: int, k: int, split: int
+) -> bool:
+    """Whether :func:`flydsl_hgemm_fused_mxfp8_quant` takes ``A[m, k]``, ``B[n, k]``.
+
+    The range is the measured one: gfx950 with 256 compute units, ``k=5632``,
+    ``n=2048``, ``split=512``, and ``m`` from 256 up to the last row count that one
+    round of workgroups covers (4416). Outside it, use the GEMM and the quantizer.
+    """
+    return (
+        (n, k, split) == (2048, 5632, 512)
+        and m >= 256
+        and fused_mxfp8_quant_tile(m, n) is not None
+        and get_gfx_runtime() == "gfx950"
+        and get_cu_num() == _FUSED_MXFP8_QUANT_CUS
+    )
+
+
+@replayed_entry("flydsl_hgemm_fused_mxfp8_quant", tokens=("a",), **GEMM_REPLAY)
+def flydsl_hgemm_fused_mxfp8_quant(
+    a: torch.Tensor, b: torch.Tensor, split: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """BF16 GEMM ``A[M, K] @ B[N, K].T`` with two output formats, in one launch.
+
+    Returns ``(head, y, y_scale)``. ``head[M, split]`` holds the first ``split``
+    columns in FP32. ``y[M, N - split]`` (E4M3) and ``y_scale[M, (N - split) / 32]``
+    (E8M0) hold the other columns in MXFP8. Example: ``B`` is the router weight on top
+    of a down projection, so one launch gives the router logits and the quantized
+    input of the experts.
+
+    The result is bit for bit that of a GEMM with the same tile and a quantizer::
+
+        out = flydsl_hgemm(a, b, out_dtype=torch.float32, **tile)
+        head = out[:, :split]
+        y, y_scale = per_1x32_mx_quant_hip(
+            out[:, split:].to(torch.bfloat16).contiguous(),
+            quant_dtype=dtypes.fp8,
+            scale_type=dtypes.fp8_e8m0,
+        )
+
+    Raises NotImplementedError outside the range of
+    :func:`flydsl_hgemm_fused_mxfp8_quant_supported`; check it first.
+    """
+    (m, k), n = a.shape, b.shape[0]
+    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16 or b.shape[1] != k:
+        raise ValueError(
+            "flydsl_hgemm_fused_mxfp8_quant needs BF16 A[M, K] and B[N, K], got "
+            f"{a.dtype} {tuple(a.shape)} and {b.dtype} {tuple(b.shape)}"
+        )
+    if not flydsl_hgemm_fused_mxfp8_quant_supported(m, n, k, split):
+        raise NotImplementedError(
+            f"flydsl_hgemm_fused_mxfp8_quant does not support M={m}, N={n}, K={k}, "
+            f"split={split} on this device"
+        )
+    head = torch.empty((m, split), dtype=torch.float32, device=a.device)
+    y = torch.empty((m, n - split), dtype=dtypes.fp8, device=a.device)
+    y_scale = torch.empty(
+        (m, (n - split) // 32), dtype=dtypes.fp8_e8m0, device=a.device
+    )
+    gemm_a16w16_fused_mxfp8_quant(
+        a.contiguous(),
+        b.contiguous().t(),
+        head,
+        y,
+        y_scale,
+        fused_mxfp8_quant_tile(m, n),
+    )
+    return head, y, y_scale
 
 
 # ---------------------------------------------------------------------------

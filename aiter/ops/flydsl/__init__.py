@@ -91,6 +91,14 @@ _LAZY_IMPORTS = {
     ),
     "flydsl_gemm_a16wfp4": (".gemm_a16wfp4", "flydsl_gemm_a16wfp4"),
     "flydsl_hgemm": (".gemm_kernels", "flydsl_hgemm"),
+    "flydsl_hgemm_fused_mxfp8_quant": (
+        ".gemm_kernels",
+        "flydsl_hgemm_fused_mxfp8_quant",
+    ),
+    "flydsl_hgemm_fused_mxfp8_quant_supported": (
+        ".gemm_kernels",
+        "flydsl_hgemm_fused_mxfp8_quant_supported",
+    ),
     "flydsl_hstu_attention": (
         ".hstu_attention",
         "flydsl_hstu_attention",
@@ -352,6 +360,8 @@ __all__ = [
     "flydsl_fp8_quant",
     "flydsl_gemm_a16wfp4",
     "flydsl_hgemm",
+    "flydsl_hgemm_fused_mxfp8_quant",
+    "flydsl_hgemm_fused_mxfp8_quant_supported",
     "flydsl_hstu_attention",
     "flydsl_hstu_attention_bwd",
     "flydsl_hstu_attention_fwd",
