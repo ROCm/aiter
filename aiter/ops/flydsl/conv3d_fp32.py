@@ -153,10 +153,10 @@ def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
     return (nx, nk, 64, 32, unroll), min(16, c & -c)
 
 
-@aot_factory("conv3d_fp32_gfx11")
+@aot_factory("conv3d_fp32")
 @functools.lru_cache(maxsize=128)
 def _launcher(device, shape, tile, channels_last, weight_last, split, depth_tile):
-    from .kernels.conv.conv3d_fp32_gfx11 import build
+    from .kernels.conv.conv3d_fp32 import build
 
     return build(*shape, *tile, channels_last, weight_last, split, depth_tile)
 
@@ -167,7 +167,7 @@ def _exact_shape(signature, arch, cu_num):
 
 
 @replayed_entry(
-    "conv3d_fp32_gfx11",
+    "conv3d_fp32",
     archs=SUPPORTED_GFX,
     variants="aiter.ops.flydsl.conv3d_fp32:_exact_shape",
 )
