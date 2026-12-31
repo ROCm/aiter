@@ -157,8 +157,8 @@ class GroupedGfx1250(Segment):
     def unsupported(c, q_dtype_a) -> str | None:
         """Why `grouped_gemm_gfx1250_a8w4` returns None for the call (`executor.Call`,
         its activation format `q_dtype_a`), leaving it to the 2-stage dispatch, or
-        None: it runs the call. It ignores the padding, `a2_scale` and `block_size_M`
-        (todo 5.39)."""
+        None: it runs the call. It handles the padding itself and ignores `a2_scale`
+        and `block_size_M` (todo 5.39)."""
         w1 = c["w1"]
         if c.gate_mode != GateMode.INTERLEAVE:
             return "gate/up not interleaved"

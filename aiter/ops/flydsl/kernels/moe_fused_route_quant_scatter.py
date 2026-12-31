@@ -123,6 +123,18 @@ class _EpPsumScanStorage:
     lds1: fx.Array[fx.Int32, BLOCK_THREADS, 16]
 
 
+# tp_psum: experts the per-block prefix covers (4 per thread of the 256-thread block).
+TP_PSUM_EXPERTS = 4 * BLOCK_THREADS
+
+
+@fx.struct
+class _TpPsumScanStorage:
+    """Per-wave sums and the expert starts of the tp_psum prefix."""
+
+    wave_sums: fx.Array[fx.Int32, BLOCK_THREADS // 32, 16]
+    starts: fx.Array[fx.Int32, TP_PSUM_EXPERTS, 16]
+
+
 # Nominal extent of a live destination descriptor; a dead one gets 0 instead.
 # It only has to exceed any real buffer, and stays under 2 GiB because the
 # descriptor builder sign-extends the size to 64 bits.
@@ -592,6 +604,13 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
     # putting a per-iteration guard back above would produce invalid IR.
     # One quant result (payload_val + e8m0_scale) is written to every destination
     # row in ``c.dests``.
+    store_scales = getattr(c, "store_scales", None)
+    if const_expr(store_scales is not None):
+        # The caller stores the scales of all iterations together.
+        for mx_block, payload_val, _ in quant_results:
+            _emit_payload_stores(c, dst_payload, payload_val, mx_block)
+        store_scales([e8m0_scale for _, _, e8m0_scale in quant_results])
+        return
     for mx_block, payload_val, e8m0_scale in quant_results:
         _emit_quant_result_stores(c, dst_payload, mx_block, payload_val, e8m0_scale)
 
@@ -1682,6 +1701,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
     fuse_ep_psum: bool = False,
     row_major_scale: bool = False,
     payload_preshuffled: bool = False,
+    tp_psum: bool = False,
 ):
     """Route-indexed grouped quant+preshuffle.
 
@@ -1747,8 +1767,9 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
         )
 
     source_tag = f"srctk{source_topk}" if source_topk > 0 else "srcrow"
-    remap_tag = "_remap" if remap_rows or fuse_ep_psum else ""
-    psum_tag = "_eppsum" if fuse_ep_psum else ""
+    remap_tag = "_remap" if remap_rows or fuse_ep_psum or tp_psum else ""
+    assert not (tp_psum and fuse_ep_psum), "tp_psum and fuse_ep_psum are exclusive"
+    psum_tag = "_eppsum" if fuse_ep_psum else ("_tppsum" if tp_psum else "")
     ksplit_tag = "" if ksplit else "_noKS"
     # In the name because it changes what the kernel READS, not just how fast:
     # two builds with the same feat_dim/quant_mode are not interchangeable.
@@ -1771,7 +1792,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
         grouped_payload: fx.Pointer,
         grouped_scale: fx.Pointer,
         topids_to_rows: fx.Pointer,  # (numel,) int32 global rows
-        row_starts: fx.Pointer,  # (E,) int32, read iff remap_rows
+        row_starts: fx.Pointer,  # (E,) int32, read iff remap_rows; rows out iff tp_psum
         route_max_m: Int32,  # masked route stride, read iff remap_rows
         numel: Int32,
         num_valid_routes: fx.Pointer,  # (1,) int32: routes >= this are dead-tail padding (EP dynamic token count); skip
@@ -1896,10 +1917,69 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
             # Scalar (SMEM) load: `route` is wave-uniform, and landing the row in
             # an SGPR is what makes the per-row destination descriptor uniform.
             row_raw = fx.Int32(buf_scalar_load(rows_t, route))
+        if const_expr(tp_psum):
+            # Thread t owns experts 4t..4t+3: tile-aligned counts, an inclusive wave
+            # scan of the thread sums, then the sums of the earlier waves via LDS.
+            # Block 0 writes psum (start + count), which the GEMMs read.
+            lds = fx.SharedAllocator().allocate(_TpPsumScanStorage).peek()
+            wave_sums = lds.wave_sums.ptr
+            starts_lds = lds.starts.ptr
+            m_p = ptr_buf_tensor(masked_m)
+            p_p = ptr_buf_tensor(psum_out)
+            tile_v = fx.Uint32(tile_m)
+            tile_minus_1 = tile_v - 1
+            e_base = tid * 4
+            m0 = fx.Uint32(m_p[e_base])
+            m1 = fx.Uint32(m_p[e_base + 1])
+            m2 = fx.Uint32(m_p[e_base + 2])
+            m3 = fx.Uint32(m_p[e_base + 3])
+            a0 = fx.Int32((m0 + tile_minus_1) // tile_v * tile_v)
+            a1 = fx.Int32((m1 + tile_minus_1) // tile_v * tile_v)
+            a2 = fx.Int32((m2 + tile_minus_1) // tile_v * tile_v)
+            a3 = fx.Int32((m3 + tile_minus_1) // tile_v * tile_v)
+            t_sum = a0 + a1 + a2 + a3
+            t_wave = tid // fx.Uint32(wave_size)
+            t_lane = tid - t_wave * fx.Uint32(wave_size)
+            inclusive = t_sum
+            for offset in range_constexpr(1, wave_size):
+                if const_expr((offset & (offset - 1)) != 0):
+                    continue
+                prev = fx.shuffle_up(inclusive, offset, wave_size)
+                inclusive = inclusive + (t_lane >= fx.Uint32(offset)).select(
+                    prev, fx.Int32(0)
+                )
+            if t_lane == fx.Uint32(wave_size - 1):
+                wave_sums[t_wave] = inclusive
+            gpu.barrier()
+            before = fx.Int32(0)
+            if t_lane < t_wave:
+                before = wave_sums[t_lane]
+            for offset in range_constexpr(1, wave_size):
+                if const_expr((offset & (offset - 1)) != 0):
+                    continue
+                before = before + fx.shuffle_xor(before, offset, wave_size)
+            start = before + inclusive - t_sum
+            starts_lds[e_base] = start
+            starts_lds[e_base + 1] = start + a0
+            starts_lds[e_base + 2] = start + a0 + a1
+            starts_lds[e_base + 3] = start + a0 + a1 + a2
+            is_writer = bid == 0
+            if const_expr(ksplit):
+                is_writer = is_writer & (fx.Uint32(fx.block_idx.y) == 0)
+            if is_writer:
+                if e_base < fx.Uint32(experts):
+                    p_p[e_base] = start + fx.Int32(m0)
+                if e_base + 1 < fx.Uint32(experts):
+                    p_p[e_base + 1] = start + a0 + fx.Int32(m1)
+                if e_base + 2 < fx.Uint32(experts):
+                    p_p[e_base + 2] = start + a0 + a1 + fx.Int32(m2)
+                if e_base + 3 < fx.Uint32(experts):
+                    p_p[e_base + 3] = start + a0 + a1 + a2 + fx.Int32(m3)
+            gpu.barrier()
         row_is_mapped = row_raw >= 0
         if row_is_mapped:
             row = fx.Uint32(row_raw)
-            if const_expr(fuse_ep_psum):
+            if const_expr(fuse_ep_psum or tp_psum):
                 m = fx.Uint32(route_max_m)
                 expert = fx.Uint32(row) // m
                 slot = row - expert * m
@@ -1913,7 +1993,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
                     fx.Uint32(buf_scalar_load(ptr_buf_tensor(row_starts), expert))
                     + slot
                 )
-            if const_expr(remap_rows or fuse_ep_psum):
+            if const_expr(remap_rows or fuse_ep_psum or tp_psum):
                 is_lane0 = lane == c0_i32
                 if const_expr(ksplit):
                     k_group = fx.Uint32(fx.block_idx.y)
@@ -1922,7 +2002,10 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
                 else:
                     store_cond = is_lane0
                 if store_cond:
-                    rows_t[route] = row
+                    if const_expr(tp_psum):
+                        ptr_buf_tensor(row_starts)[route] = row
+                    else:
+                        rows_t[route] = row
                     if const_expr(fuse_ep_psum):
                         w_f32 = ptr_buf_tensor(gather_w, fx.BFloat16)[route].to(
                             fx.Float32

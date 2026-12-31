@@ -54,6 +54,9 @@ from aiter.ops.flydsl.kernels.moe_route_maps import (
     build_moe_topids_to_rows_g2l_module,
     build_moe_topids_to_rows_module,
 )
+from aiter.ops.flydsl.kernels.moe_route_psum_wide import (
+    build_moe_route_psum_fused_wide_module,
+)
 from aiter.ops.flydsl.kernels.moe_scatter_copy_preshuffle_scale import (
     build_moe_scatter_copy_preshuffle_scale_module,
 )
@@ -1070,7 +1073,12 @@ def test_route_psum_fused(numel, E, tile_m, topk=0):
     With ``topk`` set, routing is decode-shaped (``_decode_topk_ids``) and max_m
     is the TP grouped path's.
     """
-    launch = build_moe_route_psum_fused_module()
+    # The 512-lane build takes E <= 512, the 1024-lane one 512 < E <= 1024.
+    launch = (
+        build_moe_route_psum_fused_module()
+        if E <= 512
+        else build_moe_route_psum_fused_wide_module()
+    )
     if topk:
         topk_ids = _decode_topk_ids(numel // topk, E, topk).reshape(-1)
         max_m = max(tile_m, (numel + tile_m - 1) // tile_m * tile_m)
@@ -1545,6 +1553,24 @@ def main():
         "moe_route_psum_fused (M3 decode)",
         [test_route_psum_fused(t * 5, 129, 64, topk=5) for t in (1, 4, 16)],
     )
+    # The 1024-lane build, which grouped_moe_gfx1250 takes for 512 < E <= 1024:
+    # Qwen3.8-Flash-Next TP decode (512 routed + 1 fused shared expert, top-11, up to
+    # the 186 rows of its 2048-route bound) and random routes over 1024 experts.
+    if get_gfx() == "gfx1250":
+        summarize(
+            "moe_route_psum_fused (Qwen3.8 decode, 1024 lanes)",
+            [
+                test_route_psum_fused(t * 11, 513, tm, topk=11)
+                for t, tm in itertools.product((1, 4, 16, 64, 186), args.tile_m)
+            ],
+        )
+        summarize(
+            "moe_route_psum_fused (1024 experts)",
+            [
+                test_route_psum_fused(n, 1024, tm)
+                for n, tm in itertools.product(args.numel, args.tile_m)
+            ],
+        )
     # The HERD route stages HERD_ROUTE_BLOCK rows of candidates in LDS, sized
     # for gfx1250, the one arch whose grouped MoE launches it.
     if get_gfx() == "gfx1250":

@@ -448,6 +448,13 @@ AOT_CACHES = {
         "sources": _GFX1250_MOE_ROUTE_QUANT,
         "env": _GFX1250_GEMM_ENV,
     },
+    "moe_plan_quant": {
+        "sources": (
+            *_GFX1250_MOE_ROUTE_QUANT,
+            "kernels/moe_fused_route_quant_scatter.py",
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
     "moe_apre_quant": {
         "sources": (
             *_GFX1250_MOE_ROUTE_QUANT,

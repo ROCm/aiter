@@ -3944,6 +3944,31 @@ def token_multidest_eligible(token_num: int, topk: int) -> bool:
     )
 
 
+# Past _TOKEN_MULTIDEST_MAX_TOPK the alternative is the route kernel, which reads
+# every hidden row topk times and gives each e8m0 dword of the interleaved scale
+# its own cache line. The compact pass (one read per token, coalesced scale rows,
+# then the rebuild) costs three launches, so the route kernel stays ahead up to
+# about 1024 tokens, and at wmma_rep 1, whose interleave stride is narrower, it
+# still won a case at 2048. Only the (model_dim, topk) it was measured and tuned
+# on (Qwen3.8-Flash-Next's MoE) takes it; other MoEs past topk 8 keep the route
+# kernel.
+_COMPACT_MULTIDEST_SHAPES = frozenset({(2560, 11)})
+_COMPACT_MULTIDEST_MIN_TOKENS = 1025
+
+
+def compact_multidest_eligible(
+    token_num: int, topk: int, wmma_rep: int, model_dim: int
+) -> bool:
+    """``token_multidest_eligible`` for a call that passes ``row_to_token`` (the
+    compact scale path): past topk 8 it also takes the measured (model_dim, topk)
+    from 1025 tokens at wmma_rep >= 2."""
+    return token_multidest_eligible(token_num, topk) or (
+        (int(model_dim), int(topk)) in _COMPACT_MULTIDEST_SHAPES
+        and int(token_num) >= _COMPACT_MULTIDEST_MIN_TOKENS
+        and int(wmma_rep) > 1
+    )
+
+
 @functools.cache
 def _get_compiled_token_multidest_compact_quant(
     feat_dim: int,
@@ -3989,6 +4014,121 @@ def _get_compiled_token_multidest_quant(
         tdm_hidden_chunks=tdm_hidden_chunks,
         ksplit=ksplit,
     )
+
+
+# One launch for the expert layout and the A quant (kernels/moe_plan_quant_gfx1250.py):
+# every workgroup reads all the ids, so it is for decode-sized batches, on the MoE shape
+# (model_dim, experts, topk) it was measured on (Qwen3.8-Flash-Next's). Up to 186 tokens
+# its routes fit the fused route + psum launch, or a front end of their own.
+_PLAN_QUANT_SHAPES = frozenset({(2560, 513, 11)})
+_PLAN_QUANT_MIN_TOKENS = 187
+PLAN_QUANT_MAX_TOKENS = 1024
+
+
+def plan_quant_eligible(
+    hidden: torch.Tensor, topk_ids: torch.Tensor, experts: int
+) -> bool:
+    """Whether ``flydsl_moe_plan_quant`` takes this call's rows and routing."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    token_num, topk = topk_ids.shape
+    return (
+        _PLAN_QUANT_MIN_TOKENS <= int(token_num) <= PLAN_QUANT_MAX_TOKENS
+        and (int(hidden.shape[-1]), int(experts), int(topk)) in _PLAN_QUANT_SHAPES
+        and hidden.dtype == torch.bfloat16
+        and hidden.is_contiguous()
+        and topk_ids.dtype == torch.int32
+        and topk_ids.is_contiguous()
+        and get_gfx_runtime() == "gfx1250"
+    )
+
+
+@functools.cache
+def _get_compiled_plan_quant(*build):
+    from aiter.ops.flydsl.kernels.moe_plan_quant_gfx1250 import (
+        build_moe_plan_quant_module,
+    )
+
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_plan_quant_module.lazy(*build)
+
+
+def flydsl_moe_plan_quant(
+    hidden: torch.Tensor,  # (M, feat_dim) bf16
+    topk_ids: torch.Tensor,  # (M, topk) int32
+    *,
+    experts: int,
+    contiguous_m: int,
+    tile_m: int,
+    quant_mode: str = "fp8",
+    expert_tile_m: int | None = None,
+    groups_per_wave: int | None = None,
+):
+    """Contiguous expert layout and MX quant of the routed rows, in one launch.
+
+    Returns (payload, scale, psum, rows, expert map): what
+    ``flydsl_moe_fused_quant_preshuffle`` writes for the layout of
+    ``contiguous_psum_remap`` (expert starts aligned to ``tile_m``, its packed expert map
+    of ``expert_tile_m`` rows a tile, None without one), except that the scales are
+    row-major (GEMM1's ``row_major_ascale``) and an expert's rows in token order. An id
+    outside [0, experts), e.g. -1 in a pad row, takes no row; the routes of an id repeated
+    within a token share its first row.
+    """
+    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import _quant_layout
+    from aiter.ops.flydsl.kernels.moe_plan_quant_gfx1250 import plan_quant_shape
+
+    token_num, topk = topk_ids.shape
+    hidden = hidden.reshape(token_num, -1)
+    feat_dim, device = hidden.shape[1], hidden.device
+    if tile_m & (tile_m - 1):
+        raise ValueError(f"tile_m must be a power of two, got {tile_m}")
+    layout = _quant_layout(feat_dim, quant_mode, 1)
+    route_tokens, groups_per_wave, blocks = plan_quant_shape(
+        token_num, layout.block_iters, groups_per_wave
+    )
+    payload = torch.empty(
+        (1, contiguous_m, layout.payload_bytes_per_row),
+        dtype=torch.uint8,
+        device=device,
+    )
+    scale = torch.empty(
+        (1, contiguous_m, feat_dim // 32), dtype=torch.uint8, device=device
+    )
+    psum = torch.empty(experts, dtype=torch.int32, device=device)
+    rows = torch.empty((token_num, topk), dtype=torch.int32, device=device)
+    expert_map = None
+    if expert_tile_m is not None:
+        if tile_m % expert_tile_m:
+            raise ValueError(
+                f"tile_m={tile_m} holds no whole {expert_tile_m}-row tiles"
+            )
+        expert_map = torch.empty(
+            contiguous_m // expert_tile_m, dtype=torch.int64, device=device
+        )
+    _dispatch_compiled(
+        _get_compiled_plan_quant(
+            feat_dim,
+            quant_mode,
+            int(experts),
+            int(topk),
+            route_tokens,
+            groups_per_wave,
+            expert_map is not None,
+        ),
+        ptr_arg(topk_ids),
+        ptr_arg(hidden),
+        ptr_arg(payload),
+        ptr_arg(scale),
+        ptr_arg(psum),
+        ptr_arg(rows),
+        ptr_arg(rows if expert_map is None else expert_map),
+        token_num,
+        int(tile_m),
+        int(expert_tile_m or tile_m),
+        blocks,
+        current_stream_arg(),
+    )
+    return payload, scale, psum, rows, expert_map
 
 
 @functools.cache
@@ -4038,6 +4178,7 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
     fuse_ep_psum: bool = False,
     row_major_scale: bool = False,
     payload_preshuffled: bool = False,
+    tp_psum: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
         build_moe_fused_quant_preshuffle_route_ksplit_module,
@@ -4056,6 +4197,25 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
         fuse_ep_psum=fuse_ep_psum,
         row_major_scale=row_major_scale,
         payload_preshuffled=payload_preshuffled,
+        **({"tp_psum": True} if tp_psum else {}),
+    )
+
+
+def _routeks_tp_psum_args(device, tp_psum_params: dict):
+    """Routeks operands for the tp_psum prefix: counts in, psum out, no EP stores."""
+    empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+    empty_bf16 = torch.empty(0, dtype=torch.bfloat16, device=device)
+    return (
+        ptr_arg(tp_psum_params["masked_m"].reshape(-1)),
+        ptr_arg(tp_psum_params["psum"].reshape(-1)),
+        ptr_arg(empty_bf16),
+        ptr_arg(empty_i32),
+        ptr_arg(empty_i32),
+        int(tp_psum_params["experts"]),
+        int(tp_psum_params["tile_m"]),
+        1,
+        1,
+        1,
     )
 
 
@@ -4114,6 +4274,7 @@ def flydsl_moe_fused_quant_preshuffle(
     # this map with -1 for padding; the compact-scale path writes it instead.
     row_to_token: torch.Tensor | None = None,
     ep_psum_params: dict | None = None,
+    tp_psum_params: dict | None = None,
     # Prequantized full-row path only. Writes e8m0 as (row, K/32) instead of
     # the interleaved GEMM layout. The caller must launch gemm1 with
     # row_major_ascale=1. Unsupported with A-preshuffled payloads or quantization.
@@ -4290,15 +4451,30 @@ def flydsl_moe_fused_quant_preshuffle(
         else:
             row_starts_i32 = masked_m
             route_max_m_arg = 1
+        tp_psum = tp_psum_params is not None
+        if tp_psum:
+            if fuse_ep_psum or remap_rows:
+                raise ValueError("tp_psum excludes ep_psum fusion and row_starts")
+            if int(tp_psum_params["experts"]) > 1024:
+                raise ValueError("tp_psum supports at most 1024 experts")
+            if tp_psum_params["masked_m"].numel() < 1024:
+                raise ValueError("tp_psum reads 1024 counts (zero past the experts)")
+            route_max_m_arg = int(tp_psum_params["route_max_m"])
+            # The contiguous rows land here; topids_to_rows keeps the masked ones.
+            row_starts_i32 = tp_psum_params["rows_out"].reshape(-1)
         token_num = numel // int(source_topk) if source_topk > 0 else 0
         use_token_multidest = (
             not prequantized
             and not payload_preshuffled
             and not remap_rows
             and not fuse_ep_psum
+            and not tp_psum
             and num_valid_routes is None
-            and 1 < int(source_topk) <= _TOKEN_MULTIDEST_MAX_TOPK
-            and token_num >= _TOKEN_MULTIDEST_MIN_TOKENS
+            and (
+                compact_multidest_eligible(token_num, source_topk, wmma_rep, feat_dim)
+                if row_to_token is not None
+                else token_multidest_eligible(token_num, source_topk)
+            )
             and os.environ.get("AITER_FLYDSL_TOKEN_MULTIDEST_QUANT", "1")
             in ("1", "true", "True")
         )
@@ -4438,6 +4614,7 @@ def flydsl_moe_fused_quant_preshuffle(
             fuse_ep_psum=fuse_ep_psum,
             row_major_scale=row_major_scale,
             payload_preshuffled=payload_preshuffled,
+            tp_psum=tp_psum,
         )
         # Dead-tail skip (EP dynamic token count): routes >= num_valid_routes are
         # padding rows of the dispatch buffer and are not gathered/quantized. When
@@ -4464,7 +4641,11 @@ def flydsl_moe_fused_quant_preshuffle(
             ptr_arg(
                 prequantized_scale.view(-1) if prequantized else out_scale.view(-1)
             ),
-            *_routeks_ep_psum_args(device, ep_psum_params),
+            *(
+                _routeks_tp_psum_args(device, tp_psum_params)
+                if tp_psum
+                else _routeks_ep_psum_args(device, ep_psum_params)
+            ),
             grid_blocks,
             current_stream_arg(),
         )
