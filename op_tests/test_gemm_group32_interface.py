@@ -165,6 +165,150 @@ def test_public_legacy_ck_route_and_readonly_schema(monkeypatch, libtype):
     assert all(arg.alias_info is None for arg in schema.arguments)
 
 
+def test_blockscale_normal_dispatch(monkeypatch):
+    calls = []
+
+    def config(m, n, k, path):
+        calls.append(m)
+        return {"libtype": "ck", "kernelName": "prefill", "splitK": 2}
+
+    def ck(x, w, xs, ws, out, *, kernelName, splitK):
+        calls.extend((kernelName, splitK))
+        return out
+
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", config)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
+    x = torch.empty((2048, 128), dtype=torch.float8_e4m3fnuz)
+    w = torch.empty((128, 128), dtype=x.dtype)
+    gemm_op_a8w8.gemm_a8w8_blockscale(
+        x, w, torch.empty(2048, 1), torch.empty(1, 1), deterministic=False
+    )
+    assert tuple(calls) == (2048, "prefill", 2)
+
+
+@pytest.mark.parametrize(
+    "gfx,kwargs,group32_scales",
+    [
+        ("gfx950", {}, False),
+        ("gfx942", {"dtype": torch.float16}, False),
+        ("gfx942", {"isBpreshuffled": True}, False),
+        ("gfx942", {}, True),
+        ("gfx942", {"isBpreshuffled": True}, True),
+        ("gfx942", {"split_k": 2}, False),
+    ],
+)
+def test_batch_invariant_rejects_unsupported(monkeypatch, gfx, kwargs, group32_scales):
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: gfx)
+    x = torch.empty((16, 128), dtype=torch.float8_e4m3fnuz)
+    w = torch.empty((128, 128), dtype=x.dtype)
+    if group32_scales:
+        xs = torch.empty((16, 4), dtype=torch.uint8)
+        ws = torch.empty((4, 4), dtype=torch.uint8)
+    else:
+        xs, ws = torch.empty(16, 1), torch.empty(1, 1)
+    with pytest.raises(NotImplementedError, match="deterministic=True"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs, ws, deterministic=True, **kwargs)
+
+
+@pytest.mark.parametrize("operand", ["XQ", "WQ"])
+@pytest.mark.parametrize(
+    "bad_dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.float16]
+)
+def test_batch_invariant_rejects_wrong_encoding(monkeypatch, operand, bad_dtype):
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    native = torch.float8_e4m3fnuz
+    x = torch.empty((4, 128), dtype=bad_dtype if operand == "XQ" else native)
+    w = torch.empty((128, 128), dtype=bad_dtype if operand == "WQ" else native)
+    with pytest.raises(TypeError, match=operand):
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            x, w, torch.empty(4, 1), torch.empty(1, 1), deterministic=True
+        )
+
+
+def test_batch_invariant_rejects_cpu_operands(monkeypatch):
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    x = torch.empty((4, 128), dtype=torch.float8_e4m3fnuz)
+    w = torch.empty((128, 128), dtype=x.dtype)
+    with pytest.raises(ValueError, match="CUDA/HIP tensor"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            x, w, torch.empty(4, 1), torch.empty(1, 1), deterministic=True
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP tensors")
+@pytest.mark.parametrize("raw_x,raw_w", [(True, False), (False, True), (True, True)])
+def test_batch_invariant_ck_layouts(monkeypatch, raw_x, raw_w):
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    native = torch.float8_e4m3fnuz
+    with torch.device("cuda"):
+        x = torch.arange(4 * 512, dtype=torch.uint8).reshape(4, 512)[:, ::2]
+        w = torch.full((256, 272), 0x38, dtype=torch.uint8)[:, :256]
+        xs = torch.arange(16, dtype=torch.float32).view(4, 4)[:, ::2]
+        ws = torch.arange(4, dtype=torch.float32).view(2, 2).T
+
+    def ck(a, b, a_scale, b_scale, out, **kwargs):
+        assert a.dtype == b.dtype == native
+        assert a.stride(-1) == 1 and torch.equal(a.view(torch.uint8), x)
+        assert b.data_ptr() == w.data_ptr() and b.stride() == w.stride()
+        assert a_scale.is_contiguous() and torch.equal(a_scale, xs)
+        assert b_scale.is_contiguous() and torch.equal(b_scale, ws)
+        return out
+
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
+    gemm_op_a8w8.gemm_a8w8_blockscale(
+        x if raw_x else x.view(native),
+        w if raw_w else w.view(native),
+        xs,
+        ws,
+        deterministic=True,
+    )
+
+
+def test_batch_invariant_ck_tiles(monkeypatch):
+    from csrc.ck_gemm_a8w8_blockscale.gemm_a8w8_blockscale_instance import (
+        candidate_kernels_dict,
+    )
+
+    def no_lookup(*args, **kwargs):
+        pytest.fail("batch-invariant tile pair must not depend on tuning rows")
+
+    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", no_lookup)
+    assert [gemm_op_a8w8._batch_invariant_ck_kernel(m) for m in (1, 64, 65, 2048)] == [
+        candidate_kernels_dict[kid].name for kid in (8, 8, 13, 13)
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP tensors")
+@pytest.mark.parametrize("n,k", [(2048, 3072), (5120, 2048), (1024, 1024)])
+def test_batch_invariant_ck_tile_dispatch(monkeypatch, n, k):
+    def no_lookup(*args, **kwargs):
+        pytest.fail("batch-invariant tile pair must not depend on tuning rows")
+
+    calls = []
+
+    def ck(x, w, xs, ws, out, *, kernelName, splitK):
+        calls.append((kernelName, splitK))
+        return out
+
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", no_lookup)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
+    w = torch.empty((n, k), dtype=torch.float8_e4m3fnuz, device="cuda")
+    ws = torch.empty(n // 128, k // 128, device=w.device)
+    for m in (1, 64, 65, 145):
+        x = torch.empty((m, k), dtype=w.dtype, device=w.device)
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            x, w, torch.empty(m, k // 128, device=w.device), ws, deterministic=True
+        )
+    assert calls == [
+        (gemm_op_a8w8._BLOCKSCALE_CK16, 0),
+        (gemm_op_a8w8._BLOCKSCALE_CK16, 0),
+        (gemm_op_a8w8._BLOCKSCALE_CK32, 0),
+        (gemm_op_a8w8._BLOCKSCALE_CK32, 0),
+    ]
+
+
 @pytest.fixture
 def backend_config_files(tmp_path, monkeypatch):
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx950")
@@ -860,7 +1004,6 @@ def _8wave_query_row(case: str) -> dict | None:
     return {
         "8wave": eight,
         "8wave_split": split,
-        "past_32bit": eight,
         "mxpsh": mxpsh,
         "bmm": BMM_ROW,
         "untuned": None,
@@ -871,7 +1014,6 @@ def _8wave_query_row(case: str) -> dict | None:
 _8WAVE_QUERY_CASES = [
     "8wave",
     "8wave_split",
-    "past_32bit",
     "mxpsh",
     "bmm",
     "untuned",
@@ -883,17 +1025,13 @@ _8WAVE_QUERY_CASES = [
 def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, case):
     """The 1x32 row's unsplit 8-wave kernel name; None for the rows that read the
     scales row-major (mxpsh, bmm, none), a tail-split 8-wave row (the split runs
-    on row-major scales only), past the 8-wave kernel's 32-bit indexing, and for
-    a row no FlyDSL kernel runs."""
-    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
-
+    on row-major scales only), and a row no FlyDSL kernel runs."""
     row, asked = _8wave_query_row(case), []
     monkeypatch.setattr(
         gemm_op_a8w8,
         "get_mxscale_bpreshuffle_config",
         lambda m, n, k, b: asked.append((m, n, k, b)) or row,
     )
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     got = gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(8192, 9856, 6144)
     assert asked == [(8192, 9856, 6144, "1x32")]
     assert got == (row["kernelName"] if case == "8wave" else None)
@@ -912,7 +1050,6 @@ def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(bmm, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     monkeypatch.setattr(
         mxk,
         "run_gemm_a8w8_mxfp8_gfx950",
@@ -963,7 +1100,6 @@ def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
 
     row, ran = _8wave_query_row(case), []
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     monkeypatch.setattr(
         w8,
         "run_gemm_a8w8_mxfp8_8wave",
@@ -995,7 +1131,6 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
 
     row, ran = _8wave_query_row("8wave"), []
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
     monkeypatch.setattr(
         w8,
         "run_gemm_a8w8_mxfp8_8wave",
@@ -1013,11 +1148,8 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
 def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
     """Off bf16, with a pair of other sizes, or with an operand off XQ's GPU
     (all on the host, or WQ alone) or an output off it, the flag is refused."""
-    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
-
     row = _8wave_query_row("8wave")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
     args = _preshuffled_operands()
     with pytest.raises(ValueError, match="bf16 output"):
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
@@ -1316,6 +1448,16 @@ def test_bmm_xcd_swizzle_names():
         assert not _bmm_legal(1536, 4096, 32, **{**swizzled, **bad})
     # The tuned DSv4 rows name the plain order with split K.
     assert _bmm_legal(1536, 4096, 32, splits=2, xcd_order=True)
+
+
+@pytest.mark.parametrize("n", [96, 576])
+def test_bmm_candidates_n_not_multiple_of_128(n):
+    """mxfp8_32 accepts an N that 128 does not divide, with a tile that divides it."""
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import bmm_candidates
+
+    assert bmm_candidates(1, 16, n, 512) == []
+    assert all(n % c["tile_n"] == 0 for c in bmm_candidates(1, 16, n, 512, n_block=32))
+    assert bmm_candidates(1, 16, n, 512, n_block=32)
 
 
 def test_bmm_candidates_split_swizzled_seeds():
