@@ -349,6 +349,7 @@ def _generate_pool_inputs(
     swiglu_add_residual,
     ep,
     ep_scatter_mode,
+    unpadded_shape,
 ):
     """One full weight-init draw: weights, routing, and the layer-1 swiglu
     output layer 2 reads. Regenerated per pool entry, so replaying through the
@@ -376,6 +377,16 @@ def _generate_pool_inputs(
     else:
         b1 = b2 = None
 
+    # A padded layer has zeros past the sizes of the model.
+    udim1, udim2 = unpadded_shape or (dim1, dim2)
+    w1[:, udim1:] = 0
+    w1[:, :, udim2 // TP :] = 0
+    w2[:, udim2 // TP // 2 :] = 0
+    w2[:, :, udim1:] = 0
+    if bias:
+        b1[:, udim2 // TP :] = 0
+        b2[:, udim1:] = 0
+
     # -- numerics --
     wg, _ = quantize(wg, "bf16")
     w1, w1_scales = quantize(w1, w_dtype)
@@ -390,6 +401,7 @@ def _generate_pool_inputs(
 
     # -- routing + layer-1 activations --
     x = torch.randn((batch, dim1), dtype=torch.bfloat16, device=dev)
+    x[:, udim1:] = 0
     # A kernel module load with the weight setup still in flight can wait
     # without end on gfx1250, so finish that work first.
     torch.cuda.synchronize(dev)
@@ -685,6 +697,7 @@ def bench_mlp(
         swiglu_add_residual,
         ep,
         ep_scatter_mode,
+        unpadded_shape,
     )
 
     rot_bufs = bencher.build_pool(
