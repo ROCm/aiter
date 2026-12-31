@@ -1101,6 +1101,11 @@ STREAM_TILES = {
     # rank 201.5 -> 195.7 (200.9 -> 196.6 in another session); 1024-6144
     # within noise.
     (5120, 2304, 8): dict(num_buffers=3, num_buffers2=3, producers=64),  # noqa: C408
+    # EP16 simulated on four ranks, 128 -> 64 producers, plain weights, uniform
+    # and Zipf(1): 320 tokens per rank 106.7 -> 96.5 and 115.9 -> 116.5, 448
+    # 116.4 -> 113.8 and 125.3 -> 125.2, 3072 308.4 -> 306.9 and 402.8 ->
+    # 395.6. 48 is even at most sizes, 32 up to 4% slower from 640, 256 no gain.
+    (5120, 2304, 16): dict(num_buffers=3, num_buffers2=3, producers=64),  # noqa: C408
     (3584, 3072): dict(  # noqa: C408
         num_buffers=3,
         producers=48,

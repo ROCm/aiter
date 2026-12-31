@@ -110,6 +110,17 @@ def test_ep16_eplb_experts_follow_384(monkeypatch, experts):
 
 
 @pytest.mark.parametrize("placed", [False, True])
+@pytest.mark.parametrize("experts", [384, 448])
+def test_ep16_compact_runs_64_producers(monkeypatch, placed, experts):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    if placed:
+        monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    out = mk.compact_variants(_config(16384, world=16, experts=experts))
+    assert out and all(tile["producers"] == 64 for _, _, tile, _ in out)
+
+
+@pytest.mark.parametrize("placed", [False, True])
 @pytest.mark.parametrize(
     "world,experts,steps",
     [
