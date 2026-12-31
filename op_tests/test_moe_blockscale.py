@@ -2,16 +2,34 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import os
+import re
+import struct
+import tempfile
+from functools import partial
 
 import torch
 import torch.nn.functional as F
 from einops import rearrange
 
 import aiter
-from aiter import dtypes, pertoken_quant
-from aiter.fused_moe import fused_topk, moe_sorting, torch_moe
+from aiter import ActivationType, QuantType, dtypes, pertoken_quant
+from aiter.aot.flydsl.common import override_env
+from aiter.fused_moe import (
+    fused_moe_1stage,
+    fused_topk,
+    moe_sorting,
+    situv2,
+    torch_moe,
+)
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.shuffle import shuffle_weight
+from aiter.ops.shuffle import (
+    shuffle_scale_a8w4_gfx942,
+    shuffle_scale_a16w4,
+    shuffle_weight,
+    shuffle_weight_a8w4_gfx942,
+    shuffle_weight_a16w4,
+)
 from aiter.test_common import checkAllclose, run_perftest
 
 BLOCK_SIZE_M = 32
@@ -32,6 +50,7 @@ def torch_moe_blockscale(
     # [expert, model_dim/blk_m, inter_dim/blk_k]
     fc2_scale=None,
     expert_mask=None,
+    act=lambda gate, up: F.silu(gate) * up,
 ):
     computeType = dtypes.fp32
     hidden_states = hidden_states.to(computeType)
@@ -91,7 +110,7 @@ def torch_moe_blockscale(
             act_input = sub_tokens @ (w1[E_id].transpose(0, 1))
             if moeType == "g1u1":
                 gate, up = act_input.split([inter_dim, inter_dim], dim=-1)
-                act_out = F.silu(gate) * up
+                act_out = act(gate, up)
             else:
                 act_out = F.gelu(act_input)
             out[mask] = act_out @ (w2[E_id].transpose(0, 1))
@@ -313,6 +332,131 @@ def test_fmoe(
         checkAllclose(out_ref, out_flydsl, rtol=0.05, atol=0.05, msg=msg)
 
 
+def delay_odd_wavefronts(src, dst):
+    """Copy a gfx942 fmoe object to dst; in the copy, odd wavefronts sleep after each s_barrier of
+    the amax exchange. The barriers branch to code in a segment added at the end of the file.
+    """
+    with open(src, "rb") as f:
+        image = bytearray(f.read())
+    phoff = struct.unpack_from("<Q", image, 32)[0]
+    phnum = struct.unpack_from("<H", image, 56)[0]
+    headers = [struct.unpack_from("<2I6Q", image, phoff + 56 * i) for i in range(phnum)]
+    loads = [h for h in headers if h[0] == 1]  # PT_LOAD
+    text = next(h for h in loads if h[1] & 1)  # PF_X
+    stack = next(i for i, h in enumerate(headers) if h[0] == 0x6474E551)  # GNU_STACK
+    # s_waitcnt lgkmcnt(0); s_barrier; then the address of the slots to read, from v0
+    amax = rb"\x7f\xc0\x8c\xbf\x00\x00\x8a\xbf(?=\x82\x00.\x24|\x8f\x00\x70\x26)"
+    sites = [m.end() - 4 for m in re.finditer(amax, image, re.DOTALL)]
+    assert len(sites) == 4, f"{src}: expected 4 amax barriers, found {len(sites)}"
+    image += bytes(-len(image) % 4096)
+    start, vaddr = len(image), (max(h[3] + h[6] for h in loads) + 4095) // 4096 * 4096
+
+    def s_branch(pc, target):
+        return struct.pack("<I", 0xBF820000 | ((target - pc - 4) // 4 & 0xFFFF))
+
+    for site in sites:
+        pc, new = site - text[2] + text[3], len(image) - start + vaddr
+        image[site : site + 4] = s_branch(pc, new)
+        # s_barrier; s_bitcmp1_b32 s7 (wavefront id), 0; s_cbranch_scc0 1; s_sleep 127
+        image += struct.pack("<4I", 0xBF8A0000, 0xBF0D8007, 0xBF840001, 0xBF8E007F)
+        image += s_branch(new + 16, pc + 4)
+    size, at = len(image) - start, phoff + 56 * stack
+    struct.pack_into("<2I6Q", image, at, 1, 5, start, vaddr, vaddr, size, size, 4096)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(image)
+
+
+def test_amax_exchange_delayed_wavefronts():
+    """These kernels scale the intermediate to fp8 per 128 columns, in two rounds that exchange
+    the amax through the same LDS slots. A wavefront late to read round 1 must not see round 2.
+    Round 1's columns are 2**-16 of round 2's here, so the wrong round's scale fails the test.
+    """
+    if get_gfx_runtime() != "gfx942":
+        return
+    a8 = "fmoe_bf16_blockscaleFp8_g1u1_vs"
+    a16 = "fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg"
+    w4 = "fmoe_bf16_pertokenMXfp4Fp8_g1u1_novs_situv2"
+    objects = {  # object under gfx942/fmoe: kernel
+        f"silu/{a8}_silu_1tg_64x256": f"{a8}_silu_64x256",
+        f"silu/{a8}_silu_1tg_psx_64x256": f"{a8}_ps_silu_64x256",
+        f"gelu/{a8}_gelu_1tg_64x256": f"{a8}_gelu_64x256",
+        f"gelu/{a8}_gelu_1tg_psx_64x256": f"{a8}_ps_gelu_64x256",
+        f"silu/{a16}_16x256": f"{a16}_16x256",
+        f"silu/{a16}_ps_16x256": f"{a16}_ps_16x256",
+        f"situv2/{w4}_32x192": f"{w4}_32x192",
+        f"situv2/{w4}_32x256": f"{w4}_32x256",
+    }
+    E, token, topk, wrong = 32, 256, 8, []
+    for co, kernel in objects.items():
+        torch.manual_seed(0)
+        situ, tile = co.startswith("situv2"), int(co[-3:])  # columns of a workgroup
+        block_m, dim, idim = int(co[-6:-4]), 7168, tile
+        if situ:
+            dim, idim, act, act_mul = 3584, 2 * tile, ActivationType.Situv2, situv2
+        elif co.startswith("gelu"):
+            act, act_mul = ActivationType.Gelu, lambda gate, up: F.gelu(gate) * up
+        else:
+            act, act_mul = ActivationType.Silu, lambda gate, up: F.silu(gate) * up
+        kernel = f"_ZN5aiter{len(kernel)}{kernel}E"
+        # +-0.5 and +-1 times powers of two: exact in fp8 and MXFP4
+        x, w1, w2 = (
+            torch.randint(1, 3, shape) * (torch.randint(0, 2, shape) - 0.5)
+            for shape in ((token, dim), (E, 2 * idim, dim), (E, dim, idim))
+        )
+        w1 /= 16
+        round1 = (torch.arange(idim) % tile < 128).nonzero().squeeze(1)
+        w1[:, idim + round1] *= 2.0**-16
+        w2[:, :, round1] *= 2.0**16
+        weights, ids = fused_topk(x, torch.randn((token, E)), topk, True)
+        ref = torch_moe_blockscale(x, w1, w2, weights, ids, dtypes.fp32, act=act_mul)
+        *routing, out = moe_sorting(
+            ids, weights, E, dim, dtypes.bf16, block_size=block_m
+        )
+        a, a_scale = x.to(dtypes.bf16), torch.empty(0)
+        if situ:
+            quant = aiter.get_torch_quant(QuantType.per_1x32)
+            (w1, s1), (w2, s2) = (quant(w, quant_dtype=dtypes.fp4x2) for w in (w1, w2))
+            w1, w2 = (shuffle_weight_a16w4(w, 16, False) for w in (w1, w2))
+            s1, s2 = (shuffle_scale_a16w4(s, E, False) for s in (s1, s2))
+            w1, s1 = shuffle_weight_a8w4_gfx942(w1), shuffle_scale_a8w4_gfx942(s1)
+            types = {"q_dtype_a": dtypes.fp8, "q_dtype_w": dtypes.fp4x2}
+            launch = partial(fused_moe_1stage, a, w1, w2, topk, *routing, out, True)
+            launch = partial(launch, block_m, act, QuantType.per_1x32, M=token, **types)
+            launch = partial(launch, kernelName=kernel, w1_scale=s1, w2_scale=s2)
+            launch = partial(launch, device="cuda", doweight_stage1=False)
+        else:
+            if block_m == 64:
+                a = (x * 240).to(dtypes.fp8)
+                a_scale = torch.full((dim // 128, token), 1 / 240)
+            shuffled = []
+            for w in (w1, w2):
+                w = w.unflatten(2, (-1, 128)).unflatten(1, (-1, 128))
+                s = w.abs().amax((2, 4), keepdim=True) / 240
+                w = (w / s).to(dtypes.fp8).flatten(3).flatten(1, 2)
+                shuffled += [shuffle_weight(w, (16, 16)), s.view(E, -1)]
+            w1, s1, w2, s2 = shuffled
+            launch = partial(aiter.fmoe_fp8_blockscale_g1u1, out, a, w1, w2, *routing)
+            launch = partial(launch, topk, a_scale, s1, s2, kernel, 128, 128, None)
+            launch = partial(launch, act.value, block_m)
+        errs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"gfx942/fmoe/{co}.co"
+            delay_odd_wavefronts(
+                os.path.join(os.environ["AITER_ASM_DIR"], path), os.path.join(tmp, path)
+            )
+            # read when a kernel first loads; no other case here loads these kernels
+            with override_env("AITER_ASM_DIR", tmp):
+                for _ in range(5):
+                    out.zero_()
+                    launch()
+                    errs.append(((out.float() - ref).norm() / ref.norm()).item())
+        print(f"[delayed wavefronts] {co}: relative L2 error {errs}")
+        if not all(e < 0.05 for e in errs):  # NaN is wrong
+            wrong.append(co)
+    assert not wrong, f"wrong with delayed wavefronts: {wrong}"
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -369,6 +513,8 @@ parser.add_argument(
 )
 
 args = parser.parse_args()
+
+test_amax_exchange_delayed_wavefronts()
 
 for dtype in args.dtype:
     for m in args.m:
