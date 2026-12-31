@@ -7,6 +7,28 @@ import triton
 from aiter.ops.triton._triton_kernels.attention.window_partition_3d import (
     _window_partition_3d_kernel,
 )
+from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+
+
+def _pack_config(q, shape, window, shift, slots):
+    # Never apply a process-wide tuning table to a different GPU architecture.
+    props = torch.cuda.get_device_properties(q.device)
+    if getattr(props, "gcnArchName", "").split(":")[0] != arch_info.get_arch():
+        return {}
+    folder = resolve_config_dir("attention", "window_partition_3d")
+    table = load_config_json(f"{folder}/DEFAULT.json", required=False)
+    if not table:
+        return {}
+    b, t, h, w = shape
+    heads, dim = q.shape[-2:]
+    wt, wh, ww = window
+    st, sh, sw = shift
+    key = (
+        f"B{b}_T{t}_H{h}_W{w}_HEADS{heads}_D{dim}_G{slots}"
+        f"_WIN{wt}x{wh}x{ww}_S{st}x{sh}x{sw}"
+    )
+    return table.get(key, {})
 
 
 def _geometry(shape, window, shift):
@@ -146,6 +168,7 @@ def window_partition_3d(
             windows,
             False,
             tile,
+            **_pack_config(q, shape, window, shift, slots),
         )
     max_q, max_k = _max_lengths(shape, window, shift, slots)
     return qp, kp, vp, cu_q, cu_k, max_q, max_k

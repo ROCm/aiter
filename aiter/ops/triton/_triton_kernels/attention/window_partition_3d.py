@@ -18,7 +18,8 @@ def _window_axis(x, length: tl.constexpr, size: tl.constexpr, shift: tl.constexp
 
 @triton.jit(
     repr=make_kernel_repr(
-        "window_partition_3d", ["RESTORE", "BLOCK", "G", "D", "num_warps"]
+        "window_partition_3d",
+        ["RESTORE", "BLOCK", "G", "D", "num_warps", "waves_per_eu"],
     )
 )
 def _window_partition_3d_kernel(

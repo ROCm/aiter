@@ -1,0 +1,4 @@
+{
+    "B1_T37_H24_W40_HEADS32_D64_G5_WIN5x16x16_S0x0x0": {"num_warps": 16, "waves_per_eu": 4},
+    "B1_T37_H24_W40_HEADS32_D64_G5_WIN5x16x16_S2x8x8": {"num_warps": 16, "waves_per_eu": 4}
+}
