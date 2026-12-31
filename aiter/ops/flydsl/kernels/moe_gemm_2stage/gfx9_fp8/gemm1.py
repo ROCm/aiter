@@ -39,7 +39,22 @@ def compile_moe_gemm1(
     mul_routed_weight=False,
     fuse_quant=False,
     weight_nt=False,
+    N_VALID=None,
 ):
+    # Split-K and batch1 launch only the N blocks covering the first N_VALID
+    # Gate/Up columns. The output row stays N // 2 wide; columns of the last
+    # block past N_VALID come from the zero tail and Down does not read them.
+    if N_VALID is None:
+        N_VALID = N
+    if N_VALID != N and alg not in ("splitk", "batch1"):
+        raise ValueError("N_VALID < N needs the split-K or batch1 kernels")
+    if alg in ("splitk", "batch1"):
+        # The last N block must stay inside the weight rows.
+        n_blocks = -(-N_VALID // BLOCK_TILE_SIZE_N)
+        assert n_blocks * BLOCK_TILE_SIZE_N <= N, (
+            f"Gate/Up launches {n_blocks} blocks of {BLOCK_TILE_SIZE_N} over "
+            f"N={N} weight rows (N_VALID={N_VALID})"
+        )
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
         weight_dtype,
@@ -67,7 +82,7 @@ def compile_moe_gemm1(
         or alg == "prefill_1x4"
         or (alg == "batch1" and weight_quant_type == "per_1x128")
     ), "weight_nt is a prefill or block-scaled batch-1 option"
-    w_cache_modifier = 2 if weight_nt else 0
+    w_cache_modifier = fxh.STREAM_LOAD_CACHE_MODIFIER if weight_nt else 0
 
     if alg == "splitk":
         assert (
@@ -219,6 +234,7 @@ def compile_moe_gemm1(
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK
     )
+    _route_expert = fxh.make_route_expert(has_num_local_tokens, E)
 
     def _clamp_gateup(gate, up):
         neg_limit = fx.Float32(-swiglu_limit)
@@ -1024,14 +1040,9 @@ def compile_moe_gemm1(
         if const_expr(weight_dtype != fx.BFloat16):
             p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
         arg_p_expert_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
-        expert_id = arg_p_expert_ids[route_idx]
-        if const_expr(has_num_local_tokens):
-            # Rows at and past the count (CUDA-graph padding) run no route.
-            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
-            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        if const_expr(E is not None):
-            # An id at or past the expert count is no route, as sorting drops it.
-            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        expert_id = _route_expert(
+            arg_p_expert_ids[route_idx], batch_idx, p_num_local_tokens
+        )
         if const_expr(weight_quant_type == "per_1x128"):
             lds = fx.SharedAllocator().allocate(SharedStorage)
             lds.c_reduce_lds = lds.c_reduce_lds.peek()
@@ -1060,8 +1071,7 @@ def compile_moe_gemm1(
                 block_scale = fxh.BlockScale(
                     lds.a.a_lds.ptr,
                     lds.a.a_scale_lds.ptr,
-                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-                    + expert_id * ((N // 128) * (K // 128)),
+                    fxh.expert_block_scales(p_w_scale, expert_id, N, K),
                     _gateup_scale_row,
                 )
 
@@ -1128,7 +1138,7 @@ def compile_moe_gemm1(
             fx.copy(cp_atom_w, c_src, c_dst[None, None, None, 0])
 
         if const_expr(fused_down_clear):
-            clear_blocks = (N + BLOCK_TILE_SIZE_N - 1) // BLOCK_TILE_SIZE_N
+            clear_blocks = (N_VALID + BLOCK_TILE_SIZE_N - 1) // BLOCK_TILE_SIZE_N
             clear_threads = clear_blocks * 256
             clear_rounds = (K // 8 + clear_threads - 1) // clear_threads
             for clear_round in range_constexpr(clear_rounds):
@@ -1310,8 +1320,7 @@ def compile_moe_gemm1(
                 )
                 gate_blk = blk_n if const_expr(contiguous_n == 128) else blk_n >> 1
                 w_scale = fx.make_view(
-                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-                    + expert_id * (n_blocks * k_blocks),
+                    fxh.expert_block_scales(p_w_scale, expert_id, N, K),
                     fx.make_layout(n_blocks * k_blocks, 1),
                 )
                 scale_tab_a = fx.make_view(
@@ -1533,7 +1542,7 @@ def compile_moe_gemm1(
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        num_n_blocks = fxh.div_up(N, BLOCK_TILE_SIZE_N)
+        num_n_blocks = fxh.div_up(N_VALID, BLOCK_TILE_SIZE_N)
         if const_expr(E is not None) and M * TOPK <= E:
             task_num = M * TOPK
         moe_2stage_gateup_splitk(
@@ -1565,7 +1574,7 @@ def compile_moe_gemm1(
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        num_n_blocks = fxh.div_up(N, BLOCK_TILE_SIZE_N)
+        num_n_blocks = fxh.div_up(N_VALID, BLOCK_TILE_SIZE_N)
         batch_size = task_num // TOPK
         # Other launchers take the routing weights in the p_clear_output position,
         # and so does this one when mul_routed_weight is set.

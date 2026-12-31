@@ -63,6 +63,29 @@ def quad_umax_f32(m):
     return m.bitcast(fx.Float32)
 
 
+# DPP controls of the row sum, one per doubling of the group: xor-1, xor-2, row
+# half-mirror, row mirror
+_ROW_SUM_CTRLS = {2: 177, 4: 78, 8: 0x141, 16: 0x140}
+
+
+def row_sum_f32(x, lanes: int = 16):
+    """Sum of an f32 over each aligned group of ``lanes`` (1, 2, 4, 8 or 16) lanes
+    of a DPP row, left in every lane of the group."""
+    if lanes != 1 and lanes not in _ROW_SUM_CTRLS:
+        raise ValueError(f"row_sum_f32 supports 1, 2, 4, 8 or 16 lanes; got {lanes}")
+    for group, ctrl in _ROW_SUM_CTRLS.items():
+        if group > lanes:
+            break
+        i = fx.Float32(x).bitcast(fx.Int32)
+        x = fx.Float32(x) + fx.Int32(update_dpp_i32(i, i, ctrl)).bitcast(fx.Float32)
+    return x
+
+
+def row16_sum_f32(x):
+    """Sum of an f32 over the 16 lanes of a DPP row, left in every lane."""
+    return row_sum_f32(x, 16)
+
+
 def swap_max_f32(m):
     """max of ``m`` over the lanes ``lane ^ 16`` and ``lane ^ 32``: both halves of a permlane swap of two copies."""
     from flydsl._mlir import ir

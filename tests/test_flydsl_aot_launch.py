@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """``_run_compiled`` launches routed through ``FlyDSLAotCache`` by
-``aiter/ops/flydsl/aot_launch.py``, on the gfx942 whole-MoE backend.
+``aiter/aot/flydsl/aot_launch.py``, on the gfx942 whole-MoE backend.
 
 Its call sites still call ``_run_compiled`` with a torch stream. Each mode runs
 in a fresh process on the prefill rows (decode accumulates with atomics, so its
@@ -15,11 +15,13 @@ output is not bitwise reproducible):
   the GDN and planner caches, a run that may build them at its launches).
 * ``aot hit``: ``=1`` again. Every launch loads its object, nothing builds.
 
-All modes must produce bitwise identical outputs. The GDN hidden-state kernel
-and the paged-attention decode planner are checked the same way.
+All modes must produce bitwise identical outputs. The GDN hidden-state kernel,
+the paged-attention decode planner and the A6W6 GEMM are checked the same way.
 """
 
 import argparse
+import contextlib
+import gc
 import hashlib
 import json
 import os
@@ -28,12 +30,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
+import weakref
 from pathlib import Path
 
 import flydsl.compiler as flyc
 import pytest
+import torch
 
-from aiter.ops.flydsl.aot_launch import _ATTR, bind_aot
+from aiter.aot.flydsl.aot_launch import _ATTR, bind_aot
 
 ROOT = Path(__file__).resolve().parents[1]
 QUANTS = ("no", "per_tensor")
@@ -78,7 +83,7 @@ def test_argument_the_cache_cannot_key_runs_the_jit():
 
     import numpy as np
 
-    from aiter.ops.flydsl.aot_launch import _LazyLauncher, aot_factory
+    from aiter.aot.flydsl.aot_launch import _LazyLauncher, aot_factory
 
     @aot_factory("test_unkeyable")
     @functools.cache
@@ -102,7 +107,7 @@ def test_argument_the_cache_cannot_key_runs_the_jit():
 def test_specialization_key_the_cache_cannot_key_runs_the_jit(monkeypatch):
     import enum
 
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     class Mode(enum.Enum):
         A = 1
@@ -110,7 +115,7 @@ def test_specialization_key_the_cache_cannot_key_runs_the_jit(monkeypatch):
     # The real launch, as far as the disk key: nothing is built or loaded.
     resolved = []
 
-    def resolve(self, key, make_exe, args):
+    def resolve(self, key, make_exe, args, known=None):
         self._disk_key(key, args)
         resolved.append(key)
         return lambda *a: None
@@ -136,11 +141,11 @@ def test_specialization_key_the_cache_cannot_key_runs_the_jit(monkeypatch):
     reason="mode 0 binds nothing",
 )
 def test_binding_keeps_the_loaded_kernel_until_the_cache_is_invalidated(monkeypatch):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     ran, resolved = [], []
 
-    def resolve(self, key, make_exe, args):
+    def resolve(self, key, make_exe, args, known=None):
         resolved.append(key)
         return lambda *a: ran.append((key, a))
 
@@ -199,8 +204,8 @@ def test_binding_keeps_the_loaded_kernel_until_the_cache_is_invalidated(monkeypa
 def test_cache_clear_retraces_through_the_jit():
     import functools
 
-    from aiter.ops.flydsl.aot_cache import _JitKernel
-    from aiter.ops.flydsl.aot_launch import aot_factory
+    from aiter.aot.flydsl.aot_cache import _JitKernel
+    from aiter.aot.flydsl.aot_launch import aot_factory
 
     @aot_factory("test_cache_clear")
     @functools.cache
@@ -225,7 +230,7 @@ def test_constexpr_launch_arguments_select_the_entry():
 
     import flydsl.expr as fx
 
-    from aiter.ops.flydsl.aot_cache import (
+    from aiter.aot.flydsl.aot_cache import (
         _arg_signature,
         _baked_args,
         _baked_current,
@@ -306,7 +311,7 @@ def test_constexpr_of_a_bound_launcher():
 
     import flydsl.expr as fx
 
-    from aiter.ops.flydsl.aot_cache import _baked_args
+    from aiter.aot.flydsl.aot_cache import _baked_args
 
     def launch(x: fx.Int32, tile: fx.Constexpr[int]):
         pass
@@ -327,7 +332,7 @@ def test_constexpr_of_a_bound_launcher():
 def test_compile_hints_of_the_caller_select_the_entry():
     from flydsl.compiler.kernel_function import CompilationContext
 
-    from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+    from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
 
     cache = FlyDSLAotCache("test_compile_hints")
     plain = cache._disk_key(("k",), (1,))
@@ -340,7 +345,7 @@ def test_compile_hints_of_the_caller_select_the_entry():
 
 
 def test_linked_bitcode_must_be_declared(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     # Written after this process started, as a library extracted on first use.
     lib = tmp_path / "device.bc"
@@ -390,7 +395,7 @@ def test_linked_bitcode_must_be_declared(monkeypatch, tmp_path):
 def test_compile_hook_that_only_identifies_kernels_is_not_a_verify_failure(
     monkeypatch,
 ):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     monkeypatch.setattr(aot_cache, "_MODE", "verify")
     monkeypatch.setattr(aot_cache, "_load_module", object())
@@ -401,7 +406,7 @@ def test_compile_hook_that_only_identifies_kernels_is_not_a_verify_failure(
         made.append(1)
         return _Launcher()
 
-    def no_export(self, key, make_exe, args):
+    def no_export(self, key, make_exe, args, known=None):
         raise aot_cache._NoExport("flyc.compile returned no function to export")
 
     # An AOT replay that only identifies kernels stops flyc.compile: nothing
@@ -410,13 +415,37 @@ def test_compile_hook_that_only_identifies_kernels_is_not_a_verify_failure(
     assert isinstance(cache._kernel(("k",), make_exe, ()), aot_cache._JitKernel)
     assert made == [1]
 
-    def export_failed(self, key, make_exe, args):
+    def export_failed(self, key, make_exe, args, known=None):
         raise RuntimeError("export failed")
 
     # A real export failure still fails under verify.
     monkeypatch.setattr(aot_cache.FlyDSLAotCache, "_resolve", export_failed)
     with pytest.raises(RuntimeError, match="export failed"):
         cache._kernel(("k",), make_exe, ())
+
+
+def test_an_export_failure_fails_a_warm_up_replay_and_not_a_launch(monkeypatch):
+    """A prebuild under ENTRIES_ONLY (a warm-up's replay) raises it: the job
+    fails. Elsewhere it takes the JIT path."""
+    from aiter.aot.flydsl import aot_cache
+
+    monkeypatch.setattr(aot_cache, "_MODE", "1")
+    monkeypatch.setattr(aot_cache, "_load_module", object())
+    cache = aot_cache.FlyDSLAotCache("test_export_failure")
+
+    def export_failed(self, key, make_exe, args, known=None):
+        raise RuntimeError("export failed")
+
+    monkeypatch.setattr(aot_cache.FlyDSLAotCache, "_resolve", export_failed)
+    monkeypatch.setattr(aot_cache, "_prebuilding", lambda: True)
+    assert isinstance(cache._kernel(("k",), _Launcher, ()), aot_cache._JitKernel)
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    monkeypatch.setattr(aot_cache, "export_failures", [])
+    with pytest.raises(RuntimeError, match="export failed"):
+        cache._kernel(("k",), _Launcher, ())
+    assert len(aot_cache.export_failures) == 1  # for a host try/except
+    monkeypatch.setattr(aot_cache, "_prebuilding", lambda: False)
+    assert isinstance(cache._kernel(("k",), _Launcher, ()), aot_cache._JitKernel)
 
 
 class _FakeCompiled:
@@ -436,7 +465,7 @@ def _old_file(path, text):
 
 
 def test_declared_sources_and_variables_select_the_entry(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     kernel = _old_file(tmp_path / "kernel.py", "TILE = 4\n")
     other = _old_file(tmp_path / "other.py", "X = 1\n")
@@ -469,7 +498,7 @@ def test_declared_sources_and_variables_select_the_entry(monkeypatch, tmp_path):
 
 
 def test_directory_source_is_every_file_below_it(tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     (tmp_path / "pkg" / "sub").mkdir(parents=True)
     a = _old_file(tmp_path / "pkg" / "a.py", "")
@@ -488,7 +517,7 @@ def test_directory_source_is_every_file_below_it(tmp_path):
 
 def _runtime_cache(monkeypatch, tmp_path, name, **kw):
     """A cache in ``tmp_path`` whose builds export a fake object, in a launch."""
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     monkeypatch.setattr(aot_cache, "_MODE", "1")
     monkeypatch.delenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", raising=False)
@@ -508,7 +537,7 @@ def test_a_launch_that_misses_looks_again_after_its_cache_s_warm_up(
 ):
     """A cache that names a replay module runs it at its first miss, and
     loads the entry the replay built instead of building one."""
-    from aiter.ops.flydsl import aot_warm_up
+    from aiter.aot.flydsl import aot_warm_up
 
     cache = _runtime_cache(monkeypatch, tmp_path, "test_warm_up_at_miss")
     cache._warm_up_module = "a_module"
@@ -523,19 +552,40 @@ def test_a_launch_that_misses_looks_again_after_its_cache_s_warm_up(
         return True
 
     monkeypatch.setattr(aot_warm_up, "warm_up_module", replay)
-    cache._resolve(("k",), _make_exe, ())
+    # (The warm-up runs in _load, before the cache's lock.)
+    cache._load(("k",), _make_exe, ())
     # The prebuild inside did not warm up again, and the launch built nothing.
     assert asked == ["a_module"] and cache._builds == 1
     assert len(list(tmp_path.glob("*.o"))) == 1
     # A key the replay does not cover is built at its launch, without another.
-    cache._resolve(("other",), _make_exe, ())
+    cache._load(("other",), _make_exe, ())
     assert asked == ["a_module"] and cache._builds == 2
+
+
+def test_a_first_launch_that_finds_its_entry_keys_it_once(monkeypatch, tmp_path):
+    """The lookup before the warm-up hands what it found to the load."""
+    from aiter.aot.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_keyed_once")
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    cache._resolve(("k",), _make_exe, ())  # a prebuild
+    monkeypatch.delenv("COMPILE_ONLY")
+    keyed, found = [], []
+    disk_key, find = aot_cache.FlyDSLAotCache._disk_key, cache._find
+    monkeypatch.setattr(
+        aot_cache.FlyDSLAotCache,
+        "_disk_key",
+        lambda self, key, args: (keyed.append(key), disk_key(self, key, args))[1],
+    )
+    monkeypatch.setattr(cache, "_find", lambda *a: (found.append(a[1]), find(*a))[1])
+    cache._load(("k",), _make_exe, ())
+    assert keyed == [("k",)] and len(found) == 1 and cache._builds == 1
 
 
 def test_launch_without_an_entry_builds_it_unless_a_source_changed(
     monkeypatch, tmp_path
 ):
-    from aiter.ops.flydsl import aot_cache, source_snapshot
+    from aiter.aot.flydsl import aot_cache, source_snapshot
 
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_miss")
     # This file creates the cache; pytest imported it, and it was recorded.
@@ -576,7 +626,7 @@ def test_launch_without_an_entry_builds_it_unless_a_source_changed(
 def test_an_entries_only_prebuild_leaves_an_entry_on_disk_alone(monkeypatch, tmp_path):
     """A replay that only fills the cache (a table's warm-up) does not trace
     a kernel again for every row that requests it."""
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     cache = _runtime_cache(monkeypatch, tmp_path, "test_entries_only")
     cache._resolve(("k",), _make_exe, ())  # a launch built it
@@ -606,7 +656,7 @@ def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     import importlib.machinery
     import importlib.util
 
-    from aiter.ops.flydsl import source_snapshot
+    from aiter.aot.flydsl import source_snapshot
 
     mod = tmp_path / "snap_mod_for_test.py"
     mod.write_text("X = 1\n")
@@ -666,7 +716,7 @@ def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
 def test_launch_build_refuses_sources_and_variables_changed_since_import(
     monkeypatch, tmp_path
 ):
-    from aiter.ops.flydsl import source_snapshot
+    from aiter.aot.flydsl import source_snapshot
 
     monkeypatch.delenv("TEST_AOT_RUNTIME_VAR", raising=False)
     monkeypatch.delitem(source_snapshot.ENV, "TEST_AOT_RUNTIME_VAR", raising=False)
@@ -694,7 +744,7 @@ def test_launch_build_refuses_sources_and_variables_changed_since_import(
 
 
 def test_launch_build_checks_again_what_the_trace_imported(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache, source_snapshot
+    from aiter.aot.flydsl import aot_cache, source_snapshot
 
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_trace_import")
     logged = _logged(monkeypatch, aot_cache)
@@ -722,7 +772,7 @@ def test_launch_build_checks_again_what_the_trace_imported(monkeypatch, tmp_path
 
 
 def test_launch_during_a_preload_builds_and_launches_nothing(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     # Another thread's preload has COMPILE_ONLY on for the whole process.
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_preloading")
@@ -744,7 +794,10 @@ def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
 
     calls, compiles = [], []
     exe, tensor = _Launcher(), torch.zeros(4)
-    monkeypatch.setattr(common, "_COMPILED", {exe: lambda *args: calls.append(args)})
+    gpu = [0]
+    monkeypatch.setattr(common, "_current_device", lambda: gpu[0])
+    kept = {(exe, 0): lambda *args: calls.append(args)}
+    monkeypatch.setattr(common, "_COMPILED", kept)
 
     def compile_and_keep(launcher, *args):
         compiles.append(launcher)
@@ -755,19 +808,22 @@ def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
     common.launch_compiled(exe, "stream", tensor, 3)
     assert calls == [(tensor.data_ptr(), 3, "stream")] and not compiles
     monkeypatch.setenv("COMPILE_ONLY", "1")
-    kept = common._COMPILED[exe]
+    before = dict(kept)
     common.launch_compiled(exe, "stream", tensor, 3)
     assert len(calls) == 1 and compiles == [exe]
-    assert common._COMPILED[exe] is kept
     # A launcher first seen under COMPILE_ONLY keeps nothing either.
     other = _Launcher()
     common.launch_compiled(other, "stream", tensor, 3)
-    assert other not in common._COMPILED and compiles == [exe, other]
+    assert kept == before and compiles == [exe, other]
     monkeypatch.delenv("COMPILE_ONLY")
     common.launch_compiled(exe, "stream", tensor, 3)
     assert len(calls) == 2
     common.launch_compiled(other, "stream", tensor, 3)
-    assert other in common._COMPILED
+    assert (other, 0) in kept
+    # A function launches only on the GPU it was compiled on.
+    gpu[0] = 1
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert len(calls) == 2 and compiles[-1] is exe and (exe, 1) in kept
 
 
 def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
@@ -810,50 +866,50 @@ def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
         quant._max_workgroups.cache_clear()
 
 
-def test_gfx942_moe_keeps_no_sort_workspace_size_of_a_dry_run(monkeypatch):
-    """The block-scale 32/64-row pipelines keep the Opus sort's workspace size
-    per shape. An AOT dry run answers that query itself (0: it launches no
-    sort); a size first asked for there must not be kept, or the real sort of
-    the same shape would get no workspace, and a dry run takes its own answer
-    even when a real call kept one."""
+def test_opus_sort_keeps_no_workspace_size_of_a_dry_run(monkeypatch):
+    """The Opus sort's workspace size is kept per shape and device, for the MoE
+    sort, the gfx942 block-scale 32/64-row pipelines and the NVFP4 fallback. An
+    AOT dry run answers that query itself (0: it launches no sort) and clears
+    what is kept on entry and exit: inside it a dry run takes its own answer
+    even when a real call kept one, and after it a size asked for there is not
+    kept for the real sort of the same shape, which would get no workspace."""
     import aiter
-    from aiter.ops.flydsl import fused_moe_gfx942
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops import moe_sorting_opus
 
     answer = [4096]
     asked = []
 
-    def workspace_size(batch, experts, topk, policy, device_index):
-        asked.append((batch, experts, topk, policy, device_index))
+    def workspace_size(tokens, experts, topk, policy, device_id):
+        asked.append((tokens, experts, topk, policy, device_id))
         return answer[0]
 
     monkeypatch.setattr(aiter, "moe_sorting_opus_get_workspace_size", workspace_size)
-    fused_moe_gfx942._kept_sort_workspace_bytes.cache_clear()
-    shape = (2048, 128, 8, 0)
+    moe_sorting_opus._kept_workspace_bytes.cache_clear()
+    workspace_bytes = aiter.moe_sorting_opus_workspace_bytes
+    shape, other = (2048, 128, 8, 0, 0), (1024, 128, 8, 0, 0)
     try:
-        answer[0] = 0
-        monkeypatch.setenv("COMPILE_ONLY", "1")
-        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 0
-        monkeypatch.delenv("COMPILE_ONLY")
+        assert workspace_bytes(*shape) == 4096
+        assert workspace_bytes(*shape) == 4096
+        assert len(asked) == 1  # kept for the device
+        answer[0] = 0  # what the replays' query answers
+        with dry_run("gfx942", 80):
+            assert workspace_bytes(*shape) == 0  # not the real call's
+            assert workspace_bytes(*other) == 0
         answer[0] = 4096
-        assert (
-            fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
-        )  # not the dry run's
-        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
-        assert len(asked) == 2  # kept for the device
-        answer[0] = 0
-        monkeypatch.setenv("COMPILE_ONLY", "1")
-        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 0  # the dry run's own
-        monkeypatch.delenv("COMPILE_ONLY")
-        assert (
-            fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
-        )  # still the kept one
-        assert asked == [(2048, 128, 8, 0, 0)] * 3
+        assert workspace_bytes(*shape) == 4096  # not the dry run's
+        assert workspace_bytes(*other) == 4096
+        assert asked == [shape, shape, other, shape, other]
+        # The current device may change between calls.
+        assert workspace_bytes(2048, 128, 8, 0, -1) == 4096
+        assert workspace_bytes(2048, 128, 8, 0, -1) == 4096
+        assert asked[5:] == [(2048, 128, 8, 0, -1)] * 2
     finally:
-        fused_moe_gfx942._kept_sort_workspace_bytes.cache_clear()
+        moe_sorting_opus._kept_workspace_bytes.cache_clear()
 
 
 def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
     errors = _logged(monkeypatch, aot_cache)
@@ -907,7 +963,7 @@ def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):
 
 
 def test_entries_share_flydsls_cache_directory(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     # By default under FlyDSL's own cache directory, read at each call.
     monkeypatch.delenv("AITER_FLYDSL_AOT_CACHE_DIR", raising=False)
@@ -923,7 +979,7 @@ def test_entries_share_flydsls_cache_directory(monkeypatch, tmp_path):
 
 
 def test_a_miss_says_why_the_cache_has_no_entry(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     root = tmp_path / "aot"
     monkeypatch.setattr(aot_cache, "cache_root", lambda: root)
@@ -975,7 +1031,7 @@ def _logged(monkeypatch, *modules):
 
 
 def test_every_launch_sent_to_the_jit_path_logs_once(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache, aot_launch
+    from aiter.aot.flydsl import aot_cache, aot_launch
     from aiter.ops.flydsl.kernels import tensor_shim
 
     monkeypatch.setattr(aot_cache, "_MODE", "1")
@@ -1011,7 +1067,7 @@ def test_every_launch_sent_to_the_jit_path_logs_once(monkeypatch, tmp_path):
 
 
 def test_entry_that_does_not_load_is_kept_and_the_launch_traces(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     monkeypatch.setattr(aot_cache.flyc, "compile", lambda *a, **k: _FakeCompiled())
     monkeypatch.setattr(aot_cache.FlyDSLAotCache, "directory", lambda self: tmp_path)
@@ -1053,7 +1109,7 @@ def test_entry_that_does_not_load_is_kept_and_the_launch_traces(monkeypatch, tmp
 
 
 def test_verify_compares_the_traced_ir_not_the_object_bytes(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     monkeypatch.setattr(aot_cache.FlyDSLAotCache, "directory", lambda self: tmp_path)
     monkeypatch.setattr(aot_cache, "_MODE", "1")
@@ -1099,7 +1155,7 @@ def test_verify_compares_the_traced_ir_not_the_object_bytes(monkeypatch, tmp_pat
 
 
 def test_preload_and_bad_source_list_under_compile_only(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     monkeypatch.setattr(aot_cache.flyc, "compile", lambda *a, **k: _FakeCompiled())
     monkeypatch.setattr(aot_cache.FlyDSLAotCache, "directory", lambda self: tmp_path)
@@ -1151,8 +1207,8 @@ def _bound_preload_setup(monkeypatch, tmp_path, name):
     compile and load record what they do, and the error log."""
     import functools
 
-    from aiter.ops.flydsl import aot_cache
-    from aiter.ops.flydsl.aot_launch import aot_factory
+    from aiter.aot.flydsl import aot_cache
+    from aiter.aot.flydsl.aot_launch import aot_factory
 
     monkeypatch.setattr(aot_cache, "_MODE", "1")
     monkeypatch.setattr(aot_cache.FlyDSLAotCache, "directory", lambda self: tmp_path)
@@ -1224,7 +1280,7 @@ def test_preload_of_a_bound_launcher(monkeypatch, tmp_path):
 
 
 def test_preload_of_a_bound_launcher_without_an_entry(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
     from aiter.ops.flydsl.kernels import tensor_shim
 
     factory, events, errors = _bound_preload_setup(
@@ -1263,7 +1319,7 @@ def test_preload_of_a_bound_launcher_without_an_entry(monkeypatch, tmp_path):
 def test_lazy_launcher_builds_only_without_an_entry(monkeypatch, tmp_path):
     import inspect
 
-    from aiter.ops.flydsl.aot_launch import lazy_launcher
+    from aiter.aot.flydsl.aot_launch import lazy_launcher
     from aiter.ops.flydsl.kernels import tensor_shim
 
     def handle(name, key, device):
@@ -1325,13 +1381,104 @@ def test_lazy_launcher_builds_only_without_an_entry(monkeypatch, tmp_path):
     assert builds == [(5, 0), (5, 1)] and len(errors) == 1
 
 
+@pytest.mark.parametrize("key", [None, "k"])
+def test_jit_launches_keep_one_function_per_gpu(monkeypatch, key):
+    """A JIT build loads on one GPU: another GPU compiles a launcher of its own,
+    and each GPU's later launches and preloads use that GPU's function."""
+    import flydsl.compiler as flyc
+
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    @flyc.jit
+    def launch():
+        pass
+
+    gpu, built, launched = [0], [], []
+
+    def build(exe, *args):
+        built.append((gpu[0], exe))
+        home = gpu[0]
+        return lambda *a: launched.append((home, gpu[0]))
+
+    monkeypatch.setattr(tensor_shim, "_current_device", lambda: gpu[0])
+    monkeypatch.setattr(tensor_shim, "_compile_and_run", build)
+    monkeypatch.setattr(tensor_shim, "_compile_only", build)
+    for gpu[0] in (0, 1, 0, 1):
+        tensor_shim._run_compiled(launch, specialization_key=key)
+    gpu[0] = 2
+    with tensor_shim.preload_launches():
+        tensor_shim._run_compiled(launch, specialization_key=key)
+    tensor_shim._run_compiled(launch, specialization_key=key)
+    assert [g for g, _ in built] == [0, 1, 2]
+    assert launched == [(0, 0), (1, 1), (2, 2)]
+    # The first GPU keeps the launcher itself; no two share FlyDSL's cache.
+    assert built[0][1] is launch
+    assert len({id(exe._mem_cache) for _, exe in built}) == 3
+    # A caller that keeps the function itself compiles the same launchers.
+    for gpu[0] in (0, 1):
+        tensor_shim._compile_and_keep(launch)
+    assert [exe for _, exe in built[3:]] == [exe for _, exe in built[:2]]
+
+
+def test_conv3d_gfx1250_keeps_one_function_per_gpu(monkeypatch):
+    """The GPU of the tensors gets the launch and its own function, whichever GPU
+    is current. The GPU numbers are simulated."""
+    from aiter.ops.flydsl import conv3d_gfx1250
+
+    current, compiled, launched = [0], [], []
+
+    @contextlib.contextmanager
+    def device(gpu):
+        before, current[0] = current[0], gpu
+        yield
+        current[0] = before
+
+    def adapter():
+        pass
+
+    def compile_(out, stream=None):
+        home = current[0]
+        compiled.append((home, out.device))
+        return lambda out, stream: launched.append((home, current[0], out.device))
+
+    adapter.compile = compile_
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    monkeypatch.setattr(torch.cuda, "device", device)
+    monkeypatch.setattr(conv3d_gfx1250, "_current_device", lambda: current[0])
+    monkeypatch.setattr(conv3d_gfx1250, "_as_stream", lambda stream: stream)
+    for gpu in (0, 1, 0, 1):
+        conv3d_gfx1250._dispatch(adapter, types.SimpleNamespace(device=gpu))
+    assert compiled == [(0, 0), (1, 1)]
+    assert launched == [(0, 0, 0), (1, 1, 1)]
+    assert current == [0]
+
+
+def test_a_dropped_launcher_is_freed_at_once():
+    """It holds a loaded module on each GPU, so it must not wait for a garbage
+    collection when an ``lru_cache`` drops it."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _launcher_on
+
+    @flyc.jit
+    def launch():
+        pass
+
+    refs = [weakref.ref(_launcher_on(launch, gpu)) for gpu in (0, 1)]
+    assert refs[0]() is launch and refs[1]() is not launch
+    gc.disable()
+    try:
+        del launch
+        assert [ref() for ref in refs] == [None, None]
+    finally:
+        gc.enable()
+
+
 def test_lazy_launcher_retries_a_failed_build_and_is_plain_in_mode_0(
     monkeypatch, tmp_path
 ):
     import inspect
 
-    from aiter.ops.flydsl import aot_cache
-    from aiter.ops.flydsl.aot_launch import lazy_launcher
+    from aiter.aot.flydsl import aot_cache
+    from aiter.aot.flydsl.aot_launch import lazy_launcher
     from aiter.ops.flydsl.kernels import tensor_shim
 
     factory, events, errors = _bound_preload_setup(
@@ -1363,7 +1510,7 @@ def test_lazy_launcher_retries_a_failed_build_and_is_plain_in_mode_0(
 
 
 def test_deleted_source_is_not_hashed(tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     src = _old_file(tmp_path / "gone.py", "X = 1\n")
     cache = aot_cache.FlyDSLAotCache("test_deleted_source", sources=[src])
@@ -1375,7 +1522,7 @@ def test_deleted_source_is_not_hashed(tmp_path):
 
 
 def test_source_edited_after_its_digest_was_read_is_not_stored(tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     src = _old_file(tmp_path / "late_import.py", "X = 1\n")
     cache = aot_cache.FlyDSLAotCache("test_edited_late", sources=[src])
@@ -1393,7 +1540,7 @@ def test_source_edited_after_its_digest_was_read_is_not_stored(tmp_path):
 
 
 def test_source_edited_while_its_entry_is_built_is_not_stored(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     src = _old_file(tmp_path / "imported_by_the_trace.py", "X = 1\n")
     cache = aot_cache.FlyDSLAotCache("test_edited_in_build", sources=[src])
@@ -1414,8 +1561,8 @@ def test_source_edited_while_its_entry_is_built_is_not_stored(monkeypatch, tmp_p
 
 
 def test_cache_names_are_unique_per_file(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
-    from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+    from aiter.aot.flydsl import aot_cache
+    from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
 
     FlyDSLAotCache("test_unique_name")
     FlyDSLAotCache("test_unique_name")  # this file again, as a reloaded module
@@ -1433,12 +1580,14 @@ def test_every_cache_declares_the_kernel_files_its_sources_import(monkeypatch):
     """Sources are declared by hand. A forgotten one is found here, and by the
     cache when it builds an entry: a declared file under ``kernels/`` imports
     a file under ``kernels/`` that is not declared."""
+    import ast
     import importlib
     import importlib.util
     import re
     import types
 
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
+    from aiter.jit.utils import chip_info
 
     if "mori" not in sys.modules and importlib.util.find_spec("mori") is None:
         # The MegaMoE modules import mori at module level, and only use it
@@ -1449,7 +1598,7 @@ def test_every_cache_declares_the_kernel_files_its_sources_import(monkeypatch):
         monkeypatch.setitem(sys.modules, "mori", package)
         monkeypatch.setitem(sys.modules, "mori.shmem", shmem)
 
-    base = Path(aot_cache.__file__).resolve().parent
+    base = Path(aot_cache._OPS_DIR).resolve()
     creates = re.compile(r"^(@aot_factory\(|.*\bFlyDSLAotCache\()", re.MULTILINE)
     for file in sorted(base.rglob("*.py")):
         if file.name in aot_cache._NOT_KERNEL_CODE:
@@ -1498,10 +1647,32 @@ def test_every_cache_declares_the_kernel_files_its_sources_import(monkeypatch):
         f"aiter/aot/flydsl/sources.py"
         for name, names in sorted(unread.items())
     )
+    # chip_info.py, a common source, imports aiter's JIT helpers, which no
+    # cache of aiter's own lists. A cache that files what its sources import
+    # (ATOM's mono caches) files them too, and must have to declare only the
+    # ROCm install: what else they read selects the target, which the
+    # fingerprint hashes, so it belongs in ENV_NOT_CODE.
+    utils = Path(chip_info.__file__).resolve().parent
+    helpers = set()
+    for node in ast.walk(ast.parse(Path(chip_info.__file__).read_text())):
+        if isinstance(node, ast.ImportFrom):
+            names = [node.module] if node.module else [a.name for a in node.names]
+        elif isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        else:
+            continue
+        helpers |= {utils / f"{n}.py" for n in names if (utils / f"{n}.py").is_file()}
+    expected = {"rocm_tools.py", "build_targets.py", "hip_runtime.py", "torch_guard.py"}
+    assert expected <= {f.name for f in helpers}, sorted(f.name for f in helpers)
+    helper_env = aot_cache._undeclared_env(sorted(map(str, helpers)), ("ROCM_PATH",))
+    assert not helper_env, (
+        f"chip_info.py's helpers read {helper_env}: list each in ENV_NOT_CODE "
+        "(aiter/aot/flydsl/sources.py) if it cannot change generated code"
+    )
 
 
 def test_cache_that_forgets_a_kernel_file_does_not_build(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     monkeypatch.setattr(aot_cache.flyc, "compile", lambda *a, **k: _FakeCompiled())
     # preshuffle_gemm.py imports mfma_preshuffle_pipeline.py, among others.
@@ -1520,7 +1691,7 @@ def test_launcher_with_a_defaulted_constexpr_is_guarded(monkeypatch, tmp_path):
 
     import flydsl.expr as fx
 
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     def launch(n: fx.Int32, flag: fx.Constexpr[bool] = False):
         pass
@@ -1546,7 +1717,7 @@ def test_launcher_with_a_defaulted_constexpr_is_guarded(monkeypatch, tmp_path):
 
 
 def test_compile_only_set_during_a_first_launch_launches_nothing(monkeypatch):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     monkeypatch.delenv("COMPILE_ONLY", raising=False)
     cache = aot_cache.FlyDSLAotCache("test_compile_only_race")
@@ -1557,7 +1728,7 @@ def test_compile_only_set_during_a_first_launch_launches_nothing(monkeypatch):
 
 
 def test_sidecar_of_another_shape_is_skipped(tmp_path):
-    from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+    from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
 
     for i, text in enumerate(('{"sources": {}}', "[]", "{}", '{"baked": 3}')):
         (tmp_path / f"d-{i}.json").write_text(text)
@@ -1568,7 +1739,7 @@ def test_sidecar_of_another_shape_is_skipped(tmp_path):
 def test_fingerprint_covers_what_flydsl_keys_its_cache_on():
     from flydsl.compiler import jit_function
 
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     # FlyDSL's own cache is keyed on these; ours must be too.
     names = set(jit_function._CACHE_INVALIDATING_ENV_VARS)
@@ -1580,7 +1751,7 @@ def test_fingerprint_covers_what_flydsl_keys_its_cache_on():
 
 
 def test_variable_is_an_input_of_the_caches_that_declare_it(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     monkeypatch.setattr(aot_cache.flyc, "compile", lambda *a, **k: _FakeCompiled())
     for name in ("AITER_FLYDSL_TEST_SWITCH", "AITER_FLYDSL_KERNARG_PRELOAD"):
@@ -1618,11 +1789,11 @@ def test_variable_is_an_input_of_the_caches_that_declare_it(monkeypatch, tmp_pat
 
 
 def test_common_sources_are_sources_of_every_cache(monkeypatch, tmp_path):
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache
 
     # The helpers nearly every kernel is built with, and the per-arch hardware
     # constants in aiter/jit/utils: no cache lists them.
-    base = Path(aot_cache.__file__).resolve().parent
+    base = Path(aot_cache._OPS_DIR).resolve()
     common = {str((base / src).resolve()) for src in aot_cache._COMMON_SOURCES}
     assert {Path(f).name for f in common} >= {
         "kernels_common.py",
@@ -1651,7 +1822,7 @@ def test_common_sources_are_sources_of_every_cache(monkeypatch, tmp_path):
 def test_factory_of_several_launchers_runs_the_jit(monkeypatch):
     import functools
 
-    from aiter.ops.flydsl import aot_launch
+    from aiter.aot.flydsl import aot_launch
 
     binds = []
     bind = aot_launch.bind_aot
@@ -1680,7 +1851,7 @@ def child():
     sys.path.insert(0, str(ROOT / "op_tests"))
     import test_flydsl_moe_gfx942 as t
 
-    from aiter.ops.flydsl.aot_cache import _JitKernel
+    from aiter.aot.flydsl.aot_cache import _JitKernel
     from aiter.ops.flydsl.fused_moe_gfx942 import Config
     from aiter.ops.flydsl.kernels.moe_gemm_2stage import gfx9_fp8
 
@@ -1734,8 +1905,8 @@ def child_gdn_h_and_pa_plan():
     decode planner, through ``_run_compiled`` as their public ops launch them."""
     import torch
 
+    from aiter.aot.flydsl.aot_cache import _JitKernel
     from aiter.ops.flydsl import linear_attention_prefill_kernels as gdn
-    from aiter.ops.flydsl.aot_cache import _JitKernel
     from aiter.ops.flydsl.kernels import pa_decode_plan as planner
 
     def digest(*tensors):
@@ -1792,6 +1963,40 @@ def child_gdn_h_and_pa_plan():
             "jit": sum(isinstance(k, _JitKernel) for k in kernels),
             "builds": cache._builds,
         }
+    print("STATE " + json.dumps(state), flush=True)
+
+
+def child_a6w6():
+    """Two padded K of the A6W6 GEMM, through ``gemm_a6w6``'s untuned FlyDSL default
+    as a model's projections launch it."""
+    import torch
+
+    from aiter.aot.flydsl.aot_cache import _JitKernel
+    from aiter.ops.flydsl import gemm_a6w6_4wave as four_wave
+    from aiter.ops.gemm_op_a6w6 import gemm_a6w6, quant_mxfp6_gemm
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    for m, n, k in ((257, 513, 129), (512, 768, 1024)):
+        x = torch.randn((m, k), generator=gen, device="cuda").bfloat16()
+        w = torch.randn((n, k), generator=gen, device="cuda").bfloat16()
+        xq, xs = quant_mxfp6_gemm(x)
+        wq, ws = quant_mxfp6_gemm(w)
+        out = gemm_a6w6(xq, wq, xs, ws, m, n, k)
+        torch.cuda.synchronize()
+        digest = hashlib.sha256(
+            out.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+        ).hexdigest()
+        print("RESULT " + json.dumps([f"a6w6/{m}x{n}x{k}", digest]))
+    cache = four_wave._compile_a6w6_gemm.aot_cache
+    kernels = list(cache._mem.values())
+    state = {
+        cache.name: {
+            "entries": len(kernels),
+            "jit": sum(isinstance(k, _JitKernel) for k in kernels),
+            "builds": cache._builds,
+        },
+        "factory calls": four_wave._compile_a6w6_gemm.cache_info().misses,
+    }
     print("STATE " + json.dumps(state), flush=True)
 
 
@@ -1921,12 +2126,61 @@ def test_gdn_h_and_pa_plan_through_aot_cache():
     ), f"outputs differ:\n{jit}\n{miss}\n{built_run}\n{hit}\n{warmed}"
 
 
+def test_gemm_a6w6_through_aot_cache():
+    """A hit launches the A6W6 GEMM from its entry and never runs the factory,
+    which traces the kernel in every fresh process otherwise."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip(f"the A6W6 4-wave GEMM does not run on {get_gfx_runtime()}")
+    if not hasattr(flyc, "load_module"):
+        pytest.skip("FlyDSL has no flyc.load_module, so every mode would run the JIT")
+
+    child, name = "--child-a6w6", "gemm_a6w6_4wave"
+    with tempfile.TemporaryDirectory() as cache_dir:
+        jit, state = run_mode("0", cache_dir, child=child)
+        assert state[name]["entries"] == 0 and state["factory calls"] == 2, state
+        assert not any(Path(cache_dir).rglob("*.o")), "mode 0 wrote the AOT cache"
+
+        # By default a launch builds the entry it misses, for the next process.
+        built_run, state = run_mode("1", cache_dir, child=child)
+        assert state[name]["builds"] == 2 and state[name]["jit"] == 0, state
+        built = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
+        assert built, "a launch built no entry"
+
+        hit, state = run_mode("1", cache_dir, child=child)
+        assert state[name] == {"entries": 2, "jit": 0, "builds": 0}, state
+        assert state["factory calls"] == 0, f"a hit ran the factory: {state}"
+        after = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
+        assert after == built, "aot hit rewrote the AOT cache"
+
+    assert jit == built_run == hit, f"outputs differ:\n{jit}\n{built_run}\n{hit}"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--child", action="store_true")
     group.add_argument("--child-gdn-h-pa-plan", action="store_true")
-    if parser.parse_args().child:
+    group.add_argument("--child-a6w6", action="store_true")
+    args = parser.parse_args()
+    if args.child:
         child()
+    elif args.child_a6w6:
+        child_a6w6()
     else:
         child_gdn_h_and_pa_plan()
+
+
+def test_build_only_reports_the_entries_then_on_disk(monkeypatch, tmp_path):
+    from aiter.aot.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_build_only")
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    entry = cache._disk_key(("k",), ())
+    with aot_cache.build_only({(cache.name, entry)}) as on_disk:
+        cache._prebuild(("other",), _make_exe, ())  # only named
+        cache._prebuild(("k",), _make_exe, ())
+    assert on_disk == {(cache.name, entry)}
+    assert len(list(tmp_path.glob("*.o"))) == 1
