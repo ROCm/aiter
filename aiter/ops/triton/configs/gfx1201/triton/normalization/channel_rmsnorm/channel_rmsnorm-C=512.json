@@ -1,0 +1,9 @@
+{
+    "fp32": {
+        "any": {
+            "BLOCK_S": 256,
+            "BLOCK_C_MAX": 128,
+            "num_warps": 32
+        }
+    }
+}

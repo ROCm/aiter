@@ -22,8 +22,12 @@ version below.
   or when any argument is a CPU tensor or placeholder. The returned handle skips
   argument checks: only data pointers, scalars and the stream may change between
   calls, its fast path does not fill in defaulted arguments, and a launch
-  failure is printed, not raised. Any cache of handles (`_run_compiled`'s
-  `specialization_key`, `FastJitLauncher`) must therefore key the device, each
+  failure is printed, not raised. `_run_compiled` keeps a launcher and its handles
+  per GPU (`_launcher_on`) and launches on the current one. A cache of handles
+  outside it must key the device itself and get them from `_compile_and_keep`,
+  or compile `_launcher_on(exe, device)`, because FlyDSL's own cache has no
+  device in its key. Every cache of handles
+  (also `_run_compiled`'s `specialization_key`, `FastJitLauncher`) must key each
   tensor's dtype, rank and unit-stride axis, constexprs and mode globals (as
   `kernels/topk/topk_launch.py:_launch_key` does for tensors). Verified on
   FlyDSL 0.4.0 and 0.4.1, MI355X: a handle reused on a view without the
@@ -66,4 +70,11 @@ version below.
   gates, `get_gfx()` for build-time codegen and AOT.
 - **Tests.** Follow `.claude/skills/aiter-op-test/SKILL.md`; extend the existing
   `op_tests/test_<op>.py`.
+- **MegaMoE CI budget.** The MegaMoE steps of `.github/scripts/aiter_test.sh`
+  (`op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci` and
+  `test_mega_moe_tp.py`) must stay under 5 minutes cold on MI355X together. Do
+  not add a CI instance, case or shape for a new model, layout or route; cover
+  it with a row of an existing instance or replace a row, and keep shapes
+  small. A PR that changes either step states both steps' cold time before and
+  after.
 - **Review checks.** `.github/instructions/aiter-ops-flydsl.instructions.md`.

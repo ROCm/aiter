@@ -41,6 +41,7 @@ False)`) are `FmoeTuner.e2e_tune`'s, on gfx942 and gfx950, where its kernels run
 import argparse
 import collections
 import contextlib
+import dataclasses
 import functools
 import pathlib
 import sys
@@ -637,10 +638,10 @@ def _legacy_e2e(tuner, info, call):
     has no kernel for, weights other than bf16 unquantized or fp8 fnuz with a quant
     type it plans, g1u0 (its gate-up check), a config its plan rejects for the key's
     quant type, per-1x128 Swiglu off the prefill pipeline; the decode configs over 256
-    tokens, or with `model_dim` not a multiple of 256 or `inter_dim` of 64 (their
-    split-K and batch-1 asserts)), and `QuantType.No` keys with weights other than bf16
-    (the tuner times bf16 weights whatever the key's; dispatch raises on the row's
-    weight dtype)."""
+    tokens, or with `model_dim` not a multiple of 256 or `inter_dim` of 64, 32 for bf16
+    weights (their split-K and batch-1 asserts)), and `QuantType.No` keys with weights
+    other than bf16 (the tuner times bf16 weights whatever the key's; dispatch raises on
+    the row's weight dtype)."""
     import dataclasses
 
     import torch
@@ -694,7 +695,7 @@ def _legacy_e2e(tuner, info, call):
         if not config.use_prefill and (
             not 1 <= token <= 256
             or model_dim % 256
-            or inter_dim % 64
+            or inter_dim % (32 if bf16 else 64)
             or (q_type == QuantType.per_1x128 and act == ActivationType.Swiglu)
         ):
             continue
@@ -814,7 +815,13 @@ def _families():
         ),
         "flydsl": Family(
             _legacy_flydsl,
-            (mxfp4.FlydslGemm1(), mxfp4.FlydslGemm1Quant(), mxfp4.FlydslGemm2())
+            (
+                mxfp4.FlydslGemm1(),
+                mxfp4.FlydslGemm1Quant(),
+                mxfp4.FlydslGemm1Gfx942(),
+                mxfp4.FlydslGemm1Gfx942Raw(),
+                mxfp4.FlydslGemm2(),
+            )
             + fhmoe,
         ),
         "flydslv2": Family(
@@ -917,11 +924,20 @@ def known_difference(family, info, raised):
             and _ck_activation_unmapped(info)
         ):
             return Known(f"legacy raises: CK maps no {_activation(info)} (todo 5.46)")
+        if isinstance(raised, ValueError) and "gate/up-interleaved preshuffled w1" in (
+            str(raised)
+        ):
+            return Known("legacy raises: fp8 activations with separated gate/up")
         return None
     if gfx == "gfx1201":
-        return Known("gfx1201: no v2 path (todo 1b.2)")
-    if family == "flydsl" and _is_a8w4_g942(info):
-        return Known("gfx942 a8w4: no v2 segment runs the `_g942` stage 1")
+        return Known(
+            "gfx1201: kernels that do not run there (CK, int8, per_1x32; 1b.2)"
+        )
+    if family == "flydsl" and _is_a8w4_g942(info) and info[13]:
+        return Known(
+            "gfx942 a8w4 with doweight_stage1: the `_g942` stage 1 takes no routing "
+            "weights, so legacy applies none (a legacy bug)"
+        )
     if family == "cktile" and info[4] % 256:
         return Known(
             "CK-Tile MXFP4 at inter_dim % 256: dispatch discards the stage 2 row",
@@ -943,6 +959,16 @@ def known_difference(family, info, raised):
         return Known(
             "int4 weights: legacy's 1-stage filter tests torch.int4, not uint32 "
             "(todo 5.47)"
+        )
+    if family == "flydsl" and q_a == aiter.dtypes.bf16 and info[13]:
+        return Known(
+            "a16w4/a16wi4 with doweight_stage1: the a16w-mix stages never apply the "
+            "routing weights (todo 5.70)"
+        )
+    if family == "cktile" and q_a == aiter.dtypes.bf16 and info[13]:
+        return Known(
+            "a16w4 with doweight_stage1: CK-Tile faults on the routing weights legacy "
+            "passes as a null pointer (todo 5.5)"
         )
     if family == "asm":
         if q_type == QuantType.per_1x32 and q_a in fp8 and q_w in fp8:
@@ -1022,6 +1048,19 @@ def check_arch(arch, tuner):
             # The tuner lists per key; dispatch declines the call (CPU differential).
             known[f"{name}: no segment takes a call with {', '.join(extra)}"] += 1
             return
+        clamp = problem.activation.swiglu_limit
+        if call and raised is None and clamp != key_problem.activation.swiglu_limit:
+            # The call's problem but for its clamp: a candidate it lacks is one the
+            # clamp alone rules out.
+            activation = dataclasses.replace(
+                problem.activation, swiglu_limit=key_problem.activation.swiglu_limit
+            )
+            unclamped = dataclasses.replace(problem, activation=activation)
+            at_key_clamp, _ = v2_candidates(family.segments, unclamped)
+            if legacy - v2 <= at_key_clamp:
+                limit = call[1].get("swiglu_limit")
+                known[f"{name}: candidates that cannot apply swiglu_limit={limit}"] += 1
+                return
         k = known_difference(name, info, raised)
         if k is None and raised is not None:
             problem_at(name, info, "legacy raises", repr(raised))
