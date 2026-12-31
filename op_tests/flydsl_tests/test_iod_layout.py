@@ -6,7 +6,9 @@ unit addresses and homes, the packer against the stock shuffles, reading and
 writing placed experts in the stock layout, and the kernels' schedule."""
 
 import gc
+import sys
 import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -45,9 +47,21 @@ def _ternary(c, a, b):
     return a if c else b
 
 
-def _experts(N, K):
-    """The fewest experts whose scales fill whole granule pairs."""
-    return next(e for e in range(1, 2 * il.SC_PER_GRAN + 1) if il.fits(e, N, K))
+def _alloc_scale(E, N, K, device, fill):
+    """Allocate scale_bytes(E, N, K) backing storage and its [E, N/32, K] view."""
+    buf = torch.full((il.scale_bytes(E, N, K),), fill, dtype=torch.uint8, device=device)
+    return buf, buf[: E * (N // 32) * K].view(E, N // 32, K)
+
+
+def _stock_units(ref_w, ref_s, E, N, K):
+    nc, ka = N // il.UNIT_N, K // il.UNIT_K
+    ref_b = (
+        ref_w.reshape(E, nc, 16, ka, 1024).permute(0, 1, 3, 2, 4).reshape(-1, il.GRAN)
+    )
+    ref_sc = (
+        ref_s.reshape(E, nc, 8, ka, 128).permute(0, 1, 3, 2, 4).reshape(-1, il.SC_UNIT)
+    )
+    return ref_b, ref_sc
 
 
 def _home(off):
@@ -74,14 +88,16 @@ def test_column_domains_balance(group):
             assert (dom == (np.arange(nc) // group) % 2).all()
 
 
+@pytest.mark.parametrize("E", [1, 4])
 @pytest.mark.parametrize("N,K", SHAPES)
-def test_every_unit_homed_on_its_domain(N, K):
-    E = _experts(N, K)
+def test_every_unit_homed_on_its_domain(N, K, E):
     nu = E * (N // il.UNIT_N) * (K // il.UNIT_K)
+    s_slots = il.scale_bytes(E, N, K) // il.SC_UNIT
     b_slot, s_slot = il.unit_slots(E, N, K)
-    # One granule / scale slot per unit, within the weight's / scale's bytes.
+    # B fills exact granule pairs; scales fit within scale_bytes(E, N, K).
     assert np.array_equal(np.sort(b_slot), np.arange(nu))
-    assert np.array_equal(np.sort(s_slot), np.arange(nu))
+    assert np.unique(s_slot).size == nu
+    assert int(s_slot.min()) == 0 and int(s_slot.max()) < s_slots
     # Domain d's units on home d ^ 1, the domains split as column_domains does.
     dom = _unit_domains(E, N, K)
     assert (_home(b_slot * il.GRAN) == dom ^ 1).all()
@@ -90,7 +106,7 @@ def test_every_unit_homed_on_its_domain(N, K):
 
 @pytest.mark.parametrize("N,K", SHAPES)
 def test_kernel_scalar_addresses_match_host(N, K):
-    E = _experts(N, K)
+    E = 3
     nc, ka = N // il.UNIT_N, K // il.UNIT_K
     b_slot, s_slot = il.unit_slots(E, N, K)
     rng = np.random.default_rng(N * 7 + K)
@@ -103,30 +119,99 @@ def test_kernel_scalar_addresses_match_host(N, K):
         assert s_off == s_slot[i] * il.SC_UNIT
 
 
-@pytest.mark.parametrize("N,K", [(1280, 2560), (2560, 640), (3584, 1024)])
+@pytest.mark.parametrize(
+    "N,K,E", [(1280, 2560, 1), (2560, 640, 3), (3584, 1024, 2), (5120, 2304, 5)]
+)
 @pytest.mark.parametrize("gate_up", [False, True])
-def test_pack_matches_stock_shuffles(N, K, gate_up):
-    E = _experts(N, K)
-    g = torch.Generator().manual_seed(N + K + gate_up)
-    cpu = {"dtype": torch.uint8, "generator": g, "device": "cpu"}
-    w = torch.randint(0, 256, (E, N, K // 2), **cpu)
-    s = torch.randint(0, 256, (E, N, K // 32), **cpu)
-    out_w, out_s = torch.empty_like(w), torch.empty_like(s)
+def test_pack_matches_stock_shuffles(N, K, E, gate_up):
+    w, s, ref_w, ref_s = _raw_and_stock(E, N, K, gate_up, N + K + E + gate_up)
+    out_w = torch.empty_like(w)
+    # Carve from a non-zero storage_offset to pin offset-aware slot views.
+    raw = torch.full((il.scale_bytes(E, N, K) + 4096,), 0x77, dtype=torch.uint8)
+    out_s = raw[4096 : 4096 + s.numel()].view(E, N // 32, K)
     il.pack_reference(w, s, out_w, out_s, interleave=gate_up, chunk_bytes=1 << 20)
-    # The stock layouts the unplaced GEMMs read, cut into units.
-    ref_w = shuffle_weight(
-        interleave_gate_up_rows(w) if gate_up else w, layout=(16, 16)
-    )
-    ref_s = shuffle_scale_n32k4(s, E, is_guinterleave=gate_up, gate_up=gate_up)
-    nc, ka = N // il.UNIT_N, K // il.UNIT_K
-    ref_b = (
-        ref_w.reshape(E, nc, 16, ka, 1024).permute(0, 1, 3, 2, 4).reshape(-1, il.GRAN)
-    )
-    ref_sc = ref_s.reshape(E, nc, 8, ka, 128).permute(0, 1, 3, 2, 4)
-    ref_sc = ref_sc.reshape(-1, il.SC_UNIT)
+    ref_b, ref_sc = _stock_units(ref_w, ref_s, E, N, K)
     b_slot, s_slot = (torch.from_numpy(x) for x in il.unit_slots(E, N, K))
     assert torch.equal(out_w.reshape(-1, il.GRAN)[b_slot], ref_b)
-    assert torch.equal(out_s.reshape(-1, il.SC_UNIT)[s_slot], ref_sc)
+    assert torch.equal(raw[4096:].view(-1, il.SC_UNIT)[s_slot], ref_sc)
+    assert (raw[:4096] == 0x77).all()
+    with pytest.raises(ValueError, match="contiguous"):
+        il.pack_reference(w, s, out_w, out_s.transpose(1, 2), interleave=gate_up)
+    if il.scale_bytes(E, N, K) > s.numel():
+        short_s = torch.empty((E, N // 32, K), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="needs .* B of storage"):
+            il.pack_reference(w, s, out_w, short_s, interleave=gate_up)
+        tight = torch.empty(il.scale_bytes(E, N, K), dtype=torch.uint8)
+        shifted_short = tight[4096 : 4096 + s.numel()].view(E, N // 32, K)
+        with pytest.raises(ValueError, match="needs .* B of storage"):
+            il.pack_reference(w, s, out_w, shifted_short, interleave=gate_up)
+
+
+@pytest.mark.parametrize("N,K,E", [(2560, 640, 3), (5120, 2304, 5)])
+@pytest.mark.parametrize("gate_up", [False, True])
+def test_loc1_partial_scale_granule_pair(monkeypatch, N, K, E, gate_up):
+    from aiter.ops import shuffle as shuf
+    from aiter.ops.flydsl import iod_loc1
+
+    monkeypatch.setattr(il, "_PLACED", {})
+    # Run the real _storage_unfit and aligned_empty without importing flydsl.compiler.
+    probe_mod = SimpleNamespace(probe_windows=lambda *_: (0, 1, 0, 0), WIN=256 << 10)
+    monkeypatch.setitem(
+        sys.modules, "aiter.ops.flydsl.kernels.iod.probe_loc1", probe_mod
+    )
+    real_new_empty = torch.Tensor.new_empty
+
+    def poisoned_new_empty(self, *args, **kwargs):
+        t = real_new_empty(self, *args, **kwargs)
+        if t.dtype == torch.uint8:
+            t.fill_(0xCC)
+        return t
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", poisoned_new_empty)
+
+    w, s, ref_w, ref_s = _raw_and_stock(E, N, K, gate_up, N * 3 + K + E + gate_up)
+    rng = np.random.default_rng(N + K + E)
+    probed = []
+
+    def probe(t):
+        ph = rng.integers(0, 2, t.nbytes // iod_loc1.PAGE + 2)
+        probed.append((t.nbytes, ph, (t.data_ptr() % iod_loc1.PAGE) // (2 * il.GRAN)))
+        assert t.nbytes % (2 * iod_loc1.GRAN) == 0
+        return ph, 0, np.ones(1), [0]
+
+    monkeypatch.setattr(shuf, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(iod_loc1, "_probe", probe)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    pw, ps = iod_loc1.try_place(w, s, E, gate_up)
+    assert [n for n, _, _ in probed] == [w.numel(), il.scale_bytes(E, N, K)]
+    assert pw.shape == (E, N, K // 2) and ps.shape == (E, N // 32, K)
+    assert pw.data_ptr() % (4 * il.GRAN) == 0 and ps.data_ptr() % (4 * il.GRAN) == 0
+    assert il.lookup(pw, ps, N, K, 256, 128) == (2, il.GROUP)
+    assert il.live_layout_mask(pw.device, E, N, K) == (2 if gate_up else 0)
+    lay = iod_loc1.Layout(E, N, K)
+    exp_tab = torch.from_numpy(
+        np.ascontiguousarray(
+            iod_loc1.table(lay, probed[0][1], probed[0][2], probed[1][1], probed[1][2])
+        ).reshape(-1)
+    )
+    assert torch.equal(il.phase_table(pw), exp_tab)
+    dom, lu = lay.dom.reshape(-1), lay.lu.reshape(-1)
+    b_slot = 2 * lu + iod_loc1.granule_bit(dom, lu, probed[0][1], probed[0][2])
+    sg = lu // il.SC_PER_GRAN
+    s_slot = (
+        2 * sg + iod_loc1.granule_bit(dom, sg, probed[1][1], probed[1][2])
+    ) * il.SC_PER_GRAN + (lu & (il.SC_PER_GRAN - 1))
+    ref_b, ref_sc = _stock_units(ref_w, ref_s, E, N, K)
+    slots = il.scale_slots(ps, E, N, K)
+    assert torch.equal(pw.reshape(-1, il.GRAN)[torch.from_numpy(b_slot)], ref_b)
+    assert torch.equal(slots[torch.from_numpy(s_slot)], ref_sc)
+    used = {int(x) for x in s_slot}
+    unused = [i for i in range(slots.shape[0]) if i not in used]
+    assert unused and all(int(slots[i].sum()) == 0 for i in unused)
+    # Refusal control: probe_windows returning None makes real _storage_unfit reject.
+    probe_mod.probe_windows = lambda *_: None
+    assert iod_loc1.try_place(w, s, E, gate_up) is None
 
 
 def _raw_and_stock(E, N, K, gate_up, seed):
@@ -162,10 +247,11 @@ def _check_experts_round_trip(monkeypatch, pw, ps, ref_w, ref_s, expected=None):
     il.read_experts(pw, ps, every, back_w, back_s)
     assert torch.equal(back_w, ref_w[perm])
     assert torch.equal(back_s, ref_s[perm])
+    N, K = ref_w.shape[1], ref_w.shape[2] * 2
     if expected is not None:
         exp_w, exp_s = expected(perm)
         assert torch.equal(pw, exp_w)
-        assert torch.equal(ps, exp_s)
+        assert torch.equal(il.scale_slots(ps, E, N, K), il.scale_slots(exp_s, E, N, K))
     # Forced multi-chunk round-trip (with partial tail when E > 3).
     want_step = 2 if E > 3 else 1
     expert_bytes = ref_w.shape[1] * ref_w.shape[2]
@@ -192,18 +278,20 @@ def _check_experts_round_trip(monkeypatch, pw, ps, ref_w, ref_s, expected=None):
         if expected is not None:
             exp_w, exp_s = expected(every)
             assert torch.equal(pw, exp_w)
-            assert torch.equal(ps, exp_s)
+            assert torch.equal(
+                il.scale_slots(ps, E, N, K), il.scale_slots(exp_s, E, N, K)
+            )
 
 
 @pytest.mark.parametrize("N,K", [(1280, 2560), (2560, 640), (4608, 5120)])
 @pytest.mark.parametrize("gate_up", [False, True])
 def test_compact_experts_in_stock_layout(monkeypatch, N, K, gate_up):
-    E = next(e for e in range(2, 4 * il.SC_PER_GRAN) if il.fits(e, N, K))
+    E = 5
     w, s, ref_w, ref_s = _raw_and_stock(E, N, K, gate_up, N + K)
 
     def place(w, s):
         out_w = torch.empty_like(w)
-        out_s = torch.empty((E, N // 32, K), dtype=torch.uint8)
+        _, out_s = _alloc_scale(E, N, K, "cpu", 0)
         il.pack_reference(w, s, out_w, out_s, interleave=gate_up)
         return out_w, out_s
 
@@ -214,11 +302,47 @@ def test_compact_experts_in_stock_layout(monkeypatch, N, K, gate_up):
     )
 
 
+@pytest.mark.parametrize("N,K,gate_up", [(5120, 2304, False), (4608, 5120, True)])
+def test_partial_granule_pair_experts_round_trip(monkeypatch, N, K, gate_up):
+    """E=25 partial-pair read_experts / write_experts including tail expert e=24."""
+    monkeypatch.setattr(il, "_PLACED", {})
+    E = 25
+    w, s, ref_w, ref_s = _raw_and_stock(E, N, K, gate_up, N + K + E)
+    pw = torch.empty_like(w)
+    s_buf, ps = _alloc_scale(E, N, K, "cpu", 0)
+    il.pack_reference(w, s, pw, ps, interleave=gate_up)
+    il.register(pw, ps, N, K, w13=gate_up)
+
+    _, s_slot = il.unit_slots(E, N, K)
+    assert int(s_slot.max()) >= s.numel() // il.SC_UNIT
+    used = {int(x) for x in s_slot}
+    unused = [i for i in range(s_buf.numel() // il.SC_UNIT) if i not in used]
+    assert unused
+
+    pick = torch.tensor([E - 1, 0, E - 2])
+    out_w = torch.empty((len(pick), N, K // 2), dtype=torch.uint8)
+    out_s = torch.empty((len(pick), N // 32, K), dtype=torch.uint8)
+    il.read_experts(pw, ps, pick, out_w, out_s)
+    assert torch.equal(out_w, ref_w[pick])
+    assert torch.equal(out_s, ref_s[pick])
+
+    # Swap tail expert e=24 with e=0 in place and verify readback and zero tail.
+    swap = torch.tensor([0, E - 1])
+    il.write_experts(pw, ps, swap, ref_w[swap.flip(0)], ref_s[swap.flip(0)])
+    back_w = torch.empty((2, N, K // 2), dtype=torch.uint8)
+    back_s = torch.empty((2, N // 32, K), dtype=torch.uint8)
+    il.read_experts(pw, ps, swap, back_w, back_s)
+    assert torch.equal(back_w, ref_w[swap.flip(0)])
+    assert torch.equal(back_s, ref_s[swap.flip(0)])
+    slots = il.scale_slots(ps, E, N, K)
+    assert all(int(slots[i].sum()) == 0 for i in unused)
+
+
 def test_experts_refuse_unplaced_pair():
-    N, K = 2560, 640
-    E = next(e for e in range(2, 4 * il.SC_PER_GRAN) if il.fits(e, N, K))
+    N, K, E = 2560, 640, 2
     w, s, ref_w, ref_s = _raw_and_stock(E, N, K, False, 0)
-    pw, ps = torch.empty_like(w), torch.empty((E, N // 32, K), dtype=torch.uint8)
+    pw = torch.empty_like(w)
+    _, ps = _alloc_scale(E, N, K, "cpu", 0)
     il.pack_reference(w, s, pw, ps)
     il.register(pw, ps, N, K, w13=False)
     one = torch.tensor([0])
@@ -246,7 +370,7 @@ def test_loc1_experts_in_stock_layout(monkeypatch, N, K, gate_up):
     from aiter.ops import shuffle as shuf
     from aiter.ops.flydsl import iod_loc1
 
-    E = next(e for e in range(2, 4 * il.SC_PER_GRAN) if il.fits(e, N, K))
+    E = 5
     raw_w, raw_s, ref_w, ref_s = _raw_and_stock(E, N, K, gate_up, N * K)
     rng = np.random.default_rng(N + K)
     phases = {}
@@ -385,7 +509,16 @@ def test_placed_tdm_counts():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("N,K,E", [(4608, 5120, 4), (5120, 2304, 8), (3584, 1024, 32)])
+@pytest.mark.parametrize(
+    "N,K,E",
+    [
+        (4608, 5120, 4),
+        (4608, 5120, 25),
+        (5120, 2304, 8),
+        (5120, 2304, 25),
+        (3584, 1024, 32),
+    ],
+)
 @pytest.mark.parametrize("gate_up", [False, True])
 def test_gpu_pack_matches_reference(N, K, E, gate_up):
     _check_gpu_pack(N, K, E, gate_up)
@@ -410,16 +543,22 @@ def test_gpu_pack_reuses_launcher(monkeypatch):
 
 
 def _check_gpu_pack(N, K, E, gate_up):
-    g = torch.Generator(device="cuda").manual_seed(N ^ K)
+    g = torch.Generator(device="cuda").manual_seed(N ^ K ^ E)
     kw = {"dtype": torch.uint8, "generator": g, "device": "cuda"}
     w = torch.randint(0, 256, (E, N, K // 2), **kw)
     s = torch.randint(0, 256, (E, N, K // 32), **kw)
-    out_w, out_s = torch.full_like(w, 0xA5), torch.full_like(s, 0x5A)
-    ref_w, ref_s = torch.empty_like(w), torch.empty_like(s)
+    out_w = torch.full_like(w, 0xA5)
+    ref_w = torch.empty_like(w)
+    s_buf, out_s = _alloc_scale(E, N, K, "cuda", 0x5A)
+    ref_s_buf, ref_s = _alloc_scale(E, N, K, "cuda", 0x5A)
     il.pack(w, s, out_w, out_s, interleave=gate_up)
     il.pack_reference(w, s, ref_w, ref_s, interleave=gate_up)
     torch.cuda.synchronize()
-    assert torch.equal(out_w, ref_w) and torch.equal(out_s, ref_s)
+    assert torch.equal(out_w, ref_w) and torch.equal(s_buf, ref_s_buf)
+    if il.scale_bytes(E, N, K) > s.numel():
+        short_s = torch.empty((E, N // 32, K), dtype=torch.uint8, device="cuda")
+        with pytest.raises(ValueError, match="needs .* B of storage"):
+            il.pack(w, s, out_w, short_s, interleave=gate_up)
 
 
 @pytest.mark.parametrize("N", [1280, 2560, 3584, 4096, 4608, 5120, 6144, 7168])
@@ -452,17 +591,24 @@ def test_schedule_covers_every_task_once(N):
                     assert local == len(seen)
 
 
-def test_production_expert_counts_fit():
-    # EP4 per-rank expert counts of the tuned models.
-    for (N, K), E in [
-        ((4608, 5120), 96),
-        ((5120, 2304), 96),
-        ((4096, 7168), 64),
-        ((7168, 2048), 64),
-        ((6144, 3072), 32),
-        ((3584, 3072), 112),
+def test_production_expert_counts_scale_bytes():
+    # Whole-granule-pair EP4 counts keep exact size; unaligned EP16/EP8 counts
+    # round up to whole 32 KiB granule pairs.
+    for (N, K), E, extra in [
+        ((4608, 5120), 96, 0),
+        ((5120, 2304), 96, 0),
+        ((4096, 7168), 64, 0),
+        ((7168, 2048), 64, 0),
+        ((6144, 3072), 32, 0),
+        ((3584, 3072), 112, 0),
+        ((4608, 5120), 25, 16 * 1024),
+        ((5120, 2304), 25, 24 * 1024),
+        ((5120, 2304), 26, 16 * 1024),
+        ((5120, 2304), 27, 8 * 1024),
+        ((5120, 2304), 49, 24 * 1024),
     ]:
-        assert il.fits(E, N, K), (N, K, E)
+        logical = E * (N // 32) * K
+        assert il.scale_bytes(E, N, K) == logical + extra, (N, K, E)
 
 
 def test_unsupported():
@@ -479,13 +625,15 @@ def test_supported_shapes_place_every_unit(nc, ka):
     N, K = nc * il.UNIT_N, ka * il.UNIT_K
     if not il.supported(N, K):
         return
-    E = _experts(N, K)
-    b_slot, s_slot = il.unit_slots(E, N, K)
+    b_slot, s_slot = il.unit_slots(1, N, K)
     assert np.array_equal(np.sort(b_slot), np.arange(b_slot.size))
-    assert np.array_equal(np.sort(s_slot), np.arange(s_slot.size))
-    dom = _unit_domains(E, N, K)
+    assert np.unique(s_slot).size == s_slot.size
+    assert int(s_slot.min()) == 0
+    assert int(s_slot.max()) < il.scale_bytes(1, N, K) // il.SC_UNIT
+    dom = _unit_domains(1, N, K)
     assert int((dom == 0).sum()) == int((dom == 1).sum())
     assert (_home(b_slot * il.GRAN) == dom ^ 1).all()
+    assert (_home(s_slot * il.SC_UNIT) == dom ^ 1).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -517,7 +665,7 @@ def test_static_iod_fallback(monkeypatch, gate_up, route, expected):
     if route == "loc1_unavailable":
         monkeypatch.setattr(iod_loc1, "try_place", lambda *args: None)
 
-    e = 32
+    e = 25
     n, k = (4608, 5120) if gate_up else (5120, 2304)
     w = torch.empty((e, n, k // 2), dtype=torch.uint8, device="cuda")
     s = torch.empty((e * n, k // 32), dtype=torch.uint8, device="cuda")
@@ -554,5 +702,6 @@ def test_static_iod_fallback(monkeypatch, gate_up, route, expected):
     )
     if expected:
         assert (il.phase_table(out) is not None) == (expected == 2)
+        assert out.shape == (e, n, k // 2) and scale.shape == (e, n // 32, k)
         with pytest.raises(ValueError, match="scale"):
             il.lookup(out, scale.clone(), n, k, 256, 128)
