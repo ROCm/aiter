@@ -1259,6 +1259,18 @@ def _cktile_moe_max_tokens(w1, w2, topk_ids) -> int:
     return _CKTILE_MOE_MAX_ELEMENTS // max(topk_ids.shape[1] * w1.shape[1], w2.shape[1])
 
 
+def _cktile_moe_unsplittable(call_args: dict) -> list[str]:
+    """The arguments of the _fused_moe_impl call ``call_args`` that token
+    chunks can't split."""
+    return [
+        name
+        for name in ("a1_scale", "a2_scale", "stage2_scatter", "_stage2_override")
+        if call_args[name] is not None
+    ] + [
+        name for name in ("_stage1_extra_args", "_stage2_extra_args") if call_args[name]
+    ]
+
+
 def _fused_moe_in_token_chunks(call_args: dict) -> torch.Tensor:
     """Run the _fused_moe_impl call ``call_args`` in equal token chunks that
     CK-Tile addresses correctly."""
@@ -1269,18 +1281,12 @@ def _fused_moe_in_token_chunks(call_args: dict) -> torch.Tensor:
     output = call_args["output"]
     num_tokens = topk_ids.shape[0]
     max_tokens = _cktile_moe_max_tokens(call_args["w1"], call_args["w2"], topk_ids)
-    unsupported = [
-        name
-        for name in ("a1_scale", "a2_scale", "stage2_scatter", "_stage2_override")
-        if call_args[name] is not None
-    ] + [
-        name for name in ("_stage1_extra_args", "_stage2_extra_args") if call_args[name]
-    ]
-    if unsupported:
+    unsplittable = _cktile_moe_unsplittable(call_args)
+    if unsplittable:
         raise NotImplementedError(
             f"fused_moe of {num_tokens} tokens runs CK-Tile, which addresses at "
             f"most {max_tokens} tokens a call, and cannot split it into token "
-            f"chunks with {', '.join(unsupported)}; split the call"
+            f"chunks with {', '.join(unsplittable)}; split the call"
         )
     # Equal chunks: 70,000 tokens at most 65,535 a call run as two of 35,000.
     chunk = -(-num_tokens // -(-num_tokens // max_tokens))
@@ -1384,6 +1390,11 @@ def _fused_moe_impl(
     if topk_ids.shape[0] > _cktile_moe_max_tokens(w1, w2, topk_ids):
         call_args = dict(locals())
         del call_args["presorted_aux"], call_args["call_args"]
+        # A padded call that can't be split runs as one call, as before. Its
+        # rows stay correct while its valid tokens (num_local_tokens, on the
+        # device) stay under the limit.
+        if num_local_tokens is not None and _cktile_moe_unsplittable(call_args):
+            call_args = None
     # vLLM sends 0.0 for "no limit". Check floats and the raw int first:
     # pybind enum comparisons are much slower than int compares.
     silu_limit = (

@@ -12,7 +12,9 @@ The same path must trim only up's intermediate_pad tail rows of the standard
 
 CK-Tile addresses rows at int32 element offsets, so a call whose split-k
 workspace reaches 2**31 elements runs in token chunks; in one call the rows
-past that limit used to overwrite other tokens' rows.
+past that limit used to overwrite other tokens' rows. Such a call that the
+chunks can't split raises, unless it is padded (num_local_tokens): that one
+runs as one call, as before.
 
 Run this file directly for the numerical/performance sweep and Markdown table;
 use pytest for the numerical, selector and expected-error regression checks.
@@ -619,6 +621,50 @@ def test_cktile_moe_token_chunks(monkeypatch, num_local_tokens, given_output):
     assertAllclose(
         ref[:rows].float(),
         out[:rows].float(),
+        rtol=1e-2,
+        atol=1e-2,
+        tol_err_ratio=0.0,
+    )
+
+
+@_SKIP
+def test_cktile_moe_token_chunks_unsplittable(monkeypatch):
+    # With CK-Tile addressing at most 16 tokens a call, 40 tokens with an
+    # argument token chunks can't split raise. Padded to 40 rows with 12 valid
+    # tokens, the call runs as one call, as before: its rows stay correct while
+    # its valid tokens stay under the limit. Stage 2 extra args stand in for
+    # such an argument, like precomputed activation scales (zeros_out=False is
+    # cktile_moe_stage2's default); fused_moe doesn't take them, so this calls
+    # _fused_moe_impl.
+    model_dim, E, topk, token, valid = 512, 8, 2, 40, 12
+    x, topk_weight, topk_ids, w1, w2, _ = _make(model_dim, E, topk, token)
+    monkeypatch.setenv("AITER_FLYDSL_FORCE", "0")
+    nlt = torch.tensor([valid], dtype=dtypes.i32, device="cuda")
+    ref = _swiglu_mxfp4(x, topk_weight, topk_ids, w1, w2, num_local_tokens=nlt)
+    row = topk * w1[0].shape[1]  # stage 1 workspace elements a token
+    monkeypatch.setattr(fused_moe_module, "_CKTILE_MOE_MAX_ELEMENTS", 17 * row - 1)
+    call = partial(
+        fused_moe_module._fused_moe_impl,
+        x,
+        w1[0],
+        w2[0],
+        topk_weight,
+        topk_ids,
+        activation=ActivationType.Swiglu.value,
+        quant_type=QuantType.per_1x32.value,
+        w1_scale=w1[1],
+        w2_scale=w2[1],
+        dtype=dtypes.bf16,
+        _stage2_extra_args={"zeros_out": False},
+    )
+    with pytest.raises(NotImplementedError, match="_stage2_extra_args"):
+        call()
+    tokens = _record_cktile_gemm1_tokens(monkeypatch)
+    out = call(num_local_tokens=nlt)
+    assert tokens == [token]
+    assertAllclose(
+        ref[:valid].float(),
+        out[:valid].float(),
         rtol=1e-2,
         atol=1e-2,
         tol_err_ratio=0.0,
