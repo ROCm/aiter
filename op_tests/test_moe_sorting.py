@@ -955,16 +955,21 @@ def test_moe_sorting_fp8_sort_quant_1x128():
 
 
 def test_moe_sorting_fp8_expert_chain():
+    # CK stage 1 adds its K splits in arrival order. Small integers and power-of-two
+    # scales keep every sum exact, so that the order cannot change a bit.
     if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
         return
     gen = torch.Generator(device="cuda").manual_seed(0)
     E, topk, dim, inter = 513, 11, 4096, 128
-    w1, w2 = (
-        torch.randint(-60, 61, shape, dtype=torch.int8, generator=gen).view(dtypes.fp8)
-        for shape in ((E, 2 * inter, dim), (E, dim, inter))
-    )
+
+    def integers(*shape):
+        return torch.randint(-15, 16, shape, generator=gen).float()
+
+    w1 = integers(E, 2 * inter, dim).to(dtypes.fp8)
+    w2 = integers(E, dim, inter).to(dtypes.fp8)
     w1.is_shuffled = w2.is_shuffled = True
-    s1 = torch.rand((E, 2 * inter // 128, dim // 128), generator=gen) / 64
+    s1 = torch.randint(-15, -12, (E, 2 * inter // 128, dim // 128), generator=gen)
+    s1 = torch.exp2(s1.float())
     s2 = torch.rand((E, dim // 128, inter // 128), generator=gen) / 64
 
     def run(x, ids, w, on):
@@ -995,7 +1000,8 @@ def test_moe_sorting_fp8_expert_chain():
         return out
 
     for m in (1, 2, 8):
-        x = torch.randn((m, dim), generator=gen).to(dtypes.bf16)
+        x = integers(m, dim).to(dtypes.bf16)
+        x[:, ::128] = 240  # the activation scales are then exactly 1
         ids = torch.rand((m, E), generator=gen).topk(topk, dim=1).indices
         ids = ids.to(dtypes.i32).contiguous()
         ids[0, 0], ids[0, 1] = -1, E + 5
