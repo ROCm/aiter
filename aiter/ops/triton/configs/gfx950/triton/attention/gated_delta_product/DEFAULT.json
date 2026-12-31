@@ -1,0 +1,35 @@
+{
+    "run_tokens": {
+        "POS_LEQ_1023": {
+            "RUN_TOKENS": 256
+        },
+        "POS_LEQ_4095": {
+            "RUN_TOKENS": 512
+        },
+        "any": {
+            "RUN_TOKENS": 1024
+        }
+    },
+    "_gdp_solve_kernel": {
+        "num_warps": 1,
+        "num_stages": 1,
+        "waves_per_eu": 2,
+        "matrix_instr_nonkdim": 16
+    },
+    "_gdp_run_kernel": {
+        "num_warps": 4,
+        "num_stages": 1,
+        "waves_per_eu": 2,
+        "matrix_instr_nonkdim": 16
+    },
+    "_gdp_chain_kernel": {
+        "BV": 16,
+        "num_warps": 8,
+        "num_stages": 1
+    },
+    "_gdp_output_kernel": {
+        "BM": 64,
+        "num_warps": 4,
+        "num_stages": 1
+    }
+}

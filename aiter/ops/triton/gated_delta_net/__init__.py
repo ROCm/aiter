@@ -30,6 +30,12 @@ from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
 from aiter.ops.triton.gated_delta_net.fused_rearrange_sigmoid_gdr import (
     fused_rearrange_sigmoid_gated_delta_rule,
 )
+from aiter.ops.triton.gated_delta_net.gated_delta_product import (
+    GatedDeltaProductPrefillPlan,
+    build_gated_delta_product_prefill_plan,
+    gated_delta_product_prefill,
+    gated_delta_product_prefill_supported,
+)
 from aiter.ops.triton.gated_delta_net.gated_delta_rule import (
     chunk_gated_delta_rule,
     chunk_gated_delta_rule_opt,
@@ -38,7 +44,9 @@ from aiter.ops.triton.gated_delta_net.gated_delta_rule import (
 )
 
 __all__ = [
+    "GatedDeltaProductPrefillPlan",
     "GatedDeltaRulePrefillMetadata",
+    "build_gated_delta_product_prefill_plan",
     "build_gated_delta_rule_prefill_metadata",
     "causal_conv1d_split_qkv_triton_fn",
     "causal_conv1d_split_qkv_triton_tile_fn",
@@ -52,4 +60,6 @@ __all__ = [
     "fused_gdn_prefill_qkvz_supported",
     "fused_rearrange_sigmoid_gated_delta_rule",
     "fused_recurrent_gated_delta_rule",
+    "gated_delta_product_prefill",
+    "gated_delta_product_prefill_supported",
 ]
