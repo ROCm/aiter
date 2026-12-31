@@ -221,3 +221,74 @@ def test_batched_gemm_a8w8_prequant_transpose_bm_in(b, m, n, k, transpose_bm, ba
         backend=backend,
     )
     triton.testing.assert_close(a, b_out, atol=0.1, rtol=0.1)
+
+
+REPEATS = 100
+
+
+# The MLA absorb BMMs of a 16-head-per-rank model (kv_lora_rank 512, qk_nope_head_dim 192), as the Triton path serves them
+# on gfx950: "w_kc" is N=512, K=192 (the q_nope slice of a [M, 16, 256] tensor, transpose_bm_in) and "w_vc" is N=256,
+# K=512 (the attention output, transpose_bm). Each program owns its output tile, K is not split and nothing is
+# accumulated across programs, so the kernel must give the same bits on every call with the same inputs. Rows past
+# 512 (kc) or 1024 (vc) pick the 64x256, 4-warp config from the gfx950 json; with num_stages 2 the Triton 3.9
+# pipeliner lowers its weight-tile load to an async direct-to-LDS copy with a masked tail, and the output differed
+# from call to call (16-row x 1-column fragments).
+@pytest.mark.parametrize(
+    "kind, m",
+    [
+        ("w_kc", 1000),
+        ("w_kc", 2048),
+        ("w_kc", 4097),
+        ("w_vc", 4097),
+        ("w_vc", 20001),
+    ],
+)
+def test_batched_gemm_a8w8_prequant_repeat_bitwise(kind, m):
+    if arch_info.get_arch() != "gfx950":
+        pytest.skip("the rows and the Triton 3.9 async copy it checks are gfx950's")
+    b, group_size, dtype = 16, 128, torch.bfloat16
+    n, k = (512, 192) if kind == "w_kc" else (256, 512)
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(4242 + m)
+    weight = (torch.randn(b, n, k, device="cuda", generator=gen) * 0.5).to(e4m3_type)
+    w_scale = torch.tensor([0.0125], device="cuda", dtype=torch.float32)
+    # rows of very different scale: the per-token activation quantization sees large and small groups
+    row_scale = torch.ones(m, device="cuda")
+    row_scale[::97] = 30.0
+    row_scale[::101] = 0.02
+    row_scale[5] = 0.0
+    if kind == "w_kc":
+        full = torch.randn(m, b, k + 64, device="cuda", generator=gen)
+        x = (full * row_scale[:, None, None]).to(dtype)[..., :k]
+        y = torch.empty((b, m, n), dtype=dtype, device="cuda")
+    else:
+        x = (
+            torch.randn(m, b, k, device="cuda", generator=gen)
+            * row_scale[:, None, None]
+        ).to(dtype)
+        y = torch.empty((m, b, n), dtype=dtype, device="cuda")
+
+    def call():
+        # a dropped store must fail too: it would otherwise leave the previous call's identical bits
+        y.fill_(float("nan"))
+        run_triton(
+            x,
+            weight,
+            w_scale,
+            group_size=group_size,
+            dtype=dtype,
+            y=y,
+            transpose_bm=(kind == "w_vc"),
+            transpose_bm_in=True,
+        )
+
+    call()
+    ref = y.clone()
+    differing = 0
+    for _ in range(REPEATS):
+        call()
+        differing += int(not torch.equal(y, ref))
+    assert differing == 0, (
+        f"{kind} M={m}: {differing} of {REPEATS} repeated calls with identical inputs "
+        "differ bitwise from the first call"
+    )
