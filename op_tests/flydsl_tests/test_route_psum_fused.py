@@ -16,8 +16,9 @@ from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
     not torch.cuda.is_available() or get_gfx() != "gfx1250",
     reason="Requires gfx1250",
 )
-@pytest.mark.parametrize("experts,topk", [(384, 6), (128, 3)])
-@pytest.mark.parametrize("token_num", [1, 5, 26, 64, 341])
+# 513 and 1024 experts: the 1024-lane build (Qwen3.8-Flash-Next: 512 routed + 1 shared).
+@pytest.mark.parametrize("experts,topk", [(384, 6), (128, 3), (513, 11), (1024, 8)])
+@pytest.mark.parametrize("token_num", [1, 5, 26, 64, 186, 341])
 @pytest.mark.parametrize("pad_frac", [0.0, 0.5, 1.0])
 def test_route_psum_fused_pad_routes(experts, topk, token_num, pad_frac):
     torch.manual_seed(token_num)
@@ -60,7 +61,7 @@ def test_route_psum_fused_pad_routes(experts, topk, token_num, pad_frac):
     not torch.cuda.is_available() or get_gfx() != "gfx1250",
     reason="Requires gfx1250",
 )
-@pytest.mark.parametrize("experts,topk", [(384, 6), (128, 3)])
+@pytest.mark.parametrize("experts,topk", [(384, 6), (128, 3), (513, 6), (1024, 6)])
 @pytest.mark.parametrize("token_num", [1, 8])
 def test_route_psum_fused_mixed_pad_and_out_of_range(experts, topk, token_num):
     """One row can mix a valid id, expert -1, and an id >= E."""

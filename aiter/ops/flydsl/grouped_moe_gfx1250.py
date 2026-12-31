@@ -1110,7 +1110,7 @@ def _grouped_a8w4_tdm_moe(
         and not enable_ep_scatter
         and not _packed_expert_map
         and token_num * topk <= _FUSED_ROUTE_PSUM_MAX_NUMEL
-        and int(E) <= _FUSED_ROUTE_PSUM_MAX_EXPERTS
+        and int(E) <= _fused_route_psum_max_experts()
     )
     # MegaMoE A-preshuffle EP path: the LDS route kernel -1-fills row_to_token
     # (no fill launch), routes on MegaMoE's aligned per-rank expert slice (no
@@ -2608,6 +2608,7 @@ def _get_compiled_gather_reduce(
     vec_dwords: int = 2,
     w_dtype: str = "f32",
     addend_scale: float | None = None,
+    block_threads: int = 256,
 ):
     """Compile and cache the one-pass MoE gather-reduce kernel."""
     from aiter.ops.flydsl.kernels.moe_gather_reduce import (
@@ -2616,7 +2617,14 @@ def _get_compiled_gather_reduce(
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
     return build_moe_gather_reduce_module.lazy(
-        model_dim, topk, out_dtype, split_k, vec_dwords, w_dtype, addend_scale
+        model_dim,
+        topk,
+        out_dtype,
+        split_k,
+        vec_dwords,
+        w_dtype,
+        addend_scale,
+        block_threads,
     )
 
 
@@ -2629,6 +2637,16 @@ def _gather_vec_min_tokens(model_dim: int) -> int:
 def _choose_gather_reduce_vec(token_num: int, model_dim: int) -> int:
     """Prefer CTA parallelism first; use wider vec only once CTA count is ample."""
     return 4 if int(token_num) >= _gather_vec_min_tokens(model_dim) else 2
+
+
+def _choose_gather_reduce_block(token_num: int, model_dim: int, vec: int) -> int:
+    """Lanes of a gather-reduce workgroup, 256 or a whole row: once there are tokens
+    enough to keep every CU busy with one workgroup a token, and where the second of
+    two workgroups would idle half its lanes or more. Wider rows gain nothing."""
+    row_lanes, rest = divmod(int(model_dim) // 2, vec)
+    if token_num <= 1024 or rest or row_lanes % 32 or not 256 < row_lanes <= 384:
+        return 256
+    return row_lanes
 
 
 @functools.cache
@@ -2650,14 +2668,14 @@ def _get_compiled_contiguous_psum():
 
 
 @functools.cache
-def _get_compiled_contiguous_psum_remap(packed_expert_map: bool = False):
+def _get_compiled_contiguous_psum_remap(packed_expert_map: bool, max_experts: int):
     """Compile and cache the contiguous prefix-sum + row-remap kernel."""
     from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
         build_moe_contiguous_psum_remap_module,
     )
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
-    return build_moe_contiguous_psum_remap_module.lazy(packed_expert_map)
+    return build_moe_contiguous_psum_remap_module.lazy(packed_expert_map, max_experts)
 
 
 @functools.cache
@@ -2678,6 +2696,23 @@ def _get_compiled_route_psum_fused(emit_aux: bool = True):
 # are both one slot per lane.
 _FUSED_ROUTE_PSUM_MAX_NUMEL = 2048
 _FUSED_ROUTE_PSUM_MAX_EXPERTS = 512
+
+
+def _fused_route_psum_max_experts() -> int:
+    # A 1024-lane build of the kernel takes 512 < E <= 1024 (Qwen3.8-Flash-Next: 512
+    # routed + 1 shared expert), with the same outputs as the split launches.
+    from aiter.ops.flydsl.kernels.moe_route_psum_wide import WIDE_ROUTE_EXPERTS
+
+    return WIDE_ROUTE_EXPERTS
+
+
+@functools.cache
+def _get_compiled_route_psum_fused_wide(emit_aux: bool = True):
+    from aiter.ops.flydsl.kernels.moe_route_psum_wide import (
+        build_moe_route_psum_fused_wide_module,
+    )
+
+    return build_moe_route_psum_fused_wide_module(emit_aux)
 
 
 def fused_route_psum_remap(
@@ -2702,10 +2737,10 @@ def fused_route_psum_remap(
     # its LDS route counter is one slot per expert, so widening E needs a bigger
     # allocation, not just a carry. Fail loudly rather than silently drop the
     # experts past the block, which is the bug the chunked scan fixed there.
-    if experts > _FUSED_ROUTE_PSUM_MAX_EXPERTS:
+    if experts > _fused_route_psum_max_experts():
         raise ValueError(
             f"fused_route_psum_remap supports at most "
-            f"{_FUSED_ROUTE_PSUM_MAX_EXPERTS} experts, got {experts}; "
+            f"{_fused_route_psum_max_experts()} experts, got {experts}; "
             f"use flydsl_moe_topids_to_rows + contiguous_psum_remap instead"
         )
     topids_to_rows = torch.empty(numel, dtype=torch.int32, device=device)
@@ -2722,7 +2757,11 @@ def fused_route_psum_remap(
         if expert_tile_m is not None
         else torch.empty(0, dtype=torch.int32, device=device)
     )
-    launch = _get_compiled_route_psum_fused(emit_aux)
+    launch = (
+        _get_compiled_route_psum_fused(emit_aux)
+        if experts <= _FUSED_ROUTE_PSUM_MAX_EXPERTS
+        else _get_compiled_route_psum_fused_wide(emit_aux)
+    )
     _run_compiled(
         launch,
         ptr_arg(topk_ids.to(torch.int32).reshape(-1)),
@@ -2856,13 +2895,19 @@ def contiguous_psum_remap(
             current_stream_arg(),
         )
         return starts, psum, contiguous_m_t, None
-    from aiter.ops.flydsl.kernels.moe_contiguous_psum import MAX_REMAP_EXPERTS
+    from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
+        MAX_EXPERTS_PER_BLOCK,
+        MAX_REMAP_EXPERTS,
+    )
 
     assert experts <= MAX_REMAP_EXPERTS, (
         f"contiguous_psum_remap holds one start per expert in LDS: "
         f"experts={experts} exceeds MAX_REMAP_EXPERTS={MAX_REMAP_EXPERTS}"
     )
-    launch = _get_compiled_contiguous_psum_remap(bool(packed_expert_map))
+    launch = _get_compiled_contiguous_psum_remap(
+        bool(packed_expert_map),
+        _tdm_align_up(experts, MAX_EXPERTS_PER_BLOCK),
+    )
     _run_compiled(
         launch,
         ptr_arg(masked_m_i32),
@@ -2974,6 +3019,7 @@ def flydsl_moe_gather_reduce(
             and addend.is_contiguous()
         ), f"addend must be a contiguous ({token_num}, {model_dim}) {grouped_out.dtype}"
     gather_vec = _choose_gather_reduce_vec(token_num, model_dim)
+    block_threads = _choose_gather_reduce_block(token_num, model_dim, gather_vec)
     launch = _get_compiled_gather_reduce(
         model_dim,
         topk,
@@ -2982,6 +3028,7 @@ def flydsl_moe_gather_reduce(
         gather_vec,
         w_dtype,
         None if addend is None else float(addend_scale),
+        block_threads,
     )
     slice_stride_dw = E * max_m * (model_dim // 2)
     # Skip dead-tail output tokens whose route map is unwritten. Default (no

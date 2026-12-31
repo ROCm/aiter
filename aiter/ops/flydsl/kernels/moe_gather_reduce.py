@@ -111,8 +111,12 @@ def build_moe_gather_reduce_module(
     vec_dwords: int = 2,
     w_dtype: str = "f32",
     addend_scale: float | None = None,
+    block_threads: int = BLOCK_THREADS,
 ):
-    """``addend_scale`` set: the kernel takes an ``addend`` row tensor shaped
+    """``block_threads``: lanes of a workgroup; with ``model_dim / 2 / vec_dwords``
+    of them one workgroup covers a whole row and no lane is idle.
+
+    ``addend_scale`` set: the kernel takes an ``addend`` row tensor shaped
     like ``out`` and writes ``bf16(bf16(bf16(acc) * addend_scale) + addend)``,
     the bytes of ``(moe_out * addend_scale) + addend`` run as separate torch
     ops on the bf16/f16 result (the multiply is skipped at 1.0)."""
@@ -125,7 +129,9 @@ def build_moe_gather_reduce_module(
 
     VEC = int(vec_dwords)
     out_dwords = model_dim // 2  # dwords per output row (also the source row width)
-    DWORDS_PER_ITER = BLOCK_THREADS * VEC  # dwords advanced per loop iter
+    if block_threads % 32 or not topk <= block_threads <= 1024:
+        raise ValueError(f"block_threads={block_threads} is no workgroup of topk lanes")
+    DWORDS_PER_ITER = block_threads * VEC  # dwords advanced per loop iter
     n_iters = (out_dwords + DWORDS_PER_ITER - 1) // DWORDS_PER_ITER
 
     has_addend = addend_scale is not None
@@ -138,6 +144,7 @@ def build_moe_gather_reduce_module(
     module_name = format_kernel_name(
         f"moe_gather_reduce_{out_dtype}_d{model_dim}_tk{topk}_sk{split_k}_v{VEC}"
         f"_w{w_dtype}_frlds{addend_tag}"
+        f"{f'_b{block_threads}' if block_threads != BLOCK_THREADS else ''}"
     )
 
     def _epilogue_pair(acc_lo, acc_hi, add_dw):
@@ -367,7 +374,7 @@ def build_moe_gather_reduce_module(
         )
         launcher.launch(
             grid=(fx.Int64(num_tokens), n_iters, 1),
-            block=(BLOCK_THREADS, 1, 1),
+            block=(block_threads, 1, 1),
             stream=stream,
         )
 
