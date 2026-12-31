@@ -245,11 +245,12 @@ def test_pa_sparse_prefill_nvfp4(case, kv_heads):
         {"tile_rows": 2, "impl": "v2"},
         {"tile_rows": 2, "impl": "v2", "v2": {"tdm_fold": True}},
         {"tile_rows": 4},
-        # ATOM's call: without v3 "mxfp8" the MXFP8 output takes v2 (tile_rows 2,
-        # V3_FALLBACK_V2's two-plane DMAs), and so does the BF16 call on these
-        # grids (under V3_MIN_CTAS)
+        # ATOM's call: on these grids (under V3_MIN_CTAS) both outputs take v2
+        # (tile_rows 2, V3_FALLBACK_V2's two-plane DMAs)
         M31_PREFILL_CALL,
-        # v3's own MXFP8 store (opt-in)
+        # the same call without v3 "mxfp8"
+        {"tile_rows": 8, "impl": "v3"},
+        # v3's own MXFP8 store, ATOM's on large grids
         {"tile_rows": 8, "impl": "v3", "v3": {"min_ctas": 0, "mxfp8": True}},
         {"tile_rows": 4, "impl": "v3", "v3": {"min_ctas": 0, "mxfp8": True}},
     ):
@@ -361,7 +362,7 @@ def test_host_guards():
         ({"min_ctas": -1}, ValueError, "min_ctas"),
     ):
         with pytest.raises(error, match=match):
-            reuse(out, *planes, SCALE, v3=v3, **M31_PREFILL_CALL)
+            reuse(out, *planes, SCALE, **{**M31_PREFILL_CALL, "v3": v3})
     with pytest.raises(ValueError, match="nvfp4_buffers"):
         reuse(out, *planes, SCALE, nvfp4_buffers=4, **M31_PREFILL_CALL)
     for call in (

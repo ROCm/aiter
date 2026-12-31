@@ -49,7 +49,7 @@ from .kernels.pa_sparse_prefill_nvfp4_v3 import (
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 # The arguments MiniMax-M3.1's prefill (ATOM's P path) passes after kv_heads.
-M31_PREFILL_CALL = {"impl": "v3", "tile_rows": 8}
+M31_PREFILL_CALL = {"impl": "v3", "tile_rows": 8, "v3": {"mxfp8": True}}
 # impl "v3" runs v2 (tile_rows 2, V3_FALLBACK_V2) on grids of fewer v3 CTAs than
 # this (v3 wins on MI455X from about 1536 up) and for the MXFP8 output unless v3
 # "mxfp8" is set.
