@@ -1576,3 +1576,65 @@ def test_s1f_uses_bound_ep_group_only(monkeypatch):
     cfg.geometry.world_size = 1
     assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
     assert calls == [(1, group)]
+
+
+def test_router_arguments(monkeypatch):
+    from aiter.ops.flydsl import moe_front_gfx1250 as front
+
+    monkeypatch.setattr(front, "router_split_k", lambda m, *_: 8 if m <= 128 else 0)
+    check = MM.MegaMoEGfx1250._check_router
+    mega = types.SimpleNamespace(topk=4)
+    x = torch.zeros(24, 6144, dtype=torch.bfloat16)
+    weight = torch.zeros(128, 6144, dtype=torch.bfloat16)
+    bias = torch.zeros(128)
+
+    router, weights, ids = check(mega, x, (weight, bias), None, None)
+    assert router == (weight, bias, True)
+    assert (weights.shape, weights.dtype) == ((24, 4), torch.float32)
+    assert (ids.shape, ids.dtype) == ((24, 4), torch.int32)
+    router, got_w, got_i = check(mega, x, (weight, None, False), weights, ids)
+    assert router == (weight, None, False) and got_w is weights and got_i is ids
+
+    with pytest.raises(ValueError, match="router weight must be"):
+        check(mega, x, (weight.float(), bias), None, None)
+    with pytest.raises(ValueError, match="router weight must be"):
+        check(mega, x[:, :3072], (weight, bias), None, None)
+    with pytest.raises(ValueError, match="router bias must be"):
+        check(mega, x, (weight, bias[:64]), None, None)
+    with pytest.raises(ValueError, match="router bias must be"):
+        check(mega, x, (weight, torch.zeros(256)[::2]), None, None)
+    with pytest.raises(ValueError, match="no single-launch router"):
+        check(mega, x.repeat(6, 1), (weight, bias), None, None)
+
+
+@pytest.mark.parametrize(
+    "change, tokens, bound, served",
+    [
+        ({}, 80, 640, True),
+        ({}, 81, 648, False),
+        ({}, 128, 640, True),  # an uneven step: the bound decides
+        ({}, 129, 640, False),
+        ({}, 0, None, False),  # no bound: the largest step
+        ({"layout": "compact"}, 16, 128, False),
+        ({"tile": {}}, 16, 128, False),
+        ({"experts": 256}, 16, 128, False),
+        ({"topk": 8}, 16, 128, False),
+    ],
+)
+def test_serves_router(change, tokens, bound, served):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+
+    kw = {"layout": "slots", "tile": {"m31_decode": True}, "experts": 128, "topk": 4}
+    kw.update(change)
+    kernel = types.SimpleNamespace(
+        layout=kw["layout"],
+        tile=kw["tile"],
+        config=types.SimpleNamespace(
+            geometry=types.SimpleNamespace(experts=kw["experts"]),
+            topk=kw["topk"],
+            world_size=8,
+            max_recv=1024,
+        ),
+    )
+    kernel._bound = types.MethodType(host.MegaKernel._bound, kernel)
+    assert host.MegaKernel.serves_router(kernel, tokens, bound) is served

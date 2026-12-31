@@ -78,6 +78,83 @@ def _rmem_vec(v, n, dtype):
     return t
 
 
+def select_topk(parts, bias_v, lane, topk, need_renorm, scale):
+    """(weight, id) of top-k slot ``lane`` (lanes < topk) of one token row.
+
+    ``parts[s][i]``: K split ``s`` of the logit of expert ``lane + 32 * i``, fp32;
+    ``bias_v[i]``: that expert's bias, or None. No traced branch, so the persistent
+    MoE kernel (mega_moe_gfx1250.megakernel.router) can inline it as well.
+    """
+    ept, neg_inf = EXPERTS // WAVE, float("-inf")
+    vals, orig, idxs = [], [], []
+    # Match the tuned GEMM's vector split reduction and BF16 conversion.
+    # A scalar reduction can round a near-tie differently before sigmoid.
+    vtotal = fx.Vector.from_elements(parts[0], fx.Float32)
+    for sidx in range(1, len(parts)):
+        vtotal = vtotal + fx.Vector.from_elements(parts[sidx], fx.Float32)
+    logits = vtotal.to(fx.BFloat16).to(fx.Float32)
+    for i in range(ept):
+        logit = fx.Float32(logits[i])
+        e2 = fx.exp2((-logit) * fx.Float32(LOG2E))
+        # Match the reference sigmoid reciprocal, including its rounding.
+        score = fx.Float32(rocdl.rcp(T.f32, fx.Float32(1.0) + e2))
+        # The reference flushes denormals (score >= 0 or NaN).
+        score = (score < fx.Float32(FLT_MIN)).select(fx.Float32(0.0), score)
+        orig.append(fx.isnan(score).select(fx.Float32(0.0), score))
+        v = score
+        if bias_v[i] is not None:
+            v = v + bias_v[i]
+        v = fx.isnan(v).select(fx.Float32(neg_inf), v)
+        vals.append(v)
+        idxs.append(lane + WAVE * i)
+
+    def cas(a, b):
+        sw = vals[a] < vals[b]
+        vals[a], vals[b] = sw.select(vals[b], vals[a]), sw.select(vals[a], vals[b])
+        orig[a], orig[b] = sw.select(orig[b], orig[a]), sw.select(orig[a], orig[b])
+        idxs[a], idxs[b] = sw.select(idxs[b], idxs[a]), sw.select(idxs[a], idxs[b])
+
+    for a, b in ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2)):
+        cas(a, b)
+
+    cursor = fx.Int32(0)
+    wsum = fx.Float32(0.0)
+    my_id = fx.Int32(0)
+    my_w = fx.Float32(0.0)
+    for k in range(topk):
+        head_v = fx.Float32(neg_inf)
+        head_i = fx.Int32(0)
+        head_o = fx.Float32(0.0)
+        for i in range(ept - 1, -1, -1):
+            at = cursor == i
+            head_v = at.select(vals[i], head_v)
+            head_i = at.select(idxs[i], head_i)
+            head_o = at.select(orig[i], head_o)
+        mx = head_v
+        for off in (16, 8, 4, 2, 1):
+            mx = fx.maxnumf(mx, mx.shuffle_xor(fx.Int32(off), fx.Int32(WAVE)))
+        # Ballot and readlane give the first winning lane even on ties.
+        mask = fx.Int32(rocdl.ballot(T.i32, head_v == mx))
+        win = (mask != 0).select(fx.Int32(fx.cttz(mask)), fx.Int32(0))
+        win_id = fx.Int32(rocdl.readlane(T.i32, head_i, win))
+        won = (cursor < ept) & (head_i == win_id)
+        mine = won.select(head_o, fx.Float32(0.0))
+        cursor = cursor + won.select(fx.Int32(1), fx.Int32(0))
+        weight = fx.Int32(
+            rocdl.readlane(T.i32, mine.bitcast(fx.Int32), win_id & (WAVE - 1))
+        ).bitcast(fx.Float32)
+        is_k = lane == k
+        my_id = is_k.select(win_id, my_id)
+        my_w = is_k.select(weight, my_w)
+        if need_renorm:
+            wsum = wsum + weight
+    if need_renorm:
+        inv = fx.Float32(scale) / fx.maxnumf(wsum, fx.Float32(RENORM_SUM_FLOOR))
+    else:
+        inv = fx.Float32(scale)
+    return my_w * inv, my_id
+
+
 def build_moe_router_topk_module(
     K: int,
     split_k: int,
@@ -120,7 +197,6 @@ def build_moe_router_topk_module(
         f"_b{int(has_bias)}_pf{pf}_sc{scale_tag}{'_cnt' if with_counts else ''}"
         f"_c{chains}"
     )
-    neg_inf = float("-inf")
 
     @flyc.kernel(name=name, known_block_size=[block, 1, 1])
     def router_topk_kernel(
@@ -272,73 +348,7 @@ def build_moe_router_topk_module(
             for i in range_constexpr(ept)
         ]
         nvr = fx.Int32(nvr_rsrc[fx.Int32(0)])
-        vals, orig, idxs = [], [], []
-        # Match the tuned GEMM's vector split reduction and BF16 conversion.
-        # A scalar reduction can round a near-tie differently before sigmoid.
-        vtotal = fx.Vector.from_elements(parts[0], fx.Float32)
-        for sidx in range_constexpr(1, split_k):
-            vtotal = vtotal + fx.Vector.from_elements(parts[sidx], fx.Float32)
-        logits = vtotal.to(fx.BFloat16).to(fx.Float32)
-        for i in range_constexpr(ept):
-            logit = fx.Float32(logits[i])
-            e2 = fx.exp2((-logit) * fx.Float32(LOG2E))
-            # Match the reference sigmoid reciprocal, including its rounding.
-            score = fx.Float32(rocdl.rcp(T.f32, fx.Float32(1.0) + e2))
-            # The reference flushes denormals (score >= 0 or NaN).
-            score = (score < fx.Float32(FLT_MIN)).select(fx.Float32(0.0), score)
-            orig.append(fx.isnan(score).select(fx.Float32(0.0), score))
-            v = score
-            if has_bias:
-                v = v + bias_v[i]
-            v = fx.isnan(v).select(fx.Float32(neg_inf), v)
-            vals.append(v)
-            idxs.append(lane + WAVE * i)
-
-        def cas(a, b):
-            sw = vals[a] < vals[b]
-            vals[a], vals[b] = sw.select(vals[b], vals[a]), sw.select(vals[a], vals[b])
-            orig[a], orig[b] = sw.select(orig[b], orig[a]), sw.select(orig[a], orig[b])
-            idxs[a], idxs[b] = sw.select(idxs[b], idxs[a]), sw.select(idxs[a], idxs[b])
-
-        for a, b in ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2)):
-            cas(a, b)
-
-        cursor = fx.Int32(0)
-        wsum = fx.Float32(0.0)
-        my_id = fx.Int32(0)
-        my_w = fx.Float32(0.0)
-        for k in range_constexpr(topk):
-            head_v = fx.Float32(neg_inf)
-            head_i = fx.Int32(0)
-            head_o = fx.Float32(0.0)
-            for i in range_constexpr(ept - 1, -1, -1):
-                at = cursor == i
-                head_v = at.select(vals[i], head_v)
-                head_i = at.select(idxs[i], head_i)
-                head_o = at.select(orig[i], head_o)
-            mx = head_v
-            for off in (16, 8, 4, 2, 1):
-                mx = fx.maxnumf(mx, mx.shuffle_xor(fx.Int32(off), fx.Int32(WAVE)))
-            # Ballot and readlane give the first winning lane even on ties.
-            mask = fx.Int32(rocdl.ballot(T.i32, head_v == mx))
-            win = (mask != 0).select(fx.Int32(fx.cttz(mask)), fx.Int32(0))
-            win_id = fx.Int32(rocdl.readlane(T.i32, head_i, win))
-            won = (cursor < ept) & (head_i == win_id)
-            mine = won.select(head_o, fx.Float32(0.0))
-            cursor = cursor + won.select(fx.Int32(1), fx.Int32(0))
-            weight = fx.Int32(
-                rocdl.readlane(T.i32, mine.bitcast(fx.Int32), win_id & (WAVE - 1))
-            ).bitcast(fx.Float32)
-            is_k = lane == k
-            my_id = is_k.select(win_id, my_id)
-            my_w = is_k.select(weight, my_w)
-            if need_renorm:
-                wsum = wsum + weight
-        if need_renorm:
-            inv = fx.Float32(scale) / fx.maxnumf(wsum, fx.Float32(RENORM_SUM_FLOOR))
-        else:
-            inv = fx.Float32(scale)
-        out_w = my_w * inv
+        out_w, my_id = select_topk(parts, bias_v, lane, topk, need_renorm, scale)
         pad = (has_nvr != 0) & (row >= nvr)
         out_w = pad.select(fx.Float32(0.0), out_w)
         out_id = pad.select(fx.Int32(-1), my_id)
@@ -384,4 +394,4 @@ def build_moe_router_topk_module(
     return launch
 
 
-__all__ = ["build_moe_router_topk_module", "router_topk_geometry"]
+__all__ = ["build_moe_router_topk_module", "router_topk_geometry", "select_topk"]

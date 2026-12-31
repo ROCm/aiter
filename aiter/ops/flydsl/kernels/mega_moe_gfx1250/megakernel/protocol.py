@@ -259,6 +259,26 @@ def _load_i32_dev(rsrc, word):
     )
 
 
+def _route_id(kc, r):
+    """The expert of this rank's route ``r``, for the reduce."""
+    if kc.ROUTER:
+        # Another CTA stored it in this launch (router.select).
+        return _uniform(
+            fx.Int32(
+                buffer_load(
+                    kc.rsrc_ids,
+                    r,
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=SCOPE_DEV,
+                )
+            )
+        )
+    return fx.Int32(
+        buffer_load(kc.rsrc_ids, r, vec_width=1, dtype=T.i32, is_scalar=True)
+    )
+
+
 def _popc_i32(x):
     return fx.Int32(
         _llvm.call_intrinsic(
@@ -2056,7 +2076,7 @@ def reduce_arrival(kc):
     H, K, E, G, RED_CH = kc.H, kc.K, kc.E, kc.G, kc.RED_CH
     lane, tok, gen, npes = kc.lane, kc.tok, kc.gen, kc.npes
     spin_end, alive, spin_fail = kc.spin_end, kc.alive, kc.spin_fail
-    actl, ids = kc.rsrc_actl, kc.rsrc_ids
+    actl = kc.rsrc_actl
     stride = int(kc.comb_slot_stride)
     comb = create_buffer_resource_from_addr(
         kc.peer_va(kc.rank, kc.off_comb_inp), num_records_bytes=kc.DEST_STRIDE * stride
@@ -2081,15 +2101,7 @@ def reduce_arrival(kc):
         base = t * fx.Int32(K * stride // 4) + col
         use = []
         for k in range_constexpr(K):
-            gid = fx.Int32(
-                buffer_load(
-                    ids,
-                    t * fx.Int32(K) + fx.Int32(k),
-                    vec_width=1,
-                    dtype=T.i32,
-                    is_scalar=True,
-                )
-            )
+            gid = _route_id(kc, t * fx.Int32(K) + fx.Int32(k))
             use.append((gid >= fx.Int32(0)) & (gid < fx.Int32(E)))
 
         def at(q, base=base):
@@ -2175,7 +2187,7 @@ def reduce(kc):
     RED_B64 = kc.RED_B64
     comb_slot_stride, lane, off_comb_inp = kc.comb_slot_stride, kc.lane, kc.off_comb_inp
     open_gates, peer_va, poll_peer_flags = kc.open_gates, kc.peer_va, kc.poll_peer_flags
-    rank, rsrc_ids, tok = kc.rank, kc.rsrc_ids, kc.tok
+    rank, tok = kc.rank, kc.tok
     wait_gate, wave, wave_gid = kc.wait_gate, kc.wave, kc.wave_gid
     SE, run_shared = kc.RED_SHARED, kc.SE
     if const_expr(run_shared):
@@ -2247,15 +2259,7 @@ def reduce(kc):
                 tok_b = t * fx.Int32(K * int(comb_slot_stride))
             vals = []
             for k in range_constexpr(K):
-                gid = fx.Int32(
-                    buffer_load(
-                        rsrc_ids,
-                        t * fx.Int32(K) + fx.Int32(k),
-                        vec_width=1,
-                        dtype=T.i32,
-                        is_scalar=True,
-                    )
-                )
+                gid = _route_id(kc, t * fx.Int32(K) + fx.Int32(k))
                 valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
                 slot_b = tok_b + fx.Int32(k * int(comb_slot_stride))
                 for j in range_constexpr(2):

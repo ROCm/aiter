@@ -42,7 +42,7 @@ from ..s1f_stage1 import (
     SCOPE_SYS,
     _uniform,
 )
-from . import dispatch_compact, dispatch_slots, protocol, shared
+from . import dispatch_compact, dispatch_slots, protocol, router, shared
 from .protocol import (
     FLAG_SPAN,
     N_TICKET,
@@ -117,6 +117,7 @@ def make_megakernel(
     routed_scale=1.0,
     external_add=False,
     arrival=0,
+    route=(),
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -137,8 +138,8 @@ def make_megakernel(
     scratch, config.stream_layout), ``f32_swiglu_limit``, ``f32_situ_beta``,
     ``f32_situ_linear_beta``, then the shared experts' pointers ``sh_x``,
     ``sh_x_scale``, ``sh_w1``, ``sh_w1_scale``, ``sh_w2``, ``sh_w2_scale``,
-    ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), and
-    ``stream``.
+    ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), i64
+    ``router_w`` and ``router_bias`` (with ``route``), and ``stream``.
 
     ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile[, swiglu_oai]]])``
     of local MXFP8 SiLU (or SwiGLU-OAI) shared FFNs (SharedExperts' layout, ``tokens`` rows each)
@@ -148,6 +149,9 @@ def make_megakernel(
     ``arrival`` (slots): the rows are two sets, by launch parity; its value 2
     also has the reduce take each token chunk as it lands in ``off_comb_inp``
     instead of waiting for every peer's close.
+    ``route`` (slots): ``(renorm, has bias)`` of the in-kernel router
+    (megakernel.router). ``ids`` and ``wts`` are then outputs and ``addr_route``
+    is its scratch, router.ROUTER_WORDS i32.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
     reduce, before the shared outputs are added.
     A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
@@ -357,6 +361,15 @@ def make_megakernel(
     )
     if arrival and (COMPACT or K != 4):
         raise ValueError("arrival is for slots at top-4")
+    if route and (
+        COMPACT
+        or H != 6144
+        or E > router.EXPERTS
+        or K != 4
+        or ep4
+        or G < router.MAX_TOKENS
+    ):
+        raise ValueError("the in-kernel router is MiniMax-M3.1's, on slots")
     if external_add and SE:
         raise ValueError("external_add and shared_experts are mutually exclusive")
     # A single M3.1 shared expert has the same number of gate/up and
@@ -658,6 +671,7 @@ def make_megakernel(
             ("m31p", int(m31_prefill), 0),
             ("m31d", int(m31_decode), 0),
             ("arr", int(arrival), 0),
+            ("rt", 1 + int(route[0]) + 2 * int(route[1]) if route else 0, 0),
             ("shpair", int(SH_PAIRED), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
@@ -699,6 +713,7 @@ def make_megakernel(
         RED_GROUP=2 if COMPACT else (5 if NARROW_24 else 10),
         PARITY_ROWS=bool(arrival),
         ARRIVAL=int(arrival) == 2,
+        ROUTER=tuple(bool(v) for v in route),
         CAP=CAP,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,
@@ -801,6 +816,8 @@ def make_megakernel(
         arg_sh_a2: fx.Pointer,
         arg_sh_a2s: fx.Pointer,
         arg_sh_out: fx.Pointer,
+        addr_router_w: fx.Int64,
+        addr_router_b: fx.Int64,
         stream: fx.Stream,
     ):
         lds_holder = [None]
@@ -1022,6 +1039,8 @@ def make_megakernel(
             arg_sh_a2: fx.Pointer,
             arg_sh_a2s: fx.Pointer,
             arg_sh_out: fx.Pointer,
+            addr_router_w: fx.Int64,
+            addr_router_b: fx.Int64,
         ):
             tid = fx.Int32(fx.thread_idx.x)
             lane = tid & fx.Int32(WAVE - 1)
@@ -1099,6 +1118,7 @@ def make_megakernel(
                 i32_tok=i32_tok,
                 i32_rows=i32_rows,
                 addr_route=addr_route,
+                addr_router=(addr_router_w, addr_router_b),
                 f32_swiglu_limit=f32_swiglu_limit,
                 f32_situ_beta=f32_situ_beta,
                 f32_situ_linear_beta=f32_situ_linear_beta,
@@ -1155,6 +1175,8 @@ def make_megakernel(
             if const_expr(COMPACT):
                 n_mine = dispatch_compact.produce(kc, n_mine, n_routes)
             else:
+                if const_expr(bool(route)):
+                    router.partials(kc)
                 if const_expr(GROUP_RESERVE):
                     dispatch_slots.reserve_grouped(kc, n_routes)
                 elif const_expr(BATCH_RESERVE):
@@ -1171,6 +1193,8 @@ def make_megakernel(
                 dispatch_slots.signal_reserved(kc, n_mine, n_routes)
             if const_expr(not STREAM):
                 protocol.publish_produced(kc, n_mine, n_routes)
+                if const_expr(bool(route)):
+                    router.rearm(kc)
             if const_expr(SE):
                 sh_work, sh_pair = kc.sh_work, kc.sh_pair
                 planned = fx.Int32(0)
@@ -1236,6 +1260,8 @@ def make_megakernel(
             arg_sh_a2,
             arg_sh_a2s,
             arg_sh_out,
+            addr_router_w,
+            addr_router_b,
             value_attrs={"rocdl.waves_per_eu": str(WPE)} if WPE else {},
         ).launch(grid=(G, 1, 1), block=(block, 1, 1), stream=stream)
 

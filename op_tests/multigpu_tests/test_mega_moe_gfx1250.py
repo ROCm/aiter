@@ -21,7 +21,8 @@ Covered, on the fp4 and fp8 dispatch wires (a4w4 and a8w4) plus a bf16 wire:
   * the deprecated keyword constructor builds what from_recipe builds, and
     required_vmm_bytes covers exactly what the arena allocates;
   * a caller's a1_scale on a quantizing dispatch wire is refused;
-  * on the compact dispatch, m_tile() is the tile the step actually used.
+  * on the compact dispatch, m_tile() is the tile the step actually used;
+  * M3.1 decode routing inside its launch gives the bits of the two launches.
 """
 
 from __future__ import annotations
@@ -841,6 +842,122 @@ def _check_m31_workspace(ctx):
     check.settle()
 
 
+def _check_m31_router(ctx):
+    """M3.1 decode that routes inside its launch against the same step behind
+    flydsl_moe_router_topk: the output, the weights and the ids, bit for bit."""
+    from unittest.mock import patch
+
+    from aiter import ActivationType
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+        MegaMoEGeometry,
+        MegaMoEGfx1250,
+        MegaMoERecipe,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+    from aiter.ops.flydsl.moe_front_gfx1250 import (
+        flydsl_moe_router_topk,
+        router_split_k,
+    )
+
+    if ctx.world not in (4, 8):
+        return
+    # EP8's 16 experts a rank, on four ranks too: the router's outputs past
+    # the simulated experts never win.
+    hidden, inter, per, topk = 6144, 3072, 16, 4
+    experts = per * ctx.world
+    check = _Checks("M3.1 in-kernel router")
+    recipe = MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+    )
+    geo = MegaMoEGeometry(ctx.rank, ctx.world, hidden, inter, experts, topk, 128)
+    gen = torch.Generator(device=ctx.device).manual_seed(900 + ctx.rank)
+
+    def bf16(shape, scale, g=gen):
+        x = torch.randn(shape, generator=g, device=ctx.device)
+        return (x * scale).to(torch.bfloat16)
+
+    q1, s1, q2, s2 = ctx.B.raw_quant_weights(
+        bf16((per, 2 * inter, hidden), 0.05), bf16((per, hidden, inter), 0.05)
+    )
+    spec = ctx.B.resolve_spec("a4w4_mxfp4", "swiglu", 4.0, 25.0)
+    w1, w2, w1s, w2s = ctx.B.shuffle_group(
+        q1, s1, q2, s2, spec, per, allow_relayout=False
+    )
+    shared = torch.Generator(device=ctx.device).manual_seed(7)
+    weight = bf16((128, hidden), hidden**-0.5, shared)
+    bias = torch.randn(128, generator=shared, device=ctx.device) * 0.1
+    bias[experts:] = float("-inf")
+    decode = {
+        (hidden, inter, ctx.world): mk.by_shape(mk.SLOTS_TILE_STEPS, hidden, inter, 8)
+    }
+    with (
+        patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="0"),
+        patch.dict(mk.SLOTS_TILE_STEPS, decode),
+        patch.object(mk, "_m31_decode", lambda config: True),
+        patch.object(host, "ROUTER_EXPERTS", experts),
+    ):
+        mega = MegaMoEGfx1250.from_recipe(recipe, geo, communicator=ctx.comm)
+        try:
+            # A partial tile after a full one, and a rank without tokens: the
+            # sums a launch leaves behind must not reach the next one.
+            for step, tokens in enumerate((16, 24, 40, 9, 80, 96, 33, 16)):
+                bound = tokens * ctx.world
+                kernel = mega._ep.megakernel_for(bound)
+                # Past 80 tokens per rank the caller's router runs first.
+                check(
+                    kernel.serves_router(tokens, bound) == (tokens <= 80),
+                    f"{tokens} tokens: wrong router",
+                )
+                n = 0 if step == ctx.rank + 1 else tokens
+                for turn in range(3):
+                    x = bf16((n, hidden), 1.0)
+                    if n and turn == 2:
+                        x[n - 1, 5] = float("nan")
+                    want_w = torch.zeros((n, topk), device=ctx.device)
+                    want_i = torch.zeros(
+                        (n, topk), dtype=torch.int32, device=ctx.device
+                    )
+                    if n:
+                        flydsl_moe_router_topk(
+                            x,
+                            weight,
+                            bias,
+                            topk,
+                            router_split_k(n, 128, hidden, x.dtype, x.dtype),
+                            topk_weights=want_w,
+                            topk_ids=want_i,
+                        )
+                    kw = {
+                        "w1": w1,
+                        "w2": w2,
+                        "w1_scale": w1s,
+                        "w2_scale": w2s,
+                        "recv_token_bound": bound,
+                        "routed_scale": 2.0,
+                    }
+                    want = mega(x, want_w, want_i, **kw).clone()
+                    got_w, got_i = torch.empty_like(want_w), torch.empty_like(want_i)
+                    got = mega(x, got_w, got_i, router=(weight, bias), **kw)
+                    for name, a, b in (
+                        ("ids", got_i, want_i),
+                        ("weights", got_w.view(torch.int32), want_w.view(torch.int32)),
+                        ("output", got.view(torch.int16), want.view(torch.int16)),
+                    ):
+                        check(torch.equal(a, b), f"{name} at {tokens}, turn {turn}")
+            check.settle()
+        finally:
+            torch.cuda.synchronize()
+            ctx.comm.barrier()
+            mega.close()
+            ctx.comm.barrier()
+
+
 CHECKS = (
     _check_pairings,
     _check_rejected_before_alloc,
@@ -854,6 +971,7 @@ CHECKS = (
     _check_vmm_bound,
     _check_m31_variants,
     _check_m31_workspace,
+    _check_m31_router,
 )
 
 

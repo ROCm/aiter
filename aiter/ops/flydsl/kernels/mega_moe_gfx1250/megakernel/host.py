@@ -34,6 +34,10 @@ from .protocol import (
     CTL_FAIL,
     ctl_words,
 )
+from .router import EXPERTS as ROUTER_EXPERTS
+from .router import MAX_TOKENS as ROUTER_MAX_TOKENS
+from .router import ROUTER_WORDS
+from .router import SENT as ROUTER_SENT
 from .shared import (
     SH_CTAS,
     SH_FALLBACK_TILES,
@@ -42,6 +46,13 @@ from .shared import (
     shared_set,
     shared_tile,
 )
+
+#: Most tokens per rank (the step's bound over the world) for which the
+#: megakernel routes itself. M3.1 EP8 (four
+#: GPUs, 16 experts each, shared expert on, us a layer), the caller's router ->
+#: this one: 16 tokens 63.6 -> 61.2, 48 71.9 -> 69.6, 80 79.8 -> 78.6; past it
+#: the caller's wins, 96 85.9 -> 86.7, 120 89.3 -> 91.9.
+ROUTER_SERVE_TOKENS = 80
 
 
 class MegaKernel:
@@ -184,6 +195,8 @@ class MegaKernel:
         # model can differ in placement, and a dropped launcher unloads its
         # module, which a graph capture in progress cannot take.
         self._launches = {}
+        # The in-kernel router's scratch, from the first step that routes here.
+        self._router_ws = None
         # Whether the ranks lined up for this kernel's first launch. Once per
         # kernel, not per launcher: the placed-B constants are a rank's own
         # (a weight can stay unplaced on one rank alone), so a barrier taken
@@ -236,6 +249,31 @@ class MegaKernel:
             and (2 * inter) % tn == 0
             and hidden % tn == 0
         )
+
+    def serves_router(self, tokens, recv_token_bound=None) -> bool:
+        """Whether this kernel routes a step of ``tokens`` local tokens itself:
+        M3.1 decode on slots, at the bounds where that wins. The bound decides,
+        so a warmup compiles the variant its steps run; ranks need not agree
+        (the router is local)."""
+        return bool(
+            self.layout == "slots"
+            and self.tile.get("m31_decode")
+            and self.config.geometry.experts == ROUTER_EXPERTS
+            and self.config.topk == 4
+            and tokens <= ROUTER_MAX_TOKENS
+            and self._bound(recv_token_bound)
+            <= ROUTER_SERVE_TOKENS * self.config.world_size
+        )
+
+    def _router_scratch(self):
+        """Filled once: each launch leaves it as it found it."""
+        if self._router_ws is None:
+            import torch
+
+            self._router_ws = torch.full(
+                (ROUTER_WORDS,), ROUTER_SENT, dtype=torch.int32, device=self.ctl.device
+            )
+        return self._router_ws
 
     def _shared_tile(self, hidden, inter, tokens, experts) -> tuple:
         """The shared GEMMs' tile for a step of ``tokens`` local tokens."""
@@ -311,7 +349,14 @@ class MegaKernel:
         )
 
     def _launcher(
-        self, stage1_act, placed, shared, args, routed_scale=1.0, external_add=False
+        self,
+        stage1_act,
+        placed,
+        shared,
+        args,
+        routed_scale=1.0,
+        external_add=False,
+        route=(),
     ):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
         tile, swiglu_oai, set CTAs, by place, 1x32 weight scales), or ().
@@ -326,6 +371,7 @@ class MegaKernel:
             self._rung,
             float(routed_scale),
             external_add,
+            route,
         )
         if key not in self._launches:
             from ...tensor_shim import _preload_compiled
@@ -340,7 +386,7 @@ class MegaKernel:
                 )
                 try:
                     launch = self._build(
-                        stage1_act, placed, spec, routed_scale, external_add
+                        stage1_act, placed, spec, routed_scale, external_add, route
                     )
                     # LDS is checked when FlyDSL traces the launcher, not when
                     # the factory returns it. Never cache or execute a failed tile.
@@ -353,7 +399,15 @@ class MegaKernel:
                 break
         return self._launches[key]
 
-    def _build(self, stage1_act, placed, shared, routed_scale=1.0, external_add=False):
+    def _build(
+        self,
+        stage1_act,
+        placed,
+        shared,
+        routed_scale=1.0,
+        external_add=False,
+        route=(),
+    ):
         config, arena = self.config, self.res.arena
         geo = config.geometry
         on_arrival = self.tile.get("arrival")
@@ -393,6 +447,7 @@ class MegaKernel:
             ep4_predecoded=len(placed) == 5 and placed[4],
             shared_experts=shared,
             external_add=external_add,
+            route=route,
             routed_scale=float(routed_scale),
             seg_cols=stream_seg_cols(config) if self.stream else 4,
             **{
@@ -460,6 +515,7 @@ class MegaKernel:
         shared=(),
         routed_scale=1.0,
         external_add=False,
+        route=(),
     ):
         """Every rank compiles its own kernel (the rank is baked in), seconds
         apart: line the ranks up before the first launch, so its waits do not
@@ -479,14 +535,14 @@ class MegaKernel:
             # A later layer may use another placement or shared tile on
             # this rank alone. Compile it locally, without a second barrier.
             return self._launcher(
-                stage1_act, placed, shared, args, routed_scale, external_add
+                stage1_act, placed, shared, args, routed_scale, external_add, route
             )
 
         ladder = self._pipeline_ladder()
         while True:
             try:
                 launch = self._launcher(
-                    stage1_act, placed, shared, args, routed_scale, external_add
+                    stage1_act, placed, shared, args, routed_scale, external_add, route
                 )
                 break
             except ValueError as err:
@@ -514,6 +570,7 @@ class MegaKernel:
         shared_experts=None,
         shared_add=False,
         routed_scale=1.0,
+        route=(),
     ) -> None:
         """Compile the requested layer variant and line the ranks up for
         its first launch, before any graph capture: a forward that reaches
@@ -538,10 +595,20 @@ class MegaKernel:
         shared = self._shared_spec(shared_experts, tokens)
         if shared and shared_add:
             raise ValueError("shared_add and shared_experts are mutually exclusive")
-        key = (stage1_act, placed, shared, self._rung, float(routed_scale), shared_add)
+        key = (
+            stage1_act,
+            placed,
+            shared,
+            self._rung,
+            float(routed_scale),
+            shared_add,
+            route,
+        )
         if key in self._launches:
             return
         self._ensure_stream_workspace()
+        if route:
+            self._router_scratch()
         buf = self.ctl.data_ptr()
 
         def ptr(addr):
@@ -573,10 +640,14 @@ class MegaKernel:
             1.0,
             1.0,
             *(ptr(buf) for _ in range(9)),
+            buf,
+            buf,
             fx.Stream(torch.cuda.current_stream()),
         )
         try:
-            self._line_up(stage1_act, args, placed, shared, routed_scale, shared_add)
+            self._line_up(
+                stage1_act, args, placed, shared, routed_scale, shared_add, route
+            )
         except ValueError as err:
             if self._lined_up or shared or "do not fit one CU" not in str(err):
                 raise
@@ -604,12 +675,15 @@ class MegaKernel:
         shared_experts=None,
         shared_add=None,
         routed_scale=1.0,
+        router=None,
     ):
         """``shared_experts``: a SharedExperts over this step's hidden_states
         (its prepared FP8 input), which the kernel runs and adds to the
         output with the staged combine's rounding (megakernel.shared).
         ``routed_scale`` multiplies the routed sum in the reduce (a
-        compile-time constant of the kernel)."""
+        compile-time constant of the kernel).
+        ``router``: ``(weight, bias or None, renorm)``; the kernel then routes
+        hidden_states itself and writes topk_weights / topk_ids."""
         import flydsl.compiler as flyc
         import flydsl.expr as fx
         import torch
@@ -642,6 +716,12 @@ class MegaKernel:
             route = self.route.data_ptr()
         else:
             rows, route = self.rows, 0
+        spec, rt_ptrs = (), [0, 0]
+        if router is not None:
+            weight, bias, renorm = router
+            spec = (bool(renorm), bias is not None)
+            route = self._router_scratch().data_ptr()
+            rt_ptrs = [weight.data_ptr(), 0 if bias is None else bias.data_ptr()]
         w1_u8 = _grouped_weight_uint8(w1)
         w2_u8 = _grouped_weight_uint8(w2)
         (tab1, tab2), placed = self._placement(w1_u8, w1_scale, w2_u8, w2_scale)
@@ -705,10 +785,17 @@ class MegaKernel:
             float(situ[0]),
             float(situ[1]),
             *(ptr(p) for p in sh_ptrs),
+            *rt_ptrs,
             fx.Stream(torch.cuda.current_stream()),
         )
         launch = self._line_up(
-            stage1_act, args, placed, shared, routed_scale, shared_add is not None
+            stage1_act,
+            args,
+            placed,
+            shared,
+            routed_scale,
+            shared_add is not None,
+            spec,
         )
         _run_compiled(launch, *args)
         return self.res.output(tokens)

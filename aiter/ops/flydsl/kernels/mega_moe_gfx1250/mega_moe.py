@@ -362,8 +362,8 @@ class MegaMoEGfx1250:
     def forward(
         self,
         hidden_states: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor | None,
+        topk_ids: torch.Tensor | None,
         *,
         w1: torch.Tensor,
         w2: torch.Tensor,
@@ -385,6 +385,7 @@ class MegaMoEGfx1250:
         routed_scale: float = 1.0,
         post_gemm2_rms_weight: torch.Tensor | None = None,
         post_gemm2_rms_eps: float = 1e-6,
+        router: tuple | None = None,
     ) -> torch.Tensor:
         """Run one MoE layer: dispatch, its expert GEMM, then combine.
 
@@ -448,7 +449,15 @@ class MegaMoEGfx1250:
         unless the recipe names one.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
+        ``router``: MiniMax-M3.1's ``(weight, bias or None[, renorm=True])`` instead
+        of finished routes. topk_weights / topk_ids, when given, are then outputs.
+        The persistent decode kernel routes inside its launch; any other step
+        launches flydsl_moe_router_topk first. Both give the same bits.
         """
+        if router is not None:
+            router, topk_weights, topk_ids = self._check_router(
+                hidden_states, router, topk_weights, topk_ids
+            )
         res = self._moev2(dict(locals()))
         if res is not None:
             return res
@@ -481,6 +490,12 @@ class MegaMoEGfx1250:
                     "shared expert input must match local hidden_states shape/device"
                 )
         mk = self._megakernel_for(recv_token_bound)
+        if router is not None and not (
+            mk is not None
+            and mk.serves_router(hidden_states.shape[0], recv_token_bound)
+        ):
+            self._route(hidden_states, router, topk_weights, topk_ids)
+            router = None
         if (
             mk is not None
             and not quant_bits
@@ -514,7 +529,10 @@ class MegaMoEGfx1250:
                 shared_experts=shared_experts,
                 shared_add=shared_add,
                 routed_scale=routed_scale,
+                **({} if router is None else {"router": router}),
             )
+        if router is not None:
+            self._route(hidden_states, router, topk_weights, topk_ids)
         topk_weights, routed_scale = self._staged_routed_scale(
             topk_weights, routed_scale, quant_bits, post_gemm2_rms_weight
         )
@@ -595,6 +613,55 @@ class MegaMoEGfx1250:
 
     __call__ = forward
 
+    def _check_router(self, x, router, weights, ids):
+        """``router`` as (weight, bias, renorm), and its two output tensors."""
+        from aiter.ops.flydsl.moe_front_gfx1250 import router_split_k
+
+        weight, bias, renorm = (*router, True)[:3]
+        tokens = int(x.shape[0])
+        n, k = weight.shape
+        if tokens and not router_split_k(tokens, n, k, x.dtype, x.dtype):
+            raise ValueError(
+                f"router: no single-launch router for {tokens} x {n} x {k}"
+            )
+        for name, t, dtype, shape in (
+            ("weight", weight, torch.bfloat16, (n, x.shape[1])),
+            ("bias", bias, torch.float32, (n,)),
+        ):
+            if t is not None and (
+                t.dtype != dtype
+                or tuple(t.shape) != shape
+                or not t.is_contiguous()
+                or t.device != x.device
+                or t.data_ptr() % 4
+            ):
+                raise ValueError(f"router {name} must be contiguous {dtype} {shape}")
+        if weights is None:
+            weights = torch.empty((tokens, self.topk), device=x.device)
+        if ids is None:
+            ids = torch.empty((tokens, self.topk), dtype=torch.int32, device=x.device)
+        return (weight, bias, bool(renorm)), weights, ids
+
+    def _route(self, x, router, weights, ids):
+        from aiter.ops.flydsl.moe_front_gfx1250 import (
+            flydsl_moe_router_topk,
+            router_split_k,
+        )
+
+        if x.shape[0]:
+            weight, bias, renorm = router
+            split = router_split_k(x.shape[0], *weight.shape, x.dtype, x.dtype)
+            flydsl_moe_router_topk(
+                x,
+                weight,
+                bias,
+                self.topk,
+                split,
+                need_renorm=renorm,
+                topk_weights=weights,
+                topk_ids=ids,
+            )
+
     def _megakernel_for(self, bound):
         """Staged-only dispatchers need not implement megakernel selection."""
         select = getattr(self._ep, "megakernel_for", None)
@@ -620,6 +687,7 @@ class MegaMoEGfx1250:
         if (
             args.get("shared_experts") is not None
             or args.get("routed_scale", 1.0) != 1.0
+            or args.get("router") is not None
         ):
             return None
         call = {"mega": self, **{k: v for k, v in args.items() if k != "self"}}
@@ -833,6 +901,7 @@ class MegaMoEGfx1250:
         shared_experts: SharedExperts | None = None,
         shared_add: bool = False,
         routed_scale: float = 1.0,
+        router: tuple | None = None,
     ) -> None:
         """Compile the compact plan this bound needs, before any graph capture.
         ``token_count`` sizes the plan grid; the bound picks the tile.
@@ -851,6 +920,7 @@ class MegaMoEGfx1250:
         For fused FP8 shared experts pass the step's ``shared_experts`` as in
         forward, and the step's ``routed_scale`` (compiled into the megakernel).
         For an external BF16 shared output pass ``shared_add=True`` instead.
+        A step that passes ``router`` to forward passes it here too.
         Warm each distinct combination before capture; without any of them
         this compiles the unplaced, routed-only variant.
         """
@@ -865,7 +935,16 @@ class MegaMoEGfx1250:
             shared_experts=shared_experts,
             shared_add=shared_add,
             routed_scale=float(routed_scale),
+            **self._router_variant(mk, router, recv_token_bound),
         )
+
+    @staticmethod
+    def _router_variant(mk, router, bound) -> dict:
+        """The warmup's name for a forward with ``router``."""
+        if router is None or not mk.serves_router(0, bound):
+            return {}
+        _, bias, renorm = (*router, True)[:3]
+        return {"route": (bool(renorm), bias is not None)}
 
     def prefetch_compact_plan(
         self,
