@@ -362,20 +362,20 @@ _DETERMINISTIC_FUSED_NORM_ROWS = 1
 
 @functools.lru_cache(maxsize=1024)
 def _mhc_pre_deterministic_splitk(hc_hidden_size: int) -> tuple[int, int]:
-    """(split_k, tile_k) from the shape alone. Every fixed split ran batch-invariant;
-    64 of tile_k 64 runs at 0.81-1.07x the token-count choice from 1 to 4,096 tokens
-    at hc_mult 4, hidden 4096 and 7168 (MI355X; slowest at 1 token, hidden 7168)."""
+    """(split_k, tile_k) from the shape alone. Prefers tile_k=128 over 64 at each
+    power-of-two split-K up to 64 (picking (64, 128) at hc_mult 4, hidden 4096,
+    matching the default at small M; (64, 64) at hidden 5120 and 7168)."""
     prefetch_stages = 2
-    tile_k = 64
     for splitk in (64, 32, 16, 8, 4, 2, 1):
-        if (
-            hc_hidden_size % (splitk * tile_k) == 0
-            and hc_hidden_size // splitk >= tile_k * prefetch_stages
-        ):
-            return splitk, tile_k
+        for tile_k in (128, 64):
+            if (
+                hc_hidden_size % (splitk * tile_k) == 0
+                and hc_hidden_size // splitk >= tile_k * prefetch_stages
+            ):
+                return splitk, tile_k
     raise NotImplementedError(
         f"mhc_pre(deterministic=True): hc_mult * hidden ({hc_hidden_size}) must be a "
-        f"multiple of {tile_k} and at least {tile_k * prefetch_stages}"
+        f"multiple of 64 and at least {64 * prefetch_stages}"
     )
 
 
