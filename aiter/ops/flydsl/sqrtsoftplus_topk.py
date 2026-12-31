@@ -22,7 +22,7 @@ from functools import lru_cache
 import torch
 
 from ...jit.utils.chip_info import get_gfx_runtime
-from .kernels.tensor_shim import _run_compiled, current_stream_arg
+from .kernels.tensor_shim import _launcher_on, _run_compiled, current_stream_arg
 from .kernels.topk.sqrtsoftplus_topk import (
     SQRTSOFTPLUS_TOPK_SHAPES,
     build_sqrtsoftplus_topk_module,
@@ -295,7 +295,7 @@ def sqrtsoftplus_topk(
     # Unread without a count; any device tensor stands in for the argument.
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias
     _run_compiled(
-        launcher,
+        exe,
         gating_output.data_ptr(),
         correction_bias.data_ptr(),
         topk_weights.data_ptr(),

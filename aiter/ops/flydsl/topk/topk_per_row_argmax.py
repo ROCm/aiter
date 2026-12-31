@@ -10,8 +10,8 @@ from flydsl.expr import BFloat16, Float16, Float32
 
 from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 
-from ..kernels.tensor_shim import _run_compiled
-from ..kernels.topk.topk_launch import _launch_key, _launcher_on
+from ..kernels.tensor_shim import _launcher_on, _run_compiled
+from ..kernels.topk.topk_launch import _launch_key
 from ..kernels.topk.topk_per_row_argmax import (
     VEC_BY_ELEM,
     build_topk_per_row_argmax_module,
