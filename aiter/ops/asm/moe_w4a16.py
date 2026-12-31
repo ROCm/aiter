@@ -255,7 +255,7 @@ def moe_w4a16(
     slots = m * _TOPK
     ids = topk_ids.to(torch.int32).contiguous()
     gates = topk_weights.to(torch.float32).contiguous()
-    emap = None if expert_map is None else expert_map.to(torch.int32)
+    emap = None if expert_map is None else expert_map.to(torch.int32).contiguous()
 
     def buf(*shape, dtype=torch.int32):
         return torch.empty(shape, dtype=dtype, device=x.device)
