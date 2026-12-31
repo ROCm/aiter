@@ -15,7 +15,7 @@ else:
     )  # develop mode
 sys.path.insert(0, AITER_CORE_DIR)
 
-from chip_info import get_gfx
+from chip_info import get_gfx_list
 
 
 @dataclass
@@ -167,19 +167,19 @@ default_kernels_cktile_dict = {
 # fmt: on
 
 
-arch = get_gfx()
 _expanded_942 = expand_blockpercu(kernels_list_942)
 _expanded_95x = expand_blockpercu(kernels_list_95x)
-if arch.startswith("gfx95"):
+# Any target counts: get_gfx() is only the last GPU_ARCHS entry.
+if any(arch.startswith("gfx95") for arch in get_gfx_list()):
     candidate_kernels_cktile_dict = _expanded_95x
 else:
     candidate_kernels_cktile_dict = _expanded_942
 
 # Name-based reverse lookup for get_tune_dict()
-# Must include kernels from ALL arches, not just the current get_gfx() arch.
-# In a multi-target build (GPU_ARCHS=gfx942;gfx950), get_gfx() returns only the
-# last entry (gfx950), but build_tune_dict processes CSV rows for all build targets.
-# If the name registry only has the current arch's kernels, codegen crashes when it
+# Must include kernels from ALL arches, not just the candidates above.
+# In a multi-target build (GPU_ARCHS=gfx942;gfx950) those are the gfx950 ones,
+# but build_tune_dict processes CSV rows for all build targets.
+# If the name registry only has the candidate kernels, codegen crashes when it
 # encounters a CSV row referencing a kernel name from a different arch.
 # Note: cannot use {**a, **b} merge — both arches use overlapping integer IDs,
 # which would drop entries. Collect values from both dicts instead.
