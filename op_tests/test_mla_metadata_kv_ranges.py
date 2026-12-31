@@ -122,6 +122,130 @@ def test_ranges_start_at_the_indptr_base(planner, batches):
     _assert_exact_cover(*_covered_ranges(lens, kv_start=1000, planner=planner))
 
 
+def _work_ranges(
+    kv_lens,
+    kv_start=0,
+    nhead=16,
+    num_qo=1,
+    kv_granularity=16,
+    planner="v1_0",
+    dtype_q=dtypes.bf16,
+):
+    # Works as (batch_idx, qo_start, kv_begin, kv_end) for a batch where every
+    # request has num_qo query tokens. With more than one query token the
+    # planners fold heads or query tokens into the batch index, so batch_idx is
+    # not the request index.
+    fast_mode, intra_batch_mode, env = PLANNERS[planner]
+    batch = len(kv_lens)
+    kv_indptr = torch.full((batch + 1,), kv_start, dtype=torch.int32, device="cuda")
+    kv_indptr[1:] += torch.tensor(kv_lens, device="cuda").cumsum(0).int()
+    qo_indptr = torch.arange(batch + 1, dtype=torch.int32, device="cuda") * num_qo
+    last_page_lens = torch.ones(batch, dtype=torch.int32, device="cuda")
+    info = aiter.get_mla_metadata_info_v1(
+        batch,
+        num_qo,
+        nhead,
+        dtype_q,
+        dtypes.fp8,
+        is_sparse=False,
+        fast_mode=fast_mode,
+        num_kv_splits=64,
+        intra_batch_mode=intra_batch_mode,
+    )
+    meta = {
+        name: torch.empty(shape, dtype=dtype, device="cuda")
+        for name, (shape, dtype) in zip(NAMES, info)
+    }
+    with mock.patch.dict(os.environ, env):
+        aiter.get_mla_metadata_v1(
+            qo_indptr,
+            kv_indptr,
+            last_page_lens,
+            nhead,
+            num_qo,
+            False,
+            meta["work_meta_data"],
+            meta["work_info_set"],
+            meta["work_indptr"],
+            meta["reduce_indptr"],
+            meta["reduce_final_map"],
+            meta["reduce_partial_map"],
+            page_size=1,
+            kv_granularity=kv_granularity,
+            max_seqlen_qo=num_qo,
+            uni_seqlen_qo=num_qo,
+            fast_mode=fast_mode,
+            topk=-1,
+            max_split_per_batch=64,
+            intra_batch_mode=intra_batch_mode,
+            dtype_q=dtype_q,
+            dtype_kv=dtypes.fp8,
+        )
+    num_works = meta["work_indptr"][-1].item()
+    works = [
+        (batch_idx, qo_start, kv_begin, kv_end)
+        for batch_idx, _, qo_start, _, kv_begin, kv_end, *_ in (
+            meta["work_info_set"][:num_works].tolist()
+        )
+    ]
+    return kv_indptr.tolist(), works
+
+
+def _assert_covers_request(kv_indptr, spans, r):
+    # The spans may overlap, and a group may end early: v1_0 shortens the range
+    # of all but the last query tile of a 128-head FP8 request. Each span must
+    # lie inside its request, and together the spans must leave no key out.
+    assert spans, (r, kv_indptr)
+    spans.sort()
+    assert spans[0][0] == kv_indptr[r], (r, spans, kv_indptr[r])
+    for kv_begin, kv_end in spans:
+        assert kv_indptr[r] <= kv_begin < kv_end <= kv_indptr[r + 1], (
+            r,
+            spans,
+            kv_indptr,
+        )
+    for (_, end), (start, _) in pairwise(spans):
+        assert start <= end, (r, spans)
+    return spans[-1][1]
+
+
+def _assert_exact_cover_per_request(kv_indptr, works):
+    # Every planner emits at least one work for each of its batch indices, and
+    # it folds the same number of heads or query tokens into each one. So the
+    # number of batch indices per request is their count divided by the
+    # number of requests.
+    requests = len(kv_indptr) - 1
+    fold = len({batch_idx for batch_idx, _, _, _ in works}) // requests
+    assert fold >= 1, works
+    ranges = {r: [] for r in range(requests)}
+    tiles = {}
+    for batch_idx, qo_start, kv_begin, kv_end in works:
+        ranges[batch_idx // fold].append((kv_begin, kv_end))
+        tiles.setdefault((batch_idx // fold, batch_idx, qo_start), []).append(
+            (kv_begin, kv_end)
+        )
+    for r in range(requests):
+        end = _assert_covers_request(kv_indptr, ranges[r], r)
+        assert end == kv_indptr[r + 1], (r, ranges[r], kv_indptr[r + 1])
+    for (r, _, _), spans in tiles.items():
+        _assert_covers_request(kv_indptr, spans, r)
+
+
+@pytest.mark.parametrize("planner", list(PLANNERS))
+@pytest.mark.parametrize(("nhead", "dtype_q"), [(16, dtypes.bf16), (128, dtypes.fp8)])
+def test_ranges_start_at_the_indptr_base_with_query_tokens(planner, nhead, dtype_q):
+    # With two query tokens the planners take paths that one query token per
+    # request never reaches: v1_0 folds the query tokens of a 128-head FP8
+    # request into the batch index and reads batch 0 from p_lds_kv_seqlen[0],
+    # and v1_2 on gfx950 uses its XCD planner. On main both start request 0 at
+    # key 0 when kv_indptr[0] is not 0.
+    lens = [48, 300, 7, 65]
+    kv_indptr, works = _work_ranges(
+        lens, kv_start=1000, nhead=nhead, num_qo=2, planner=planner, dtype_q=dtype_q
+    )
+    _assert_exact_cover_per_request(kv_indptr, works)
+
+
 if __name__ == "__main__":
     for planner in PLANNERS:
         for granularity in (16, 32, 64):
@@ -129,4 +253,8 @@ if __name__ == "__main__":
         test_tail_folded_into_the_only_split_is_covered(planner)
         for batches in (1, 3, 10, 240, 1100):
             test_ranges_start_at_the_indptr_base(planner, batches)
+        for nhead, dtype_q in ((16, dtypes.bf16), (128, dtypes.fp8)):
+            test_ranges_start_at_the_indptr_base_with_query_tokens(
+                planner, nhead, dtype_q
+            )
     print("MLA metadata kv ranges: OK")
