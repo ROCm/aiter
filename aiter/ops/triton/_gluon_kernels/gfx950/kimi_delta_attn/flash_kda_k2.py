@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -101,12 +102,14 @@ def _prow(x):
 
 
 @gluon.jit
-def _solve_u(h, kd_a, inv_a, v, MMA: gl.constexpr, HAS_V: gl.constexpr):
+def _solve_u(
+    h, kd_a, inv_a, v, MMA: gl.constexpr, HAS_V: gl.constexpr, SCALE: gl.constexpr
+):
     z = gl.zeros(v.shape, gl.float32, MMA)
     h_op = gl.convert_layout(_prow(h.to(gl.bfloat16)), gl.DotOperandLayout(1, MMA, 8))
     tmp = gl.amd.cdna4.mfma(kd_a, h_op, z)
     u = v - tmp if HAS_V else -tmp
-    if HAS_V:
+    if HAS_V and SCALE:
         # beta is folded into inv, so u is not scaled by it: with a large state
         # it leaves fp16 range (inf, then NaN output) unless scaled down first.
         # Without v (the A_seg chain, h starting at I) |u| <= 1: keys are unit
@@ -114,7 +117,7 @@ def _solve_u(h, kd_a, inv_a, v, MMA: gl.constexpr, HAS_V: gl.constexpr):
         u, e = scale_to_fp16_range(u, 0)
     u_op = gl.convert_layout(_prow(u.to(inv_a.dtype)), gl.DotOperandLayout(1, MMA, 8))
     big_u = gl.amd.cdna4.mfma(inv_a, u_op, z)
-    if HAS_V:
+    if HAS_V and SCALE:
         big_u = big_u * gl.exp2(e)[None, :]
     return big_u, h_op
 
@@ -128,7 +131,7 @@ def _update(h, kr_a, big_u, gt, MMA: gl.constexpr):
 
 
 @gluon.jit
-def _output(h_op, big_u, qd_a, mqk_a, MMA: gl.constexpr):
+def _output(h_op, big_u, qd_a, mqk_a, MMA: gl.constexpr, SCALE: gl.constexpr):
     MT: gl.constexpr = gl.amd.AMDMFMALayout(
         4, [16, 16, 32], True, [1, MMA.warps_per_cta[1]]
     )
@@ -137,21 +140,24 @@ def _output(h_op, big_u, qd_a, mqk_a, MMA: gl.constexpr):
     o = gl.amd.cdna4.mfma(
         qd_t, gl.convert_layout(h_op, gl.DotOperandLayout(1, MT, 8)), z
     )
-    big_u, e = scale_to_fp16_range(big_u, 0)
+    if SCALE:
+        big_u, e = scale_to_fp16_range(big_u, 0)
     u_t = gl.convert_layout(_prow(big_u.to(mqk_a.dtype)), gl.DotOperandLayout(1, MT, 8))
-    # e reaches o's layout as ones @ (e / C in every row), exact in bf16. Converting
-    # e's layout instead goes through LDS and a barrier, which the copier waves of
-    # _cw_walk never reach.
-    C: gl.constexpr = big_u.shape[0]
-    e_t = _prow((big_u * 0 + e[None, :] * (1.0 / C)).to(gl.bfloat16))
-    ones = gl.full(mqk_a.shape, 1.0, gl.bfloat16, gl.DotOperandLayout(0, MT, 8))
-    e = gl.amd.cdna4.mfma(
-        ones, gl.convert_layout(e_t, gl.DotOperandLayout(1, MT, 8)), z
-    )
-    o = gl.amd.cdna4.mfma(
-        gl.convert_layout(mqk_a, gl.DotOperandLayout(0, MT, 8)), u_t, o * gl.exp2(-e)
-    )
-    return o * gl.exp2(e)
+    mqk_t = gl.convert_layout(mqk_a, gl.DotOperandLayout(0, MT, 8))
+    if SCALE:
+        # e reaches o's layout as ones @ (e / C in every row), exact in bf16.
+        # Converting e's layout instead goes through LDS and a barrier, which the
+        # copier waves of _cw_walk never reach.
+        C: gl.constexpr = big_u.shape[0]
+        e_t = _prow((big_u * 0 + e[None, :] * (1.0 / C)).to(gl.bfloat16))
+        ones = gl.full(mqk_a.shape, 1.0, gl.bfloat16, gl.DotOperandLayout(0, MT, 8))
+        e = gl.amd.cdna4.mfma(
+            ones, gl.convert_layout(e_t, gl.DotOperandLayout(1, MT, 8)), z
+        )
+        o = gl.amd.cdna4.mfma(mqk_t, u_t, o * gl.exp2(-e)) * gl.exp2(e)
+    else:
+        o = gl.amd.cdna4.mfma(mqk_t, u_t, o)
+    return o
 
 
 @gluon.jit
@@ -613,7 +619,7 @@ def _cw_walk(
                 s_gt.index(cur).slice(0, K), gl.SliceLayout(1, MMA)
             )
             gl.barrier()  # D_j: the copiers read chunk cf's gate and partials
-            big_u, h_op = _solve_u(h, kd_a, inv_a, b_v, MMA, True)
+            big_u, h_op = _solve_u(h, kd_a, inv_a, b_v, MMA, True, True)
             qd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
                 s_qd.index(cur), gl.DotOperandLayout(0, MMA, 8)
             )
@@ -621,7 +627,7 @@ def _cw_walk(
                 s_inv.index(cur).slice(C, C), gl.DotOperandLayout(0, MMA, 8)
             )
             s_tail.index(j % CW_NT).store(
-                _output(h_op, big_u, qd_a, mqk_a, MMA).to(out_ty)
+                _output(h_op, big_u, qd_a, mqk_a, MMA, True).to(out_ty)
             )
             kr_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
                 s_kr.index(cur).permute((1, 0)), gl.DotOperandLayout(0, MMA, 8)
@@ -898,10 +904,10 @@ def k2_ab_fused_gluon(
             s_gt.index(cur).slice(0, K), gl.SliceLayout(1, MMA)
         )
         # Two independent chains, so the scheduler interleaves their MFMAs.
-        u_b, _h = _solve_u(h_b, kd_a, inv_a, b_v, MMA, True)
+        u_b, _h = _solve_u(h_b, kd_a, inv_a, b_v, MMA, True, True)
         h_b = _update(h_b, kr_a, u_b, gt, MMA)
         _issue_chunk(*nxt, H, V, C, False, 2)
-        u_a, _h = _solve_u(h_a, kd_a, inv_a, b_v, MMA, False)
+        u_a, _h = _solve_u(h_a, kd_a, inv_a, b_v, MMA, False, False)
         h_a = _update(h_a, kr_a, u_a, gt, MMA)
         _issue_chunk(*nxt, H, V, C, False, 12)
 
@@ -1012,6 +1018,8 @@ def k2_c_gluon(
     ckpt_rows=None,
     ckpt_bos=None,
     CKPT_STRIDE: gl.constexpr = 0,
+    redo_flags=None,
+    ATTEMPT: gl.constexpr = 1,
 ):
     """Pass C: one segment's recurrence from its incoming state, writing outputs.
 
@@ -1024,7 +1032,14 @@ def k2_c_gluon(
     ``ckpt_state``: mid-prefill checkpoints. Sequence ``n`` stores its state after
     ``ckpt_offsets[n]`` tokens to row ``ckpt_rows[n]`` (default ``n``); ``ckpt_bos``
     holds each sequence's first token.
+    ``ATTEMPT`` 0 runs unscaled and flags a program in ``redo_flags`` if its
+    state or output went non-finite, storing no state then; ``ATTEMPT`` 1 scales u
+    and U into fp16 range every chunk and, with ``redo_flags``, runs only the
+    flagged programs. The walk, the scan and checkpoints run as ``ATTEMPT`` 1 only.
     """
+    i_run = gl.program_id(1) * gl.num_programs(0) + gl.program_id(0)
+    if ATTEMPT == 1 and redo_flags is not None and gl.load(redo_flags + i_run) == 0:
+        return
     CW: gl.constexpr = xbuf is not None
     SCW: gl.constexpr = tab is not None
     NWS: gl.constexpr = (V // BV) * NUM_WARPS
@@ -1197,6 +1212,10 @@ def k2_c_gluon(
         h = gl.amd.cdna4.buffer_load(ptr=h_in + i_sh * (K * V), offsets=hin_off)
         h = h.to(gl.float32)
 
+    if ATTEMPT == 0:
+        # The output product can overflow its fp16 cast while U and the state stay
+        # finite: o * 0 carries a non-finite output into the end-of-segment check.
+        o_chk = gl.zeros([C, BW], gl.float32, MT)
     for j in range(n_chunks):
         if NORM:
             # One chunk in flight, copied (with its gate rows) as one group.
@@ -1244,7 +1263,7 @@ def k2_c_gluon(
         )
         # _recur's steps, with the state update moved after the output
         # projection to keep the next state and kr out of registers meanwhile.
-        big_u, h_op = _solve_u(h, kd_a, inv_a, b_v, MMA, True)
+        big_u, h_op = _solve_u(h, kd_a, inv_a, b_v, MMA, True, ATTEMPT == 1)
         if not NORM:
             _issue_chunk(*nxt, 0, H, V, C, True, 2)
         qd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
@@ -1254,7 +1273,9 @@ def k2_c_gluon(
             s_mqk.index(cur).slice(C if NUM_WARPS == 4 else 0, C),
             gl.DotOperandLayout(0, MMA, 8),
         )
-        o = _output(h_op, big_u, qd_a, mqk_a, MMA)
+        o = _output(h_op, big_u, qd_a, mqk_a, MMA, ATTEMPT == 1)
+        if ATTEMPT == 0:
+            o_chk += o * 0.0
         if NORM:
             # Finish chunk j - 1 (masked off at j == 0): its partials crossed the barrier.
             o_n = _gnorm(o_p, _rowss_get(s_ss, MT), g_p, w_n, norm_eps, V)
@@ -1286,6 +1307,14 @@ def k2_c_gluon(
             m_p = o_c_t < (tok_end - t_p).to(gl.int32)
             _store_o(o_n, out, t_p, o_off, m_p, H, V, CM_OUT)
 
+    if ATTEMPT == 0:
+        bad = gl.sum(gl.sum(h * 0.0, axis=0), axis=0) + gl.sum(
+            gl.sum(o_chk, axis=0), axis=0
+        )
+        bad = bad != 0.0
+        gl.store(redo_flags + i_run, bad.to(gl.int32))
+        if bad:
+            return
     if STORE_FINAL:  # noqa: SIM102
         if is_last == 1:
             if PAGED_CACHE:
@@ -1400,7 +1429,7 @@ def gluon_k2_c(
         extra = scf
     else:
         grid = (triton.cdiv(V, BW), num_segs * H)
-    return k2_c_fast[grid](
+    kw = dict(
         ws_kd=ws_kd,
         ws_qd=ws_qd,
         ws_kr=ws_kr,
@@ -1452,3 +1481,13 @@ def gluon_k2_c(
         waves_per_eu=2 if scf is not None and out_gate is None else 0,
         llvm_fn_attrs=(("amdgpu-sched-strategy", "max-ilp"),),
     )
+    if xbuf is not None or scf is not None or ckpt_state is not None:
+        # Scale every chunk in one launch: the walk's copier waves cannot join a
+        # CTA-wide check; with the scan in the launch a second launch costs more
+        # than the scaling (MI355X, aiter#9977); a checkpoint can land in the state
+        # cache the redo reads.
+        return k2_c_fast[grid](**kw)
+    # Run unscaled, then redo scaled only the programs whose state overflowed.
+    flags = torch.empty(grid[0] * grid[1], dtype=torch.int32, device=v_input.device)
+    for attempt in (0, 1):
+        k2_c_fast[grid](**kw, redo_flags=flags, ATTEMPT=attempt)

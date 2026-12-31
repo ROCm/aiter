@@ -2144,6 +2144,13 @@ def flash_kda_fwd(
         h_in = None if paged else h0
 
     # Pass C: re-run each segment from its true incoming state, writing outputs.
+    # Pass C's redo launch reads v after the first launch wrote out: an out that
+    # shares v's memory needs v copied first. The gfx1250 Gluon pass C runs once
+    # (it scales every chunk) and may read v in place at its own stride.
+    if o.untyped_storage().data_ptr() == v.untyped_storage().data_ptr() and not (
+        use_gluon_k2c and _IS_GFX1250_FAMILY
+    ):
+        v = v.clone()
     _log_route(
         use_gluon_k1, use_gluon_k2a if segmented else None, use_gluon_k2c, C, K, V
     )
@@ -2246,10 +2253,6 @@ def flash_kda_fwd(
             CM_OUT=CM_OUT_STORE,
         )
     else:
-        # The redo launch reads v after the first launch wrote out: an out that
-        # shares v's memory needs v copied first.
-        if o.untyped_storage().data_ptr() == v.untyped_storage().data_ptr():
-            v = v.clone()
         _launch_k2(
             v_input=v,
             out=o,

@@ -622,16 +622,18 @@ def test_only_big_u_leaves_fp16_range(gluon):
     assert rel_err(ht, ht_gold) < 2e-2
 
 
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
 @pytest.mark.parametrize("alias", [False, True], ids=["out", "out_is_v"])
 @pytest.mark.parametrize("lens", [[256], [128] * 8])
-def test_large_incoming_state_in_place_triton(lens, alias):
-    """The Triton K2 on a paged cache it reads and writes in place. The scaled
+def test_large_incoming_state_in_place(lens, alias, gluon):
+    """The K2 pass C on a paged cache it reads and writes in place. The scaled
     redo is a second launch that starts from the incoming state, so the first
     launch must leave that state in the cache when it overflows. Half the heads
     start small, so the redo launch has programs it redoes and programs it
     skips; in the other half one V column starts at 1e6, so a redone program
     also holds small columns. With out=v the redo launch must still read the
     original v, not the output the first launch wrote over it."""
+    _skip_without_gluon_k2(gluon)
     H, n = 12, len(lens)
     q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), H, seed=3)
     args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
@@ -659,7 +661,7 @@ def test_large_incoming_state_in_place_triton(lens, alias):
         "state_indices": indices,
         "has_initial_state": torch.ones(n, device=device, dtype=torch.bool),
     }
-    with _route(k1=False, k2=False):
+    with _route(k1=gluon, k2=gluon):
         # The first call may autotune, which reruns the kernel in place.
         flash_kda_fwd(*args, **call)
         cache[indices] = h0
