@@ -297,9 +297,11 @@ def bind_base(kc):
         return win_base + fx.Int64(pe) * win_stride + fx.Int64(off)
 
     # _now() is a message to a unit the whole device shares. With hundreds of
-    # CTAs polling at once (reduce_arrival) those messages queue up and hold
-    # back CTAs that start late: time these waits by the wave's own cycles.
-    own_clock = kc.PARITY_ROWS
+    # CTAs polling at once those messages queue up and hold back other CTAs.
+    # With M3.1 decode's short sleeps CTA 0 could wait for its own reading, just
+    # before it opens the rows gate, until every wave polling that gate timed
+    # out. Time these kernels' waits by the wave's own cycles.
+    own_clock = kc.PARITY_ROWS or kc.M31_DECODE
 
     def clock():
         if const_expr(own_clock):
