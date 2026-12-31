@@ -26,6 +26,27 @@ SEQLENS = [8192, 32768, 75600]
 HEADS = 5
 
 _KEYS = ["q", "k", "v", "q_scale", "k_scale", "v_scale"]
+# Bytes of a 128-token K or V tile record that the kernel reads, by operand and format. Of an
+# MXFP6 K record's 17408 it reads the 12288 of codes and the first half of the 1024-byte scale
+# tail, its tile's own scales.
+_RECORD_BYTES_READ = {
+    ("k", "mxfp4"): 8192,
+    ("k", "mxfp6"): 12288 + 512,
+    ("v", "mxfp4"): 8192,
+    ("v", "mxfp6"): 12288,
+}
+
+
+def _bytes_read(formats, entry, seqlen):
+    """The bytes one call reads: Q's codes and scales, the part of each K and V tile record the
+    kernel reads, and the K and V scales."""
+    _, k_format, v_format = formats
+    records = HEADS * -(-seqlen // 128)
+    scales = (entry[name] for name in ("q_scale", "k_scale", "v_scale"))
+    total = entry["q"].numel() + sum(s.numel() for s in scales if s is not None)
+    return total + records * (
+        _RECORD_BYTES_READ["k", k_format] + _RECORD_BYTES_READ["v", v_format]
+    )
 
 
 def main():
@@ -38,7 +59,7 @@ def main():
                 make_packed_inputs, formats, 1, seqlen, HEADS, HEADS
             )
             pool = bencher.build_pool([generate], [_KEYS])
-            codes = sum(t.numel() for t in pool[0].values() if t is not None)
+            read = _bytes_read(formats, pool[0], seqlen)
             call = functools.partial(
                 sol_attn_pool_mx_qkv,
                 q_block=256,
@@ -54,7 +75,7 @@ def main():
                     "recipe": recipe,
                     "tokens": seqlen,
                     "us": round(us, 2),
-                    "TB/s": round(codes / us / 1e6, 2),
+                    "TB/s": round(read / us / 1e6, 2),
                 }
             )
     logger.info(
