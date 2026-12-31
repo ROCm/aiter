@@ -189,16 +189,12 @@ _LEGACY_2STAGE = {
     "CK-Tile split-K MXFP4 or CK 2-stage SiTUv2": (_CKTILE, "fused_moe.ck_moe_stage1"),
     "CK 2-stage, padding ignored": ("fused_moe.ck_moe_stage1",),
     "CK 2-stage a16w4": ("fused_moe.ck_moe_stage1",),
+    "CK-Tile split-K GELU": (_CKTILE,),
     "CK 2-stage g1u0": ("fused_moe.ck_moe_stage1",),
     "ASM stage 1 + CK stage 2 g1u0": ("fused_moe.asm_stage1",),
     "FlyDSL 2-stage, interleaved gate/up": ("fused_moe._flydsl_stage1_wrapper",),
     "CK-Tile or CK 2-stage, interleaved gate/up": (_CKTILE, "fused_moe.ck_moe_stage1"),
-    # A bypassed tuned row turns the MXMOE fallback off (AITER_BYPASS_TUNE_CONFIG).
-    "the next branch (a tuned row is bypassed)": (
-        "fused_moe._flydsl_stage1_wrapper",
-        _CKTILE,
-        "fused_moe.ck_moe_stage1",
-    ),
+    "CK or CK-Tile a8w4 on gfx942": ("fused_moe.ck_moe_stage1", _CKTILE),
 }
 
 
@@ -277,13 +273,53 @@ def _relu2_raises_not_ck(problem) -> bool:
     )
 
 
+def fhmoe_refusal(key):
+    """Why `fhmoe_` raises for `key` before its dispatch, or None: a check of
+    `_validate_fhmoe_contract` the key decides (gfx950, per_1x32, SiLU, no expert mask
+    or bias, MXFP4 or MXFP8 weights, MXFP8 ones interleaved, gate and up), or a key it
+    never dispatches: a stage 2 scatter, which it takes no argument for, activations of
+    another format than the one it picks from the gate layout (fp8 interleaved, fp4
+    separated), or the lookup without MXMOE rows, which follows an MXMOE first lookup
+    (`_use_fhmoe_wrappers` raises on that one)."""
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    kw = key.call_kwargs()
+    q_dtype_a, q_dtype_w, q_type, g1u1, activation = key.args[6:11]
+    interleave = (
+        GateMode(kw.get("gate_mode", GateMode.SEPARATED)) == GateMode.INTERLEAVE
+    )
+    checks = (
+        (kw.get("has_stage2_scatter"), "a stage 2 scatter"),
+        (kw.get("_exclude_mxmoe"), "a lookup without MXMOE rows"),
+        (get_gfx_runtime() != "gfx950", "an arch other than gfx950"),
+        (q_type != QuantType.per_1x32, "a quant type other than per_1x32"),
+        (activation != ActivationType.Silu, "an activation other than SiLU"),
+        (kw.get("is_ep"), "an expert mask"),
+        (kw.get("has_stage1_bias") or kw.get("has_stage2_bias"), "expert biases"),
+        (q_dtype_w not in (dtypes.fp4x2, dtypes.fp8), "weights not MXFP4 or MXFP8"),
+        (q_dtype_w == dtypes.fp8 and not interleave, "MXFP8 weights not interleaved"),
+        (not g1u1, "a gate-only w1"),
+        (
+            q_dtype_a != (dtypes.fp8 if interleave else dtypes.fp4x2),
+            "activations of another format than the gate layout's",
+        ),
+    )
+    return next((why for holds, why in checks if holds), None)
+
+
 def legacy_fhmoe(key):
     """`(record, logs)` of `key` as `fhmoe_` dispatches it: `get_2stage_cfgs`, then
-    `_use_fhmoe_wrappers` (an error record where either raises)."""
+    `_use_fhmoe_wrappers` (an error record where either raises, or where `fhmoe_`
+    raises before its dispatch: `fhmoe_refusal`)."""
     import aiter.fused_moe as fm
     from aiter.fhmoe import _use_fhmoe_wrappers
     from moe_dispatch import record
 
+    refusal = fhmoe_refusal(key)
+    if refusal is not None:
+        return record.error_record(ValueError(f"fhmoe_ refuses {refusal}")), []
     with captured_logs() as logs:
         try:
             metadata = fm.get_2stage_cfgs.__wrapped__(*key.args, **key.call_kwargs())
@@ -812,6 +848,16 @@ def _sorted_scale_defined(rows, groups, padded_groups, native=False):
     return (idx + (x % 32) // 16).flatten()
 
 
+def _sorted_token_num(call):
+    """The token count of the sort's ids: with `num_local_tokens`, the sort routes only
+    the tokens below it and pads with that count as the token (and `topk` as the slot),
+    so a padding id names a token of the call."""
+    num_local_tokens = call.get("num_local_tokens")
+    if num_local_tokens is not None:
+        return int(num_local_tokens.reshape(-1)[0])
+    return call["topk_ids"].shape[0]
+
+
 def _sort_view(stage1, at, block_m, token_num):
     """One run's sort, read so that sorted-order buffers compare without depending on
     the order of the rows inside an expert.
@@ -979,6 +1025,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     import torch
 
     from aiter import dtypes
+    from aiter.moev2.execute.metadata import AsmMoeMode
     from aiter.moev2.segments.asm import fused_moe_1stage
     from aiter.moev2.shapes import get_inter_dim
 
@@ -1015,7 +1062,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
             skip |= {stage1.args[8].data_ptr(), v2_stage1.args[8].data_ptr()}
             block_m = int(stage1.args[10])
             at = {"ids": 4, "weights": 5, "blocks": 6, "num_valid": 7}
-            if stage1.keywords.get("flat"):
+            if not AsmMoeMode(stage1.keywords.get("flat", 0)).requires_host_sort:
                 # The FLAT pass-through: the topk ids and weights, so every tensor whole.
                 at = {}
         elif "block_m" in stage1.keywords:
@@ -1033,7 +1080,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
                 roles[stage1.args[i].data_ptr()] = role
                 roles[v2_stage1.args[i].data_ptr()] = role
             sorted_len = len(stage1.args[at["ids"]])
-            token_num = topk_ids.shape[0]
+            token_num = _sorted_token_num(call)
             views["legacy"] = _sort_view(stage1, at, block_m, token_num)
             views["v2"] = _sort_view(v2_stage1, at, block_m, token_num)
             num_valid = views["legacy"]["num_valid"]
@@ -1078,10 +1125,13 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         slots = torch.zeros(topk_ids.shape, dtype=torch.bool, device=topk_ids.device)
         slots[ids & 0xFFFFFF, ids >> 24] = True
 
+    local_rows = _sorted_token_num(call)
+
     def routed(t):
         """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer, and
         under expert parallelism at the tokens with such a slot if it is a
-        `[token, ...]` one."""
+        `[token, ...]` one; with `num_local_tokens`, a `[token, ...]` one at the tokens
+        below it (the activation quant writes no others)."""
         if t.dim() == 3 and t.shape[:2] == topk_ids.shape and slots is not None:
             return _bits(t)[slots].view(t.dtype)
         if (
@@ -1091,6 +1141,8 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
             and t.shape[0] == topk_ids.shape[0]
         ):
             return _bits(t)[slots.any(dim=1)].view(t.dtype)
+        if t.dim() == 2 and t.shape[0] == topk_ids.shape[0]:
+            return t[:local_rows]
         return t
 
     def spread(x, z):
@@ -1392,6 +1444,8 @@ def run_differential(path_name, call, *, bitwise=False):
         raise AssertionError(f"path {path_name} did not run this call: {results}")
     stage1 = dict(legacy_launches).get("stage1")
     unrepeatable = stage1 is not None and _unrepeatable_stage1(stage1)
+    # The rows past `num_local_tokens` are no token of the call: no kernel writes them.
+    rows = _sorted_token_num(call)
     try:
         for run_name, (out_raw, out, v2_launches) in zip(("", "cached: "), v2_runs):
             problems = compare_launches(
@@ -1404,10 +1458,12 @@ def run_differential(path_name, call, *, bitwise=False):
                 )
             if bitwise:
                 assert ref.dtype == out.dtype and torch.equal(
-                    _bits(ref), _bits(out)
+                    _bits(ref[:rows]), _bits(out[:rows])
                 ), f"{run_name}{path_name}: output differs from legacy"
             else:
-                _check_output(f"{run_name}{path_name}", ref, ref2, out)
+                _check_output(
+                    f"{run_name}{path_name}", ref[:rows], ref2[:rows], out[:rows]
+                )
     except Exception as exc:
         if not unrepeatable or isinstance(exc, torch.OutOfMemoryError):
             raise

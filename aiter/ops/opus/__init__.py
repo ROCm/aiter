@@ -9,6 +9,15 @@ from torch import Tensor
 
 from .dispatch import _opus_dispatch
 from .gemm_op_a4w4_grouped import k_grouped_mxfp4_gemm_tn_contiguous
+from .gemm_op_a8w8_blockscale_grouped import (
+    grouped_fp8_blockscale_gemm_nn,
+    grouped_fp8_blockscale_gemm_nt,
+    grouped_fp8_blockscale_gemm_tn,
+    k_grouped_fp8_blockscale_gemm_tn_contiguous,
+    m_grouped_fp8_blockscale_gemm_nn_contiguous,
+    m_grouped_fp8_blockscale_gemm_nt_contiguous,
+    m_grouped_fp8_blockscale_gemm_nt_masked,
+)
 from .gemm_op_a16w16_grouped import (
     get_mk_alignment_for_contiguous_layout,
     grouped_bf16_gemm_nn,
@@ -191,11 +200,18 @@ __all__ = [
     "grouped_bf16_gemm_nn",
     "grouped_bf16_gemm_nt",
     "grouped_bf16_gemm_tn",
+    "grouped_fp8_blockscale_gemm_nn",
+    "grouped_fp8_blockscale_gemm_nt",
+    "grouped_fp8_blockscale_gemm_tn",
     "k_grouped_bf16_gemm_tn_contiguous",
+    "k_grouped_fp8_blockscale_gemm_tn_contiguous",
     "k_grouped_mxfp4_gemm_tn_contiguous",
     "m_grouped_bf16_gemm_nn_contiguous",
     "m_grouped_bf16_gemm_nt_contiguous",
     "m_grouped_bf16_gemm_nt_masked",
+    "m_grouped_fp8_blockscale_gemm_nn_contiguous",
+    "m_grouped_fp8_blockscale_gemm_nt_contiguous",
+    "m_grouped_fp8_blockscale_gemm_nt_masked",
     "opus_bmm",
     "opus_gemm",
 ]

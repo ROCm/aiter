@@ -345,6 +345,38 @@ namespace py = pybind11;
           py::arg("seg_len"),                    \
           py::arg("pad") = true);
 
+#define OPUS_GEMM_A8W8_BLOCKSCALE_GROUPED_LAUNCH_PYBIND \
+    m.def("opus_gemm_a8w8_blockscale_grouped_launch",   \
+          &opus_gemm_a8w8_blockscale_grouped_launch,    \
+          "opus_gemm_a8w8_blockscale_grouped_launch",   \
+          py::arg("XQ"),                                \
+          py::arg("WQ"),                                \
+          py::arg("Y"),                                 \
+          py::arg("x_scale"),                           \
+          py::arg("w_scale"),                           \
+          py::arg("group"),                             \
+          py::arg("workspace"),                         \
+          py::arg("kid"),                               \
+          py::arg("masked"),                            \
+          py::arg("strict") = false);
+
+#define OPUS_GEMM_A8W8_BLOCKSCALE_K_GROUPED_LAUNCH_PYBIND \
+    m.def("opus_gemm_a8w8_blockscale_k_grouped_launch",   \
+          &opus_gemm_a8w8_blockscale_k_grouped_launch,    \
+          "opus_gemm_a8w8_blockscale_k_grouped_launch",   \
+          py::arg("XQ"),                                  \
+          py::arg("WQ"),                                  \
+          py::arg("Y"),                                   \
+          py::arg("x_scale"),                             \
+          py::arg("w_scale"),                             \
+          py::arg("grouped_layout"),                      \
+          py::arg("C"),                                   \
+          py::arg("workspace"),                           \
+          py::arg("kid"),                                 \
+          py::arg("seg_len"),                             \
+          py::arg("pad") = true,                          \
+          py::arg("strict") = false);
+
 #define OPUS_GEMM_A8W8_LAUNCH_PYBIND     \
     m.def("opus_gemm_a8w8_launch",       \
           &opus_gemm_a8w8_launch,        \
@@ -2886,7 +2918,8 @@ namespace py = pybind11;
           py::arg("residual_out"),           \
           py::arg("weight"),                 \
           py::arg("epsilon"),                \
-          py::arg("gemma_norm") = false);    \
+          py::arg("gemma_norm") = false,     \
+          py::arg("model_sensitive") = false); \
     m.def("rmsnorm_quant",                   \
           &aiter::rmsnorm_quant,             \
           py::arg("out"),                    \
@@ -2904,7 +2937,8 @@ namespace py = pybind11;
           py::arg("input"),                  \
           py::arg("weight"),                 \
           py::arg("epsilon"),                \
-          py::arg("gemma_norm") = false);    \
+          py::arg("gemma_norm") = false,     \
+          py::arg("model_sensitive") = false); \
     m.def("qkv_a_rmsnorm_fp4",               \
           &aiter::qkv_a_rmsnorm_fp4,         \
           py::arg("q_out"),                  \
