@@ -1755,6 +1755,21 @@ def _iter_legacy_cases():
             **over,
         )
 
+    def _situv2_mode_mismatch(act_type, quant_type, aq_dtype, wq_dtype):
+        # As in _iter_csv_cases: fused_moe picks SiTUv2's q_dtype_a from the
+        # runtime mode, so a case prepared for another mode would not run as built.
+        if act_type != aiter.ActivationType.Situv2:
+            return False
+        expected = _runtime_situv2_mxfp4_q_dtype_a(quant_type, wq_dtype)
+        if expected is None or expected == aq_dtype:
+            return False
+        aiter.logger.info(
+            "skip SiTUv2 q_dtype_a=%s: current SiTUv2 MXFP4 runtime mode expects %s",
+            aq_dtype,
+            expected,
+        )
+        return True
+
     for (
         dtype,
         (quant_type, aq_dtype, wq_dtype),
@@ -1804,6 +1819,8 @@ def _iter_legacy_cases():
                 (192, 128)
             ]:
                 for act_type in args.act:
+                    if _situv2_mode_mismatch(act_type, *triple):
+                        continue
                     for m in args.tokenNum:
                         yield _kw(
                             dtype,
@@ -1827,6 +1844,8 @@ def _iter_legacy_cases():
             ):
                 for act_type in args.act:
                     if act_type == aiter.ActivationType.Relu2:
+                        continue
+                    if _situv2_mode_mismatch(act_type, *triple):
                         continue
                     for m in args.tokenNum:
                         yield (
@@ -4043,6 +4062,63 @@ def test_fused_moe_2stages_rejects_run_1stage():
         assert not calls, f"stages ran before the run_1stage check: {calls}"
 
 
+def test_blockscale_splitk_partial_cancellation():
+    """Split-K FP8 blockscale stage 1 must sum its FP32 partials unrounded.
+
+    Every gate row gets +32768 from the first K split and -32766 from the last,
+    so the gate is 2 and out[:, 0] is silu(2). Rounding each partial to FP16
+    before the FP32 atomic add makes both 32768 in size, and the gate 0.
+    """
+    token, model_dim, inter_dim, experts, topk = 1, 1024, 256, 8, 2
+    fp32 = dtypes.fp32
+    # get_ksplit asks for 4 splits; the block_m 16 tile (KPerBlock 256) runs
+    # them as 2 splits of 512, so K blocks 0 and 7 fall in different splits.
+    # Every up row reads x[:, 0], so no 1x128 block of the stage-2 input is all
+    # zero; w2 copies y[:, 0] to out[:, 0].
+    w1 = torch.zeros(experts, 2 * inter_dim, model_dim, dtype=fp32)
+    w1[:, :inter_dim, :128] = 1.0
+    w1[:, :inter_dim, -128:] = -1.0
+    w1[:, inter_dim:, 0] = 1.0
+    s1 = torch.ones(experts, 2 * inter_dim // 128, model_dim // 128, dtype=fp32)
+    s1[:, : inter_dim // 128, 0] = 256.0
+    s1[:, : inter_dim // 128, -1] = 256.0 - 2.0**-6  # 128 * s = 32766
+    w2 = torch.zeros(experts, model_dim, inter_dim, dtype=fp32)
+    w2[:, 0, 0] = 1.0
+    s2 = torch.ones(experts, model_dim // 128, inter_dim // 128, dtype=fp32)
+    x = torch.ones(token, model_dim, dtype=dtypes.bf16)
+    router = torch.randn(token, experts, dtype=dtypes.bf16)
+    weights, ids = fused_topk(x, router, topk, True)
+
+    splits = []
+    real = aiter.ck_moe_stage1_fwd
+
+    def recording(*args, **kwargs):
+        splits.append(args[15])  # ck_moe_stage1 passes splitk positionally
+        return real(*args, **kwargs)
+
+    aiter.ck_moe_stage1_fwd = recording
+    try:
+        out = fused_moe(
+            x,
+            shuffle_weight(w1.to(dtypes.fp8), layout=(16, 16)),
+            shuffle_weight(w2.to(dtypes.fp8), layout=(16, 16)),
+            weights,
+            ids,
+            w1_scale=s1,
+            w2_scale=s2,
+            quant_type=aiter.QuantType.per_128x128,
+            activation=aiter.ActivationType.Silu,
+        )
+    finally:
+        aiter.ck_moe_stage1_fwd = real
+    assert splits and all(k > 1 for k in splits), f"no split-K stage 1: {splits}"
+    expected = torch.zeros(token, model_dim, dtype=fp32)
+    expected[:, 0] = torch.nn.functional.silu(torch.tensor(2.0))
+    msg = f"blockscale split-K partial cancellation (ksplit={splits[0]})"
+    err = checkAllclose(expected, out.float(), rtol=0.01, atol=0.02, msg=msg)
+    assert err == 0, (err, out[:, :4].tolist())
+
+
 def run_blockscale_limit_cases():
     rows = [
         test_blockscale_swiglu_limit(token, limit)
@@ -4213,6 +4289,44 @@ def test_plain_fp8_swiglu_limit(quant_type, token, swiglu_limit):
     return ret
 
 
+def test_static_per_tensor_fp8_num_local_tokens(token=128, valid=77):
+    model_dim, _, experts, topk = _PLAIN_FP8_LIMIT_SHAPE
+    w = _plain_fp8_limit_weights(aiter.QuantType.per_Tensor)
+    hidden = torch.randn(token, model_dim, dtype=dtypes.bf16)
+    routes = torch.randint(experts, (token, 1)) + torch.arange(topk)
+    routes = (routes % experts).to(dtypes.i32)
+    # One weighted route per token: the valid rows can be compared bitwise.
+    weights = torch.eye(1, topk, dtype=dtypes.fp32).repeat(token, 1)
+
+    def valid_rows(padding, **kwargs):
+        hidden[valid:] = padding
+        return fused_moe(
+            hidden,
+            w["w1_sh"],
+            w["w2_sh"],
+            weights,
+            routes,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_Tensor,
+            w1_scale=w["w1_scale"],
+            w2_scale=w["w2_scale"],
+            **kwargs,
+        )[:valid]
+
+    count = torch.tensor([valid], dtype=dtypes.i32)
+    scales = {"a1_scale": torch.tensor([0.02]), "a2_scale": torch.tensor([0.3])}
+    expected = valid_rows(0.0, **scales)
+    actual = valid_rows(float("nan"), num_local_tokens=count, **scales)
+    assert expected.any() and torch.equal(actual, expected)
+    # The stage-1 output is quantized too, so both scales have to be static.
+    for partial in ({}, {"a1_scale": scales["a1_scale"]}):
+        try:
+            valid_rows(float("nan"), num_local_tokens=count, **partial)
+        except NotImplementedError:
+            continue
+        raise AssertionError("a dynamic scale must not accept num_local_tokens")
+
+
 def test_plain_fp8_swiglu_limit_dispatch():
     model_dim, inter_dim, experts, topk = _PLAIN_FP8_LIMIT_SHAPE
     fused_moe_mod = sys.modules["aiter.fused_moe"]
@@ -4345,6 +4459,7 @@ def run_plain_fp8_limit_cases():
         )
         return
     test_plain_fp8_swiglu_limit_dispatch()
+    test_static_per_tensor_fp8_num_local_tokens()
     # 64+ tokens select ASM 1-stage for per_Token without a limit.
     rows = [
         test_plain_fp8_swiglu_limit(q, token, limit)
@@ -4513,6 +4628,7 @@ else:
     test_swiglu_limit_guards()
     test_fused_moe_2stages_rejects_run_1stage()
     if get_gfx() in ("gfx942", "gfx950"):
+        test_blockscale_splitk_partial_cancellation()
         run_blockscale_limit_cases()
     run_plain_fp8_limit_cases()
     test_relu2_gate_only_regression()

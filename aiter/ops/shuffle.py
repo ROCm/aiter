@@ -524,6 +524,34 @@ def moe_shuffle_scale(
     )
 
 
+def moe_shuffle_weight_iod(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    experts_cnt: int | None = None,
+    gate_up: bool = False,
+):
+    """Re-lay a shuffled MoE weight and its scale IOD-placed, in place
+    (``AITER_MOE_LOC`` set on gfx1250).
+
+    Call once per layer and stage at weight-load time, after
+    ``moe_shuffle_weight`` / ``moe_shuffle_scale`` with the same ``gate_up``
+    (the stage1 gate/up weight, or the stage2 down weight) and outside CUDA
+    graph capture. It probes the IOD home of their pages and re-lays the
+    weight and its scale in their own storage, no memory added, so that each
+    workgroup of that GEMM reads its own IOD's memory. From then on only the
+    gfx1250 MegaMoE GEMMs that read the placed layout (``mega_iod_locality.lookup``)
+    may read them. Returns whether they were placed: False, leaving them
+    untouched, also when a storage is not 64 KiB aligned; a no-op returning
+    False unless ``AITER_MOE_LOC`` is set on gfx1250.
+    """
+    from aiter.ops.flydsl import mega_iod_locality
+
+    if not mega_iod_locality.mode():
+        return False
+    place = mega_iod_locality.place_w13 if gate_up else mega_iod_locality.place_w2
+    return place(weight, weight_scale, experts_cnt)
+
+
 def moe_shuffle_weight_scale(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -532,42 +560,34 @@ def moe_shuffle_weight_scale(
     gate_up: bool = False,
     allow_relayout: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``moe_shuffle_weight`` and ``moe_shuffle_scale`` of one MoE stage's
+    """``moe_shuffle_weight`` and ``moe_shuffle_scale`` of one MoE stage's raw
     weight and scale (same arguments): returns both, shuffled.
 
-    On gfx1250 it shuffles a 3D MXFP4 pair (the GUGU stage1 weight, or the stage2
-    down weight) into storage IOD placement takes as it is
-    (``iod_locality.aligned_empty``) and re-lays them IOD-placed there, so
-    that each workgroup of that GEMM reads its own IOD's memory
-    (``aiter.ops.flydsl.iod_locality``); from then on only the gfx1250 grouped
-    MoE reads them. A pair it cannot place keeps
-    the shuffled layout. ``allow_relayout=False`` always keeps it, for a caller
-    that also reads the weights another way (other kernels' views, expert
-    migration). Call at weight-load time, outside CUDA graph capture.
+    On gfx1250 it packs the pair (the GUGU stage1 weight, or the stage2 down
+    weight) IOD-placed instead (``aiter.ops.flydsl.iod_locality.place``), so
+    that each workgroup of that GEMM reads its own IOD's memory; from then on
+    only the gfx1250 grouped MoE GEMMs read them in place. A pair it cannot
+    place gets the shuffled layout. ``allow_relayout=False`` always does, for a
+    caller that also reads the weights another way (other kernels' views). Expert
+    migration reads and writes placed experts in the shuffled layout with
+    ``iod_locality.read_experts`` / ``write_experts``. Call at weight-load
+    time, outside CUDA graph capture.
     """
-    iod = None
     if allow_relayout and (is_guinterleave or not gate_up):
         from aiter.ops.flydsl import iod_locality
 
         if iod_locality.is_packed_weight(weight, experts_cnt) and iod_locality.mode():
-            iod = iod_locality
-    alloc = iod.aligned_empty if iod else None
+            placed = iod_locality.place(
+                weight, weight_scale, experts_cnt, interleave=gate_up
+            )
+            if placed is not None:
+                return placed
     weight = moe_shuffle_weight(
-        weight,
-        experts_cnt,
-        is_guinterleave=is_guinterleave,
-        gate_up=gate_up,
-        alloc=alloc,
+        weight, experts_cnt, is_guinterleave=is_guinterleave, gate_up=gate_up
     )
     weight_scale = moe_shuffle_scale(
-        weight_scale,
-        experts_cnt,
-        is_guinterleave=is_guinterleave,
-        gate_up=gate_up,
-        alloc=alloc,
+        weight_scale, experts_cnt, is_guinterleave=is_guinterleave, gate_up=gate_up
     )
-    if iod:
-        iod.place(weight, weight_scale, experts_cnt)
     return weight, weight_scale
 
 
