@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """v2's tuned table (`dispatch.tuned_table`): the shipped tables, the user's
-(`AITER_MOEV2_TUNED_TABLE` and its mode) and the hand-back for legacy's variables."""
+(`AITER_MOEV2_TUNED_TABLE` and its mode), and `route_to_v2` raising for legacy's
+variables."""
 
 import csv
 import dataclasses
@@ -544,7 +545,8 @@ def test_the_converted_shipped_tables_are_the_legacy_ones():
         for reason, n in by_reason.items()
         if reason == "no path takes the key"
     )
-    assert len(skipped) == untaken == 68
+    # gfx1201's rows: legacy would run CK there, which aiter does not support.
+    assert len(skipped) == untaken and all("gfx1201" in k for k in skipped)
     # A row some path gets no plan for is held as its cells, as the reader gives them.
     held = {k: convert.cells(v) for k, v in shipped.cells.items()}
     assert held == {k: v for k, v in want.items() if k not in skipped}
@@ -686,14 +688,16 @@ def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch, tmp_path):
         assert tuned_table.limit_lookup(_limit_problem(None)) is None
 
 
-def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
+def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
     monkeypatch, caplog, tmp_path
 ):
+    """A legacy tuned-table variable the legacy code reads for a call v2 takes makes
+    `route_to_v2` raise, naming it and AITER_MOEV2_TUNED_TABLE (todo 2.41)."""
     path = types.SimpleNamespace(
-        entry="api", claims=lambda call: True, graduated_claims=None
+        name="t", entry="api", claims=lambda call: True, graduated_claims=None
     )
     path.tuned_tables = paths.FMOE
-    fhmoe = types.SimpleNamespace(entry="fhmoe", tuned_tables=paths.FHMOE)
+    fhmoe = types.SimpleNamespace(name="f", entry="fhmoe", tuned_tables=paths.FHMOE)
     untabled = types.SimpleNamespace(entry="mega_tp", tuned_tables=None)
     monkeypatch.setattr(paths, "active", lambda: (path,))
     # caplog listens on the root logger; aiter's logger does not propagate.
@@ -705,16 +709,16 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
     monkeypatch.setenv("AITER_CONFIG_FMOE", str(_csv(tmp_path, "m.csv", [_row()])))
     AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
-    with caplog.at_level(logging.WARNING, logger="aiter"):
-        assert paths.route_to_v2({}) is None
-        assert paths.route_to_v2({}) is None
-    warnings = [r for r in caplog.records if "AITER_CONFIG_FMOE set" in r.message]
-    assert len(warnings) == 1
+    for _ in range(2):
+        with pytest.raises(
+            ValueError, match="AITER_CONFIG_FMOE set: .* AITER_MOEV2_TUNED_TABLE"
+        ):
+            paths.route_to_v2({})
     # Legacy FHMoE reads only its own table; the mega paths read none.
     assert paths._unless_handed_back(fhmoe, {}) is fhmoe
     assert paths._unless_handed_back(untabled, {}) is untabled
-    # A caller that cannot hand back (`MoeEngine`, `aiter.moev2.api`) reads the file
-    # the legacy code reads, warned once.
+    # A caller that runs v2 without `route_to_v2` (`MoeEngine`, `aiter.moev2.api`)
+    # reads the file the legacy code reads, warned once.
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="aiter"):
         assert _kernel(tuned_table.lookup(_problem(_row()))) == f"{_CK1}_k"
@@ -755,7 +759,8 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
     _use(monkeypatch)
     assert paths.route_to_v2({}) is path and tuned_table.digest() != shipped_digest
     assert tuned_table.lookup(_problem(_row())).cells == shipped_main
-    assert paths._unless_handed_back(fhmoe, {}) is None
+    with pytest.raises(ValueError, match="AITER_CONFIG_FHMOE set"):
+        paths._unless_handed_back(fhmoe, {})
     assert _kernel(tuned_table.lookup(dedicated)) == named["kernelName1"]
     monkeypatch.delenv("AITER_CONFIG_FHMOE")
     stage2 = _csv(tmp_path, "s.csv", [_row(kernel="fp8")])
@@ -766,7 +771,14 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
     for switch in _STAGE2_FP8_SWITCHES:
         monkeypatch.setenv(switch, "1")
         _use(monkeypatch)
-        assert paths.route_to_v2({}) is None
+        with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_STAGE2_FP8 set") as e:
+            paths.route_to_v2({})
+        assert "AITER_MOEV2=off" in str(e.value)
+        assert "name the table" not in str(e.value)
+        _use(monkeypatch, [_csv(tmp_path, "t.csv", [_row()])])
+        with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_STAGE2_FP8 set"):
+            paths.route_to_v2({})
+        _use(monkeypatch)
         assert tuned_table.digest() != shipped_digest
         cells, _ = tuned_table.stage2_fp8(_problem(_row()))
         assert cells["kernelName1"] == f"{_CK1}_fp8"
@@ -775,16 +787,16 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
     AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
     # Legacy's swiglu_limit table variable: the calls that read that table only.
-    op = types.SimpleNamespace(entry="op", tuned_tables=paths.FMOE)
-    monkeypatch.setattr(paths, "_warned_legacy_tables", set())
+    op = types.SimpleNamespace(name="op", entry="op", tuned_tables=paths.FMOE)
     monkeypatch.setenv(envs.LEGACY_SWIGLU_LIMIT_TABLE, "/limit.csv")
     assert paths._unless_handed_back(op, _op_call()) is op
     assert paths._unless_handed_back(op, _op_call(swiglu_limit=0.0)) is op
     assert paths._unless_handed_back(path, _op_call(swiglu_limit=7.0)) is path
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="aiter"):
-        assert paths._unless_handed_back(op, _op_call(swiglu_limit=7.0)) is None
-    assert "AITER_CONFIG_FMOE_SWIGLU_LIMIT set" in caplog.text
+    with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_SWIGLU_LIMIT set") as e:
+        paths._unless_handed_back(op, _op_call(swiglu_limit=7.0))
+    # The limit lookup reads no table AITER_MOEV2_TUNED_TABLE names.
+    assert "AITER_MOEV2=off" in str(e.value)
+    assert "name the table" not in str(e.value)
 
 
 def test_a_legacy_table_variable_is_read_for_the_calls_of_its_table_only(

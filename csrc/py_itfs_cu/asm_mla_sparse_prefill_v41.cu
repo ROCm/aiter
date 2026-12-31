@@ -151,7 +151,17 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(asm_mla_sparse_prefill_v41_fwd,
     AITER_CHECK(q_nope->dim() == 3, "q_nope must have shape [N,64,512]");
     const int64_t n = q_nope->size(0);
     AITER_CHECK(n >= 0 && n <= 65535, "N must be in [0,65535]");
-    AITER_CHECK(num_splits >= 1 && num_splits <= 16, "num_splits must be in [1,16]");
+    AITER_CHECK(num_splits > 0 && num_splits <= 0x7fffffff, "invalid MLA plan");
+    const int s = static_cast<int>(num_splits & 0xffff);
+    const int body_clusters = static_cast<int>(num_splits >> 16);
+    AITER_CHECK(s >= 1 && s <= 16, "num_splits must be in [1,16]");
+    const int64_t work_rows = n - static_cast<int64_t>(body_clusters) * s;
+    if(body_clusters)
+    {
+        AITER_CHECK((s == 2 || s == 4 || s == 8 || s == 16) &&
+                    work_rows > 0 && work_rows < 256 && work_rows * s <= 256 &&
+                    (n - work_rows) % 256 == 0, "invalid MLA tail plan");
+    }
     AITER_CHECK(softmax_scale == static_cast<float>(1.0 / std::sqrt(512.0)),
                 "Q/O fused asm requires softmax_scale=1/sqrt(512)");
     check_shape(q_nope, "q_nope", {n,64,512});
@@ -184,12 +194,12 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(asm_mla_sparse_prefill_v41_fwd,
         return;
     check_tensor(attn_sink, "attn_sink", device, {AITER_DTYPE_fp32});
     check_shape(attn_sink, "attn_sink", {64});
-    if(num_splits > 1)
+    if(s > 1)
     {
         check_tensor(partial_r, "partial_r", device, {AITER_DTYPE_fp32});
         check_tensor(partial_lse, "partial_lse", device, {AITER_DTYPE_fp32});
-        check_shape(partial_r, "partial_r", {n,num_splits,65,512});
-        check_shape(partial_lse, "partial_lse", {n,num_splits,64});
+        check_shape(partial_r, "partial_r", {work_rows,s,65,512});
+        check_shape(partial_lse, "partial_lse", {work_rows,s,64});
     }
     check_disjoint(
         {{"q_nope",q_nope},{"cos",cos},{"sin",sin},{"positions",positions},
@@ -199,8 +209,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(asm_mla_sparse_prefill_v41_fwd,
          {"kv_indptr_extend",kv_indptr_extend},{"kv_indices_extend",kv_indices_extend},
          {"attn_sink",attn_sink}},
         {{"out",out},{"out_scale",out_scale},
-         {"partial_r",num_splits > 1 ? partial_r : nullptr},
-         {"partial_lse",num_splits > 1 ? partial_lse : nullptr}});
+         {"partial_r",s > 1 ? partial_r : nullptr},
+         {"partial_lse",s > 1 ? partial_lse : nullptr}});
 
     MlaV41FusedArgs args{
         q_nope->data_ptr(),
@@ -220,14 +230,42 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(asm_mla_sparse_prefill_v41_fwd,
         static_cast<uint32_t>(num_splits),
         out->data_ptr(),
         out_scale->data_ptr(),
-        num_splits > 1 ? partial_r->data_ptr() : nullptr,
-        num_splits > 1 ? partial_lse->data_ptr() : nullptr,
+        s > 1 ? partial_r->data_ptr() : nullptr,
+        s > 1 ? partial_lse->data_ptr() : nullptr,
     };
     size_t arg_size = sizeof(args);
-    // Exact adopted CO SHA256: 89624d57a011ce9d9b88ef3ff51025f51eacf1949274afbbf331643f6bd535df.
-    // Keep the packaged path; the new ELF export is intentionally different.
-    static AiterAsmKernel kernel("mla_v41_prologue_cleanup_fallback_merge_v1",
-        "mla_v41/fused_mla_a8w4_qh64_1tg_16mx4_64nx1_sparse_np_v41.co");
-    const int s = static_cast<int>(num_splits);
-    kernel.launch_kernel({&args,&arg_size,s,static_cast<int>(n),1,128,1,1,stream,s,1,1});
+    // Each path lazily loads its own code object. Neither caches the first
+    // invocation's split count. The kernarg layout and grid are unchanged.
+    if(body_clusters)
+    {
+        const int grid_y = body_clusters + static_cast<int>(work_rows);
+        if(s < 8)
+        {
+            static AiterAsmKernel mixSmall("mla_v41_qo_mixed_small",
+                "mla_v41/fused_mla_a8w4_qh64_1tg_16mx4_64nx1_sparse_np_v41_mixed_small.co");
+            mixSmall.launch_kernel({&args,&arg_size,s,grid_y,1,128,1,1,stream,s,1,1});
+            return;
+        }
+        static AiterAsmKernel mixDense("mla_v41_qo_mixed_dense",
+            "mla_v41/fused_mla_a8w4_qh64_1tg_16mx4_64nx1_sparse_np_v41_mixed_dense.co");
+        mixDense.launch_kernel({&args,&arg_size,s,grid_y,1,128,1,1,stream,s,1,1});
+        return;
+    }
+    if(s == 1)
+    {
+        static AiterAsmKernel single("mla_v41_qo_single",
+            "mla_v41/fused_mla_a8w4_qh64_1tg_16mx4_64nx1_sparse_np_v41.co");
+        single.launch_kernel({&args,&arg_size,1,static_cast<int>(n),1,128,1,1,stream,1,1,1});
+        return;
+    }
+    if(s <= 7)
+    {
+        static AiterAsmKernel small("mla_v41_qo_small",
+            "mla_v41/fused_mla_a8w4_qh64_1tg_16mx4_64nx1_sparse_np_v41_small.co");
+        small.launch_kernel({&args,&arg_size,s,static_cast<int>(n),1,128,1,1,stream,s,1,1});
+        return;
+    }
+    static AiterAsmKernel dense("mla_v41_qo_dense",
+        "mla_v41/fused_mla_a8w4_qh64_1tg_16mx4_64nx1_sparse_np_v41_dense.co");
+    dense.launch_kernel({&args,&arg_size,s,static_cast<int>(n),1,128,1,1,stream,s,1,1});
 }

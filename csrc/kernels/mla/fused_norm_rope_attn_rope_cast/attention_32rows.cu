@@ -682,7 +682,8 @@ template <bool RotateQ,
           bool Scheduled       = false,
           bool RangePlan       = false,
           bool MultiTail       = false,
-          VPrefetch PrefetchV  = VPrefetch::Off>
+          VPrefetch PrefetchV  = VPrefetch::Off,
+          bool SelectKScale    = false>
 __device__ __forceinline__ void
 fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {})
 {
@@ -901,18 +902,19 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
                                   PVReuse,
                                   SeparateH64Rows,
                                   SeparateH64Rows,
-                                  PrefetchV>(src,
-                                             end - begin + extend_end - extend_begin,
-                                             tiles,
-                                             reinterpret_cast<char*>(kv_tile),
-                                             q,
-                                             q_scales,
-                                             raw_k,
-                                             o,
-                                             actual_max,
-                                             m,
-                                             l,
-                                             a.softmax_scale * log2e);
+                                  PrefetchV,
+                                  SelectKScale>(src,
+                                                end - begin + extend_end - extend_begin,
+                                                tiles,
+                                                reinterpret_cast<char*>(kv_tile),
+                                                q,
+                                                q_scales,
+                                                raw_k,
+                                                o,
+                                                actual_max,
+                                                m,
+                                                l,
+                                                a.softmax_scale * log2e);
         }
     }
     else
@@ -1480,7 +1482,10 @@ __global__ __launch_bounds__(256, 2) void persistent_length_ordered_forward(
                               512,
                               2,
                               true,
-                              true>(a, make_int4(work[4 * t + i], -1, 0, 0), ranges[i]);
+                              true,  // RangePlan
+                              false, // MultiTail
+                              VPrefetch::Off,
+                              true /* SelectKScale */>(a, make_int4(work[4 * t + i], -1, 0, 0), ranges[i]);
         if(job + 1 < count)
             __syncthreads();
     }

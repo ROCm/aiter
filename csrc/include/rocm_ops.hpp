@@ -319,6 +319,64 @@ namespace py = pybind11;
           py::arg("kid"),                     \
           py::arg("split_k"));
 
+#define OPUS_GEMM_A16W16_GROUPED_LAUNCH_PYBIND \
+    m.def("opus_gemm_a16w16_grouped_launch",   \
+          &opus_gemm_a16w16_grouped_launch,    \
+          "opus_gemm_a16w16_grouped_launch",   \
+          py::arg("XQ"),                       \
+          py::arg("WQ"),                       \
+          py::arg("Y"),                        \
+          py::arg("group"),                    \
+          py::arg("workspace"),                \
+          py::arg("kid"),                      \
+          py::arg("masked"));
+
+#define OPUS_GEMM_A16W16_K_GROUPED_LAUNCH_PYBIND \
+    m.def("opus_gemm_a16w16_k_grouped_launch",   \
+          &opus_gemm_a16w16_k_grouped_launch,    \
+          "opus_gemm_a16w16_k_grouped_launch",   \
+          py::arg("XQ"),                         \
+          py::arg("WQ"),                         \
+          py::arg("Y"),                          \
+          py::arg("grouped_layout"),             \
+          py::arg("C"),                          \
+          py::arg("workspace"),                  \
+          py::arg("kid"),                        \
+          py::arg("seg_len"),                    \
+          py::arg("pad") = true);
+
+#define OPUS_GEMM_A8W8_BLOCKSCALE_GROUPED_LAUNCH_PYBIND \
+    m.def("opus_gemm_a8w8_blockscale_grouped_launch",   \
+          &opus_gemm_a8w8_blockscale_grouped_launch,    \
+          "opus_gemm_a8w8_blockscale_grouped_launch",   \
+          py::arg("XQ"),                                \
+          py::arg("WQ"),                                \
+          py::arg("Y"),                                 \
+          py::arg("x_scale"),                           \
+          py::arg("w_scale"),                           \
+          py::arg("group"),                             \
+          py::arg("workspace"),                         \
+          py::arg("kid"),                               \
+          py::arg("masked"),                            \
+          py::arg("strict") = false);
+
+#define OPUS_GEMM_A8W8_BLOCKSCALE_K_GROUPED_LAUNCH_PYBIND \
+    m.def("opus_gemm_a8w8_blockscale_k_grouped_launch",   \
+          &opus_gemm_a8w8_blockscale_k_grouped_launch,    \
+          "opus_gemm_a8w8_blockscale_k_grouped_launch",   \
+          py::arg("XQ"),                                  \
+          py::arg("WQ"),                                  \
+          py::arg("Y"),                                   \
+          py::arg("x_scale"),                             \
+          py::arg("w_scale"),                             \
+          py::arg("grouped_layout"),                      \
+          py::arg("C"),                                   \
+          py::arg("workspace"),                           \
+          py::arg("kid"),                                 \
+          py::arg("seg_len"),                             \
+          py::arg("pad") = true,                          \
+          py::arg("strict") = false);
+
 #define OPUS_GEMM_A8W8_LAUNCH_PYBIND     \
     m.def("opus_gemm_a8w8_launch",       \
           &opus_gemm_a8w8_launch,        \
@@ -2860,7 +2918,8 @@ namespace py = pybind11;
           py::arg("residual_out"),           \
           py::arg("weight"),                 \
           py::arg("epsilon"),                \
-          py::arg("gemma_norm") = false);    \
+          py::arg("gemma_norm") = false,     \
+          py::arg("model_sensitive") = false); \
     m.def("rmsnorm_quant",                   \
           &aiter::rmsnorm_quant,             \
           py::arg("out"),                    \
@@ -2878,7 +2937,8 @@ namespace py = pybind11;
           py::arg("input"),                  \
           py::arg("weight"),                 \
           py::arg("epsilon"),                \
-          py::arg("gemma_norm") = false);    \
+          py::arg("gemma_norm") = false,     \
+          py::arg("model_sensitive") = false); \
     m.def("qkv_a_rmsnorm_fp4",               \
           &aiter::qkv_a_rmsnorm_fp4,         \
           py::arg("q_out"),                  \
@@ -3095,6 +3155,41 @@ namespace py = pybind11;
           py::arg("scale"),                                           \
           py::arg("use_qk_l2norm_in_kernel"),                         \
           py::arg("output"));
+
+#define PAGED_PREFILL_GFX1201_PYBIND                               \
+    m.def("paged_prefill_gfx1201_fwd",                             \
+          &aiter::paged_prefill_gfx1201_fwd,                       \
+          "gfx1201 causal paged prefill attention (HIP).",         \
+          py::arg("q"),                                            \
+          py::arg("k_cache"),                                      \
+          py::arg("v_cache"),                                      \
+          py::arg("out"),                                          \
+          py::arg("cu_seqlens_q"),                                 \
+          py::arg("seqused_k"),                                    \
+          py::arg("block_table"),                                  \
+          py::arg("softmax_scale"),                                \
+          py::arg("q_scale"));                                     \
+    m.def("paged_prefill_gfx1201_dequant_kv",                      \
+          &aiter::paged_prefill_gfx1201_dequant_kv,                \
+          "gfx1201 INT8 KV cache to BF16 with per-channel scale.", \
+          py::arg("k_cache"),                                      \
+          py::arg("v_cache"),                                      \
+          py::arg("k_scale"),                                      \
+          py::arg("v_scale"),                                      \
+          py::arg("k_out"),                                        \
+          py::arg("v_out"));
+
+#define FLASH_ATTN_FWD_GFX1201_PYBIND                                   \
+    m.def("flash_attn_fwd_gfx1201",                                     \
+          &aiter::flash_attn_fwd_gfx1201,                               \
+          "gfx1201 dense flash-attention forward, BF16, head size 128.", \
+          py::arg("q"),                                                 \
+          py::arg("k"),                                                 \
+          py::arg("v"),                                                 \
+          py::arg("out"),                                               \
+          py::arg("softmax_lse"),                                       \
+          py::arg("softmax_scale"),                                     \
+          py::arg("causal"));
 
 #define GDR_DECODE_PACKED_BF16_PYBIND                  \
     m.def("gdr_decode_packed_bf16",                    \

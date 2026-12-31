@@ -62,6 +62,14 @@ def _row_block_m(row):
     return int(row.get("block_m", BLOCK_SIZE_M))
 
 
+def _named_inter(inter, kernel) -> Buf:
+    """`inter` in the format the activation token of Opus stage 2 `kernel` stands for
+    (`mx_inter`, as for a FlyDSL layout name), if it has one."""
+    token = _ACTIVATION_TOKEN.match(kernel or "")
+    fmt = mx_inter(token["a"]) if token else None
+    return inter if fmt is None else dataclasses.replace(inter, fmt=fmt)
+
+
 @functools.lru_cache(maxsize=2048)
 def _opus_candidates(model_dim, inter_dim, token, stage1) -> tuple:
     """`(stage, kernel, block_m)` of the legacy tuner's `gen_opus_2stages_task` for a
@@ -129,7 +137,7 @@ class _OpusStage1(Stage1):
 
     @property
     def capabilities(self):
-        return with_clamps(a8w4_caps(), RUNTIME_CLAMPS)
+        return with_clamps(a8w4_caps(pads=True), RUNTIME_CLAMPS)
 
     def owns(self, kernel) -> bool:
         return (
@@ -239,7 +247,7 @@ class OpusGemm2(Stage2):
 
     @property
     def capabilities(self):
-        return with_doweight(a8w4_caps())
+        return with_doweight(a8w4_caps(pads=True))
 
     def owns(self, kernel) -> bool:
         return (
@@ -259,10 +267,7 @@ class OpusGemm2(Stage2):
         legacy quantizes the intermediate as for any other name."""
         sort, inter = self.reads(p)
         kernel = params.get("kernel")
-        token = _ACTIVATION_TOKEN.match(kernel or "")
-        fmt = mx_inter(token["a"]) if token else None
-        if fmt is not None:
-            inter = dataclasses.replace(inter, fmt=fmt)
+        inter = _named_inter(inter, kernel)
         if params.get("kernel1", "").startswith(("flydsl_", "opus_moe1_")):
             return (sort, fused_inter(inter.fmt, kernel))
         return (sort, inter)
@@ -331,3 +336,46 @@ class OpusGemm2(Stage2):
 
     def param_space(self, p):
         return opus_param_space(self, p)
+
+
+class OpusGemm2Mxmoe(OpusGemm2):
+    """An Opus stage 2 after an MXMOE stage 1: it reads that stage's sorted
+    intermediate and the auxiliary sort, bound as legacy's `_make_mxfp4_metadata` binds
+    it (no padding: the MXMOE row checks discard padded calls). The legacy tuner does
+    not pair the two, so it has no candidates of its own."""
+
+    name = "opus.gemm2_mxmoe"
+
+    @property
+    def capabilities(self):
+        return a8w4_caps()
+
+    def reads(self, p):
+        return (
+            Buf("sorted", None, rows="aux_sorted"),
+            Buf("inter", None, rows="expert_sorted", scales="mxmoe"),
+        )
+
+    def reads_with(self, p, params):
+        sort, inter = self.reads(p)
+        return (sort, _named_inter(inter, params.get("kernel")))
+
+    def declines_row(self, p, row):
+        # Legacy raises for these before any check that discards the row.
+        if p.inter is not None and p.inter.dtype != dtypes.fp8:
+            return "an MXMOE row with an Opus stage 2 for a q_dtype_a2 other than fp8"
+        if p.in_dtype == dtypes.fp8 and "a1_scale" not in p.features:
+            return "an MXMOE row with an Opus stage 2 for fp8 input without a1_scale"
+        return super().declines_row(p, row)
+
+    def build(self, p, params):
+        return functools.partial(
+            _opus_a8w4.opus_a8w4_stage2_wrapper,
+            kernelName=params.kernel,
+            launch=_opus_a8w4.parse_stage2_config(
+                {"kernelName2": params.kernel}, params.sort_block_m
+            ),
+        )
+
+    def param_space(self, p):
+        return ()
