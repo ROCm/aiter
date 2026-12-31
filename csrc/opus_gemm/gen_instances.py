@@ -24,8 +24,16 @@ from codegen.common import (
     reset_written_paths,
     write_if_changed,
 )
+from opus_gemm_a8w8_blockscale_grouped_common import (
+    A8W8_BLOCKSCALE_GROUPED_CO_DIR,
+    a8w8_blockscale_k_grouped_kids,
+    a8w8_blockscale_m_grouped_kids,
+)
 from opus_gemm_common import (
+    A4W4_BPRESHUFFLE_TAGS,
     A4W4_TAGS,
+    A8W8_MXFP8_BPRESHUFFLE_TAGS,
+    A8W8_MXFP8_TAGS,
     KERNEL_REGISTRY,
     KernelKey,
     OpusGemmInstance,
@@ -51,7 +59,10 @@ from opus_gemm_common import (
 )
 from opus_gemm_grouped_common import (
     A4W4_GROUPED_CO_DIR,
+    A16W16_GROUPED_CO_DIR,
     a4w4_k_grouped_kids,
+    a16w16_k_grouped_kids,
+    a16w16_m_grouped_kids,
 )
 
 
@@ -296,10 +307,15 @@ INPUT_DTYPE_MAP = {
     "a8w8_mxscale_bmm_wave4m2_selfload": ("fp8_t", "fp8_t"),
     "a8w8": ("fp8_t", "fp8_t"),
     "a8w8_blockscale_bpreshuffle_singlebuf": ("fp8_t", "fp8_t"),
+    "a4w4_mxfp4_nt_bpreshuffle_co": ("fp4_t", "fp4_t"),
+    "a4w4_mxfp4_nt_bpreshuffle_small": ("fp4_t", "fp4_t"),
     "a4w4_mxfp4_nt_co": ("fp4_t", "fp4_t"),
     "a4w4_mxfp4_nt_small": ("fp4_t", "fp4_t"),
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": ("fp8_t", "fp8_t"),
     "a8w8_blockscale_mxfp8": ("fp8_t", "fp8_t"),
+    **{
+        tag: ("fp8_t", "fp8_t") for tag in A8W8_MXFP8_TAGS | A8W8_MXFP8_BPRESHUFFLE_TAGS
+    },
     **{tag: ("bf16_t", "bf16_t") for tag in _A16W16_TAGS},
 }
 
@@ -820,6 +836,33 @@ class opus_gemm_codegen:
                 _emit_non_workspace_map(f, arch, "fp32_t")
                 _emit_workspace_map(f, arch)
 
+    def gen_a16w16_grouped_kid_table(self):
+        """Emit the gfx950 grouped kid tables {kid, B_M, B_N, image name stem} of the kids whose
+        images are present (opus_gemm_grouped_common.py), for opus_gemm_grouped.cu."""
+
+        def table(macro, kids):
+            rows = [
+                f'    {{ {kid}, {k.B_M}, {k.B_N}, "{k.name}" }},'
+                for kid, k in sorted(kids.items())
+            ]
+            return f"#define {macro} \\\n" + " \\\n".join(rows) + "\n"
+
+        with open_if_changed(
+            os.path.join(self.working_path, "opus_gemm_a16w16_grouped_kid_table.h")
+        ) as f:
+            f.write(
+                "#pragma once\n"
+                "// SPDX-License-Identifier: MIT\n"
+                "// Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.\n"
+                "//\n"
+                "// Auto-generated. Do not edit. See gen_instances.py:gen_a16w16_grouped_kid_table.\n"
+                "// gfx950 M-grouped kids (images <name>_<nt|nn>.co) and K-grouped kids (images\n"
+                "// <name>_<tn|tn_f32>.co) present: { kid, B_M, B_N, name }.\n"
+                f'#define OPUS_A16W16_GROUPED_CO_DIR "{A16W16_GROUPED_CO_DIR}"\n'
+                + table("OPUS_A16W16_M_GROUPED_KID_TABLE", a16w16_m_grouped_kids)
+                + table("OPUS_A16W16_K_GROUPED_KID_TABLE", a16w16_k_grouped_kids)
+            )
+
     def gen_a4w4_grouped_kid_table(self):
         """Emit the gfx950 MXFP4 K-grouped kid table {kid, B_M, B_N, image name stem} of the kids whose images
         are present (opus_gemm_grouped_common.py), for opus_gemm_grouped.cu.
@@ -839,6 +882,39 @@ class opus_gemm_codegen:
                 "// gfx950 MXFP4 K-grouped kids (images <name>_tn_f32.co) present: { kid, B_M, B_N, name }.\n"
                 f'#define OPUS_A4W4_GROUPED_CO_DIR "{A4W4_GROUPED_CO_DIR}"\n'
                 "#define OPUS_A4W4_K_GROUPED_KID_TABLE \\\n" + " \\\n".join(rows) + "\n"
+            )
+
+    def gen_a8w8_blockscale_grouped_kid_table(self):
+        """Emit the gfx950 FP8 blockscale grouped kid table {kid, B_M, B_N, image name stem} of the kids whose
+        images are present (opus_gemm_a8w8_blockscale_grouped_common.py), for opus_gemm.cu.
+        """
+
+        def table(macro, kids):
+            rows = [
+                f'    {{ {kid}, {k.B_M}, {k.B_N}, "{k.name}" }},'
+                for kid, k in sorted(kids.items())
+            ]
+            return f"#define {macro} \\\n" + " \\\n".join(rows) + "\n"
+
+        header = "opus_gemm_a8w8_blockscale_grouped_kid_table.h"
+        with open_if_changed(os.path.join(self.working_path, header)) as f:
+            f.write(
+                "#pragma once\n"
+                "// SPDX-License-Identifier: MIT\n"
+                "// Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.\n"
+                "//\n"
+                "// Auto-generated. Do not edit. See gen_instances.py:gen_a8w8_blockscale_grouped_kid_table.\n"
+                "// gfx950 M-grouped kids (images <name>_<nt|nn>.co) and K-grouped kids (images\n"
+                "// <name>_<tn|tn_f32>.co) present: { kid, B_M, B_N, name }.\n"
+                f'#define OPUS_A8W8_BLOCKSCALE_GROUPED_CO_DIR "{A8W8_BLOCKSCALE_GROUPED_CO_DIR}"\n'
+                + table(
+                    "OPUS_A8W8_BLOCKSCALE_M_GROUPED_KID_TABLE",
+                    a8w8_blockscale_m_grouped_kids,
+                )
+                + table(
+                    "OPUS_A8W8_BLOCKSCALE_K_GROUPED_KID_TABLE",
+                    a8w8_blockscale_k_grouped_kids,
+                )
             )
 
     def gen_a8w8_kid_dispatch(self, kernels_dict):
@@ -903,6 +979,18 @@ class opus_gemm_codegen:
                 _rows("gfx950", {"a8w8_scale"}, "fp32_t"),
                 "fp32_t",
             )
+            _emit_map(
+                f,
+                "GENERATE_A8W8_MXFP8_KID_DISPATCH_GFX950",
+                _rows("gfx950", A8W8_MXFP8_TAGS, "bf16_t"),
+                "bf16_t",
+            )
+            _emit_map(
+                f,
+                "GENERATE_A8W8_MXFP8_BPRESHUFFLE_KID_DISPATCH_GFX950",
+                _rows("gfx950", A8W8_MXFP8_BPRESHUFFLE_TAGS, "bf16_t"),
+                "bf16_t",
+            )
             for arch in SPLITK_REDUCE_ARCHES:
                 for ctype, dtype_suffix in (
                     ("bf16_t", "BF16"),
@@ -937,28 +1025,42 @@ class opus_gemm_codegen:
             )
 
     def gen_a4w4_kid_dispatch(self, kernels_dict):
-        """Emit the sorted (CU, local kid) launcher table of the gfx950 A4W4 family (layout="plain")."""
-        rows = sorted(
-            (kid, k.name)
-            for kid, k in kernels_dict.items()
-            if isinstance(kid, KernelKey)
-            and kid.family == "a4w4"
-            and kid.gfx == "gfx950"
-            and k.kernel_tag in A4W4_TAGS
-        )
+        """Emit the sorted (CU, local kid) launcher tables of the gfx950 A4W4 family.
+
+        One table per layout, so that each launch entry (opus_gemm_a4w4_launch,
+        opus_gemm_a4w4_bpreshuffle_launch) only reaches the kids of its layout;
+        layout="bpreshuffle" has one more for fp16 output.
+        """
         lines = [
             "#pragma once",
             "// SPDX-License-Identifier: MIT",
             "// Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.",
             "// Auto-generated. Do not edit. See gen_instances.py:gen_a4w4_kid_dispatch.",
-            f"#define GENERATE_A4W4_KID_DISPATCH_GFX950_SIZE {len(rows)}",
-            "#define GENERATE_A4W4_KID_DISPATCH_GFX950" + (" \\" if rows else ""),
         ]
-        lines += [
-            f"    {{ {{ {kid.cu_num}, {kid.kid} }}, &{name}<bf16_t> }},"
-            + (" \\" if index + 1 < len(rows) else "")
-            for index, (kid, name) in enumerate(rows)
-        ]
+        bp_tags = A4W4_BPRESHUFFLE_TAGS
+        for macro, tags, ctype in (
+            ("GENERATE_A4W4_KID_DISPATCH_GFX950", A4W4_TAGS, "bf16_t"),
+            ("GENERATE_A4W4_BPRESHUFFLE_KID_DISPATCH_GFX950", bp_tags, "bf16_t"),
+            ("GENERATE_A4W4_BPRESHUFFLE_FP16_KID_DISPATCH_GFX950", bp_tags, "fp16_t"),
+        ):
+            rows = sorted(
+                (kid, k.name)
+                for kid, k in kernels_dict.items()
+                if isinstance(kid, KernelKey)
+                and kid.family == "a4w4"
+                and kid.gfx == "gfx950"
+                and k.kernel_tag in tags
+                and ctype in k.output_dtypes
+            )
+            lines += [
+                f"#define {macro}_SIZE {len(rows)}",
+                f"#define {macro}" + (" \\" if rows else ""),
+            ]
+            lines += [
+                f"    {{ {{ {kid.cu_num}, {kid.kid} }}, &{name}<{ctype}> }},"
+                + (" \\" if index + 1 < len(rows) else "")
+                for index, (kid, name) in enumerate(rows)
+            ]
         write_if_changed(
             os.path.join(self.working_path, "opus_gemm_a4w4_kid_dispatch.h"),
             "\n".join(lines) + "\n",
@@ -1100,9 +1202,12 @@ void
 """
         parts = [MANIFEST_HEAD]
         for k in kernels_dict.values():
-            # A4W4 launchers take the same arguments as the MXFP8 BMM ones.
+            # A8W8 MXFP8 and A4W4 launchers take the same arguments as the MXFP8 BMM ones.
             if (
                 k.kernel_tag.startswith("a8w8_mxscale_bmm_")
+                or k.kernel_tag in A8W8_MXFP8_TAGS
+                or k.kernel_tag in A8W8_MXFP8_BPRESHUFFLE_TAGS
+                or k.kernel_tag in A4W4_BPRESHUFFLE_TAGS
                 or k.kernel_tag in A4W4_TAGS
             ):
                 parts.append(MANIFEST_BMM_MXSCALE.format(kernel_name=k.name))
@@ -1288,8 +1393,16 @@ void
             for row in self._device_instantiations
             if row.get("splitk_reduce_arch") in SPLITK_REDUCE_ARCHES
         }
+        present_archs.update(
+            _kid_name_arch(row["kid_name"])
+            for row in self._host_instantiations
+            if row.get("uses_splitk_reduce", False)
+        )
         for row in self._device_instantiations:
             name = row["kid_name"]
+            if row.get("uses_splitk_reduce", False):
+                present_archs.add(_kid_name_arch(name))
+                continue
             for arch_prefix in SPLITK_REDUCE_ARCHES:
                 if f"opus_gemm_{arch_prefix}_splitk_" in name:
                     present_archs.add(arch_prefix)
@@ -1394,14 +1507,19 @@ void
             row.get("splitk_reduce_arch") in SPLITK_REDUCE_ARCHES
             or ("flatmm_splitk" in row["kid_name"])
             or ("_splitk_" in row["kid_name"])
+            or row.get("uses_splitk_reduce", False)
             for row in self._device_instantiations
+        ) or any(
+            row.get("uses_splitk_reduce", False) for row in self._host_instantiations
         )
         if needs_reduce_tu:
             self._emit_splitk_reduce_tu()
 
         self.gen_manifest_head(by_symbol)
         self.gen_a16w16_kid_dispatch(kernels_dict)
+        self.gen_a16w16_grouped_kid_table()
         self.gen_a4w4_grouped_kid_table()
+        self.gen_a8w8_blockscale_grouped_kid_table()
         self.gen_a8w8_kid_dispatch(kernels_dict)
         self.gen_a4w4_kid_dispatch(kernels_dict)
         self.gen_bmm_mxscale_kid_dispatch(kernels_dict)

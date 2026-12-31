@@ -227,8 +227,7 @@ def a16w16_caps():
 
 
 def a4w4_caps():
-    """MXFP4 activations and weights, as the a4w4 path runs them: gfx950, no
-    num_local_tokens or caller-quantized activations."""
+    """MXFP4 activations and weights, as the a4w4 path runs them: gfx950."""
     from .mxfp4 import a4w4_caps
 
     return tuple(
@@ -251,6 +250,25 @@ def a8w4_caps():
     )
 
 
+def a16w4_caps():
+    """bf16 activations into MXFP4 weights, GELU only: `quant.a1` quantizes them to
+    MXFP4 for it, as legacy does for any activation but Swiglu, SiTUv2 and Relu2, so
+    the fp4 x fp4 instances run. CK has no bf16 x fp4 instance, and its fp4-weight
+    instances have no gfx942 code (`gen_instances.py`: `#ifndef __gfx942__`)."""
+    from .mxfp4 import a16w4_caps
+
+    return tuple(
+        replace(
+            cap,
+            arch=frozenset({"gfx950"}),
+            activation=frozenset({"gelu"}),
+            features=frozenset({"ep_mask", "num_local_tokens", "doweight_stage1"}),
+            pads=False,
+        )
+        for cap in a16w4_caps()
+    )
+
+
 def mxfp8_caps():
     """mxfp8 activations and weights, gate and up separated: legacy's CK branch takes
     them, though `gen_instances.py` builds no f8 1x32 instance ahead of time."""
@@ -268,8 +286,10 @@ def mxfp8_caps():
 
 def ck_2stage_caps():
     """The `gen_instances.py` build list: f8 and i8 (and f8 x i4) per-tensor/per-token,
-    f8 1x128, fp4 1x32 (fp4 or fp8 activations), and unquantized f16/b16; the f8 1x32
-    calls legacy hands the CK branch, and gate-only Relu2 per-tensor fp8."""
+    f8 1x128, fp4 1x32 (fp4 or fp8 activations, and bf16 ones quantized to fp4 for
+    GELU), and unquantized f16/b16; the f8 1x32 calls legacy hands the CK branch, and
+    gate-only Relu2 per-tensor fp8. Not gfx1201: aiter does not support CK MoE
+    there."""
     return (
         a8w8_per_tensor_caps()
         + relu2_per_tensor_caps()
@@ -279,6 +299,7 @@ def ck_2stage_caps():
         + int8_per_token_caps()
         + int4_per_token_caps()
         + a4w4_caps()
+        + a16w4_caps()
         + a8w4_caps()
         + mxfp8_caps()
         + a16w16_caps()

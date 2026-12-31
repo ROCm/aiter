@@ -460,8 +460,9 @@ produce incorrect results.`
 With `AITER_ONLINE_TUNE=1`, a key with no row is tuned at its first eager call, never
 during graph capture or inside `MoeEngine.forward`; an engine tunes its missing buckets
 in `prepare()`, every rank together. The rows go to a file of the user's, never into the
-package, and later calls find them in c. This is the target; today such calls run the
-legacy flow (3.9).
+package, and later calls find them in c. This is the target (todo 7.4); today v2 runs
+legacy's flow (`dispatch/online.py`): the legacy tuner tunes the key into legacy's main
+table, with legacy's files, lock and command, and v2 reads that table back.
 
 #### e. Default ranking
 
@@ -594,7 +595,8 @@ dispatch would run.
    the executor launches, usually a `functools.partial` of the wrapper with the kernel
    name and the problem's constants bound; the executor adds the tensors (section 3.7).
    The sort and quant segments are chosen like any other, but they are not built.
-   Which variant runs (`sort`, `sort.aux`, `sort.flat` or `sort.quant_a1`; `quant.a1`;
+   Which variant runs (`sort`, `sort.aux`, `sort.flat`, `sort.quant_a1` or
+   `sort.quant_a1_fp8`; `quant.a1`;
    `quant.inter`, or none where the stage 1 quantizes its own input or output) is part
    of the structure, decided in steps a to e. Beyond that they
    have nothing to choose: no kernel name and no `param_space`, only the plan's
@@ -682,7 +684,9 @@ legacy does, since taking them may raise), and a stage 2 may replace the launch
 (`Stage2.launch`). What legacy decides on every MXFP4 call, the resolver decides from
 the problem's call facts (`resolver.for_call`): the fused decode sort with quant
 (`sort.quant_a1` in place of `sort` and `quant.a1`), whether stage 2 writes a row per
-route and reduces them, and the rank-local topk ids. The inline-sort fallback (a tuned
+route and reduces them, and the rank-local topk ids. It does the same for the fp8
+per-1x128 fused decode sort of a `per_1x128` CK 2-stage plan (`sort.quant_a1_fp8` in
+place of `sort` and `quant.a1`). The inline-sort fallback (a tuned
 inline-sort row this call cannot run is discarded with a warning, and the problem is
 resolved again without inline-sort rows) happens before the run, in `LocalDispatch`. A
 1-stage plan runs the sort and its 1-stage segment, a whole-graph plan its one segment.
@@ -722,15 +726,18 @@ above is reached through them:
   explain output ends with `declined: <reason>; the legacy code runs this call`; v2
   logs none of the legacy-format dispatch lines for a declined call, so legacy logs
   them once, as it always did.
-- **What stays on legacy.** `AITER_ONLINE_TUNE=1` calls. v2 does not read legacy's own
-  table variables (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`,
-  `AITER_CONFIG_FMOE_STAGE2_FP8`): a call made while one legacy would read for it is set
-  (for a call that names the FHMoE table only the FHMoE one; the stage-2 FP8 one
-  under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1) goes back to legacy
-  (warned once), and with
-  `AITER_MOEV2_TUNED_TABLE` set as well, it raises, whatever
-  `AITER_MOEV2_TUNED_TABLE_MODE` is. Paths whose legacy code reads none of these tables
-  (`Path.tuned_tables=None`: the mega and gfx1250 grouped paths) never go back over them.
+- **Legacy's table variables.** v2 does not read legacy's own table variables
+  (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`, `AITER_CONFIG_FMOE_STAGE2_FP8`,
+  `AITER_CONFIG_FMOE_SWIGLU_LIMIT`): a call v2 takes while one legacy would read for it
+  is set (for a call that names the FHMoE table only the FHMoE one; the stage-2 FP8 one
+  under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1; the swiglu_limit one
+  for a call that reads that table) raises, naming `AITER_MOEV2_TUNED_TABLE`, which
+  reads legacy tuned CSVs too, or for the stage-2 FP8 and swiglu_limit ones, whose
+  rows v2 reads only from its converted copies, `AITER_MOEV2=off`; so does one under
+  AITER_SELECT=power whose power table has no current v2 copy. A converted shipped
+  table that is stale still sends the call back to legacy (warned once). Calls whose
+  legacy code reads none of these tables (`Path.tuned_tables` None: the mega and
+  gfx1250 grouped paths, and a16w16's gfx1201 small-M calls) never raise over them.
   `MoeEngine` and `aiter.moev2.api`, which have no legacy code to go back to, read the
   files legacy reads instead, for that group of tables (also while a converted copy is
   stale), warned once.
@@ -1226,8 +1233,9 @@ What each part is for:
   (`resolver.candidate_row` raises on any other). Encode any other option in the kernel
   name.
 - **`default_params`**, only for a segment the default ranking lists (`reach =
-  "ranked"`): the parameters it runs at without a tuned row (for a stage 1 also the
-  warning legacy logs then, `default_warning`); `None` otherwise.
+  "ranked"`) or the resolver runs ahead of the dispatch (`"ahead"`): the parameters it
+  runs at without a tuned row (for a stage 1 also the warning legacy logs then,
+  `default_warning`); `None` otherwise.
 - **`metadata_fields`**: `MOEMetadata` fields the segment sets
   (`aiter/moev2/execute/metadata.py`), for example `has_bias`. The resolver derives
   `fuse_quant`, `skip_inter_quant` and `output_aux` from the boundaries and asserts if a
@@ -1312,6 +1320,11 @@ Then register the path's name where the code and the tests list paths:
 - `tests/moe_dispatch/known_unclaimed.py`: the entries of the keys the path now takes
   go (the check fails on an entry no key matches). A key legacy runs that no path takes
   must be listed there.
+- `tests/moe_dispatch/known_call_gaps.py`: a gap the path now takes goes (its probe in
+  `tests/test_moev2_coverage.py` fails). A call the path refuses for a reason the key
+  grid does not hold (a call argument, state such as a registered presort, an arch
+  outside the grid, another entry) must be listed there, and a new entry parameter
+  classified.
 
 ### 6.5 Decide how dispatch reaches it: `reach`
 
@@ -1323,6 +1336,7 @@ Then register the path's name where the code and the tests list paths:
 | `"tuned"` | Only tuned rows run it, as in legacy | It is in no ranking entry, and some shipped row runs it |
 | `"hibernating"` | Nothing ships that runs it; only a user's v2 tuned table (`AITER_MOEV2_TUNED_TABLE`) or a test | It is in no ranking entry, no shipped row runs it, and it has a GPU test in `tests/moe_dispatch/hibernating.py` |
 | `"ranked"` | Some default-ranking structure lists it | It is in a ranking entry |
+| `"ahead"` | Legacy runs it before its dispatch, from call facts (`ahead_of_dispatch`); the resolver runs it where it is feasible, ranking nothing and reading no tuned row | It is in no ranking entry, and it is `ahead_of_dispatch` (only such segments are) |
 
 A v2-only family with no shipped rows starts as `"hibernating"`. Register its GPU test:
 

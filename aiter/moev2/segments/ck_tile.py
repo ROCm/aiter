@@ -46,6 +46,7 @@ from .base import FIXED_SWIGLU, Cap, DefaultKernels, Params, RowRejection, with_
 from .defaults import default_ksplit, default_nt, tunable
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
+    _fp8_gate_up_unsupported,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
@@ -222,7 +223,10 @@ def cktile_moe_stage1(
                 raise ValueError(
                     "topk_ids are required for CK-Tile split-k bias handling"
                 )
-            expert_ids = topk_ids.view(-1) if topk_ids is not None else None
+            # A column step flattens to a strided view, and the kernels read packed ids.
+            expert_ids = (
+                topk_ids.contiguous().view(-1) if topk_ids is not None else None
+            )
             if bias1 is not None and activation == ActivationType.Silu:
                 aiter.silu_and_mul_bias(out, valid_out, expert_ids, bias1)
             elif bias1 is not None and activation == ActivationType.Swiglu:
@@ -427,6 +431,20 @@ def flydsl_mxfp4(p) -> bool:
     )
 
 
+def fp8_gate_up_unsupported(p) -> bool:
+    """fp8 activations on gfx950 with a gate/up layout FlyDSL's fp8 stage 1 does not
+    read (`_fp8_gate_up_unsupported`): legacy raises for them where its heuristic
+    would reach CK, so CK-Tile lists and runs nothing for them."""
+    return _fp8_gate_up_unsupported(
+        p.arch,
+        p.quant_type,
+        p.act_in.dtype,
+        p.w1.dtype,
+        p.gate_mode,
+        p.layout.gate_up_interleave,
+    )
+
+
 def cktile_split_k(p, ksplit=None) -> bool:
     """The legacy CK-Tile split-K branch: preshuffled MXFP4 weights, not fp4 Swiglu, with
     a split-K (`ksplit`, else the default) above 1 or `swiglu_mxfp4_bf16_cktile`.
@@ -521,7 +539,18 @@ def cktile_branch(p, ksplit, tuned_row) -> DefaultKernels | None:
     )
 
 
+_FEATURES = frozenset(
+    {"ep_mask", "bias1", "bias2", "doweight_stage1", "num_local_tokens"}
+)
+
+
 def cktile_caps():
+    """bf16, MXFP4 or mxfp8 activations; the caller's activation scales only with
+    mxfp8 ones (fp8 activations passed with their a1_scale, which `quant.a1` sorts):
+    the MXFP4 branches split K, and legacy hands such a stage 1 the activations cast
+    to bf16 on preshuffled weights. No doweight_stage1 with bf16 activations: the
+    stage 2 instances multiply by the routing weights, which legacy leaves to stage 1
+    and passes as a null pointer, and the call faults (todo 5.5)."""
     return (
         Cap(
             arch=A16W4_ARCHS,
@@ -532,7 +561,7 @@ def cktile_caps():
             activation=frozenset({"swiglu", "situv2", "relu2"}),
             gate_mode=frozenset({"separated", "interleave"}),
             g1u1=frozenset({True, False}),
-            features=frozenset({"ep_mask", "bias1", "bias2", "doweight_stage1"}),
+            features=_FEATURES - {"doweight_stage1"},
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -545,7 +574,7 @@ def cktile_caps():
             activation=frozenset({"silu", "gelu", "swiglu", "situv2"}),
             gate_mode=frozenset({"separated"}),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2", "doweight_stage1"}),
+            features=_FEATURES,
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -558,7 +587,7 @@ def cktile_caps():
             activation=frozenset({"silu", "swiglu", "situv2"}),
             gate_mode=frozenset({"separated", "interleave"}),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2", "doweight_stage1"}),
+            features=_FEATURES | {"act_scales", "a1_scale"},
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -656,6 +685,8 @@ class CktileGemm1(Stage1):
         )
 
     def declines_row(self, p, row):
+        if fp8_gate_up_unsupported(p):
+            return "fp8 activations with separated gate/up (legacy raises)"
         kn2 = str(row.get("kernelName2", "") or "").strip()
         if kn2.startswith("flydsl_"):
             # The tuned FlyDSL branch runs CK stage 1 under the alias name.
@@ -828,7 +859,7 @@ class CktileGemm2(Stage2):
             if stage1 is None:
                 return ()
             return (Params(kernel=kernel_names.CKTILE_ALIAS, block_m=stage1.block_m),)
-        if not _tuned_a8w4(p):
+        if not _tuned_a8w4(p) or fp8_gate_up_unsupported(p):
             return ()
         names = (
             (f"cktile_a8w4_bm{block_m}", block_m) for block_m in CKTILE_A8W4_BLOCK_MS

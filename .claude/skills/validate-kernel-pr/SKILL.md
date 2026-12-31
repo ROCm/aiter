@@ -18,14 +18,12 @@ three:
    failing against the reference, a JIT path that no-ops on cache miss.
 
 Output is `validation_report.json`: deterministic execution evidence kept separate from
-`review-pr`'s advisory judgement. A review may consume it only when `repo.head` matches the exact
-PR head; a review written without one must mark validation `NOT RUN`.
+`review-pr`'s judgement. It is a tool a person runs on purpose, on a GPU, when they decide to
+execute the PR's code; `review-pr` does not run it. A review cites a report like any other report
+of a run: only when `repo.head` matches the exact PR head, and as the run of whoever made it.
 
-The two skills stay split at judgement, not at invocation. `review-pr` triages whether a PR has
-runtime surface at all and, when it does and the PR ships a single target, runs this script itself
-rather than asking a human to. Everything below is still produced here and merely consumed there:
-the executor never writes an advisory verdict, and `review-pr` never manufactures evidence it did
-not get from a report.
+The executor never writes a review verdict, and a review never manufactures evidence it did not
+get from a report.
 
 ---
 
@@ -65,7 +63,7 @@ gh pr diff "$PR" --repo "$REPO" > "/tmp/pr-$PR.patch"
 ```
 
 For a local candidate with no remote head, omit `--head-sha`. The report then records
-`repo.head: null`; it remains useful locally but `review-pr` will reject it as PR evidence.
+`repo.head: null`; it remains useful locally but is no evidence for a PR's head.
 
 | flag | meaning |
 |---|---|
@@ -586,7 +584,7 @@ a seeded defect, and these have not been:
 - It does not replace `review-pr`. It produces evidence; the judgement stays there.
 - It does not write findings about design, style, or API shape.
 - It does not perform a merge or publish a decision. A `BLOCK` is reproducible executor evidence;
-  `review-pr` keeps its separate advisory verdict.
+  `review-pr` keeps its separate verdict.
 - It does not validate an architecture it has no device for.
 
 ---

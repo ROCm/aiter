@@ -147,6 +147,12 @@ def _x_scales(k, per_row, split, scale_src, G, R, srow_of, tx, acc_rows):
     return pre_a, post_a, _group_hook(k, acc_rows)
 
 
+def _w_factor(bits, fp8w):
+    """An output channel's W factor from its i32: fd2's exponent, or fp8 W's f32
+    scale."""
+    return bits.bitcast(fx.Float32) if fp8w else _channel_factor(bits)
+
+
 def task_thread(tx, lane, wave):
     """(tx, lane, wave, lane // 16, lane % 16): a GEMM task's view of its thread."""
     return tx, lane, wave, lane // 16, lane % 16
@@ -173,6 +179,7 @@ def gemm1_task(
     wide=False,
     after_k=None,
     per_row=False,
+    fp8w=False,
 ):
     """gemm1 of rows [row0, row0 + n_valid) on expert ``e``, inter cols [nb NI, (nb + 1)
     NI) (``wide``: a2 from row0's 64-bit base). A: ``a_src()`` -> (address, bytes), row
@@ -180,7 +187,8 @@ def gemm1_task(
     ``srow_of(r)`` (one per 128-K group, ``per_row`` one). ``wait()``: before the A
     loads; ``split``: ratio loads before, their stores after the first A tile's loads;
     ``done()``: wave 0 once a2 is written; ``after_k()``: right after the K loop (the
-    task waits for nothing more)."""
+    task waits for nothing more). ``fp8w``: fp8 W, ``a["w1e"]`` its f32 per-channel
+    scales."""
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G1N, G2N = k.H, k.I, k.BM, k.G1N, k.G2N
     N2 = 2 * I
@@ -215,6 +223,7 @@ def gemm1_task(
         arg_a=arg_a,
         a_num_bytes=a_num_bytes,
         TR=True,
+        FP8W=fp8w,
     )
 
     def acc_rows(acc, goff):
@@ -236,7 +245,7 @@ def gemm1_task(
         MR = R // 16
         rows = [mi * 16 + lane_mod_16 for mi in range(MR)]
         valid = [r < n_valid for r in rows]
-        fac = {key: _channel_factor(v) for key, v in exps.items()}
+        fac = {key: _w_factor(v, fp8w) for key, v in exps.items()}
         rsc = [fx.Float32(k.lds_f32[k.RATIO // 4 + G1N * BM + r]) for r in rows]
         ys = {}
         for mi in range_constexpr(MR):
@@ -346,13 +355,14 @@ def gemm2_task(
     lgkm_wait=False,
     raw_scales=False,
     after_k=None,
+    fp8w=False,
 ):
     """gemm2 of a2 rows [row0, row0 + n_valid) on expert ``e``, out cols [nb NO, (nb +
     1) NO): A as gemm1_task's, scales ``a["a2s"]``. ``before(R)``: first in pre_a, ->
     data for ``weights(R, data, mi)`` (the route weights of this lane's rows of 16-row
     block mi) and ``scatter(R, data)`` (sends the bf16 LDS tile [R, NO]); ``wait`` /
     ``split``: as gemm1_task's; ``raw_scales``: _ratio_store's ``raw``; ``after_k()``:
-    right after the K loop."""
+    right after the K loop; ``fp8w``: as gemm1_task's (``a["w2e"]``)."""
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G2N, NO, NOW, NC2 = k.H, k.I, k.BM, k.G2N, k.NO, k.NOW, k.NC2
     col0 = nb * NO + wave * NOW
@@ -376,6 +386,7 @@ def gemm2_task(
         arg_a=arg_a,
         a_num_bytes=a_num_bytes,
         TR=False,
+        FP8W=fp8w,
     )
 
     def ratio4(base_f32, mi):
@@ -399,7 +410,7 @@ def gemm2_task(
     def epilogue(R, acc, data):
         """acc * fin * channel factor * route weight -> bf16 LDS tile [R, NO] -> scatter."""
         MR = R // 16
-        fac = [_channel_factor(x) for x in exps]
+        fac = [_w_factor(x, fp8w) for x in exps]
         lds_bf16 = lds_typed_ptr(k.lds_i32, T.bf16)
         vals = {}
         for mi in range_constexpr(MR):
