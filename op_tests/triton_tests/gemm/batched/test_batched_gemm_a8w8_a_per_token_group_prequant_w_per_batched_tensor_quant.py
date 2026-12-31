@@ -221,3 +221,54 @@ def test_batched_gemm_a8w8_prequant_transpose_bm_in(b, m, n, k, transpose_bm, ba
         backend=backend,
     )
     triton.testing.assert_close(a, b_out, atol=0.1, rtol=0.1)
+
+
+# (m, n, k) of the two MLA absorb multiplies of a 16-head rank with FP8 weights
+@pytest.mark.parametrize("m, n, k", [(1201, 256, 512), (4096, 512, 192)])
+def test_batched_gemm_a8w8_prequant_large_m_repeated_calls(m, n, k):
+    """The tuned config must give the same bits on every call as a small tile.
+
+    A miscompiled tile returns wrong values only in some calls and only for a few
+    rows, so one call with a tolerance does not see it.
+    """
+    b = 16
+    torch.manual_seed(0)
+    # Heavy-tailed activations, and weights that fill the FP8 range, as in a
+    # checkpoint with one scale per tensor.
+    x = torch.randn((m, b, k), device="cuda") * torch.exp(
+        1.5 * torch.randn((m, b, k), device="cuda")
+    )
+    x = (0.1 * x).to(torch.bfloat16)
+    weight = torch.randn((b, n, k), device="cuda")
+    w_scale = weight.abs().amax(dim=(1, 2)) / torch.finfo(e4m3_type).max
+    weight = (weight / w_scale[:, None, None]).to(e4m3_type)
+
+    def run(config=None):
+        return batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant(
+            x,
+            weight,
+            w_scale,
+            group_size=128,
+            dtype=torch.bfloat16,
+            transpose_bm=True,
+            transpose_bm_in=True,
+            config=config,
+            backend="triton",
+        )
+
+    expected = run(
+        {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+            "waves_per_eu": 2,
+            "matrix_instr_nonkdim": 16,
+            "cache_modifier": ".cg",
+        }
+    )
+    # As few as 1 wrong call in 500 for (1201, 256, 512), hence the many repeats.
+    calls = 3000
+    wrong = [n for n in (int((run() != expected).sum()) for _ in range(calls)) if n]
+    assert not wrong, f"{len(wrong)} of {calls} calls differ, values: {wrong[:20]}"
