@@ -157,7 +157,7 @@ def chunk_kimi_delta_attn(
         out (torch.Tensor, optional):
             Caller-owned output buffer, same shape as `v`, and contiguous.
             Written in place by FlashKDA; off FlashKDA the output is copied
-            into it. Required with `state_cache`. It must not overlap `v`.
+            into it. Required with `state_cache`.
         state_cache (torch.Tensor, optional):
             Paged fp32 V-first cache `[slots, HV, V, K]`. Replaces
             `initial_state`: sequence `n` is row `state_indices[n]`. Each

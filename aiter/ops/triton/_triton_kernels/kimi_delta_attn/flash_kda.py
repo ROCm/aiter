@@ -1622,7 +1622,7 @@ def flash_kda_fwd(
                             value from the head count; <= 0 disables it.
         out:                Optional output buffer, same shape as ``v``, and
                             contiguous: it is written in place rather than
-                            packed by ``input_guard``. It must not overlap ``v``.
+                            packed by ``input_guard``.
         state_cache:        Optional paged fp32 V-first cache ``[slots, H, V, K]``.
                             Each slot's ``[H, V, K]`` plane must be dense;
                             ``stride(0)`` may be padded. This tensor is not
@@ -2246,6 +2246,10 @@ def flash_kda_fwd(
             CM_OUT=CM_OUT_STORE,
         )
     else:
+        # The redo launch reads v after the first launch wrote out: an out that
+        # shares v's memory needs v copied first.
+        if o.untyped_storage().data_ptr() == v.untyped_storage().data_ptr():
+            v = v.clone()
         _launch_k2(
             v_input=v,
             out=o,

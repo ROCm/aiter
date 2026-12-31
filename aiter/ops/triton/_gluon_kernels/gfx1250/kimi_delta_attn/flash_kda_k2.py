@@ -6,7 +6,10 @@ import functools
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from aiter.ops.triton._gluon_kernels.common.utils import fast_sigmoid
+from aiter.ops.triton._gluon_kernels.common.utils import (
+    fast_sigmoid,
+    scale_to_fp16_range,
+)
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.device_info import get_num_xcds
@@ -237,12 +240,19 @@ def _solve(h_op, kdT, vT, beta, invT, MMA: gl.constexpr, HAS_V: gl.constexpr):
     tmp = gl.amd.gfx1250.wmma(h_op, kdT, zero)
     if HAS_V:
         u = (vT - tmp) * beta[None, :]
+        # With a large state u leaves fp16 range (inf, then NaN output) unless
+        # scaled down first, per V column. Without v (the A_seg chain, h starting
+        # at I) |u| <= 1: keys are unit norm, beta <= 1 and the decay <= 1.
+        u, e = scale_to_fp16_range(u, 1)
     else:
         u = -tmp * beta[None, :]
     u_op = gl.convert_layout(
         u.to(invT.dtype), gl.DotOperandLayout(0, MMA, 8), assert_trivial=True
     )
-    return gl.amd.gfx1250.wmma(u_op, invT, zero)
+    big_u = gl.amd.gfx1250.wmma(u_op, invT, zero)
+    if HAS_V:
+        big_u = big_u * gl.exp2(e)[:, None]
+    return big_u
 
 
 @gluon.jit
@@ -671,7 +681,13 @@ def k2_c_gluon(
             qd = s_qd.index(cur).slice(i * C, C).load(A_OP_O)
             mqk = s_im.index(cur).slice((2 * i + 1) * C, C).load(A_OP_O)
             o = gl.amd.gfx1250.wmma(qd, _b_op_o(h, gl.bfloat16, MMA_O), zero_o)
-            o = gl.amd.gfx1250.wmma(mqk, _b_op_o(U, mqk.dtype, MMA_O), o)
+            # U can leave fp16 range where u does not: scaled per V column too.
+            U_s, e = scale_to_fp16_range(U, 1)
+            e = gl.convert_layout(e, gl.SliceLayout(0, MMA_O))[None, :]
+            o = gl.amd.gfx1250.wmma(
+                mqk, _b_op_o(U_s, mqk.dtype, MMA_O), o * gl.exp2(-e)
+            )
+            o = o * gl.exp2(e)
             if NORM:
                 gt_o = s_g.index(cur).slice(i * C, C).load(MMA_O)
                 o = _gnorm(o, gt_o, w_n, norm_eps, s_ss, V)
