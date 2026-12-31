@@ -59,6 +59,7 @@ from .gemm_ring import (
     _Ring,
     _rounds,
     load_all,
+    ring_depth,
 )
 from .mega_moe_config import FUSED_TOKEN_BUCKETS, nearest_token_bucket
 
@@ -167,8 +168,13 @@ _REPORTED_NAMES = set()
 
 
 def shared_ksplits(model_dim, splits=SHARED_KSPLITS):
-    """The K splits of ``splits`` GEMM1's tiles run for ``model_dim``: those whose slices are whole 128-K steps."""
-    return tuple(split for split in splits if model_dim % (_STEP_K * split) == 0)
+    """The K splits of ``splits`` GEMM1's tiles run for ``model_dim``: those whose slices are whole 128-K steps, two or
+    more (the ring's K loop, gemm_ring.ring_depth)."""
+    return tuple(
+        split
+        for split in splits
+        if model_dim % (_STEP_K * split) == 0 and model_dim >= 2 * _STEP_K * split
+    )
 
 
 def kernel_name_ksplit(name):
@@ -522,6 +528,7 @@ def make_shared_gemm1(
     kt = model_dim // _STEP_K
     kh = kt // ksplit
     kt2 = inter_dim // _STEP_K
+    pf, nbuf = ring_depth(kh, pf, nbuf)
     ring = _Ring(
         kt=kh,
         mr=bm // 16,
@@ -809,6 +816,7 @@ def make_shared_gemm2(
     assert nw in (4, 8) and g2_cols in (32 * nw, 64 * nw)
     assert bm * g2_cols <= 64 * 64 * nw, "accumulators of a wave"
     assert bm in SHARED_TILE_ROWS
+    pf, nbuf = ring_depth(kt, pf, nbuf)
     ring = _Ring(
         kt=kt,
         mr=bm // 16,

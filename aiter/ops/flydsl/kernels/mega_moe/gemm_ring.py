@@ -100,12 +100,21 @@ def _lane_ids(unit_zero):
     return lane, lane % 16, lane // 16, wave
 
 
+def ring_depth(kt, pf, nbuf):
+    """(weight lead, stages) of a ``kt``-step K loop asked for ``pf`` and ``nbuf``: at most the loop's steps, so that
+    a short K keeps the ring (2 steps: one ahead, over three stages, one of them never filled).
+    """
+    nbuf = min(nbuf, max(kt, 3))
+    return min(pf, nbuf - 2), nbuf
+
+
 class _Ring:
     """One ring K loop: ``kt`` 128-K steps over ``mr`` 16-row tiles, ``a_bytes``
     activation bytes a row and step, ``n_mma`` MFMAs a row tile and step."""
 
     def __init__(self, *, kt, mr, a_bytes, n_mma, nw, pf, nbuf, act_mr=None):
-        assert nbuf >= pf + 2 and 0 < pf < kt and nbuf <= kt
+        # nbuf <= kt + 1: the stages issued ahead of the loop (nbuf - 1) are steps of the loop, which its waits count.
+        assert nbuf >= pf + 2 and 0 < pf < kt and nbuf <= kt + 1
         self.kt, self.mr, self.a_bytes, self.n_mma = kt, mr, a_bytes, n_mma
         self.pf, self.nbuf = pf, nbuf
         self.slots = mr * a_bytes // 64
@@ -345,6 +354,7 @@ def make_ring_gemm1(
     n_wave = tile_n // nw
     ni = n_wave // 32
     assert n_wave % 64 == 0 and model_dim % 512 == 0
+    pf, nbuf = ring_depth(model_dim // _STEP_K, pf, nbuf)
     ring = _Ring(
         kt=model_dim // _STEP_K,
         mr=bm // 16,
@@ -840,6 +850,7 @@ def make_ring_gemm2(
         run_reads = {"a_ahead": True, "sa_halves": True}
     ni = bn // 16 // nw
     assert ni % 2 == 0 and inter_dim % 256 == 0
+    pf, nbuf = ring_depth(inter_dim // _STEP_K, pf, nbuf)
     ring = _Ring(
         kt=inter_dim // _STEP_K,
         mr=bm // 16,

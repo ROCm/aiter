@@ -4466,9 +4466,12 @@ def compile_mega_moe_large_m(
         dn = r // gm
         return m0 + (r - dn * gm), dn
 
-    def _c_decode(c_word, c_sc_raw, c_lane, c_valid_k):
-        # Every lane must run it (ds_bpermute).
-        sc_b = fx.Int32(ds_bpermute(T.i32, (c_lane & fx.Int32(~7)) * fx.Int32(4), c_sc_raw))
+    def _c_decode(c_word, c_sc_raw, c_lane, c_valid_k, c_sc_lane=None):
+        # Every lane must run it (ds_bpermute). c_sc_lane: the lane holding this lane's scale (default: the first of
+        # its eight).
+        if c_sc_lane is None:
+            c_sc_lane = c_lane & fx.Int32(~7)
+        sc_b = fx.Int32(ds_bpermute(T.i32, c_sc_lane * fx.Int32(4), c_sc_raw))
         sc_b = c_valid_k.select(sc_b, fx.Int32(0))
         c_word = c_valid_k.select(fx.Int32(c_word), fx.Int32(0))
         c_sc = (sc_b << fx.Int32(23)).bitcast(fx.Float32)
@@ -4539,7 +4542,7 @@ def compile_mega_moe_large_m(
             if const_expr(DECODE):
                 # Each of the five substeps needs eight scales. Load the contiguous 40 bytes
                 # in one instruction per route, then broadcast from the corresponding eight lanes.
-                assert U == 5 and not C_NORM
+                assert U == 5
                 scale0 = (c_ec - c_lane) // fx.Int32(8)
                 sc_b = buffer_load(c_srsrcs[c_k], scale0 + c_lane, vec_width=1, dtype=T.i8,
                     mask=c_lane < fx.Int32(8 * U), cache_modifier=C_LOAD_CACHE)
@@ -4556,8 +4559,11 @@ def compile_mega_moe_large_m(
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
             if const_expr(C_NORM):
+                # decode: the substep's eight scales sit in lanes 8u .. 8u + 7 of the one load.
+                c_sc_lane = c_lane // fx.Int32(8) + fx.Int32(8 * u) if DECODE else None
                 for c_k in range_constexpr(C_TOPK):
-                    c_acc = c_acc + _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]) * c_coefs[c_k]
+                    c_acc = c_acc + _c_decode(
+                        vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k], c_sc_lane) * c_coefs[c_k]
                 _c_store(c_ec, u, c_acc * _c_gain(c_gain_rsrc, c_ec + fx.Int32(u * 64)), c_shared, c_out_rsrc)
                 continue
             if const_expr(C_ROUTE_I8):

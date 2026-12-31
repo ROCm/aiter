@@ -205,10 +205,12 @@ def _no_chip(*args):
     raise RuntimeError("no gfx arch")
 
 
-@pytest.mark.parametrize("model_dim, splits", [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4))])
+@pytest.mark.parametrize(
+    "model_dim, splits", [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4)), (512, (1, 2))]
+)
 def test_ksplits_divide_the_k_steps(monkeypatch, model_dim, splits):
-    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5); the preload builds those
-    where the dense tuned table cannot be read."""
+    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5), two or more (512's 4 take
+    no 4); the preload builds those where the dense tuned table cannot be read."""
     assert shared_expert.shared_ksplits(model_dim) == splits
     for dense in (*shared_expert.SHARED_KSPLITS, 3):
         monkeypatch.setattr(shared_expert, "dense_kernel_ksplit", lambda *a, d=dense: d)
@@ -437,7 +439,9 @@ def test_small_route_shared_config(layout):
             bm=tile[0],
             g1_cols=tile[1],
             ring=small._shared_ring(tile[0], False),
-        ) + small._plan_lds_bytes(epr, world, config.gemm1_knobs.local_counts) <= (
+        ) + small.small_m_plan_lds_bytes(
+            epr, world, config.gemm1_knobs.local_counts
+        ) <= (
             80 << 10
         )
         expected = (

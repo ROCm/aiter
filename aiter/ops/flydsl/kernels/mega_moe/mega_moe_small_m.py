@@ -63,16 +63,21 @@ from .mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     M31_A4_CAPACITY,
     M31_EP8_LAYOUT,
+    SMALL_M_CTA_LDS_BYTES,
+    SMALL_M_GEMM2_STAGES,
     SMALL_M_MAX_MTPR,
     SMALL_M_PAYLOAD_ABI_BYTES,
     MegaMoEConfig,
     fused_limit_violation,
     fused_quant,
     m31_a4_config,
+    m31_full_a4w4_act_violation,
     nearest_token_bucket,
     select_fused_config,
     small_m_cu_supported,
+    small_m_gemm2_stages,
     small_m_max_mtpr,
+    small_m_plan_lds_bytes,
 )
 from .mega_moe_fused_gemm import AddrBuffer, load_at, store_at
 from .quant import pack_mx_fp4_words
@@ -198,18 +203,6 @@ def _shared_ring(bm, oai=False):
     return (1, 3, 1, 3) if oai else (1, 3, 2, 4)
 
 
-def _plan_lds_bytes(experts_per_rank, npes, local_counts):
-    """LDS bytes of the small-input kernel past its pool: the work word and the plan tables (SharedStorage)."""
-    plan_chunks = (experts_per_rank + 63) // 64
-    return (
-        16
-        + 2 * plan_chunks * 64 * 4
-        + (plan_chunks * 64 * npes * 4 if local_counts else 0)
-    )
-
-
-# A small-input CTA's LDS: two CTAs a CU share its 160 KiB.
-_SMALL_M_CTA_LDS_BYTES = 80 * 1024
 # m31_prepacked: bytes a row of the caller's MXFP4 rows (shared.routed_fp4), the M3.1 hidden size's 3072 FP4
 # payload bytes then its 192 E8M0 scale bytes (16-byte aligned rows).
 _FA4_ROW_BYTES = 6144 // 2 + 6144 // 32
@@ -1533,7 +1526,12 @@ def compile_mega_moe_small_m(
     # GEMM1 units and GEMM2 tiles run the gemm_ring cores: their weights pf 128-K steps ahead and their activation
     # rows through an nbuf-stage LDS DMA ring; each wave owns the m-tile's rows x 32 intermediate (GEMM1) or 64 hidden
     # (GEMM2) columns. At V4-Pro's model dim the GEMM2 weights go one step ahead (two spill).
-    ring_pf1, ring_nb1, ring_pf2, ring_nb2 = 2, 4, (2 if model_dim <= 5120 else 1), 6
+    ring_pf1, ring_nb1, ring_pf2, ring_nb2 = 2, 4, (2 if model_dim <= 5120 else 1), SMALL_M_GEMM2_STAGES
+    if sort_block_m <= 64:
+        # Fewer GEMM2 stages where a wide intermediate dim's scales take their LDS.
+        ring_nb2 = small_m_gemm2_stages(world_size=int(fuse_npes), experts_per_rank=int(experts_per_rank),
+            inter_dim=inter_dim, rows=sort_block_m, waves=NUM_WAVES, local_counts=bool(local_counts))
+        assert ring_nb2, f"inter_dim={inter_dim}: past the LDS of a small-input CTA"
     # The knobs below (Gemm1Knobs) are those of the arrive kernels with FP8 payload rows and BF16 combine rows.
     ARRIVE = bool(arrive)
     ARRIVE_BF16 = ARRIVE and bf16_rows_always and A8_OPT and not tok_done and not g1_pair
@@ -1646,8 +1644,8 @@ def compile_mega_moe_small_m(
     # SharedStorage below).
     plan_chunks = (fz_epr + 63) // 64
     plan_src_words = plan_chunks * 64 * fz_npes if LOCAL_COUNTS else 4
-    lds_bytes = lds_pool_bytes + _plan_lds_bytes(fz_epr, fz_npes, LOCAL_COUNTS)
-    assert grid_mult <= 2 and lds_bytes <= _SMALL_M_CTA_LDS_BYTES, (grid_mult, lds_bytes)
+    lds_bytes = lds_pool_bytes + small_m_plan_lds_bytes(fz_epr, fz_npes, LOCAL_COUNTS)
+    assert grid_mult <= 2 and lds_bytes <= SMALL_M_CTA_LDS_BYTES, (grid_mult, lds_bytes)
     # arrive: see the note above _HDR_COUNT_BITS. The headers and arrival words follow the launch-parity halves of
     # the expert counters and slots; one lane an expert sums the headers, and the owner counts its routes in the pool.
     assert not ARRIVE or (tok_counters and not LOCAL_COUNTS and plan_chunks == 1
@@ -3373,6 +3371,9 @@ class SmallMRuntime:
             if not (quant == "a4w4" and self.mtpr in (256, 512)
                     and (self.world_size, self.epr, self.model_dim, self.inter_dim) == M31_EP8_LAYOUT):
                 raise ValueError("m31_full_a4w4 requires M3.1 EP8 A4W4 and capacity 256 or 512")
+            violation = m31_full_a4w4_act_violation(self.act, self.swiglu_limit)
+            if violation is not None:
+                raise ValueError(violation)
         # Built directly, the runtime checks the kernels' limits MegaMoEV2 checks, instead of failing at compile.
         violation = fused_limit_violation(
             arch=get_gfx_runtime(), world_size=self.world_size, model_dim=self.model_dim,
@@ -3381,6 +3382,8 @@ class SmallMRuntime:
         )
         if violation is not None:
             raise ValueError(f"the small-input kernel cannot serve this layout: {violation}")
+        if not small_m_gemm2_stages(world_size=self.world_size, experts_per_rank=self.epr, inter_dim=self.inter_dim):
+            raise ValueError(f"the small-input kernel cannot serve inter_dim={self.inter_dim}: past its CTAs' LDS")
         # The kernel splits its work over the 8 XCDs x 32 CUs every gfx950 has.
         num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
         if not small_m_cu_supported(num_cu):
@@ -3806,8 +3809,8 @@ class SmallMRuntime:
     def _shared_tile_fits(self, config: MegaMoEConfig, tile: tuple) -> bool:
         pool = shared_lds_bytes(model_dim=self.model_dim, inter_dim=self.inter_dim, bm=tile[0], g1_cols=tile[1],
             ring=_shared_ring(tile[0], self._shared_oai))
-        return pool + _plan_lds_bytes(self.epr, self.world_size, config.gemm1_knobs.local_counts) <= (
-            _SMALL_M_CTA_LDS_BYTES)
+        return pool + small_m_plan_lds_bytes(self.epr, self.world_size, config.gemm1_knobs.local_counts) <= (
+            SMALL_M_CTA_LDS_BYTES)
 
     def _routed_fp4_ptr(self, config: MegaMoEConfig, run_tokens, shared, shared_ksplit, preload):
         """The producers' row pointer of an m31_prepacked launch: shared.routed_fp4 (torch.uint8,
