@@ -28,6 +28,8 @@ columns, split in half, an odd middle column's k-blocks alternating domains.
 A unit's address follows from (e, c, a) alone (``kernels/iod/compact_math``),
 the same arithmetic in the packer and in the kernels.
 
+Tuned K4 weights use the same contiguous origin, with scales after B and a
+LOC1 reader table derived from the allocation offsets at load time.
 When the HIP version cannot support the contiguous path or the initial
 weight allocation runs out of memory, SPX + NPS1 can instead use the LOC1
 phase table at load time. The storage registry fixes the reader variant per
@@ -41,11 +43,14 @@ a phase probe checks sampled pages of each allocation before packing. A
 failed check leaves the weight unplaced.
 """
 
+import csv
 import ctypes
 import functools
 import logging
 import os
 import weakref
+from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -61,6 +66,97 @@ SC_PER_GRAN = GRAN // SC_UNIT
 # Columns per domain run: a 1024-wide cluster span (512 x 2 or 256 x 4) reads
 # one domain.
 GROUP = 4
+_CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
+
+
+class Loc1Layout(NamedTuple):
+    stride: int = 0
+    panel: int = 1
+    group: int = GROUP
+
+    @property
+    def code(self):
+        return 2 + self.stride + {1: 0, 2: 64, 4: 128}[self.panel]
+
+
+K4_LAYOUT = Loc1Layout(8, 4, GROUP)
+
+
+@functools.cache
+def k4_schedules():
+    """Exact launch buckets only. Do not cap a miss at the largest tuned M."""
+    path = os.getenv(
+        "AITER_CONFIG_MOE_IOD_SCHEDULE",
+        str(_CONFIG_DIR / "gfx1250_moe_iod_schedule.csv"),
+    )
+    if not path:
+        return ()
+    with open(path, newline="") as f:
+        return tuple(csv.DictReader(f))
+
+
+def _check_layout(key, layout):
+    e, n, k = key
+    stride, panel, group = layout
+    if (
+        min(key) <= 0
+        or not supported(n, k)
+        or not fits(e, n, k)
+        or not 0 <= stride <= 32
+        or panel not in (1, 2, 4)
+        or group not in (1, 2, 4)
+        or (not stride and panel != 1)
+    ):
+        raise ValueError(f"invalid IOD layout {key}: {layout}")
+    columns = e * (n // UNIT_N) // 2
+    blocks = k // UNIT_K
+    if stride and (
+        (n // UNIT_N) % 2
+        or columns % stride
+        or (panel == 2 and blocks % 2)
+        or (panel == 4 and columns * blocks % 32)
+    ):
+        raise ValueError(f"incomplete IOD panels for {key}: {layout}")
+    return layout
+
+
+@functools.cache
+def _layout_rows(path):
+    rows = {}
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            key = tuple(int(row[name]) for name in ("expert", "n", "k"))
+            if key in rows:
+                raise ValueError(f"duplicate IOD weight configuration {key} in {path}")
+            layout = Loc1Layout(
+                *(int(row[c]) for c in ("k_stride", "k_panel", "group"))
+            )
+            rows[key] = _check_layout(key, layout)
+    return rows
+
+
+@functools.cache
+def loc1_layout(experts, n, k):
+    """One physical layout per weight geometry, fixed before graph capture.
+
+    AITER_CONFIG_MOE_IOD replaces the built-in CSV. The old experiment
+    overrides are sampled only at first use, never per launch or per M.
+    """
+    path = os.environ.get("AITER_CONFIG_MOE_IOD") or _CONFIG_DIR / "gfx1250_moe_iod.csv"
+    key = experts, n, k
+    layout = _layout_rows(path).get(key, Loc1Layout())
+    if (n, k) in ((4608, 5120), (1280, 5120)):
+        override = os.getenv("EXP_W13")
+    elif (n, k) in ((5120, 2304), (5120, 640)):
+        override = os.getenv("EXP_W2")
+    else:
+        override = None
+    if override:
+        stride, panel, group = map(int, override.split(":"))
+        layout = _check_layout(key, Loc1Layout(stride, panel, group))
+    return layout
+
+
 # hipExtMallocWithFlags: physically contiguous; at least PERIOD bytes, so the
 # allocation starts on a home-hash period.
 _HIP_DEVICE_MALLOC_CONTIGUOUS = 0x4
@@ -164,6 +260,43 @@ def domain_tile(t, d, n_mu, nt, run, cn, sel):
     return mu, n, tasks
 
 
+def strip_task(t, n_mu, own, strip, sel):
+    """Visit M first within complete strips of locally owned N clusters.
+
+    ``own`` excludes a possibly shared last cluster. Only the prefix of
+    complete strips is transposed; partial strips and shared tasks keep their
+    original indices, including when a replay changes the live row count.
+    """
+    if own == 0 or strip == 1:
+        return t
+    span = own * strip
+    first = t // span * span
+    lane = t - first
+    reordered = first + (lane % strip) * own + lane // strip
+    return sel(first + span <= n_mu * own, reordered, t)
+
+
+def striped_domain_tile(t, d, nt, run, cn, strip, sel):
+    """M-first order within a fixed-height strip, including shared columns.
+
+    Each domain gets exactly half a strip's work: split the last odd
+    cluster on alternating M units. The grid rounds capacity up to a full
+    strip; the caller discards rows outside the current route on replay.
+    """
+    clusters = nt // cn
+    span = clusters * (strip // 2)
+    block = t // span
+    lane = t - block * span
+    col = lane // strip
+    row = lane - col * strip
+    own = clusters // 2
+    # A normal column belongs to one domain. The final shared column
+    # follows the private columns in domain_tile's enumeration.
+    rank = sel(col < own, row * own + col, strip * own + row)
+    mu, n, _ = domain_tile(rank, d, strip, nt, run, cn, sel)
+    return block * strip + mu, n
+
+
 def schedule_run(tile_n, cn, group=GROUP):
     """n-tiles per domain run of a tile_n-wide, cn-cluster schedule."""
     return max(max(1, group * UNIT_N // tile_n), cn)
@@ -206,12 +339,14 @@ def _units(t, E, N, KA, interleave, scale):
     return v, GRAN
 
 
-def pack(weight, scale, out_w, out_s, interleave=False):
+def pack(weight, scale, out_w, out_s, interleave=False, *, k4=False):
     """Write raw ``weight`` [E, N, K/2] and ``scale`` [E, N, K/32] (bytes, row
     major, contiguous) into ``out_w`` / ``out_s`` (same sizes) in the placed
     layout: on the GPU one kernel pass (``kernels/iod/pack``), elsewhere
     ``pack_reference``. ``interleave``: GGUU rows in, GUGU rows placed."""
     if not out_w.is_cuda:
+        if k4:
+            raise ValueError("contiguous K4 packing requires a GPU")
         pack_reference(weight, scale, out_w, out_s, interleave)
         return
     import flydsl.expr as fx
@@ -222,7 +357,7 @@ def pack(weight, scale, out_w, out_s, interleave=False):
     E, N = int(weight.shape[0]), int(weight.shape[1])
     K = int(weight.shape[-1]) * 2
     _run_compiled(
-        build_pack.lazy(),
+        build_pack.lazy(k4=k4),
         weight.data_ptr(),
         scale.data_ptr(),
         out_w.data_ptr(),
@@ -366,12 +501,36 @@ def _fallback(w, s, e, interleave, reason):
         # Leave the except block before stock shuffling so temporary storage
         # held by the traceback can be freed.
         pass
+    if reason is None and result is not None:
+        return result
     target = "LOC1" if result is not None else "stock (LOC1 unavailable)"
+    reason = reason or "tuned LOC1 placement unavailable"
     message = f"{reason}, static fallback to {target}"
     if message not in _WARNED:
         _WARNED.add(message)
         logger.warning("[iod_locality] %s", message)
     return result
+
+
+def _k4_storage(b_bytes, s_bytes, device):
+    """One allocation rather than a separate 128 MiB minimum for each scale.
+
+    Give each region its own Torch storage. The registry retains the scale,
+    so sharing the weight's Torch storage would prevent its finalizer running.
+    """
+    allocation = contiguous_empty(b_bytes + s_bytes, device)
+    if allocation is None:
+        raise _WeightOOM
+    if align_check_enabled() and (why := misaligned(allocation)):
+        _warn_once(f"K4 allocation is not aligned: {why}")
+        return None
+
+    def region(offset, size):
+        view = _DeviceBytes(allocation.data_ptr() + offset, size)
+        view.owner = allocation
+        return torch.as_tensor(view, device=device)
+
+    return region(0, b_bytes), region(b_bytes, s_bytes)
 
 
 def _storage(b_bytes: int, s_bytes: int, device):
@@ -536,13 +695,18 @@ def place(
             K,
         )
         return None
-    if w.is_cuda:
+    k4 = False
+    if w.is_cuda and partition(w.device.index or 0) == _PARTITION:
         from aiter.jit.utils.hip_runtime import get_hip_runtime_version
 
+        # A tuned LOC1 weight must not switch to Compact after a HIP upgrade.
+        layout = loc1_layout(E, N, K)
+        k4 = layout == K4_LAYOUT
         version = get_hip_runtime_version()
-        if (version is None or tuple(version) < _MIN_HIP_RUNTIME) and partition(
-            w.device.index or 0
-        ) == _PARTITION:
+        old_hip = version is None or tuple(version) < _MIN_HIP_RUNTIME
+        if layout.stride and (not k4 or old_hip):
+            return _fallback(weight, scale, E, interleave, None)
+        if old_hip:
             return _fallback(
                 weight,
                 scale,
@@ -553,7 +717,8 @@ def place(
     if not _runtime_ok(w.device):
         return None
     try:
-        storage = _storage(w.numel(), s.numel(), w.device)
+        allocate = _k4_storage if k4 else _storage
+        storage = allocate(w.numel(), s.numel(), w.device)
     except _WeightOOM:
         if w.is_cuda and partition(w.device.index or 0) == _PARTITION:
             return _fallback(
@@ -564,14 +729,24 @@ def place(
     if storage is None:
         return None
     out_w, out_s = storage
+    phase = None
     with torch.cuda.device(w.device):
-        pack(w, s, out_w, out_s, interleave)
+        if k4:
+            from .iod_loc1 import contiguous_k4_table
+
+            phase = contiguous_k4_table(E, N, K).to(w.device)
+            phase.iod_code = K4_LAYOUT.code
+            phase.iod_group = K4_LAYOUT.group
+            pack(w, s, out_w, out_s, interleave, k4=True)
+            _note_once(f"packed contiguous K4 weight E={E} N={N} K={K}")
+        else:
+            pack(w, s, out_w, out_s, interleave)
     out_w = out_w.view(E, N, K // 2).view(weight.dtype)
     out_w.is_shuffled = True
     out_w.aiter_shuffle_layout = (16, 16)
     out_w.aiter_shuffle_is_guinterleave = False
     out_s = out_s.view(E, N // 32, K)
-    register(out_w, out_s, N, K, w13=interleave)
+    register(out_w, out_s, N, K, phase=phase, w13=interleave)
     from aiter.jit.utils.hip_runtime import get_hip_runtime_version
 
     part = partition(w.device.index or 0)
@@ -599,11 +774,28 @@ def register(weight, scale, N, K, phase=None, *, w13=True) -> None:
 
 def loc1_unit_slots(phase: torch.Tensor, E: int, N: int, K: int):
     """([E, NC KA] B granules, [E, NC KA] 1 KiB scale slots) decoded from
-    LOC1's ``phase`` table (words 0..9 of each [E, NC, 16] entry, matching
-    ``kernels/iod/device.loc1_offsets``), on ``phase.device``."""
+    LOC1's ``phase`` table, on ``phase.device``. Interleaved panels use
+    words 0..4 instead of the original split-column format (words 0..9)."""
     nc, ka = N // UNIT_N, K // UNIT_K
     w = phase.to(torch.int64).view(E, nc, 16)
     a = torch.arange(ka, device=phase.device, dtype=torch.int64)
+    code = getattr(phase, "iod_code", 2)
+    if code > 2:
+        # Mirror the grouped GEMM's loc_unit. Only B is panel-interleaved;
+        # scale slots advance in logical K order from their own base.
+        stride = (code - 2) & 63
+        g = w[..., 0:1] + a * stride
+        if code > 130:
+            g = (g & ~27) | ((g & 3) << 3) | ((g >> 3) & 3)
+        elif code > 66:
+            g = w[..., 0:1] + (a >> 1) * (2 * stride) + (a & 1)
+        mask = (w[..., 3:4] & 0xFFFFFFFF) | (w[..., 4:5] << 32)
+        b_slot = (g << 1) + ((mask >> a) & 1)
+        first = w[..., 1:2]
+        u = first + a
+        shift = (u >> 4) - (first >> 4)
+        s_slot = ((u >> 4) << 5) + (((w[..., 2:3] >> shift) & 1) << 4) + (u & 15)
+        return b_slot.reshape(E, nc * ka), s_slot.reshape(E, nc * ka)
     split = w[..., 2:3] != 0
     d1 = torch.where(split, (a & 1) == 1, w[..., 0:1] < 0)
     j = torch.where(split, a >> 1, a)
@@ -722,8 +914,22 @@ def is_placed(w) -> bool:
     return bool(_PLACED) and w.data_ptr() in _PLACED
 
 
-def lookup(w, w_scales, N, K, tile_n, tile_k):
-    """(1 for Compact or 2 for LOC1, GROUP) for a placed ``w`` read by a tile_n x tile_k GEMM, or
+def is_k4_placed(w) -> bool:
+    """Check actual registered storage, not the requested packing policy."""
+    if not _PLACED:
+        return False
+    entry = _PLACED.get(w.data_ptr())
+    if entry is None:
+        return False
+    phase = entry[3]
+    return (
+        getattr(phase, "iod_code", None) == K4_LAYOUT.code
+        and getattr(phase, "iod_group", None) == K4_LAYOUT.group
+    )
+
+
+def lookup(w, w_scales, N, K, tile_n, tile_k, *, grouped=False):
+    """(reader code, domain group) for a placed ``w`` read by a tile_n x tile_k GEMM, or
     (0, 0) when ``w`` was not placed. Raises when ``w`` was placed but this
     GEMM cannot read it."""
     if not _PLACED:
@@ -748,4 +954,13 @@ def lookup(w, w_scales, N, K, tile_n, tile_k):
             f"[iod_locality] weight {tuple(w.shape)} is IOD-placed and this "
             f"GEMM cannot read it: {why}"
         )
-    return (2 if phase is not None else 1), GROUP
+    if phase is None:
+        return 1, GROUP
+    code = getattr(phase, "iod_code", 2)
+    group = getattr(phase, "iod_group", GROUP)
+    if not grouped:
+        # S1F precompiles one LOC1 reader per geometry across all live layers.
+        layout = loc1_layout(int(w.shape[0]), N, K)
+        if (code, group) != (layout.code, layout.group):
+            raise ValueError("S1F weight does not match its configured LOC1 reader")
+    return code, group

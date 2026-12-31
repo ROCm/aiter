@@ -1302,6 +1302,7 @@ def make_s1f_stage1(
     xcc_queues=0,
     loc_queues=1,
     loc_static=0,
+    rolled_drain=0,
     shared_up=(),
     shared_swiglu_limit=0.0,
     shared_swiglu_oai=False,
@@ -1564,7 +1565,7 @@ def make_s1f_stage1(
             a_scale_row_stride_bytes=scale_bytes if APRE else row_stride,
             lds_soa_load_interleave=lds_soa,
             persistent_workers=G,
-            rolled_drain=0,
+            rolled_drain=rolled_drain,
             a_preshuffled=int(APRE),
             m_align=0,
             explicit_tile=1,
@@ -1674,7 +1675,7 @@ def make_s1f_stage1(
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + ("_xq" if XQ else "")
-            + ("_table" if LOC and b_placed == 2 else "")
+            + ("_table" if LOC and b_placed >= 2 else "")
             + ("_locs" if LOCS else ("_loc" if LOCQ else ("_locg" if LOC else "")))
             + f"_{g1_name}"
             + (f"_{shared_name}" if shared_up else "")

@@ -92,6 +92,12 @@ ENV_NOT_CODE = frozenset(
         # iod_locality.mode(): whether MoE weights are placed at load time; a
         # GEMM reading a placed weight is keyed by its b_placed argument.
         "AITER_IOD_PLACE",
+        # Host-side recipe selection. The resolved tile, b_placed, loc_group
+        # and loc_sched are already part of the grouped GEMM specialization.
+        "AITER_CONFIG_MOE_IOD",
+        "AITER_CONFIG_MOE_IOD_SCHEDULE",
+        "EXP_W13",
+        "EXP_W2",
         # Optional alignment probe before IOD packing.
         "AITER_MOE_IOD_ALIGN_CHECK",
         # FlyDSL's own cache.

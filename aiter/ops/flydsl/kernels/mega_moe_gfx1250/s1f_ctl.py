@@ -243,6 +243,24 @@ def _s1f_loc_queues(tile_m: int, xcc_queues: int) -> int:
 #: at 4096 it ran 12% slower on both, at 1536 12% slower with tile_m 256.
 _S1F_LOC_STATIC_MAX_TOKENS = 1024
 _S1F_LOC_STATIC_MAX_TILE_M = 128
+_K4_E24_TOKENS = 960
+
+
+def _k4_e24_decode(config, cu, tokens):
+    """DSV4.1 Flash EP16, also exercised with four ranks of 24 experts."""
+    if tokens != _K4_E24_TOKENS or cu != 256 or config.world_size not in (4, 16):
+        return False
+    if (
+        config.experts_per_rank,
+        config.topk,
+        config.hidden_dim,
+        config.geometry.inter_dim,
+    ) != (24, 6, 5120, 2304):
+        return False
+    # Negative iod_loc denotes the entire LOC1 family, not just K4.
+    from aiter.ops.flydsl.iod_locality import K4_LAYOUT, loc1_layout
+
+    return loc1_layout(24, 4608, 5120) == K4_LAYOUT
 
 
 def _s1f_loc_static(tile_m: int, tokens: int, xcc_queues: int) -> int:
@@ -719,12 +737,18 @@ class _Stage1Fusion:
         # count a placed W1 is still read placed, in the global order.
         # They follow the grouped layout's domain order (iod_locality); the
         # megakernels' layout keeps the global order.
-        if iod_loc:
-            # The sign distinguishes grouped table and formula readers. It is
-            # not a tile ratio as it would be in the MegaMoE layout.
-            placed = (2 if iod_loc < 0 else 1, abs(iod_loc))
         inter = self.d.config.geometry.inter_dim
-        loc_q = abs(iod_loc) if s1f_domain_queues_fit(inter, _S1F_TILE_N) else 0
+        if iod_loc < 0:
+            # All LOC1 readers share one EP planning tag. Resolve the actual
+            # reader here so preload and runtime specialize on the same layout.
+            from aiter.ops.flydsl.iod_locality import loc1_layout
+
+            cfg = self.d.config
+            layout = loc1_layout(cfg.experts_per_rank, 2 * inter, cfg.hidden_dim)
+            placed = (layout.code, layout.group)
+        elif iod_loc:
+            placed = (1, iod_loc)
+        loc_q = iod_loc if s1f_domain_queues_fit(inter, _S1F_TILE_N) else 0
         xcc_queues = _s1f_xcc_queues(tile_m)
         loc_static = _s1f_loc_static(tile_m, tokens, xcc_queues) if loc_q else 0
         if loc_q and not loc_static:
@@ -732,6 +756,20 @@ class _Stage1Fusion:
         loc_queues = (
             int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if loc_q else 0
         )
+        # Keep the K4 reader, but let consumers claim from either domain.
+        # At ~240 routes/expert the two domain queues lost ~9 us/layer
+        # against the global queue with 256 dispatch CTAs out of 512.
+        k4_decode = (
+            loc_q < 0
+            and tile_m == 128
+            and _k4_e24_decode(self.d.config, self.cu, tokens)
+            and _s1f_mode("AITER_MEGA_S1F_LOC_STATIC") == "auto"
+            and _s1f_mode("AITER_MEGA_S1F_LOC_QUEUE") == "auto"
+            and _s1f_mode("AITER_MEGA_S1F_XCC_QUEUE") == "auto"
+        )
+        if k4_decode:
+            producers = 256
+            loc_static = loc_queues = xcc_queues = 0
         key = (
             tile_m,
             producers,
@@ -747,6 +785,7 @@ class _Stage1Fusion:
             xcc_queues,
             loc_queues,
             loc_static,
+            k4_decode,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -792,6 +831,7 @@ class _Stage1Fusion:
                 xcc_queues=xcc_queues,
                 loc_queues=loc_queues,
                 loc_static=loc_static,
+                rolled_drain=int(k4_decode),
                 shared_up=shared_up,
                 shared_swiglu_limit=limit,
                 shared_swiglu_oai=oai,
@@ -818,10 +858,14 @@ class _Stage1Fusion:
     def _variant_tokens(self):
         """One token count per distinct launch, in the same order for startup
         and the first collective: the producer variant and, for a placed W1,
-        the side of the fixed-stride walk's token bound (``_s1f_loc_static``)."""
+        the fixed-stride walk's token bound and the exact K4 decode launch."""
         reps = {}
         for n in range(self.d.config.max_tokens_per_rank + 1):
-            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS)
+            key = (
+                self._variant(n),
+                n <= _S1F_LOC_STATIC_MAX_TOKENS,
+                _k4_e24_decode(self.d.config, self.cu, n),
+            )
             reps.setdefault(key, n)
         return sorted(reps.values())
 
@@ -941,8 +985,9 @@ class _Stage1Fusion:
             w, w_scales, int(N), int(K), _S1F_TILE_N, _S1F_TILE_K
         )
         if backend:
-            table = iod_locality.phase_table(w) if backend == 2 else None
-            return table, -group if backend == 2 else group, (0, 1)
+            if backend >= 2:
+                return iod_locality.phase_table(w), -iod_locality.GROUP, (0, 1)
+            return None, group, (0, 1)
         table, bp, group = mega_iod_locality.lookup(
             w, w_scales, int(N), int(K), _S1F_TILE_N, _S1F_TILE_K
         )

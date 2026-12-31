@@ -530,8 +530,14 @@ def compile_tdm_compact_plan(
     # its pad dwords carry the tag like the counts, so the reader's per-dword
     # wait covers the whole TDM row and the release fence, the done-counter
     # atomics and the acquire are not needed (quickwins-02).
+    # On gfx1250 EP4 both the DSv4.1 Flash main (96) and draft (32) plans
+    # can receive a 128-byte histogram line with counts but no generation
+    # bits. Use release/done/acquire instead of spinning on the missing tags.
+    # All buckets sharing a slot must advance its counter on every plan.
+    explicit_done = npes == 4 and epr in (32, 96)
     use_tag = (
-        not use_sparse
+        not explicit_done
+        and not use_sparse
         and row_dwords % 32 == 0
         and max_routes // max(1, int(topk)) < (1 << 16)
     )

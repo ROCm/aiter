@@ -16,6 +16,7 @@ from aiter.ops.flydsl import iod_locality as il
 from aiter.ops.flydsl.kernels.iod.compact_math import (
     column_plan,
     compact_units,
+    k4_units,
     origin_half,
 )
 from aiter.ops.shuffle import (
@@ -240,13 +241,22 @@ def test_experts_refuse_unplaced_pair():
             io(pw, ps, one, out_w, out_s[:, :1])
 
 
-@pytest.mark.parametrize("N,K", [(1280, 2560), (2560, 640), (4608, 5120), (768, 8192)])
+@pytest.mark.parametrize(
+    "N,K,panel",
+    [(1280, 2560, 0), (2560, 640, 0), (4608, 5120, 0), (768, 8192, 0)]
+    + [(512, 5120, p) for p in (1, 2, 4)],
+)
 @pytest.mark.parametrize("gate_up", [False, True])
-def test_loc1_experts_in_stock_layout(monkeypatch, N, K, gate_up):
+def test_loc1_experts_in_stock_layout(monkeypatch, N, K, panel, gate_up):
     from aiter.ops import shuffle as shuf
     from aiter.ops.flydsl import iod_loc1
 
-    E = next(e for e in range(2, 4 * il.SC_PER_GRAN) if il.fits(e, N, K))
+    if panel:
+        # Whole panels with both low and high words of the B mask in use.
+        E = 8
+        monkeypatch.setattr(iod_loc1, "loc1_layout", lambda *_: il.Loc1Layout(8, panel))
+    else:
+        E = next(e for e in range(2, 4 * il.SC_PER_GRAN) if il.fits(e, N, K))
     raw_w, raw_s, ref_w, ref_s = _raw_and_stock(E, N, K, gate_up, N * K)
     rng = np.random.default_rng(N + K)
     phases = {}
@@ -450,6 +460,357 @@ def test_schedule_covers_every_task_once(N):
                 # Every cluster within one run of the layout reads its domain.
                 if run * tn <= il.GROUP * il.UNIT_N and N % (2 * il.GROUP * 256) == 0:
                     assert local == len(seen)
+
+
+def test_layout_csv_is_unique_and_complete(tmp_path):
+    csv = tmp_path / "layouts.csv"
+    header = "expert,n,k,k_stride,k_panel,group\n"
+    row = "24,4608,5120,8,4,4\n"
+    csv.write_text(header + row + row)
+    with pytest.raises(ValueError, match="duplicate"):
+        il._layout_rows(csv)
+    csv.write_text(header + "24,4608,5120,7,4,4\n")
+    with pytest.raises(ValueError, match="incomplete"):
+        il._layout_rows(csv)
+
+
+def test_loc1_csv_default_and_reader_identity(monkeypatch):
+    monkeypatch.delenv("AITER_CONFIG_MOE_IOD", raising=False)
+    monkeypatch.delenv("EXP_W13", raising=False)
+    monkeypatch.delenv("EXP_W2", raising=False)
+    il.loc1_layout.cache_clear()
+    try:
+        assert il.loc1_layout(192, 4608, 5120) == il.Loc1Layout()
+        assert il.loc1_layout(96, 4096, 7168) == il.Loc1Layout()
+        for e in (24, 48, 96):
+            for n, k in ((4608, 5120), (5120, 2304)):
+                layout = il.loc1_layout(e, n, k)
+                assert layout == (8, 4, 4)
+                w, scale, phase = torch.empty(e), torch.empty(1), torch.empty(1)
+                phase.iod_code, phase.iod_group = layout.code, layout.group
+                il.register(w, scale, n, k, phase=phase, w13=n == 4608)
+                assert il.is_k4_placed(w)
+                for grouped in (True, False):
+                    assert il.lookup(w, scale, n, k, 256, 128, grouped=grouped) == (
+                        138,
+                        4,
+                    )
+        # A subsequent tuning override must not change an existing reader.
+        monkeypatch.setenv("EXP_W13", "0:1:4")
+        assert il.loc1_layout(24, 4608, 5120) == il.K4_LAYOUT
+    finally:
+        il.loc1_layout.cache_clear()
+
+
+def test_k4_schedule_is_exact_and_isolated(monkeypatch):
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+
+    monkeypatch.setattr(gm, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(gm, "_load_grouped_config_rows", list)
+    monkeypatch.delenv("AITER_CONFIG_MOE_IOD_SCHEDULE", raising=False)
+    il.k4_schedules.cache_clear()
+    gm._find_grouped_config.cache_clear()
+    try:
+        for row in il.k4_schedules():
+            if row["ep_fused"] == "1":
+                continue  # Checked separately against the compact EP base tile.
+            keys = {
+                "token_num": int(row["token"]),
+                "model_dim": 5120,
+                "inter_dim": 2304,
+                "experts": int(row["expert"]),
+                "topk": int(row["topk"]),
+                "activation": ActivationType.Silu,
+                "dtype": dtypes.bf16,
+                "q_dtype_a": dtypes.fp4x2,
+                "q_dtype_w": dtypes.fp4x2,
+                "quant_type": QuantType.per_1x32,
+            }
+            assert gm._find_grouped_config(**keys, iod_k4=True) == row
+            assert gm._find_grouped_config(**keys) is None
+            assert gm._find_grouped_config(**keys, iod_k4=True, ep_fused=True) is None
+            assert gm._find_grouped_config(**keys, iod_k4=True, split_m=1) is None
+            keys["token_num"] += 1
+            assert gm._find_grouped_config(**keys, iod_k4=True) is None
+    finally:
+        gm._find_grouped_config.cache_clear()
+        il.k4_schedules.cache_clear()
+
+
+def test_k4_ep4_s1f_scatter_rows(monkeypatch):
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+
+    monkeypatch.delenv("AITER_CONFIG_MOE_IOD_SCHEDULE", raising=False)
+    il.k4_schedules.cache_clear()
+    try:
+        rows = [
+            r for r in il.k4_schedules() if r["ep_fused"] == "1" and r["expert"] == "96"
+        ]
+        assert sorted(int(r["token"]) for r in rows) == [1920, 2304, 2688, 3072]
+        for row in rows:
+            recv = int(row["token"])
+            base = dict(row, token=str(gm._get_padded_m(recv)), topk="-1", ep_fused="")
+            tm = 64 if recv == 1920 else 96
+            tdm = {
+                "tile_m": tm,
+                "tile_m2": tm,
+                "tile_n2": 256,
+                "tile_k2": 256,
+                "m_warp2": 1,
+                "n_warp2": 4,
+                "num_buffers2": 3,
+            }
+            lookup = gm._k4_s1f_scatter_row
+            assert lookup(base, tdm, recv, 6, 4) is row
+            assert lookup(base, tdm, recv + 1, 6, 4) is None
+            assert lookup(base, tdm, recv, -1, 4) is None
+            assert lookup(base, tdm, recv, 6, 16) is None
+            assert lookup(dict(base, expert="24"), tdm, recv, 6, 4) is None
+            assert lookup(base, dict(tdm, tile_m2=128), recv, 6, 4) is None
+        monkeypatch.setenv("AITER_CONFIG_MOE_IOD_SCHEDULE", "")
+        il.k4_schedules.cache_clear()
+        assert lookup(base, tdm, recv, 6, 4) is None
+    finally:
+        il.k4_schedules.cache_clear()
+
+
+def test_ep16_default_k4_scatter(monkeypatch):
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
+
+    for name in (
+        "AITER_CONFIG_MOE_IOD_SCHEDULE",
+        "AITER_CONFIG_GROUPED_FMOE",
+        "AITER_S1F_MAX_RECV",
+        "AITER_MEGA_S1F",
+        "AITER_TDM_TILE_M",
+        "AITER_TDM_TILE_M2",
+        "AITER_TDM_NUM_BUFFERS",
+        "AITER_TDM_NUM_BUFFERS2",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(gm, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    il.k4_schedules.cache_clear()
+    gm._find_grouped_config.cache_clear()
+    recv = 16 * 960
+    assert s1f_ctl.read_s1f_mode() and s1f_ctl.s1f_max_recv(16, 6) >= recv
+    base, tdm = gm.resolve_tdm_tiles(
+        csv_token_count=recv,
+        split_m=recv,
+        model_dim=5120,
+        inter_dim=2304,
+        experts=24,
+        topk=-1,
+        activation=ActivationType.Silu,
+        dtype=dtypes.bf16,
+        q_dtype_a=dtypes.fp4x2,
+        q_dtype_w=dtypes.fp4x2,
+        quant_type=QuantType.per_1x32,
+        ep_fused=True,
+    )
+    assert int(base["token"]) == 16384
+    lookup = gm._k4_s1f_scatter_row
+    row = lookup(base, tdm, recv, 6, 16)
+    assert row["iod_workers"] == "1280" and row["rolled_drain"] == "1"
+    assert lookup(base, tdm, recv, 6, 4) is None
+    assert lookup(base, tdm, recv - 16, 6, 16) is None
+    assert lookup(base, tdm, recv, 7, 16) is None
+    assert lookup(base, dict(tdm, num_buffers2=2), recv, 6, 16) is None
+
+
+@pytest.mark.parametrize("world", [4, 16])
+def test_k4_e24_fused_launch_and_preload(monkeypatch, world):
+    from unittest.mock import Mock
+
+    pytest.importorskip("flydsl")
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl, s1f_stage1
+
+    for name in ("LOC_STATIC", "LOC_QUEUE", "XCC_QUEUE", "WARPS"):
+        monkeypatch.delenv("AITER_MEGA_S1F_" + name, raising=False)
+    monkeypatch.setattr(s1f_stage1, "make_s1f_stage1", lambda **kw: kw)
+    monkeypatch.setattr(il, "loc1_layout", lambda *args: il.K4_LAYOUT)
+    dispatch = Mock()
+    cfg = dispatch.config
+    cfg.world_size, cfg.topk, cfg.experts_per_rank = world, 6, 24
+    cfg.hidden_dim, cfg.geometry.inter_dim = 5120, 2304
+    cfg.dispatch_token_nbytes, cfg.dispatch_scale_nbytes = 2560, 160
+    cfg.max_tokens_per_rank = 2048
+    fusion = s1f_ctl._Stage1Fusion(dispatch)
+    fusion.cu = 256
+    w, s = torch.empty(24), torch.empty(1)
+    phase = torch.zeros(16, dtype=torch.int32)
+    phase.iod_code = il.K4_LAYOUT.code
+    phase.iod_group = il.K4_LAYOUT.group
+    il.register(w, s, 4608, 5120, phase=phase)
+    table, tag, mega = fusion._w1_placement(w, s, 4608, 5120)
+    assert table is phase and tag == -il.GROUP and mega == (0, 1)
+
+    def launch(tokens, loc=tag):
+        return fusion._launcher(
+            tile_m=128,
+            tokens=tokens,
+            group_m=8,
+            stage1_act=1,
+            quant_wmma_rep=8,
+            tdm_b_th=0,
+            iod_loc=loc,
+        )
+
+    # A capture at exactly 960 cannot compile a missing variant.
+    for tokens in fusion._variant_tokens():
+        launch(tokens)
+    count = len(fusion.launches)
+    tuned = launch(960)
+    assert len(fusion.launches) == count
+    assert tuned["grouped_layout"] and tuned["b_placed"] == il.K4_LAYOUT.code
+    assert tuned["loc_group"] == il.K4_LAYOUT.group
+    assert (tuned["workers"], tuned["producers"]) == (512, 256)
+    assert tuned["loc_static"] == tuned["loc_queues"] == 0
+    assert tuned["rolled_drain"] == 1
+    assert launch(959)["loc_static"] == launch(961)["loc_static"] == 1
+    assert launch(960, 0)["producers"] == launch(960, il.GROUP)["producers"] == 64
+    monkeypatch.setenv("AITER_MEGA_S1F_LOC_STATIC", "1")
+    assert launch(960)["loc_static"] == 1
+    monkeypatch.delenv("AITER_MEGA_S1F_LOC_STATIC")
+    monkeypatch.setattr(il, "loc1_layout", lambda *args: il.Loc1Layout())
+    assert launch(960)["producers"] == 64
+    assert 960 not in fusion._variant_tokens()
+
+
+@pytest.mark.parametrize("n,k", [(4608, 5120), (5120, 2304)])
+@pytest.mark.parametrize("experts", [24, 48, 96])
+def test_contiguous_k4_reader_and_packer(experts, n, k):
+    from aiter.ops.flydsl.iod_loc1 import contiguous_k4_table
+
+    nc, ka = n // 256, k // 128
+    e, c, a = np.indices((experts, nc, ka), dtype=np.int64)
+    d, q, u = k4_units(e, c, a, nc, ka, np.where)
+    pairs = experts * nc * ka // 2
+    b = 2 * q + origin_half(q, d)
+    s = 32 * (u >> 4) + 16 * origin_half(pairs + (u >> 4), d) + (u & 15)
+    for slots in (b, s):
+        assert np.array_equal(np.sort(slots.ravel()), np.arange(slots.size))
+    # Decode the reader table independently of the GPU packer's addresses.
+    phase = contiguous_k4_table(experts, n, k).clone()
+    phase.iod_code = il.K4_LAYOUT.code
+    wb, ws = il.loc1_unit_slots(phase, experts, n, k)
+    assert np.array_equal(wb.numpy().ravel(), b.ravel())
+    assert np.array_equal(ws.numpy().ravel(), s.ravel())
+    tab = phase.numpy().reshape(experts, nc, 16)
+    words = tab.astype(np.uint32).astype(np.int64)
+    base = words[..., 0, None] + a * 8
+    g = (base & ~27) | ((base & 3) << 3) | ((base >> 3) & 3)
+    assert np.array_equal(2 * g + ((words[e, c, 3 + a // 32] >> (a % 32)) & 1), b)
+    first = words[..., 1, None]
+    scale = first + a
+    shift = (scale >> 4) - (first >> 4)
+    bit = (words[..., 2, None] >> shift) & 1
+    assert np.array_equal(32 * (scale >> 4) + 16 * bit + (scale & 15), s)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_k4_default_no_probe(monkeypatch):
+    from aiter.ops.flydsl import iod_loc1
+    from aiter.ops.shuffle import moe_shuffle_weight_scale
+
+    monkeypatch.delenv("AITER_IOD_PLACE", raising=False)
+    monkeypatch.delenv("AITER_MOE_IOD_ALIGN_CHECK", raising=False)
+    dev = torch.cuda.current_device()
+    if (
+        not il.mode()
+        or il.partition(dev) != ("SPX", "NPS1")
+        or not il._runtime_ok("cuda")
+    ):
+        pytest.skip("requires gfx1250 SPX/NPS1 with cached contiguous memory")
+    monkeypatch.setattr(iod_loc1, "_probe", lambda *a: pytest.fail("unexpected probe"))
+    # The E24 W2 scale starts in the middle of a 2 MiB page.
+    e, n, k = 24, 5120, 2304
+    w = torch.empty((e, n, k // 2), dtype=torch.uint8, device="cuda")
+    s = torch.empty((e, n, k // 32), dtype=torch.uint8, device="cuda")
+    out, scale = moe_shuffle_weight_scale(w, s, e)
+    assert il.is_k4_placed(out)
+    ptr = out.data_ptr()
+    assert scale.data_ptr() == ptr + w.numel()
+    assert il.lookup(out, scale, n, k, 256, 256) == (138, 4)
+    del out
+    gc.collect()
+    assert ptr not in il._PLACED
+    scale.fill_(7)
+    assert scale.flatten()[0].item() == 7
+
+
+@pytest.mark.parametrize("N,K", [(4608, 5120), (5120, 2304)])
+@pytest.mark.parametrize("experts", [24, 48, 96])
+def test_k4_prefill_offsets(N, K, experts):
+    from aiter.ops.flydsl import iod_loc1 as loc
+
+    lay = loc.Layout(experts, N, K)
+    rng = np.random.default_rng(experts + K)
+    ph = rng.integers(0, 2, size=lay.per_domain // 64 + 2)
+    sh = rng.integers(0, 2, size=lay.per_domain // 1024 + 2)
+    tab, order = loc._interleave(
+        lay, 8, False, ph, 31, loc.table(lay, ph, 31, sh, 9), True
+    )
+    assert np.array_equal(np.sort(order.ravel()), np.arange(order.size))
+    bpair = np.empty_like(lay.lu)
+    bpair.reshape(-1)[order] = np.arange(lay.per_domain)
+    w = tab.transpose(2, 0, 1).astype(np.int64)
+    for a in range(lay.KA):
+        q = w[0] + a * 8
+        g = (q & ~27) | ((q & 3) << 3) | ((q >> 3) & 3)
+        b = (g << 1) | ((w[3 + a // 32] >> (a % 32)) & 1)
+        slot = w[1] + a
+        sg = slot >> 4
+        s = (sg << 5) + (((w[2] >> (sg - (w[1] >> 4))) & 1) << 4) + (slot & 15)
+        d, p, u = lay.dom[..., a], bpair[..., a], lay.lu[..., a]
+        assert np.array_equal(b, 2 * p + loc.granule_bit(d, p, ph, 31))
+        assert np.array_equal(
+            s, (2 * (u >> 4) + loc.granule_bit(d, u >> 4, sh, 9)) * 16 + u % 16
+        )
+
+
+@pytest.mark.parametrize("strip", (1, 2, 4, 8, 16))
+def test_strip_preserves_domain_and_tail(strip):
+    for nt, cn in ((1, 1), (9, 1), (18, 2), (20, 4), (36, 4), (20, 1)):
+        own = nt // cn // 2
+        for n_mu in (0, 1, 7, 8, 15, 16, 17, 35):
+            for d in (0, 1):
+                _, _, count = il.domain_tile(0, d, n_mu, nt, 4, cn, _ternary)
+                order = [
+                    il.strip_task(t, n_mu, own, strip, _ternary) for t in range(count)
+                ]
+                assert sorted(order) == list(range(count))
+                tail = n_mu // strip * strip * own
+                assert order[tail:] == list(range(tail, count))
+                if tail:
+                    assert order[:strip] == [m * own for m in range(strip)]
+
+
+@pytest.mark.parametrize("strip", (2, 4, 8, 16))
+def test_striped_grid_replay(strip):
+    for nt, cn in ((1, 1), (18, 1), (18, 2), (20, 2), (20, 4), (36, 4)):
+        capacity = 35
+        rounded = -(-capacity // strip) * strip
+        count = rounded * (nt // cn) // 2
+        grid = -(-count // 4) * 4
+        for d in (0, 1):
+            slots = [
+                il.striped_domain_tile(t, d, nt, 4, cn, strip, _ternary)
+                for t in range(grid)
+            ]
+            for live in (0, 1, 3, 8, 9, 17, 31, 32, 34, capacity):
+                expected = il.domain_tile(0, d, live, nt, 4, cn, _ternary)[2]
+                tasks = sorted(
+                    il.domain_tile(t, d, live, nt, 4, cn, _ternary)[:2]
+                    for t in range(expected)
+                )
+                assert sorted((m, n) for m, n in slots if m < live) == tasks
 
 
 def test_production_expert_counts_fit():

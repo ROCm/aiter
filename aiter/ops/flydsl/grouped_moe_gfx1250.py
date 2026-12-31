@@ -219,6 +219,47 @@ def _get_padded_m(m):
     return min(_next_pow2(m), 131072)
 
 
+def _k4_s1f_scatter_row(base, tdm, recv, topk, world_size):
+    """Overlay only GEMM2 scheduling; the compact plan owns both M tiles."""
+    from .iod_locality import k4_schedules
+
+    # E24 also has a four-rank reproduction using the EP16 tiles. Do not
+    # match a different tokens/rank bucket that happens to have the same bound.
+    if base.get("expert") == "24":
+        if world_size not in (4, 16) or recv != 960 * world_size:
+            return None
+    elif world_size != 4 or base.get("expert") != "96":
+        return None
+    # Fused rows key on the exact receive bound and the real routing topk,
+    # not the power-of-two bucket and -1 used for the base EP tile lookup.
+    keys = {
+        key: base.get(key)
+        for key in (
+            "gfx",
+            "cu_num",
+            "model_dim",
+            "inter_dim",
+            "expert",
+            "act_type",
+            "dtype",
+            "q_dtype_a",
+            "q_dtype_w",
+            "q_type",
+        )
+    }
+    keys.update(ep_fused="1", token=str(recv), topk=str(topk))
+    rows = [row for row in k4_schedules() if all(row[k] == v for k, v in keys.items())]
+    if len(rows) > 1:
+        raise ValueError(f"duplicate K4 scatter schedule for {keys}")
+    if not rows:
+        return None
+    row = rows[0]
+    for key in ("tile_m", "tile_m2", "tile_n2", "tile_k2", "m_warp2", "n_warp2"):
+        if str(tdm.get(key)) != row[key]:
+            return None
+    return row if str(tdm.get("num_buffers2")) == row["num_buffer_stage2"] else None
+
+
 @functools.lru_cache(maxsize=1024)
 def _find_grouped_config(
     *,
@@ -234,6 +275,7 @@ def _find_grouped_config(
     quant_type,
     ep_fused: bool = False,
     split_m: int | None = None,
+    iod_k4: bool = False,
 ):
     """The tuned row for ``token_num`` (a ``_get_padded_m`` bucket).
 
@@ -260,6 +302,18 @@ def _find_grouped_config(
         # away from the plain-GEMM one. Rows leaving this blank serve both paths.
         "ep_fused": "1" if ep_fused else "0",
     }
+    # Local K4 recipes replace the base tiles. S1F scatter recipes are
+    # applied separately after the compact EP tiles have been resolved.
+    if iod_k4 and not ep_fused and split_m is None:
+        from .iod_locality import k4_schedules
+
+        matches = [
+            row for row in k4_schedules() if all(row[k] == v for k, v in keys.items())
+        ]
+        if len(matches) > 1:
+            raise ValueError(f"duplicate K4 schedule for {keys}")
+        if matches:
+            return matches[0]
     rows = _load_grouped_config_rows()
     # A0 bring-up: reuse gfx1250 family rows when strict has none of its own.
     if base_gfx_arch(keys["gfx"]) != keys["gfx"] and keys["gfx"] not in {
@@ -931,6 +985,10 @@ def _grouped_a8w4_tdm_moe(
     herd_routed_scaling_factor=1.0,
     output=None,
     dispatch_context=_THREAD_CONTEXT,
+    iod_m_strip=0,
+    iod_tdm_waves=0,
+    iod_scale_multicast=0,
+    iod_workers=0,
 ):
     import functools
 
@@ -943,6 +1001,15 @@ def _grouped_a8w4_tdm_moe(
         flydsl_moe_topids_to_rows,
     )
 
+    # The same scheduling hints must reach both graph and isolated launches.
+    if iod_m_strip or iod_tdm_waves or iod_scale_multicast or iod_workers:
+        flydsl_grouped_gemm_a8w4_masked = functools.partial(
+            flydsl_grouped_gemm_a8w4_masked,
+            iod_m_strip=iod_m_strip,
+            iod_tdm_waves=iod_tdm_waves,
+            iod_scale_multicast=iod_scale_multicast,
+            iod_workers=iod_workers,
+        )
     device = hidden_states.device
     token_num, topk = topk_ids.shape
     if herd_topk:
@@ -2049,6 +2116,7 @@ def resolve_tdm_tiles(
     ep_fused: bool,
     is_grouped_a4w4: bool = False,
     persistent_workers2_eligible: bool = True,
+    iod_k4: bool = False,
 ) -> tuple[dict | None, dict]:
     """``(cfg_row, tdm_kw)``: the grouped-GEMM CSV row for this shape (``None``
     on a miss) and every TDM knob ``grouped_gemm_gfx1250_a8w4`` derives from it
@@ -2081,6 +2149,7 @@ def resolve_tdm_tiles(
         q_dtype_w=q_dtype_w,
         quant_type=quant_type,
         ep_fused=ep_fused,
+        iod_k4=iod_k4 and is_grouped_a4w4,
     )
     if cfg_row is not None:
         tile_m = _as_int(cfg_row.get("tile_m"), tile_m)
@@ -2246,6 +2315,7 @@ def resolve_grouped_tiles(
     quant_type: QuantType,
     ep_fused: bool,
     persistent_workers2_eligible: bool = True,
+    iod_k4: bool = False,
 ) -> GroupedTiles:
     """The grouped GEMM's activation dtype, CSV row, TDM knobs and row
     alignment, as `grouped_gemm_gfx1250_a8w4` resolves them for a call:
@@ -2272,6 +2342,7 @@ def resolve_grouped_tiles(
         ep_fused=ep_fused,
         is_grouped_a4w4=is_grouped_a4w4,
         persistent_workers2_eligible=persistent_workers2_eligible,
+        iod_k4=iod_k4,
     )
     tile_m = tdm_kw.get("tile_m", TDM_TILE_M)
     align_m = max(tile_m, tdm_kw.get("tile_m2", tile_m))
@@ -2477,9 +2548,12 @@ def grouped_gemm_gfx1250_a8w4(
         # target compiles into a matmul-less kernel (NaN output); the resolver
         # quantizes the activations to fp8 there instead (the a8w4 GEMM uses
         # the A0-legal 16x16x128 f8f6f4 scaled WMMA on the same mxfp4 weights).
+        from .iod_locality import is_k4_placed, is_placed, readable
+
         tiles = resolve_grouped_tiles(
             q_dtype_a=q_dtype_a,
             is_grouped_a4w4=is_grouped_a4w4,
+            iod_k4=is_grouped_a4w4 and is_k4_placed(w1) and is_k4_placed(w2),
             gfx=get_gfx(),
             a1_scale_given=a1_scale is not None
             and hidden_states.dtype in (dtypes.fp8, torch.uint8, dtypes.fp4x2),
@@ -2500,7 +2574,11 @@ def grouped_gemm_gfx1250_a8w4(
                 stage2_scatter is None or not stage2_scatter.combine_quant_bits
             ),
         )
-        q_dtype_a, cfg_row, _tdm_kw = tiles.q_dtype_a, tiles.cfg_row, tiles.tdm_kw
+        q_dtype_a, cfg_row, _tdm_kw = (
+            tiles.q_dtype_a,
+            tiles.cfg_row,
+            tiles.tdm_kw.copy(),
+        )
         # A weight placed by moe_shuffle_weight_scale reads by whole 256 x 128
         # units or one unit's rows, in tiles that divide its N and K: each GEMM
         # keeps its tuned config, or the default without a CSV row, when its
@@ -2509,8 +2587,6 @@ def grouped_gemm_gfx1250_a8w4(
         # Placed B is laid out for one k_waves group, and two waves share each
         # tensor's TDM issues: one wave issuing a k-tile's units in turn ran
         # GEMM1 ~40 us slower (DSR1 EP4 tpr 8192).
-        from .iod_locality import is_placed, readable
-
         for _w, _sfx, _kw in ((w1, "", "k_waves1"), (w2, "2", "k_waves2")):
             if not is_placed(_w):
                 continue
@@ -2557,6 +2633,38 @@ def grouped_gemm_gfx1250_a8w4(
                 _tdm_kw.get("n_warp", TDM_N_WARP),
                 _tdm_kw.get("num_buffers", TDM_NUM_BUFFERS),
             )
+        # Optional schedule-only columns; never select the weight layout by M.
+        if tiles.is_grouped_a4w4 and cfg_row is not None:
+            for key in (
+                "iod_m_strip",
+                "iod_tdm_waves",
+                "iod_scale_multicast",
+                "iod_workers",
+            ):
+                if value := _as_int(cfg_row.get(key), 0):
+                    _tdm_kw[key] = value
+            # Compact EP must keep the plan's M alignment. Tune only the
+            # K4 scatter pipeline; S1F owns its embedded GEMM1 separately.
+            if (
+                _split_m is not None
+                and stage2_scatter is not None
+                and getattr(_cctx, "stage1_gemm1", None) is not None
+                and not stage2_scatter.combine_quant_bits
+                and is_k4_placed(w2)
+                and (E == 24 or is_k4_placed(w1))
+            ):
+                scatter_row = _k4_s1f_scatter_row(
+                    cfg_row, _tdm_kw, _split_m, topk, _cctx.world_size
+                )
+                if scatter_row is not None:
+                    _grouped_dbg(lambda: f"K4 S1F scatter override: {scatter_row}")
+                    for key in (
+                        "iod_workers",
+                        "next_stage_prefetch",
+                        "lds_soa_load_interleave",
+                        "rolled_drain",
+                    ):
+                        _tdm_kw[key] = int(scatter_row[key])
         return _grouped_a8w4_tdm_moe(
             hidden_states,
             w1,

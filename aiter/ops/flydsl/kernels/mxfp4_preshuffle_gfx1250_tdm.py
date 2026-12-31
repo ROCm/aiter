@@ -19,7 +19,7 @@ from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
 from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.utility.mx_types import MxDtypeInt as MxDtype
 
-from ..iod_locality import domain_tile, schedule_run
+from ..iod_locality import domain_tile, schedule_run, strip_task, striped_domain_tile
 from .buffer_ops import buffer_load, buffer_store, create_buffer_resource_from_addr
 from .gemm_common_gfx1250 import (
     INST_PREFETCH,
@@ -75,7 +75,7 @@ sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
 
 
 def place_vgpr(storage, start, *, soft=False):
-    """Keep strict placement for the standalone and staged kernels."""
+    """Place SSA consumers without competing constraints on writes."""
 
     # Keep the adapter in this helper's source for recursive JIT hashing.
     class ScheduledVgprStorage:
@@ -402,7 +402,7 @@ def build_gemm_a8w4_tdm_task(
       Each unit is a contiguous 16 KiB of B and 1 KiB
       of scales, so any tile of whole units or of one unit's rows reads it.
       ``loc_group`` columns come to a domain run.
-    - ``loc_sched``: only tags the kernel name (the launcher's schedule).
+    - ``loc_sched``: launch schedule; bit 5 also multicasts TDM scales.
     """
     task_inline = bool(persistent_workers or inline_task)
     if b_placed and not grouped_layout:
@@ -534,6 +534,11 @@ def build_gemm_a8w4_tdm_task(
     # Only fixed high-VGPR placement needs the relaxed occupancy target.
     # Attach it per kernel; a launcher-wide hint also changes ordinary tiles.
     kernel_attrs = {"rocdl.waves_per_eu": "1"} if USE_EXPLICIT_VGPR_PARTITION else {}
+    # On gfx1250 the grouped M256 worker loop spills 336 VGPRs with strict
+    # pins (84 scratch store/load pairs), even without the IOD schedule.
+    # Keep the partition advisory there; static grids and S1F own different
+    # live ranges and retain their original placement.
+    soft_vgpr = megakernel or bool(persistent_workers and item_hooks is None)
     hyper_params = HYPER_PARAMS["a4w4" if a_is_fp4 else "a8w4"][
         "prefill" if is_prefill else "default"
     ]
@@ -542,7 +547,8 @@ def build_gemm_a8w4_tdm_task(
     # A tuned ds_first_n (>= 0) overrides the per-shape default.
     sched_ds_first = ds_first_n if ds_first_n >= 0 else hyper_params["ds_first_group"]
     sched_ds_group = hyper_params["ds_group"] if a_is_fp4 and KWS > 1 else 0
-    tdm_early_timeout = hyper_params["tdm_early_timeout"]
+    scale_multicast = bool(loc_sched & 32)
+    tdm_early_timeout = hyper_params["tdm_early_timeout"] and not scale_multicast
     ksl0_prefix_mma = hyper_params["ksl0_prefix_mma"]
     ksl0_fence_mma = hyper_params["ksl0_fence_mma"]
     ksl1_prefence_mma = hyper_params["ksl1_prefence_mma"]
@@ -574,7 +580,7 @@ def build_gemm_a8w4_tdm_task(
     LOC_KB = tile_k // 128
     LOC_ROWS = min(tile_n, 256) // 16
     if grouped_layout:
-        assert b_placed in (1, 2)
+        assert 1 <= b_placed <= 34 or 67 <= b_placed <= 98 or 131 <= b_placed <= 162
         assert tile_k % 128 == 0 and tile_n % 32 == 0
         assert tile_n in (256, 512) or 256 % tile_n == 0
         assert not HAS_K_TAIL and K % 128 == 0 and K // 128 <= 64
@@ -1347,7 +1353,7 @@ def build_gemm_a8w4_tdm_task(
         if const_expr(grouped_layout):
             loc_e = (expert < n_experts).select(expert, 0)
             loc_r0 = (blk_n & 255) >> 4
-            if const_expr(b_placed == 2):
+            if const_expr(b_placed >= 2):
                 loc_tab = fx.recast_iter(i32_ptr, arg_loc_phase)
                 loc_ti = (loc_e * (i32_n >> 8) + (blk_n >> 8)) * LOC_ENTRY
                 loc_ent = [
@@ -1358,6 +1364,26 @@ def build_gemm_a8w4_tdm_task(
                 def loc_unit(cp, a):
                     """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
                     column cp (constexpr) of the tile, k-block a."""
+                    if const_expr(b_placed > 2):
+                        w = loc_ent[cp]
+                        stride = (b_placed - 2) & 63
+                        if const_expr(b_placed > 130):
+                            q = w[0] + a * stride
+                            g = (q & -28) | ((q & 3) << 3) | ((q >> 3) & 3)
+                        elif const_expr(b_placed > 66):
+                            g = w[0] + (a >> 1) * (2 * stride) + (a & 1)
+                        else:
+                            g = w[0] + a * stride
+                        mask = (fx.Int64(w[3]) & 0xFFFFFFFF) | (fx.Int64(w[4]) << 32)
+                        bit = fx.Int32(mask >> fx.Int64(a)) & 1
+                        bo = (fx.Int64(g) << 15) + fx.Int64(bit << 14)
+                        u = w[1] + a
+                        sg = u >> 4
+                        sb = (w[2] >> (sg - (w[1] >> 4))) & 1
+                        so = (fx.Int64(sg) << 15) + fx.Int64(
+                            (sb << 14) + ((u & 15) << 10)
+                        )
+                        return bo, so
                     return loc1_offsets(loc_ent[cp], a)
 
             else:
@@ -1765,6 +1791,7 @@ def build_gemm_a8w4_tdm_task(
                 lds_row=AS_INNER,
                 k_adv=AS_INNER * 4,
                 wv=waves[2],
+                wg_mask=a_mcast_mask if scale_multicast else None,
                 cache_modifier=a_cache_modifier,
             )
         add_tdm_loads(
@@ -1780,6 +1807,7 @@ def build_gemm_a8w4_tdm_task(
             lds_row=SC_INNER,
             k_adv=SC_INNER * 4,
             wv=waves[3],
+            wg_mask=b_mcast_mask if scale_multicast else None,
             keep_resident=True,
             loc="S" if b_placed else None,
             pair_stride=LOC_STAGE // 4 if b_placed == 2 else None,
@@ -2160,7 +2188,7 @@ def build_gemm_a8w4_tdm_task(
             assert n_acc * WMMA_VECTOR_DWORDS <= 512
             for idx in range_constexpr(n_acc):
                 c_frags[idx] = place_vgpr(
-                    c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS, soft=megakernel
+                    c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS, soft=soft_vgpr
                 )
 
         def init_accumulators():
@@ -2362,10 +2390,10 @@ def build_gemm_a8w4_tdm_task(
                 assert slot_width <= 128
                 reg = 256 + slot_idx * 128
                 for wm in range_constexpr(wmma_m_rep):
-                    a[wm] = place_vgpr(a[wm], reg, soft=megakernel)
+                    a[wm] = place_vgpr(a[wm], reg, soft=soft_vgpr)
                     reg += ACT_NDW
                 for wn in range_constexpr(wmma_n_rep):
-                    b[wn] = place_vgpr(b[wn], reg, soft=megakernel)
+                    b[wn] = place_vgpr(b[wn], reg, soft=soft_vgpr)
                     reg += WMMA_VECTOR_DWORDS
                 assert reg <= 256 + (slot_idx + 1) * 128
                 # Scales remain free in v0-v255.
@@ -3809,7 +3837,10 @@ def launch_gemm_a8w4_tdm(
     (``block_idx.x / cluster_n``) runs on IOD domain ``((b + c) % 8) >= 4``,
     c the launch's rotation (``launch_rotation``); the cluster visits only
     n-tiles of that domain (1) or of the other one (2, the remote-only
-    control), in the order of ``iod_locality.domain_tile``.
+    control), in the order of ``iod_locality.domain_tile``. Modes 3/4
+    issue one task per cluster; each further pair doubles the M strip.
+    Bit 4 includes shared N clusters inside each strip. Bit 5 shares scales
+    using the same row and expert-bounded column masks as A and B.
 
     ``cluster_m`` and ``cluster_n`` explicitly select the physical workgroup
     cluster. Peers along N share A, while expert-compatible peers along M can
@@ -3899,11 +3930,24 @@ def launch_gemm_a8w4_tdm(
         mma_prio=mma_prio,
     )
     LOC_RUN = schedule_run(tile_n, cluster_n, loc_group)
+    # The last, shared N cluster is scheduled separately by domain_tile.
+    # Transpose only complete strips of domain-owned clusters.
+    LOC_OWN = N // tile_n // cluster_n // 2
+    LOC_STRIP = 1 << max(0, ((loc_sched & 15) - 3) // 2)
     if loc_sched:
         assert b_placed and persistent_workers % (8 * cluster_n) == 0
         assert LOC_RUN % cluster_n == 0, (tile_n, cluster_n)
     # The cache key follows only this body's globals, not the kernel's below.
-    _ = launch_rotation, domain_tile, loc_sel, unit_offsets, column_plan, loc1_offsets
+    _ = (
+        launch_rotation,
+        domain_tile,
+        strip_task,
+        striped_domain_tile,
+        loc_sel,
+        unit_offsets,
+        column_plan,
+        loc1_offsets,
+    )
     defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     if const_expr(has_shared):
@@ -4013,20 +4057,35 @@ def launch_gemm_a8w4_tdm(
                 cid = fx.Int32(fx.block_idx.x) // cluster_n
                 xr = (cid + launch_rotation()) & 7
                 dom = xr >> 2
-                if const_expr(loc_sched == 2):
+                if const_expr(loc_sched % 2 == 0):
                     dom = 1 - dom
                 crank = (cid >> 3) * 4 + (xr & 3)
                 n_mu = ceildiv(ceildiv(rows, tile_m), cluster_m)
                 n_nt = ceildiv(i32_n, tile_n)
-                _, _, tasks = domain_tile(
-                    crank, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
-                )
-                for t in range(crank, tasks, persistent_workers // cluster_n // 2):
-                    # n fastest: a domain's clusters share each m-unit's A.
-                    mu, nt, _ = domain_tile(
-                        t, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
+                if const_expr(loc_sched & 16):
+                    mu, nt = striped_domain_tile(
+                        crank, dom, N // tile_n, LOC_RUN, cluster_n, LOC_STRIP, loc_sel
                     )
-                    run_task(mu, nt, t != crank)
+                    if mu < n_mu:
+                        run_task(mu, nt, 0)
+                else:
+                    if const_expr(LOC_STRIP > 1 and LOC_OWN > 0):
+                        crank = strip_task(crank, n_mu, LOC_OWN, LOC_STRIP, loc_sel)
+                    mu, nt, tasks = domain_tile(
+                        crank, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
+                    )
+                    if const_expr(loc_sched >= 3):
+                        # For large accumulator tiles, avoid carrying loop state.
+                        if crank < tasks:
+                            run_task(mu, nt, 0)
+                    else:
+                        for t in range(
+                            crank, tasks, persistent_workers // cluster_n // 2
+                        ):
+                            mu, nt, _ = domain_tile(
+                                t, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
+                            )
+                            run_task(mu, nt, t != crank)
                 if const_expr(defer_output_store_wait_on):
                     tdm_ops.tensor_wait(0)
             elif const_expr(persistent_contiguous_chunks):

@@ -14,7 +14,7 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 
 from aiter.aot.flydsl.aot_launch import aot_factory
 
@@ -23,12 +23,12 @@ BLOCK = 256
 
 @aot_factory("iod_pack_gfx1250")
 @functools.cache
-def build_pack():
-    """One launcher for all weights. Grid axes index k-block, column and
+def build_pack(k4=False):
+    """One launcher per layout. Grid axes index k-block, column and
     expert directly, avoiding division by runtime dimensions."""
 
     from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
-    from .compact_math import column_plan, compact_units, origin_half
+    from .compact_math import column_plan, compact_units, k4_units, origin_half
     from .device import loc_sel
 
     @flyc.kernel(name="iod_loc_pack", known_block_size=[BLOCK, 1, 1])
@@ -49,10 +49,17 @@ def build_pack():
         row_vec = ka << 2
         expert_s = (fx.Int64(nc) * fx.Int64(ka)) << 10
         expert_b = expert_s << 4
-        d, q, u = compact_units(column_plan(e, c, nc, ka, loc_sel), a, ka, loc_sel)
+        if const_expr(k4):
+            d, q, u = k4_units(e, c, a, nc, ka, loc_sel)
+            # Scales immediately follow B in the same allocation. Count
+            # 32-KiB granule pairs from the allocation's physical origin.
+            scale_base = (fx.Int32(fx.grid_dim.z) * nc * ka) >> 1
+        else:
+            d, q, u = compact_units(column_plan(e, c, nc, ka, loc_sel), a, ka, loc_sel)
+            scale_base = 0
         qs = u >> 4
         gran = (q << 1) + origin_half(q, d)
-        slot = (((qs << 1) + origin_half(qs, d)) << 4) + (u & 15)
+        slot = (((qs << 1) + origin_half(qs + scale_base, d)) << 4) + (u & 15)
 
         # B: 16-byte vector v of the unit = row group v / 64, k vector
         # (v / 16) % 4, row v % 16.
@@ -91,12 +98,12 @@ def build_pack():
     return launch
 
 
-def preload_iod_pack(device):
+def preload_iod_pack(device, *, k4=False):
     """Build or load the shape-independent packer without launching it."""
     from ..tensor_shim import _preload_compiled
 
     return _preload_compiled(
-        build_pack.lazy(),
+        build_pack.lazy(k4=k4),
         0,
         0,
         0,
