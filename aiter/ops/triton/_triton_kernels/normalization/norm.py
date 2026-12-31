@@ -412,6 +412,9 @@ def _quant_layernorm_kernel(
     row_max = max(row_max, blk_max)
 
     tl.store(aux_ptr_start + col_offsets, y_block, mask=mask)
+    # The read back below splits a row over the warps in another way
+    # than these stores: order them first.
+    tl.debug_barrier()
 
     # Apply quantization and write output
     loop_num_l = loop_num
@@ -526,6 +529,9 @@ def _quant_fused_add_layernorm_kernel(
     tl.store(
         res_out_ptr_start + col_offsets, _x_block, mask=col_offsets < n_cols
     )  # Stores residual_out
+    # The read back below splits a row over the warps in another way
+    # than these stores: order them first.
+    tl.debug_barrier()
     _mean += _x_block.to(tl.float32)
     mean = tl.sum(_mean, axis=0) / n_cols
 
@@ -596,6 +602,9 @@ def _quant_fused_add_layernorm_kernel(
     row_max = max(row_max, blk_max)
 
     tl.store(aux_ptr_start + col_offsets, y_block, mask=mask)
+    # The read back below splits a row over the warps in another way
+    # than these stores: order them first.
+    tl.debug_barrier()
 
     # Apply quantization and write output
     loop_num_l = loop_num
