@@ -1242,9 +1242,7 @@ def _sample_flydsl_fp8_rows(rows):
         & row_weights.isin(selected_weights)
         & ~row_weights.isin(warmed_weights)
     ].drop_duplicates(nk)
-    return rows[
-        ~fp8 | rows.index.isin(selected.index) | rows.index.isin(warmups.index)
-    ]
+    return rows[~fp8 | rows.index.isin(selected.index) | rows.index.isin(warmups.index)]
 
 
 def _iter_flydsl_csv_cases(compare_hipblaslt=False):
