@@ -1576,3 +1576,327 @@ def test_s1f_uses_bound_ep_group_only(monkeypatch):
     cfg.geometry.world_size = 1
     assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
     assert calls == [(1, group)]
+
+
+# -- dsv41_flash_tuned_grouped_fmoe.csv compact alignment & S1F LDS cap --------
+class _ReachedCompactLaunch(Exception):
+    """Sentinel raised once _grouped_a8w4_tdm_moe passes all tile/alignment checks."""
+
+
+def _dsv41_flash_ep16_config(experts_per_rank: int, max_tokens_per_rank: int):
+    recipe = MM.MegaMoERecipe(
+        dispatch=D.COMPACT,
+        combine=C.FUSED_SCATTER,
+        dispatch_wire="fp4",
+        combine_wires=("bf16",),
+        compute=MM.ExpertComputeConfig(
+            activation=ActivationType.Silu,
+            quant_type=QuantType.per_1x32,
+        ),
+    )
+    geom = MM.MegaMoEGeometry(
+        rank=0,
+        world_size=16,
+        model_dim=5120,
+        inter_dim=2304,
+        experts=16 * experts_per_rank,
+        topk=6,
+        max_tokens_per_rank=max_tokens_per_rank,
+    )
+    return MM.MegaMoEConfig(recipe=recipe, geometry=geom)
+
+
+def _patch_gfx1250_cpu_env(monkeypatch):
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import compact_plan as CP
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import dispatch_compact as DC
+
+    for var in (
+        "AITER_TDM_TILE_M",
+        "AITER_TDM_TILE_M2",
+        "AITER_MEGA_S1F",
+        "AITER_MEGA_S1F_PREFILL_RECV",
+        "AITER_GROUPED_GEMM_AS_PROLOGUE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(GM, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(CP, "compact_plan_lds_limit", lambda: 320 * 1024)
+    monkeypatch.setattr(DC, "_LDS_WARNED", set())
+    GM._find_grouped_config.cache_clear()
+    return GM, CP, DC
+
+
+def _check_grouped_gemm_compact_alignment(
+    GM, experts_per_rank, mtpr, bound, align_m, rows
+):
+    class _CompactSentinelCtx:
+        compact_layout = True
+        compact_recv_bound = bound
+        compact_align_m = align_m
+        compact_rows = rows
+        max_tokens_per_rank = mtpr
+        world_size = 16
+        combine_quant_bits = 0
+
+        @property
+        def compact_masked_m(self):
+            raise _ReachedCompactLaunch
+
+    cctx = _CompactSentinelCtx()
+    hidden = torch.empty((1, 2560), dtype=torch.uint8, device="meta")
+    w1 = torch.empty((experts_per_rank, 4608, 2560), dtype=torch.uint8, device="meta")
+    w2 = torch.empty((experts_per_rank, 5120, 1152), dtype=torch.uint8, device="meta")
+    w1_s = torch.empty((experts_per_rank, 4608, 160), dtype=torch.uint8, device="meta")
+    w2_s = torch.empty((experts_per_rank, 5120, 72), dtype=torch.uint8, device="meta")
+    topk_w = torch.empty((1, 6), dtype=torch.float32, device="meta")
+    topk_i = torch.empty((1, 6), dtype=torch.int32, device="meta")
+    expert_mask = torch.empty(
+        (16 * experts_per_rank,), dtype=torch.int32, device="meta"
+    )
+    with pytest.raises(_ReachedCompactLaunch):
+        GM.grouped_gemm_gfx1250_a8w4(
+            hidden,
+            w1,
+            w2,
+            topk_w,
+            topk_i,
+            E=experts_per_rank,
+            model_dim=5120,
+            inter_dim=2304,
+            dtype=dtypes.bf16,
+            activation=ActivationType.Silu,
+            quant_type=QuantType.per_1x32,
+            q_dtype_a=dtypes.fp4x2,
+            q_dtype_w=dtypes.fp4x2,
+            isG1U1=True,
+            doweight_stage1=False,
+            w1_scale=w1_s,
+            w2_scale=w2_s,
+            expert_mask=expert_mask,
+            hidden_pad=0,
+            intermediate_pad=0,
+            bias1=None,
+            bias2=None,
+            stage2_scatter=cctx,
+            dispatch_context=cctx,
+        )
+
+
+@pytest.mark.parametrize("experts", [24, 25, 28])
+def test_dsv41_flash_csv_compact_alignment_and_lds(monkeypatch, experts):
+    """Every (capacity, recv_bound) step for DSv4.1-Flash EP16 CSV shapes must
+    keep compact plan alignment divisible by both clamped GEMM tiles in
+    grouped_moe_gfx1250 and fit S1F compact_plan LDS without warnings."""
+    from types import SimpleNamespace as NS
+
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import warmup
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl import _S1F_VARIANTS
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_stage1 import s1f_flag_m
+
+    GM, CP, DC = _patch_gfx1250_cpu_env(monkeypatch)
+    capacities = (16, 64, 256, 512, 1024, 2048, 4096, 16384, 24000, 32768)
+    step_buckets = (
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        6144,
+        8192,
+        16384,
+        32768,
+        65536,
+        131072,
+        262144,
+    )
+    limit = CP.compact_plan_lds_limit()
+    try:
+        for mtpr in capacities:
+            cfg = _dsv41_flash_ep16_config(experts, mtpr)
+            geo = DC._CompactGeometry.of(cfg)
+            disp = NS(config=cfg, compact=geo)
+            bounds = sorted(
+                {
+                    b
+                    for b in (*step_buckets, *warmup.recv_bounds(cfg))
+                    if b <= cfg.max_recv
+                }
+            )
+            max_routes = mtpr * cfg.topk
+            _, _, use_sparse = CP.compact_hist_layout(
+                npes=cfg.world_size,
+                experts_per_rank=experts,
+                max_routes=max_routes,
+            )
+            cap = CP.compact_row_capacity(
+                max_recv=cfg.max_recv,
+                topk=cfg.topk,
+                experts_per_rank=experts,
+                tile_m=max(_S1F_VARIANTS),
+            )
+            for bound in bounds:
+                step = DC._CompactDispatch._step_for(disp, bound)
+                # (a) Real grouped_gemm_gfx1250_a8w4 compact alignment & tile checks.
+                _check_grouped_gemm_compact_alignment(
+                    GM, experts, mtpr, bound, step.align_m, step.rows
+                )
+                # (b) S1F compact_plan LDS must fit within the MI455X 320 KiB limit.
+                step_tok = max(1, min(mtpr, bound))
+                max_blocks = CP.compact_plan_blocks(step_tok * cfg.topk)
+                need = max(
+                    CP.compact_plan_lds_bytes(
+                        npes=cfg.world_size,
+                        experts_per_rank=experts,
+                        compact_cap=cap,
+                        max_routes=max_routes,
+                        tile_m=s1f_flag_m(step.g1_tile_m),
+                        plan_blocks=blocks,
+                        emit_runs=True,
+                        s1f=True,
+                        use_sparse=use_sparse,
+                    )
+                    for blocks in range(1, max_blocks + 1)
+                )
+                assert need <= limit, (
+                    f"E={experts} mtpr={mtpr} bound={bound}: "
+                    f"g1_tile_m={step.g1_tile_m} "
+                    f"(flag_m={s1f_flag_m(step.g1_tile_m)}) needs {need} B > {limit} B"
+                )
+        assert not DC._LDS_WARNED, f"unexpected LDS warnings: {DC._LDS_WARNED}"
+    finally:
+        GM._find_grouped_config.cache_clear()
+
+
+def test_dsv41_flash_e28_csv_rows_valid_and_iod_readable(monkeypatch):
+    """All 14 expert=28 ep_fused=1 rows resolve, satisfy IOD readability / N,K
+    divisibility, miss ep_fused=False, and carry no dead rolled_drain=1 flags."""
+    from aiter.ops.flydsl import iod_locality
+
+    GM, _, _ = _patch_gfx1250_cpu_env(monkeypatch)
+    assert iod_locality.supported(4608, 5120)
+    assert iod_locality.supported(5120, 2304)
+    try:
+        for exp in range(4, 18):
+            tok = 1 << exp
+            row = GM._find_grouped_config(
+                token_num=tok,
+                split_m=tok,
+                model_dim=5120,
+                inter_dim=2304,
+                experts=28,
+                topk=-1,
+                activation=ActivationType.Silu,
+                dtype=dtypes.bf16,
+                q_dtype_a=dtypes.fp4x2,
+                q_dtype_w=dtypes.fp4x2,
+                quant_type=QuantType.per_1x32,
+                ep_fused=True,
+            )
+            assert row is not None and int(row["token"]) == tok
+            assert (
+                GM._find_grouped_config(
+                    token_num=tok,
+                    split_m=tok,
+                    model_dim=5120,
+                    inter_dim=2304,
+                    experts=28,
+                    topk=-1,
+                    activation=ActivationType.Silu,
+                    dtype=dtypes.bf16,
+                    q_dtype_a=dtypes.fp4x2,
+                    q_dtype_w=dtypes.fp4x2,
+                    quant_type=QuantType.per_1x32,
+                    ep_fused=False,
+                )
+                is None
+            )
+            tm, tn, tk = int(row["tile_m"]), int(row["tile_n"]), int(row["tile_k"])
+            tm2, tn2, tk2 = (
+                int(row["tile_m2"]),
+                int(row["tile_n2"]),
+                int(row["tile_k2"]),
+            )
+            nb1, nb2 = int(row["num_buffers"]), int(row["num_buffer_stage2"])
+            rd = int(row["rolled_drain"])
+            assert 4608 % tn == 0 and 5120 % tk == 0 and iod_locality.readable(tn, tk)
+            assert (
+                5120 % tn2 == 0 and 2304 % tk2 == 0 and iod_locality.readable(tn2, tk2)
+            )
+            # mxfp4_preshuffle_gfx1250_tdm ignores rolled_drain when
+            # tile_m <= 32 or num_buffers <= 2.
+            if rd:
+                assert tm > 32 and nb1 > 2 and tm2 > 32 and nb2 > 2
+    finally:
+        GM._find_grouped_config.cache_clear()
+
+
+def test_s1f_plan_lds_tile_96_falls_back_to_64_pair(monkeypatch):
+    """When a 96/96 row overflows S1F compact_plan LDS (mtpr >= 23633 on EP16
+    E=28), _s1f_plan_lds_tile drops BOTH tiles together to (64, 64) so flag_m
+    rises from 32 to 64 and grouped_moe_gfx1250's alignment check passes."""
+    from types import SimpleNamespace as NS
+
+    GM, CP, DC = _patch_gfx1250_cpu_env(monkeypatch)
+    try:
+        # 1. At mtpr=16384, 96/96 fits in 320 KiB LDS and stays (96, 96).
+        cfg_ok = _dsv41_flash_ep16_config(28, 16384)
+        tm, tm2, _, _, _ = DC._compact_gemm_tiles(cfg_ok, recv_bound=16384)
+        assert (tm, tm2) == (96, 96)
+        assert not DC._LDS_WARNED
+
+        # 2. At mtpr=32768 and 24000, 96 overflows 320 KiB LDS -> (64, 64).
+        for mtpr in (24000, 32768):
+            cfg = _dsv41_flash_ep16_config(28, mtpr)
+            tm, tm2, _, _, _ = DC._compact_gemm_tiles(cfg, recv_bound=16384)
+            assert (tm, tm2) == (64, 64)
+            geo = DC._CompactGeometry.of(cfg)
+            step = DC._CompactDispatch._step_for(NS(config=cfg, compact=geo), 16384)
+            assert (step.align_m, step.g1_tile_m, step.quant_wmma_rep) == (64, 64, 4)
+            _check_grouped_gemm_compact_alignment(
+                GM, 28, mtpr, 16384, step.align_m, step.rows
+            )
+        assert not DC._LDS_WARNED
+
+        # 3. With AITER_MEGA_S1F=0, LDS cap is bypassed and (96, 96) is kept.
+        monkeypatch.setenv("AITER_MEGA_S1F", "0")
+        cfg_big = _dsv41_flash_ep16_config(28, 32768)
+        assert DC._compact_gemm_tiles(cfg_big, recv_bound=16384)[:2] == (96, 96)
+        monkeypatch.delenv("AITER_MEGA_S1F")
+
+        # 4. Explicit AITER_TDM_TILE_M2=96 blocks silent tile_m2 narrowing and warns.
+        monkeypatch.setenv("AITER_TDM_TILE_M2", "96")
+        assert DC._compact_gemm_tiles(cfg_big, recv_bound=16384)[:2] == (96, 96)
+        assert len(DC._LDS_WARNED) == 1
+        monkeypatch.delenv("AITER_TDM_TILE_M2")
+        DC._LDS_WARNED.clear()
+
+        # 5. If even tile_m=64 cannot fit LDS, fallback is rejected and warning fires.
+        monkeypatch.setattr(CP, "compact_plan_lds_limit", lambda: 64 * 1024)
+        assert DC._compact_gemm_tiles(cfg_big, recv_bound=16384)[:2] == (96, 96)
+        assert len(DC._LDS_WARNED) == 1
+        monkeypatch.setattr(CP, "compact_plan_lds_limit", lambda: 320 * 1024)
+        DC._LDS_WARNED.clear()
+
+        # 6. Non-divisible tile_m2=48 (64 % 48 != 0) must not fall back to (64, 48).
+        assert DC._s1f_plan_lds_tile(cfg_big, 96, 48, 16384) == (96, 48)
+        assert len(DC._LDS_WARNED) == 1
+        DC._LDS_WARNED.clear()
+
+        # 7. Divisible tile_m2=32 drops tile_m to 64 without widening tile_m2.
+        assert DC._s1f_plan_lds_tile(cfg_big, 96, 32, 16384) == (64, 32)
+        assert not DC._LDS_WARNED
+
+        # 8. Upward LDS raise preserves tile_m2.
+        assert DC._s1f_plan_lds_tile(
+            _dsv41_flash_ep16_config(24, 16384), 16, 16, 16
+        ) == (32, 16)
+    finally:
+        GM._find_grouped_config.cache_clear()

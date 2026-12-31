@@ -142,7 +142,9 @@ def _compact_gemm_tiles(
         bound = config.max_recv if recv_bound is None else int(recv_bound)
         tile_m = max(tile_m, s1f_prefill_tile(config, bound))
         if lds_cap:
-            tile_m = _s1f_plan_lds_tile(config, tile_m, tile_m2, bound)
+            tile_m, tile_m2 = _s1f_plan_lds_tile(
+                config, tile_m, tile_m2, bound, allow_narrow_m2=(ov_m2 is None)
+            )
     as_pro = int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", as_pro))
     return int(tile_m), int(tile_m2), int(m_warp2), _select_tdm_b_th(b_th), as_pro
 
@@ -173,18 +175,30 @@ def _lds_raise_candidates(tile_m: int, tile_m2: int, variants) -> tuple:
 
 
 def _s1f_plan_lds_tile(
-    config: "MegaMoEConfig", tile_m: int, tile_m2: int, bound: int
-) -> int:
-    """``tile_m``, or the smallest stage-1 tile above it (see
-    ``_lds_raise_candidates``) whose ``tdm_compact_plan`` fits in LDS.
+    config: "MegaMoEConfig",
+    tile_m: int,
+    tile_m2: int,
+    bound: int,
+    *,
+    allow_narrow_m2: bool = True,
+) -> tuple[int, int]:
+    """``(tile_m, tile_m2)``, raised to the smallest stage-1 tile above
+    ``tile_m`` (see ``_lds_raise_candidates``) whose ``tdm_compact_plan`` fits
+    in LDS, or narrowed together to ``(64, min(tile_m2, 64))`` when a non-power-
+    of-two tile (e.g. ``96/96``, whose ``s1f_flag_m(96) == 32``) overflows LDS
+    with no divisible upward candidate.
 
     The S1F plan keeps one t2e entry per flag tile (``s1f_flag_m`` rows) of the
     arena, so at EP16 decode (arena 16 x 16384 rows) a 16-row tile needs ~420 KiB
-    and the launch fails with hipErrorInvalidValue; 32 rows fit. The estimate
+    and the launch fails with hipErrorInvalidValue; 32 rows fit. Likewise, at
+    large EP16 prefill capacities (e.g. 32768 tokens/rank) a 96-row tile uses a
+    32-row flag tile and overflows 320 KiB LDS while 128 % 96 != 0 leaves no
+    upward candidate; dropping both tiles together to 64 raises the flag tile to
+    64 and keeps ``align_m == 64`` divisible by both clamped stages. The estimate
     mirrors what ``_plan_for`` compiles: the plan's flag tile, the arena cap
     (bounded by the widest tile), the sparse layout, and every workgroup count
     the step can launch (the LDS is not monotonic in it). Only the S1F plan
-    allocates t2e, so with S1F off the tile is left alone.
+    allocates t2e, so with S1F off the tiles are left alone.
     """
     from ..compact_plan import (
         compact_hist_layout,
@@ -196,8 +210,9 @@ def _s1f_plan_lds_tile(
     from ..s1f_ctl import _S1F_VARIANTS, read_s1f_mode
     from ..s1f_stage1 import s1f_flag_m
 
+    tile_m, tile_m2 = int(tile_m), int(tile_m2)
     if not read_s1f_mode():
-        return tile_m
+        return tile_m, tile_m2
     npes = int(config.world_size)
     epr = int(config.experts_per_rank)
     topk = int(config.topk)
@@ -216,10 +231,9 @@ def _s1f_plan_lds_tile(
         tile_m=max(_S1F_VARIANTS),
     )
     limit = compact_plan_lds_limit()
-    need = 0
-    tile_m = int(tile_m)
-    for cand in _lds_raise_candidates(tile_m, tile_m2, _S1F_VARIANTS):
-        need = max(
+
+    def _plan_lds(cand: int) -> int:
+        return max(
             compact_plan_lds_bytes(
                 npes=npes,
                 experts_per_rank=epr,
@@ -233,9 +247,27 @@ def _s1f_plan_lds_tile(
             )
             for blocks in range(1, max_blocks + 1)
         )
+
+    need = 0
+    for cand in _lds_raise_candidates(tile_m, tile_m2, _S1F_VARIANTS):
+        need = _plan_lds(cand)
         if need <= limit:
-            return cand
-    key = (npes, epr, int(config.max_recv), int(tile_m), max_blocks)
+            return cand, tile_m2
+    # A non-power-of-two tile such as 96 uses a 32-row flag tile (double t2e
+    # LDS) and cannot raise to 128 without breaking divisibility. Dropping both
+    # tiles together to 64 raises s1f_flag_m to 64 while keeping fused_moe's
+    # clamped alignment (min(tile, 64)) divisible by both stages.
+    fallback = 64
+    fb_m2 = min(tile_m2, fallback)
+    if (
+        fallback in _S1F_VARIANTS
+        and s1f_flag_m(fallback) > s1f_flag_m(tile_m)
+        and fallback % fb_m2 == 0
+        and (fb_m2 == tile_m2 or allow_narrow_m2)
+        and _plan_lds(fallback) <= limit
+    ):
+        return fallback, fb_m2
+    key = (npes, epr, int(config.max_recv), tile_m, max_blocks)
     if need and key not in _LDS_WARNED:
         _LDS_WARNED.add(key)
         logger.warning(
@@ -250,7 +282,7 @@ def _s1f_plan_lds_tile(
             int(config.max_recv),
             max_blocks,
         )
-    return tile_m
+    return tile_m, tile_m2
 
 
 # The widest compact tile a grouped-GEMM CSV row names; bounds the compact
