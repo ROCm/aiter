@@ -142,22 +142,21 @@ def test_gemm_a16_w16_gated_bias_gate_side(
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-1)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("gate_first", [True, False])
 @pytest.mark.parametrize(
-    "M,N,K,dtype,bias,gate_first",
+    "M,N,K,bias",
     [
-        (513, 19456, 2560, torch.bfloat16, False, True),
-        (513, 19456, 2560, torch.bfloat16, False, False),
-        (2049, 24576, 4096, torch.bfloat16, False, True),
-        (2049, 24576, 4096, torch.bfloat16, False, False),
-        (2049, 28672, 4096, torch.bfloat16, False, True),
-        (2049, 28672, 4096, torch.bfloat16, False, False),
-        (513, 18432, 3072, torch.bfloat16, False, True),
-        (513, 36864, 6144, torch.bfloat16, False, True),
         # First packed row after the ordinary tile, plus the original FFNs.
-        (513, 28672, 5376, torch.bfloat16, False, False),
-        (2049, 16384, 2048, torch.float16, True, False),
-        (9763, 28672, 5376, torch.bfloat16, False, False),
-        (10782, 16384, 2048, torch.float16, True, False),
+        (513, 19456, 2560, False),
+        (2049, 24576, 4096, False),
+        (2049, 28672, 4096, False),
+        (513, 18432, 3072, False),
+        (513, 36864, 6144, False),
+        (513, 28672, 5376, False),
+        (2049, 16384, 2048, True),
+        (9763, 28672, 5376, False),
+        (10782, 16384, 2048, True),
     ],
 )
 def test_gated_packed_swiglu(M, N, K, dtype, bias, gate_first):

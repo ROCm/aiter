@@ -22,9 +22,18 @@
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
         "PACKED_DOT": {
-            "dtype": "bfloat16",
             "bias": false,
-            "tile": {
+            "float16": {
+                "BLOCK_SIZE_M": 128,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 64,
+                "GROUP_SIZE_M": 16,
+                "num_warps": 4,
+                "num_stages": 2,
+                "waves_per_eu": 1,
+                "matrix_instr_nonkdim": 16
+            },
+            "bfloat16": {
                 "BLOCK_SIZE_M": 128,
                 "BLOCK_SIZE_N": 128,
                 "BLOCK_SIZE_K": 64,
