@@ -272,7 +272,10 @@ class MegaMoEInternode:
 
     Extra keyword arguments beyond MegaMoEV2's:
 
-    * ``act``: ``"silu"`` (default; ``swiglu_limit`` > 0 clamps it) or ``"situv2"``;
+    * ``act``: ``"silu"`` (default; ``swiglu_limit`` > 0 clamps it), ``"situv2"``
+      or ``"swigluoai"``, MegaMoEV2's SwiGLU-OAI: with a positive ``swiglu_limit``
+      the gate is clamped above, the up projection to plus or minus the limit,
+      then gate * sigmoid(1.702 * gate) * (up + 1);
     * ``situ_beta`` / ``situ_linear_beta``: positive SiTUv2 gate/up saturation
       coefficients, both defaulting to 1;
     * ``comm_quant``: ``"fp8"`` (default) quantizes both local and remote
@@ -566,18 +569,20 @@ class MegaMoEInternode:
         # Stage2 addresses one inbox plane with a 32-bit buffer resource.
         if int(max_tok_per_rank) * int(topk) * int(model_dim) * 2 >= 1 << 31:
             raise ValueError("max_tok_per_rank * topk * model_dim * 2 must be below 2**31")
-        if str(activation) not in ("silu", "situv2"):
-            raise ValueError("activation must be 'silu' or 'situv2'")
+        if str(activation) not in ("silu", "situv2", "swigluoai"):
+            raise ValueError(f"act must be 'silu', 'situv2' or 'swigluoai', got {activation!r}")
+        if str(activation) == "swigluoai" and not float(swiglu_limit) > 0:
+            raise ValueError("swigluoai requires a positive swiglu_limit")
         if str(activation) == "situv2" and any(
             not math.isfinite(float(v)) or float(v) <= 0
             for v in (situ_beta, situ_linear_beta)
         ):
             raise ValueError("situv2 requires finite positive situ_beta / situ_linear_beta")
-        # 0.0 = no clamp; > 0 only applies to silu (DSV4: gate <= L, -L <= up <= L).
+        # 0.0 = no clamp; > 0 applies to silu and swigluoai (gate <= L, -L <= up <= L).
         if not math.isfinite(float(swiglu_limit)):
             raise ValueError("swiglu_limit must be finite")
-        if float(swiglu_limit) != 0.0 and (str(activation) != "silu" or float(swiglu_limit) < 0):
-            raise ValueError("swiglu_limit must be 0.0, or positive with silu")
+        if float(swiglu_limit) != 0.0 and (str(activation) == "situv2" or float(swiglu_limit) < 0):
+            raise ValueError("swiglu_limit must be 0.0, or positive with silu or swigluoai")
         if tuple(fanout_masks):
             raise ValueError("fanout_masks are not supported by the internode dispatch")
         if str(comm_quant) not in _COMM_QUANT:
