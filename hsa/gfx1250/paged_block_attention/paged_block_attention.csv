@@ -1,0 +1,6 @@
+# row_tiles: 16-row tiles of a workgroup. split_kv = 1: splits > 1, with partial sums and counters.
+row_tiles,split_kv,knl_name,co_name
+1,1,pa_dflash2_bf16_d128_page64_mt1,pa_dflash2_bf16_d128_page64_mt1.co
+2,1,pa_dflash2_bf16_d128_page64_mt2,pa_dflash2_bf16_d128_page64_mt2.co
+2,0,pa_dflash2_bf16_d128_page64_large_mt2,pa_dflash2_bf16_d128_page64_large_mt2.co
+4,0,pa_dflash2_bf16_d128_page64_large_mt4,pa_dflash2_bf16_d128_page64_large_mt4.co
