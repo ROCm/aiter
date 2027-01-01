@@ -71,7 +71,19 @@ _SELECT_TUNED = {"cut_rank": True, "compact": True} if _TUNED else {}
 # as a second round. The same blocks a split, the same math a block: the same
 # scores. The plan-reading layers (``score_plan_write=False``) read the records
 # and are unchanged.
-_PLAN_WG_PER_CU = int(os.environ.get("AITER_M3_SCORE_PLAN_WG_PER_CU", "0"))
+
+
+def _plan_wg_per_cu(value: str) -> int:
+    """The switch's k: 0 (off) or 4, 5, 6, the measured values. Below
+    WORKGROUPS_PER_CU it would cut fewer splits than the default grid."""
+    if value not in ("0", "4", "5", "6"):
+        raise ValueError(
+            f"AITER_M3_SCORE_PLAN_WG_PER_CU={value!r}: use 0 (off), 4, 5 or 6"
+        )
+    return int(value)
+
+
+_PLAN_WG_PER_CU = _plan_wg_per_cu(os.environ.get("AITER_M3_SCORE_PLAN_WG_PER_CU", "0"))
 
 
 def _score_xcds() -> int:
