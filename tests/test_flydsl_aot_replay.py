@@ -130,6 +130,18 @@ def test_the_dry_run_answers_a_launch_s_raw_stream_query(monkeypatch):
         assert isinstance(tensor_shim.current_stream_arg(), fx.Stream)
 
 
+def test_the_dry_run_answers_a_launch_s_current_device_query(monkeypatch):
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    def no_gpu():
+        raise RuntimeError("HIP error: no ROCm-capable device is detected")
+
+    monkeypatch.setattr(torch._C, "_cuda_getDevice", no_gpu)
+    assert tensor_shim._current_device() is None
+    with dry_run("gfx950", 256):
+        assert tensor_shim._current_device() == 0
+
+
 def test_the_dry_run_never_asks_hip_whether_cuda_is_available(monkeypatch):
     """FakeTensorMode asks ``torch.cuda.is_available()`` as it is entered, as it
     moves a tensor to a device and as it makes its first CUDA tensor; HIP's

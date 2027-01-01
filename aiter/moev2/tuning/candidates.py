@@ -28,7 +28,13 @@ ASM_STAGE1 = ("asm.stage1", "asm.stage1_1x128", "asm.stage1_cktile")
 TUNE_ONLY_SEGMENTS = {
     "asm": ASM_STAGE1 + ("asm.fmoe_1stage", "ck.gemm2"),
     "cktile": ("ck.gemm1", "ck.gemm2", "cktile.gemm1", "cktile.gemm2"),
-    "flydsl": ("flydsl.gemm1", "flydsl.gemm1_q", "flydsl.gemm2"),
+    "flydsl": (
+        "flydsl.gemm1",
+        "flydsl.gemm1_q",
+        "flydsl.gemm1_g942",
+        "flydsl.gemm1_g942_qi",
+        "flydsl.gemm2",
+    ),
     "flydslv2": (
         "flydsl.gemm1_layout",
         "flydsl_layout.gemm2",

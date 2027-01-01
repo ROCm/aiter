@@ -1790,7 +1790,7 @@ gfx1250,256,512,1536,5120,32x32,flydsl,bmm,1,8.298,flydsl_bmm_mxfp8_32_wmma_t64x
 gfx1250,256,1024,1536,5120,32x32,flydsl,bmm,1,9.827,flydsl_bmm_mxfp8_32_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,1638.97,1.65,0.0
 gfx1250,256,2048,1536,5120,32x32,flydsl,bmm,1,18.775,flydsl_bmm_mxfp8_32_wmma_t128x128x256_mw2_nw2_nb3_sk1_cm1_cn1,1715.73,,0.0
 gfx1250,256,4096,1536,5120,32x32,flydsl,bmm,1,21.753,flydsl_bmm_mxfp8_32_wmma_t128x256x256_mw2_nw2_nb3_sk1_cm1_cn1,2961.68,,0.0
-gfx1250,256,8192,1536,5120,32x32,flydsl,bmm,1,28.492,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2,4522.29,2.63,0.0
+gfx1250,256,8192,1536,5120,32x32,flydsl,bmm,1,22.90547,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm1_cn2,5625.25,3273.16,0.0
 gfx1250,256,1,1792,5120,32x32,flydsl,bmm,1,5.248,flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1,3.5,1.75,0.0
 gfx1250,256,2,1792,5120,32x32,flydsl,bmm,1,5.238,flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1,7.01,1.75,0.0
 gfx1250,256,4,1792,5120,32x32,flydsl,bmm,1,5.228,flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1,14.04,1.76,0.0
@@ -1805,7 +1805,7 @@ gfx1250,256,1024,1792,5120,32x32,flydsl,bmm,1,10.877,flydsl_bmm_mxfp8_32_wmma_t6
 gfx1250,256,2048,1792,5120,32x32,flydsl,bmm,1,13.82,flydsl_bmm_mxfp8_32_wmma_t128x128x256_mw2_nw2_nb3_sk1_cm1_cn1,2719.32,1.95,0.0
 gfx1250,256,3072,1792,5120,32x32,flydsl,bmm,1,15.292,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm1_cn2,3686.28,2.38,0.0
 gfx1250,256,4096,1792,5120,32x32,flydsl,bmm,1,27.44,flydsl_bmm_mxfp8_32_wmma_t128x256x256_mw2_nw2_nb2_sk1_cm1_cn1,2739.14,1.63,0.0
-gfx1250,256,8192,1792,5120,32x32,flydsl,bmm,1,32.06,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4,4688.83,2.51,0.0
+gfx1250,256,8192,1792,5120,32x32,flydsl,bmm,1,23.34340,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4,6439.67,3447.58,0.0
 gfx1250,256,16384,1792,5120,32x32,flydsl,bmm,1,48.583,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn1,6188.33,3.12,0.0
 gfx1250,256,1,4096,1280,32x32,flydsl,bmm,1,14.846,flydsl_bmm_mxfp8_32_wmma_t32x32x256_mw2_nw2_nb2_sk1_cm1_cn1,0.71,,0.0
 gfx1250,256,2,4096,1280,32x32,flydsl,bmm,1,14.886,flydsl_bmm_mxfp8_32_wmma_t32x32x256_mw2_nw2_nb2_sk1_cm1_cn1,1.41,,0.0
@@ -1913,7 +1913,7 @@ gfx1250,256,1472,25600,6144,32x32,flydsl,bmm,1,0,flydsl_mxfp8_32_bpreshuffle_com
 gfx1250,256,1536,25600,6144,32x32,flydsl,bmm,1,0,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn1,0,0,0.0
 gfx1250,256,2048,25600,6144,32x32,flydsl,bmm,1,150.319,flydsl_bmm_mxfp8_32_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn1,4285.85,,0.0
 gfx1250,256,4096,25600,6144,32x32,flydsl,bmm,1,253.607,flydsl_bmm_mxfp8_32_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn1,5080.65,,0.0
-gfx1250,256,8192,25600,6144,32x32,flydsl,bmm,1,394.3,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn4,6535.58,1.59,0.0
+gfx1250,256,8192,25600,6144,32x32,flydsl,bmm,1,343.68473,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4,7498.09,1824.49,0.0
 gfx1250,256,3,1792,5120,32x32,flydsl,bmm,1,4.967,flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1,11.08,1.85,0.0
 gfx1250,256,5,1792,5120,32x32,flydsl,bmm,1,4.941,flydsl_bmm_mxfp8_32_wmma_t16x64x512_mw1_nw4_nb4_sk1_cm1_cn1,18.57,1.87,0.0
 gfx1250,256,6,1792,5120,32x32,flydsl,bmm,1,4.766,flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1,23.1,1.94,0.0
@@ -2089,7 +2089,7 @@ gfx1250,256,1408,5120,8192,32x32,flydsl,bmm,1,25.597,flydsl_mxfp8_32_bpreshuffle
 gfx1250,256,1472,5120,8192,32x32,flydsl,bmm,1,22.995,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2_l2pf,5369.88,3.00,0.0
 gfx1250,256,1536,5120,8192,32x32,flydsl,bmm,1,23.346,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2_l2pf,5519.10,3.01,0.0
 gfx1250,256,3072,5120,8192,32x32,flydsl,bmm,1,37.874,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn2,6804.02,2.62,0.0
-gfx1250,256,8192,5120,8192,32x32,flydsl,bmm,1,110.2,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn4,6235.89,1.75,0.0
+gfx1250,256,8192,5120,8192,32x32,flydsl,bmm,1,94.13993,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn2,7299.72,2049.48,0.0
 gfx1250,256,16384,5120,8192,32x32,flydsl,bmm,1,180.20,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4,7627.0,1.91,0.0
 gfx1250,256,1,32768,1280,32x32,flydsl,bmm,1,4.351,flydsl_bmm_mxfp8_32_wmma_t16x64x256_mw1_nw4_nb4_sk1_cm1_cn1,19.28,9.65,0.0
 gfx1250,256,2,32768,1280,32x32,flydsl,bmm,1,4.325,flydsl_bmm_mxfp8_32_wmma_t16x128x256_mw1_nw4_nb4_sk1_cm1_cn1,38.79,9.73,0.0
@@ -2457,7 +2457,7 @@ gfx1250,256,1408,4608,5120,32x32,flydsl,bmm,1,18.206,flydsl_mxfp8_32_bpreshuffle
 gfx1250,256,1472,4608,5120,32x32,flydsl,bmm,1,17.867,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2,3887.59,2.5,0.0
 gfx1250,256,1536,4608,5120,32x32,flydsl,bmm,1,17.989,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2,4028.99,2.54,0.0
 gfx1250,256,3456,4608,5120,32x32,flydsl,bmm,1,36.174,flydsl_bmm_mxfp8_32_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn1,4545.76,,0.005735
-gfx1250,256,8192,4608,5120,32x32,flydsl,bmm,1,73.1,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn1,5287.92,1.93,0.0
+gfx1250,256,8192,4608,5120,32x32,flydsl,bmm,1,54.78507,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn2,7055.70,2574.31,0.0
 gfx1250,256,16384,4608,5120,32x32,flydsl,bmm,1,115.2,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn2,6710.9,2.24,0.0
 gfx1250,256,128,5120,2304,32x32,flydsl,bmm,1,5.378,flydsl_bmm_mxfp8_32_wmma_t32x128x256_mw1_nw4_nb4_sk1_cm1_cn1,561.53,2.49,0.003714
 gfx1250,256,352,5120,2304,32x32,flydsl,bmm,1,6.428,flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw1_nw4_nb4_sk1_cm1_cn1,1291.86,2.52,0.0
@@ -2517,4 +2517,5 @@ gfx1250,256,2688,32768,1280,32x32,flydsl,bmm,1,59.229,flydsl_bmm_mxfp8_32_wmma_t
 gfx1250,256,3072,32768,1280,32x32,flydsl,bmm,1,48.181,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn4_ps2_xcd1_cv_rn,5348.50,5.13,0.0
 gfx1250,256,3456,32768,1280,32x32,flydsl,bmm,1,71.968,flydsl_bmm_mxfp8_32_wmma_t128x256x128_mw1_nw4_nb3_sk1_cm1_cn1,4029.44,,0.002566
 gfx1250,256,3840,32768,1280,32x32,flydsl,bmm,1,82.904,flydsl_bmm_mxfp8_32_wmma_t128x256x128_mw1_nw4_nb3_sk1_cm1_cn1,3885.49,3.6,0.00257
+gfx1250,256,8192,32768,1280,32x32,flydsl,bmm,1,120.17913,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn2,5718.09,4903.51,0.0
 gfx1250,256,16384,32768,1280,32x32,flydsl,bmm,1,233.5,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ps8_mr8_cv,5886.6,4.87,0.0

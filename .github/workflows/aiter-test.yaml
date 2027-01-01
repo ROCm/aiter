@@ -239,8 +239,8 @@ jobs:
           CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
   build_aiter_wheels:
-    # The arch expression mirrors GPU_ARCH_LIST; job names cannot read env.
-    name: Build Aiter wheel (ROCm 7.2.4) / py${{ matrix.python_version }} ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
+    # Main also builds a cache-only gfx950 wheel. Only the primary row publishes.
+    name: Build Aiter wheel (ROCm 7.2.4) / py${{ matrix.python_version }} ${{ !matrix.cache_only && (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
     if: >-
       needs.ci-gate.outputs.should_run == 'true' &&
       (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
@@ -250,9 +250,11 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    continue-on-error: ${{ matrix.cache_only }}
     strategy:
       fail-fast: false
       matrix:
+        cache_only: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '[false,true]' || '[false]') }}
         include:
           - python_version: "3.12"
             docker_image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
@@ -260,7 +262,7 @@ jobs:
     steps:
       # ---- Common steps (fork and non-fork) ----
       - name: Restore Aiter wheel cache
-        if: ${{ matrix.build_enabled }}
+        if: ${{ !matrix.cache_only && matrix.build_enabled }}
         id: restore_aiter_wheel
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -268,7 +270,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: &wheel_cache_key ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ matrix.cache_only && (endsWith(env.AITER_PREBUILD_CACHE_SUFFIX, '-full') && 'gfx950-full' || 'gfx950') || env.AITER_PREBUILD_CACHE_SUFFIX }}
 
       - name: Validate restored Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit == 'true' }}
@@ -305,6 +307,33 @@ jobs:
           fi
           echo "CK commit: $(git -C 3rdparty/composable_kernel rev-parse HEAD)"
 
+      - name: Decide sccache policy
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        id: sccache
+        env:
+          GPU_ARCHS: &wheel_archs ${{ matrix.cache_only && 'gfx950' || env.GPU_ARCH_LIST }}
+        run: |
+          set -euo pipefail
+          restore=false
+          compile=false
+          save=false
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            restore=true
+            compile=true
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            # Main still does a cold full compile: it does not restore sccache,
+            # but it seeds a cache that PRs can restore.
+            compile=true
+            save=true
+          fi
+          {
+            echo "target=${GPU_ARCHS//;/-}"
+            echo "restore=${restore}"
+            echo "compile=${compile}"
+            echo "save=${save}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "sccache restore=${restore} compile=${compile} save=${save}"
+
       - name: Docker login
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
         env:
@@ -339,10 +368,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: ${{ runner.temp }}/aiter-pip-cache
-          key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-
-            ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-
+          key: &pip_cache_key ${{ runner.os }}-aiter-pip-v2-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}
 
       - name: Start Aiter build container
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
@@ -353,7 +379,7 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          container="aiter_wheel_build_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}_${GITHUB_JOB}_${{ matrix.python_version }}"
+          container="aiter_wheel_build_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}_${GITHUB_JOB}_${{ matrix.python_version }}_${{ strategy.job-index }}"
           image_id="$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")"
           echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
           echo "container=${container}" >> "$GITHUB_OUTPUT"
@@ -384,6 +410,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 20
         env:
+          GPU_ARCHS: *wheel_archs
           DOCKER_IMAGE: ${{ matrix.docker_image }}
           WORKSPACE: ${{ github.workspace }}
           CONTAINER: ${{ steps.build_container.outputs.container }}
@@ -391,9 +418,15 @@ jobs:
         run: |
           set -euo pipefail
           rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash .aiter-codegen.json
+          use_sccache=0
+          if [ "${{ steps.sccache.outputs.compile }}" = "true" ]; then
+            use_sccache=1
+          fi
           docker exec \
-            -e GPU_ARCHS="${GPU_ARCH_LIST}" \
+            -e GPU_ARCHS="${GPU_ARCHS}" \
             -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
+            -e AITER_USE_SCCACHE="${use_sccache}" \
+            -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
             -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
             "${CONTAINER}" \
@@ -403,6 +436,9 @@ jobs:
               git config --global --add safe.directory "*"
               bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
               touch .aiter-build-deps-ready
+              if [ "${AITER_USE_SCCACHE:-0}" = 1 ]; then
+                AITER_SCCACHE_CONFIG_ONLY=1 . .github/scripts/aiter_sccache_env.sh
+              fi
               python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
               python3 .github/scripts/aiter_codegen_digest.py --out .aiter-codegen.json 2> /tmp/codegen.log || { tail -n 50 /tmp/codegen.log; exit 1; }
               python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --codegen .aiter-codegen.json --out .aiter-build-input.json > .aiter-build-input.hash
@@ -423,8 +459,8 @@ jobs:
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && env.AITER_WHEEL_REUSE == 'true' && steps.build_inputs.outputs.hash != '' }}
         continue-on-error: true
         env:
+          GPU_ARCHS: *wheel_archs
           BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
-          GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           PYTHON_VERSION: ${{ matrix.python_version }}
           GH_TOKEN: ${{ github.token }}
           DOCKER_IMAGE: ${{ matrix.docker_image }}
@@ -433,19 +469,46 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/aiter_reuse_main_wheel.py
 
+      # Skip the download when main already supplied all compiled modules.
+      - name: Restore sccache
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.restore == 'true' && steps.reuse.outputs.reused != 'true' }}
+        id: restore_sccache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
+        with:
+          path: .aiter-sccache/cache
+          key: &hip_cache_key ${{ runner.os }}-aiter-sccache-v2-py${{ matrix.python_version }}-${{ steps.build_container.outputs.image_id }}-${{ steps.sccache.outputs.target }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-aiter-sccache-v2-py${{ matrix.python_version }}-${{ steps.build_container.outputs.image_id }}-${{ steps.sccache.outputs.target }}-
+
       - name: Build Aiter wheel in base container
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         env:
+          GPU_ARCHS: *wheel_archs
           DOCKER_IMAGE: ${{ matrix.docker_image }}
-          GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           WORKSPACE: ${{ github.workspace }}
           IMAGE_ID: ${{ steps.build_container.outputs.image_id }}
           BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
           CONTAINER: ${{ steps.build_container.outputs.container }}
+          # PRs normally restore a prefix match, for which cache-hit is false.
+          SCCACHE_RESTORED: ${{ steps.restore_sccache.outcome == 'success' && steps.restore_sccache.outputs.cache-matched-key != '' }}
           # 0 when the compiled modules were taken from a main wheel: package only.
           AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
+          use_sccache=0
+          if [ "${{ steps.sccache.outputs.compile }}" = "true" ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
+            if [[ "$GITHUB_EVENT_NAME" == pull_request && "$SCCACHE_RESTORED" != true ]]; then
+              echo "No sccache restored for this PR. Using hipcc for HIP prebuild."
+            else
+              use_sccache=1
+            fi
+          fi
+          if [ "${{ steps.sccache.outputs.restore }}" != "true" ] && [ "${use_sccache}" = 1 ]; then
+            rm -rf .aiter-sccache/cache
+          fi
           skip_build_deps=0
           if [ -f .aiter-build-deps-ready ]; then
             skip_build_deps=1
@@ -458,6 +521,8 @@ jobs:
             -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
             -e AITER_CI_CHECK_CODEGEN="${BUILD_INPUT_HASH:+1}" \
             -e GPU_ARCHS="${GPU_ARCHS}" \
+            -e AITER_USE_SCCACHE="${use_sccache}" \
+            -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
             -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
@@ -470,7 +535,7 @@ jobs:
       - name: Summarize Aiter prebuild
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         env:
-          GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
+          GPU_ARCHS: *wheel_archs
           MAX_JOBS: ${{ env.AITER_PREBUILD_MAX_JOBS }}
           AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
@@ -560,8 +625,8 @@ jobs:
         # leaves the wheel unrecorded.
         continue-on-error: ${{ steps.reuse.outputs.reused != 'true' }}
         env:
+          GPU_ARCHS: *wheel_archs
           BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
-          GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           PYTHON_VERSION: ${{ matrix.python_version }}
           REUSED: ${{ steps.reuse.outputs.reused == 'true' && 'true' || 'false' }}
         run: |
@@ -644,6 +709,27 @@ jobs:
           cp dist/*.whl aiter_wheels/
           ls -lh aiter_wheels
 
+      - name: Inspect sccache before save
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.save == 'true' }}
+        run: |
+          set -euo pipefail
+          if [ ! -d .aiter-sccache ]; then
+            echo "No .aiter-sccache directory was created."
+            exit 0
+          fi
+          du -sh .aiter-sccache .aiter-sccache/cache 2>/dev/null || true
+          find .aiter-sccache -maxdepth 4 -printf '%M %u:%g %p\n' 2>/dev/null | head -300 || true
+          find .aiter-sccache ! -readable -print 2>/dev/null | head -100 || true
+          find .aiter-sccache \( -type s -o -type p \) -print 2>/dev/null || true
+
+      - name: Save sccache
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.save == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .aiter-sccache/cache
+          key: *hip_cache_key
+
       - name: Normalize pip cache permissions
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         run: |
@@ -651,23 +737,28 @@ jobs:
             bash -lc 'chmod -R a+rwX /root/.cache/pip || true' || true
 
       - name: Save pip cache
-        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        if: >-
+          success() && github.ref == 'refs/heads/main' &&
+          github.event_name != 'pull_request' && !matrix.cache_only &&
+          matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' &&
+          steps.restore_pip_cache.outcome == 'success' &&
+          steps.restore_pip_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/aiter-pip-cache
-          key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
+          key: *pip_cache_key
 
       - name: Save Aiter wheel cache
-        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        if: ${{ !matrix.cache_only && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: *wheel_cache_key
 
       - name: Upload wheel as artifact
-        if: ${{ matrix.build_enabled }}
+        if: ${{ !matrix.cache_only && matrix.build_enabled }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py${{ matrix.python_version }}
@@ -677,7 +768,7 @@ jobs:
           retention-days: 14
 
       - name: Upload build inputs record
-        if: ${{ matrix.build_enabled && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build_record.outputs.recorded == 'true' }}
+        if: ${{ !matrix.cache_only && matrix.build_enabled && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build_record.outputs.recorded == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aiter-build-inputs-${{ github.run_id }}-py${{ matrix.python_version }}
@@ -686,14 +777,14 @@ jobs:
           retention-days: 14
 
       - name: Setup AWS CLI for CI wheel mirror
-        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        if: ${{ !matrix.cache_only && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
         continue-on-error: true
         uses: ./.github/actions/setup-aws-cli
         with:
           role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
 
       - name: Upload wheel to S3 CI mirror
-        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        if: ${{ !matrix.cache_only && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
         continue-on-error: true
         uses: ./.github/actions/upload-aiter-wheel-s3
         with:
@@ -1507,6 +1598,7 @@ jobs:
         timeout-minutes: 120
         env:
           CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && '10' || '' }}
+          AITER_GEMM_A8W8_SAMPLE_FP8: ${{ github.event_name == 'pull_request' && '1' || '0' }}
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
               && matrix.label == 'MI35X'
@@ -1520,6 +1612,7 @@ jobs:
           docker exec \
           -w /workspace \
           "${iteration_env[@]}" \
+          -e AITER_GEMM_A8W8_SAMPLE_FP8 \
           -e AITER_MOE_2STAGE_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"

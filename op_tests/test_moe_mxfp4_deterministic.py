@@ -292,8 +292,10 @@ def test_deterministic_zero_routing_weights(M):
         alone = _run(p, slice(i, i + 1), ActivationType.Swiglu, True, **kw)
         assert torch.equal(alone, out[i : i + 1]), f"token {i} alone differs"
     p["topk_ids"][::2, 1:] = -1
-    for _ in range(2):
-        dropped = _run(p, slice(None), ActivationType.Swiglu, True, **kw)
+    for unset in (0, -1):  # block_size_M values that mean unset
+        dropped = _run(
+            p, slice(None), ActivationType.Swiglu, True, block_size_M=unset, **kw
+        )
         assert torch.equal(
             dropped, out
         ), "dropped routes differ from zero-weight routes"
@@ -303,8 +305,8 @@ def test_deterministic_zero_routing_weights(M):
 @pytest.mark.parametrize("use_mask", [False, True])
 def test_reduction_skips_dropped_routes(use_mask):
     """The stage-2 reduction with skip_dropped leaves out slots whose topk_ids
-    are -1, whose rows are never written (NaN here), also together with the
-    expert-parallel mask."""
+    are -1 or, with route_experts, at or above it, whose rows are never written
+    (NaN here), also together with the expert-parallel mask."""
     from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
 
     token, topk, model_dim, E = 64, 4, 512, 8
@@ -312,16 +314,17 @@ def test_reduction_skips_dropped_routes(use_mask):
     topk_ids = torch.randint(0, E, (token, topk), generator=gen, device="cuda")
     topk_ids[::2, 1:] = -1
     topk_ids[1::4, 0] = -1
+    topk_ids[3::4, 1:] = torch.tensor([E, 2 * E, 2**31 - 1], device="cuda")
     topk_ids = topk_ids.to(dtypes.i32)
     # Small integers, so every sum is exact in bf16.
     target = torch.randint(
         1, 9, (token * topk, model_dim), generator=gen, device="cuda"
     ).to(dtypes.bf16)
-    target[topk_ids.view(-1) < 0] = float("nan")
+    keep = (topk_ids >= 0) & (topk_ids < E)
+    target[~keep.view(-1)] = float("nan")
     expert_mask = torch.tensor([1, 0] * (E // 2), dtype=dtypes.i32, device="cuda")
-    keep = topk_ids >= 0
     if use_mask:
-        keep &= expert_mask[topk_ids.clamp(min=0).long()] != 0
+        keep &= expert_mask[topk_ids.clamp(0, E - 1).long()] != 0
     ref = torch.where(keep[..., None], target.view(token, topk, model_dim).float(), 0)
     out = torch.empty((token, model_dim), dtype=dtypes.bf16, device="cuda")
     _run_moe_reduction(
@@ -333,8 +336,79 @@ def test_reduction_skips_dropped_routes(use_mask):
         expert_mask=expert_mask if use_mask else None,
         topk_ids=topk_ids,
         skip_dropped=True,
+        route_experts=E,
     )
     assert torch.equal(out, ref.sum(1).to(dtypes.bf16))
+
+
+@_SKIP
+def test_a16w_stage2_drops_out_of_range_experts(monkeypatch):
+    """With skip_dropped_routes, the a16w-mix (bf16 activation) stage 2 in reduce
+    mode gives a route with an expert id of E and above the bits of a dropped
+    route (-1), whatever its scratch held before."""
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
+
+    token, topk, model_dim, inter_dim, E, tile_m = 33, 4, 256, 384, 8, 32
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    w2 = torch.randint(
+        0,
+        256,
+        (E, model_dim, inter_dim // 2),
+        generator=gen,
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    # e8m0 127 is a scale of 1
+    w2_scale = torch.full(
+        (E * model_dim, inter_dim // 32), 127, dtype=torch.uint8, device="cuda"
+    )
+    w2_scale = shuffle_scale_a16w4(w2_scale, E, False)
+    scores = torch.rand((token, E), generator=gen, device="cuda")
+    topk_ids = scores.topk(topk, dim=-1).indices.to(dtypes.i32)  # distinct per token
+    topk_weights = torch.rand((token, topk), generator=gen, device="cuda")
+    empty = torch.empty
+
+    def nan_empty(*args, **kwargs):
+        out = empty(*args, **kwargs)
+        return out.fill_(torch.nan) if out.is_floating_point() else out
+
+    def run(experts):
+        ids = topk_ids.clone()
+        ids[::3, 1:] = torch.tensor(experts, dtype=dtypes.i32, device="cuda")
+        sorted_ids, sorted_weights, sorted_experts, num_valid, _ = (
+            fused_moe_module.moe_sorting(
+                ids, topk_weights, E, model_dim, dtypes.bf16, tile_m
+            )
+        )
+        rows = sorted_experts.numel() * tile_m
+        inter = torch.ones((rows, inter_dim), dtype=dtypes.bf16, device="cuda")
+        out = torch.zeros((token, model_dim), dtype=dtypes.bf16, device="cuda")
+        with monkeypatch.context() as m:
+            m.setattr(torch, "empty", nan_empty)
+            flydsl_moe_stage2(
+                inter,
+                w2,
+                sorted_ids,
+                sorted_experts,
+                num_valid,
+                out,
+                topk,
+                tile_m=tile_m,
+                tile_n=256,
+                tile_k=128,
+                a_dtype="bf16",
+                b_dtype="fp4",
+                mode="reduce",
+                w2_scale=w2_scale,
+                sorted_weights=sorted_weights,
+                topk_ids=ids,
+                skip_dropped_routes=True,
+            )
+        return out
+
+    want = run([-1, -1, -1])
+    assert torch.isfinite(want).all() and want.any()
+    assert torch.equal(run([E, 2 * E, 2**31 - 1]), want)
 
 
 @_SKIP
@@ -390,8 +464,10 @@ def test_deterministic_rejects_unsupported():
         call(interleaved=False, gate_mode=GateMode.SEPARATED.value)
     with pytest.raises(NotImplementedError, match="gate/up-interleaved only"):
         call(interleaved=False)
-    with pytest.raises(NotImplementedError, match="block_size_M"):
-        call(block_size_M=128)
+    # The token count picks the tile: 64, the one this batch runs, is refused too.
+    for block_m in (64, 128):
+        with pytest.raises(NotImplementedError, match=f"block_size_M={block_m} "):
+            call(block_size_M=block_m)
     with pytest.raises(NotImplementedError, match="stage-2 activation dtype"):
         call(quant_dtype_a2=dtypes.fp4x2)
     with pytest.raises(NotImplementedError, match="hidden padding"):
@@ -1632,10 +1708,13 @@ def test_fp8_default_depends_on_batch(quant, fp8_no_tuned_rows):
 
     At top-k 1 with the limit unset, the default repeats itself exactly both
     for a token alone and for a batch of 32 tokens (20 calls of 20 on MI300X),
-    so no race is involved there, and the token alone still does not have the
-    bits it has in that batch (the CK two-stage kernels run the token alone,
-    a one-stage asm kernel the batch): the comparison of the two fails on
-    batch dependence alone. The mode passes it on the same tokens."""
+    so no race is involved there. The mode passes the comparison of the two.
+    With per_Token scales the default fails it on batch dependence alone: the
+    CK two-stage kernels run the token alone, a one-stage asm kernel the batch.
+    With block scales CK runs both, with other K split counts, and may give
+    equal bits, so nothing is expected of the default there. A larger batch
+    does not help: at 64 tokens the asm kernel runs it and no call repeats
+    another (0 of 20 on MI325X)."""
     p = _fp8_problem(quant, *_FP8_SHAPE)
     with pytest.raises(AssertionError, match="differs from call to call"):
         _fp8_check_repeatable(p, slice(None), _fp8_run(p, slice(None), False), False)
@@ -1651,9 +1730,11 @@ def test_fp8_default_depends_on_batch(quant, fp8_no_tuned_rows):
             _fp8_check_repeatable(p, row, first, deterministic, calls=5)
         if deterministic:
             _fp8_check_alone_matches_batch(p, out, True, alone)
-            continue
-        with pytest.raises(AssertionError, match="alone differs from the same token"):
-            _fp8_check_alone_matches_batch(p, out, False, alone)
+        elif not _fp8_is_block(quant):
+            with pytest.raises(
+                AssertionError, match="alone differs from the same token"
+            ):
+                _fp8_check_alone_matches_batch(p, out, False, alone)
 
 
 @_SKIP_FP8

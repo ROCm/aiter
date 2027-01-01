@@ -50,6 +50,7 @@ from .kernels.gemm_common_gfx1250 import (
     compute_kernel_k_pair,
     compute_l2_prefetch_cfg_valid,
     gemm_a8w8_k_pipe_valid,
+    gemm_a8w8_pipelined_valid,
 )
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
@@ -78,10 +79,12 @@ _BMM_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}(?P<preload>_pre)?$"
 )
 # mxfp8_32 has no whole-K scale preload: its scale panels are 4x (A) and 32x
-# (n32k4 B) the mxfp8_128 ones.
+# (n32k4 B) the mxfp8_128 ones. A trailing ``_pl`` selects the software-
+# pipelined K loop (see check_pipelined_k_loop); without it the kernel keeps
+# the single-fence loop. ``_pl`` takes no cluster, ``_pd`` or ``_bnt``.
 _BMM_MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}"
-    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?$"
+    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?(?P<pipelined>_pl)?$"
 )
 
 _run_compiled = None
@@ -127,10 +130,12 @@ def _parse_bmm_mx32_kernel_name_cached(
     groups = match.groupdict()
     k_pipe = groups.pop("k_pipe")
     b_nt = groups.pop("b_nt")
+    pipelined = groups.pop("pipelined")
     cfg = {key: int(value) for key, value in groups.items()}
     cfg["preload"] = 0
     cfg["k_pipe"] = int(k_pipe) if k_pipe is not None else 0
     cfg["b_nt"] = int(b_nt is not None)
+    cfg["pipelined"] = int(pipelined is not None)
     if cfg["split_k"] != 1:
         return (
             cfg,
@@ -183,6 +188,19 @@ def _parse_bmm_mx32_kernel_name_cached(
         return (
             cfg,
             f"[FlyDSL gfx1250 bmm] invalid k_pipe={cfg['k_pipe']} for {name!r}",
+        )
+    if cfg["pipelined"] and not gemm_a8w8_pipelined_valid(
+        cfg["tile_k"],
+        cfg["cluster_m"] != 1 or cfg["cluster_n"] != 1,
+        cfg["k_pipe"],
+        cfg["b_nt"],
+    ):
+        return (
+            cfg,
+            (
+                "[FlyDSL gfx1250 bmm] the pipelined K loop (_pl) needs "
+                f"tile_k >= 256, no cluster and neither _pd nor _bnt, got {name!r}"
+            ),
         )
     return cfg, None
 
@@ -455,26 +473,21 @@ pick_bmm_mx32_kernel_name.cache_clear = _pick_bmm_mx32_cache_clear
 
 # Untuned prefill-sized M runs the compute-bound 256x256 kernel: it fills the
 # GPU with 256-row tiles, while decode-sized M keeps the generic batched kernel
-# and its tuned rows. N%1024==0 keeps the nb2 cm1_cn4 default; narrower N only
-# switches to the compute kernel outside the short-K class if the grid fills two
+# and its tuned rows. N%1024==0 uses cm1_cn4; other widths only
+# switch to the compute kernel outside the short-K class if the grid fills two
 # waves or an exact single wave (ctas >= 2*num_cu or ctas % num_cu == 0).
 _BMM_MX32_COMPUTE_MIN_M = 1024  # exclusive
 _BMM_MX32_COMPUTE_TILE_M = 256
 _BMM_MX32_COMPUTE_TILE_N, _BMM_MX32_COMPUTE_TILE_K = 256, 128
-_BMM_MX32_COMPUTE_NB, _BMM_MX32_COMPUTE_CN = 2, 4
+_BMM_MX32_COMPUTE_CN = 4
 _BMM_MX32_COMPUTE_CM = 4
-_BMM_MX32_COMPUTE_NAME = (
-    f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
-    f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
-    f"_mw2_nw2_nb{_BMM_MX32_COMPUTE_NB}_sk1_cm1_cn{_BMM_MX32_COMPUTE_CN}"
-)
 
 
-def _bmm_mx32_compute_name(nb: int, cn: int) -> str:
+def _bmm_mx32_compute_name(nb: int, cm: int, cn: int) -> str:
     return (
         f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
         f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
-        f"_mw2_nw2_nb{nb}_sk1_cm{_BMM_MX32_COMPUTE_CM}_cn{cn}"
+        f"_mw2_nw2_nb{nb}_sk1_cm{cm}_cn{cn}"
     )
 
 
@@ -498,21 +511,24 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
     if n % tn or k % tk or k < 512:
         return None
     k_tiles = k // tk
+    ctas = b * (-(-m // tm)) * (n // tn)
+    num_cu = get_cu_num() or 256
     if n % (tn * _BMM_MX32_COMPUTE_CN) == 0:
-        nb = _BMM_MX32_COMPUTE_NB
+        # Both stage four K tiles. Keep paired loads for short K or a grid
+        # that fits in one CTA per CU. Larger long-K grids refill independently.
+        nb = 4 if k_tiles >= 32 and ctas > num_cu else 2
         if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
             return None
-        return _BMM_MX32_COMPUTE_NAME
+        return _bmm_mx32_compute_name(nb, 1, _BMM_MX32_COMPUTE_CN)
     if compute_kernel_k_tiles_class(k_tiles) == 0:
         return None
-    num_cu = get_cu_num() or 256
-    if not _bmm_grid_wave_ok(b * -(-m // tm) * (n // tn), num_cu):
+    if not _bmm_grid_wave_ok(ctas, num_cu):
         return None
     nb = 4
     if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
         return None
     cn = next((c for c in (4, 2, 1) if n % (tn * c) == 0), 0)
-    return _bmm_mx32_compute_name(nb, cn) if cn else None
+    return _bmm_mx32_compute_name(nb, _BMM_MX32_COMPUTE_CM, cn) if cn else None
 
 
 def _check_bmm_operands(
@@ -773,6 +789,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
+        cfg["pipelined"],
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
@@ -812,6 +829,12 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
+        False,  # gate_up
+        0.0,  # swiglu_limit
+        False,  # swiglu_oai
+        False,  # fuse_act_mul
+        0.0,  # act_limit
+        cfg["pipelined"],
         specialization_key=bmm_spec,
     )
     return Out
@@ -980,12 +1003,15 @@ def _parse_gate_up_silu_kernel(name: str) -> tuple[bool, dict[str, int]] | None:
             return True, cfg
         return None
     cfg = parse_bmm_mx32_kernel_name(name)
+    # A trailing ``_pl`` (software-pipelined K loop) does not combine with the
+    # fused SwiGLU epilogue; see gemm_a8w8_pipelined_valid.
     if (
         cfg is not None
         and cfg["split_k"] == 1
         and cfg["cluster_m"] == 1
         and cfg["cluster_n"] == 1
         and cfg["tile_n"] % 64 == 0
+        and not cfg["pipelined"]
     ):
         return False, cfg
     return None
@@ -1397,6 +1423,9 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
         True,  # fuse_quant_out
         k_pipe,
         b_nt,
+        False,  # gate_up
+        0.0,  # swiglu_limit
+        False,  # swiglu_oai
         True,  # fuse_act_mul
         limit,
         specialization_key=spec,

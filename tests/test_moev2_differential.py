@@ -279,6 +279,43 @@ def test_gptoss_swiglu_bias(gfx950_moe, monkeypatch):
     assert gfx950_moe.run_case("a16w4", case) is None
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        (16, 7168, 256, 256, 8, "Gelu", False, "bf16", False, "fp4", {"q_a": "bf16"}),
+        (300, 4096, 512, 64, 4, "Gelu", False, "bf16", True, "fp4", {"q_a": "bf16"}),
+    ],
+)
+def test_a16w4_gelu_runs_ck_as_legacy_does(gfx950_moe, monkeypatch, case):
+    """GELU with bf16 activations into MXFP4 weights: CK on the activations quantized
+    to MXFP4, as legacy runs it. The output is within MXFP4's quantization error of
+    the torch reference, and closer to it than to the SiLU one."""
+    from moe_dispatch.differential import moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter import ActivationType, dtypes
+
+    assert gfx950_moe.run_case("a16w4", case) is None
+    monkeypatch.setattr(gfx950_moe, "_REFERENCE_WEIGHTS", {})
+    call = gfx950_moe._make_call("a16w4", (*case[:10], {**case[10], "reference": True}))
+    gfx950_moe._clear_dispatch_caches()
+    with moev2_mode("a16w4"):
+        out = fm.fused_moe(**call).float()
+    want = gfx950_moe._reference(call, None)
+    silu = gfx950_moe._reference({**call, "activation": ActivationType.Silu}, None)
+    mismatch = gfx950_moe._reference_mismatch(out, want, None, dtypes.fp4x2, None, None)
+    assert mismatch is None, mismatch
+    assert (out - want).norm() < (out - silu).norm()
+
+
+def test_a16w4_gelu_takes_num_local_tokens_as_legacy_does(gfx950_moe):
+    """GELU's CK plan with a local-token count, which the sort and the MXFP4
+    quantization honor, as legacy runs it."""
+    options = {"q_a": "bf16", "variant": "num_local_tokens"}
+    case = (16, 7168, 256, 256, 8, "Gelu", False, "bf16", False, "fp4", options)
+    assert gfx950_moe.run_case("a16w4", case) is None
+
+
 def test_gptoss_swiglu_bias_on_noncurrent_device(gfx950_moe):
     import torch
 
@@ -917,7 +954,11 @@ def test_every_gpu_case_variant_is_defined():
             assert len(case) in (9, 10, 11), case
             assert len(case) < 10 or case[9] not in gpu_differential._VARIANTS, case
             assert len(case) < 11 or isinstance(case[10], dict), case
-    assert set(gpu_differential._RAISES) <= variants
+    for path, variant in gpu_differential._RAISES:
+        assert any(
+            gpu_differential.case_variant(case) == variant
+            for case in gpu_differential.cases(path, gfx="gfx942", cu_num=80)
+        ), (path, variant)
 
 
 @pytest.mark.parametrize(
@@ -1206,7 +1247,7 @@ def test_the_shards_together_check_what_the_serial_run_checks():
     run's, outcome, problem, known-decline and intended-difference count alike."""
     from moe_dispatch import differential
 
-    left_out = "per_1x32 calls with activation scales or num_local_tokens (5.103)"
+    left_out = "g1u0 on the CK or ASM 2-stage branch (5.3)"
     runs = {
         run: subprocess.Popen(
             [sys.executable, "-c", _SOME_KEYS, str(_HERE), str(_HERE.parent)]
