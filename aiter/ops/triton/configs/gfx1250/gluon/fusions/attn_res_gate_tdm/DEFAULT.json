@@ -1,0 +1,7 @@
+{
+    "any": {
+        "num_warps": 4,
+        "min_tokens": 257,
+        "arch_config_tokens": 1
+    }
+}
