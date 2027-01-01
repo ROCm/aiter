@@ -11,6 +11,7 @@ from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import (
     _is_gluon_available,
     batched_gemm_bf16,
 )
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.ops.triton.utils.types import get_fp8_dtypes, str_to_torch_dtype
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
@@ -152,3 +153,23 @@ def test_batched_gemm_bf16_layout(
     b = run_triton(x, weight, bias, dtype, y, backend=backend, kernel_type=kernel_type)
 
     torch.testing.assert_close(a, b, atol=0.01, rtol=1e-2)
+
+
+@pytest.mark.parametrize("layout", ["TN", "TT"])
+@pytest.mark.parametrize("m", [2561, 4096, 9000])
+@pytest.mark.parametrize("n, k", [(512, 128), (128, 512)])
+def test_batched_gemm_bf16_tdm_rows(m, n, k, layout):
+    """The rows of the tuned table that select the FlyDSL kernel, with X and Y as views of [M, B, *] tensors."""
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    config, _ = get_gemm_config("BATCHED_GEMM-A16W16", m, n, k, B=24, backend="gluon")
+    assert "TDM_TILE" in config
+
+    x, weight, _, _ = generate_batched_gemm_a16w16_inputs(
+        24, m, n, k, "bf16", False, layout
+    )
+    x = x.transpose(0, 1).contiguous().transpose(0, 1)
+    y = torch.full((m, 24, n), torch.nan, dtype=x.dtype, device=x.device)
+    y = run_triton(x, weight, y=y.transpose(0, 1), backend="gluon")
+
+    torch.testing.assert_close(run_torch(x, weight), y, atol=0.01, rtol=1e-2)

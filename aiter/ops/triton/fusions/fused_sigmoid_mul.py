@@ -13,9 +13,12 @@ from aiter.ops.triton._triton_kernels.fusions.fused_sigmoid_mul import (
     _fused_sigmoid_mul_kernel,
     _get_config,
 )
+from aiter.ops.triton.utils.fast_launch import call_key, fast_launch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
+_launch = fast_launch(_fused_sigmoid_mul_kernel, by_specialization=True)
+_PLANS = {}  # call_key -> launch
 
 __all__ = ["fused_sigmoid_mul"]
 
@@ -34,6 +37,14 @@ def fused_sigmoid_mul(
     x, gate and out are contiguous, or 2-D views with a dense last dimension.
     """
     _LOGGER.info("FUSED_SIGMOID_MUL: x=%s dtype=%s", tuple(x.shape), x.dtype)
+
+    key = None
+    if not torch.compiler.is_compiling():
+        key = call_key(x, gate, out)
+        if key in _PLANS:
+            result = x if out is None else out
+            _PLANS[key](x, gate, result)
+            return result
 
     assert x.is_cuda, "x must be a CUDA tensor"
     assert gate.device == x.device, "x and gate must be on the same device"
@@ -70,7 +81,8 @@ def fused_sigmoid_mul(
     BLOCK_SIZE_M = config.pop("BLOCK_SIZE_M")
     BLOCK_SIZE_N = config.pop("BLOCK_SIZE_N")
     grid = (triton.cdiv(N, BLOCK_SIZE_N), triton.cdiv(M, BLOCK_SIZE_M))
-    _fused_sigmoid_mul_kernel[grid](
+    launch = _launch.plan(
+        grid,
         x,
         gate,
         out_2d,
@@ -84,4 +96,8 @@ def fused_sigmoid_mul(
         NEED_MASK=(M % BLOCK_SIZE_M != 0) or (N % BLOCK_SIZE_N != 0),
         **config,
     )
+    if key is not None:
+        if len(_PLANS) >= 256:
+            _PLANS.clear()
+        _PLANS[key] = launch
     return out

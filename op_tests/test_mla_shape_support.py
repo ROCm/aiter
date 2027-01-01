@@ -170,6 +170,7 @@ def test_non_persistent_asm():
 
 def test_gfx1250_flydsl_ps1_backend(monkeypatch):
     monkeypatch.delenv("AITER_MLA_DECODE_PS1_ASM", raising=False)
+    monkeypatch.setattr(attention, "is_gfx1250_asm_supported", lambda: True)
     fp8 = torch.float8_e4m3fn
 
     def support(n, msq, **kw):
@@ -210,6 +211,7 @@ def test_gfx1250_flydsl_ps1_backend(monkeypatch):
 
 def test_ps1_asm_cprr_kernel(monkeypatch):
     monkeypatch.delenv("AITER_MLA_DECODE_PS1_ASM", raising=False)
+    monkeypatch.setattr(attention, "is_gfx1250_asm_supported", lambda: True)
     fp8 = torch.float8_e4m3fn
 
     def support(world, rr):

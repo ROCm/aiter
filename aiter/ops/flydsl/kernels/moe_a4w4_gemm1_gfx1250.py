@@ -3,10 +3,9 @@ One 8-wave workgroup per CU, persistent job list (expert, first row, rows <= 192
 weight scales (wave 6) and gathered x rows + x scales (waves 0-5) through a 3-slot ring, one split barrier per K step of 128.
 exact=True (default): the SiTU epilogue in the operation order of today's W13, every output byte identical to it; exact=False: the v_tanh_f32
 form (the default HIP build), faster, about 3 FP4 values per million one code step away.
+dyn_tail=D > 0: the static list for the first rounds, then the jobs of the last D rounds from a global counter (same output).
 Every device branch and loop is an explicit scf op; Python loops and ifs run at trace time (HIP #pragma unroll / if constexpr).
 """
-
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -14,8 +13,9 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, llvm, scf, vector
 from flydsl._mlir.dialects import math as mmath
 from flydsl.expr import rocdl
-from flydsl.expr.rocdl.cluster import cluster_signal_once_per_wg, cluster_wait
 from flydsl.expr.typing import T
+
+from .gemm_common_gfx1250 import prefetch_kernel_code
 
 NW, NX, KR, RG, NC = 5, 3, 14, 6, 3
 LKEYS = ("ga", "d", "n", "nt", "g1", "i0", "i1", "i2", "i3")
@@ -28,6 +28,7 @@ OXS = OX + NX * XR_B
 OY = OXS + 2 * TR * S_P
 OYS = OY + TR * X_P
 LDS_B = OYS + TR * 16
+O_DYN = LDS_B
 ARG = {
     "x": 0,
     "xs": 8,
@@ -43,9 +44,7 @@ ARG = {
     "sx": 76,
     "sxs": 80,
     "dbg": 88,
-    "cnt": 96,
 }
-O_NX = LDS_B  # dyn: index of the job after next, one dword per job parity
 # exact epilogue software pipeline: value v = 2 w + p (p = 0, 1) runs op n at beat 12 w + EPI[n][p], one trans op (e*, r*)
 # per beat, sched_barrier between beats; EPI_LAST overrides EPI for the last pair (values 30, 31: the trans slots of pair 16 are
 # free); the x ops of values < EPI_PRE go first; stage k of the half 0 scale runs EPI_H0[0] + k EPI_H0[1] beats after the last m[0]
@@ -282,25 +281,7 @@ def twait(n):
     )
 
 
-def body(
-    lds,
-    exact,
-    part=0,
-    xplain=False,
-    dyn=False,
-    mc=False,
-    xcp=0,
-    wcp=0,
-    guard=False,
-    mca=0,
-    mask=True,
-):
-    """mc: pair multicast (clusters of 2): a job with word 3 bit 5 is paired, both members of the cluster run one at the same list position on the
-    same expert and chunk, and both issue every weight load of it with workgroup mask 3; every workgroup meets its peer once before its first load
-    and once after its last tensor operation (no exit before the final meet). mca > 0: in a paired job both members also meet at the start of every
-    step 2 X + h with (2 X + h) % mca == 0 (right after the workgroup barrier wait, before any refill), so their weight requests stay together.
-    mask=False (diagnostic): paired jobs keep their meets but load with workgroup mask 0
-    """
+def body(lds, exact, dyn_tail=0):
     i1, i8, i32, i64, f32 = ir.IntegerType.get_signless(1), T.i8, T.i32, T.i64, T.f32
     v4i, v8i, v2f, v8f, v16f = (
         V(4, i32),
@@ -314,10 +295,7 @@ def body(
     )
     llvm.inline_asm(None, [lds], "", "s", has_side_effects=True)
     tid = fx.as_ir_value(fx.Int32(fx.thread_idx.x))
-    if mc:
-        bid = add(mul(rocdl.cluster_id_x(i32), 2), rocdl.cluster_workgroup_id_x())
-    else:
-        bid = fx.as_ir_value(fx.Int32(fx.block_idx.x))
+    bid = fx.as_ir_value(fx.Int32(fx.block_idx.x))
     w = w0 = rocdl.readfirstlane(i32, lshr(tid, 5))
     lane = band(tid, 31)
 
@@ -336,9 +314,6 @@ def body(
             invariant=True,
         )
 
-    def zx64(v):
-        return arith.extui(i64, v)
-
     def gaddr(a):
         """i64 address -> TDM global address (type 2 in bits 62-63)"""
         return arith.ori(arith.andi(a, c64(0x01FFFFFFFFFFFFFF)), c64(-(1 << 63)))
@@ -346,53 +321,7 @@ def body(
     z4 = vec(i32, 4, [0] * 4)
     z8 = vec(i32, 8, [0] * 8)
 
-    # dyn: unit = rank q of 128 in chip half hh (workgroup id & 7 in {0,5,6,7} or {1,2,3,4}); half hh owns list entries 2 j + hh, j < n_hh
-    # (cnt[2 + hh]); the first two jobs of a unit are j = q and q + 128, the next ones come from counter cnt[hh] (set to 256 before the launch)
-    b7 = band(bid, 7)
-    hh = arith.extui(i32, arith.andi(cmp("ne", b7, 0), cmp("slt", b7, 5)))
-    qr = add(
-        mul(lshr(bid, 3), 4),
-        sel(cmp("eq", hh, 0), sel(cmp("eq", b7, 0), 0, sub(b7, 4)), sub(b7, 1)),
-    )
-
-    def cntp(i):
-        return llvm.getelementptr(p1, A("cnt", p1), [add(hh, i)], [-2147483648], i32, 0)
-
-    nh_ = []
-
-    def n_half():
-        """jobs in the list of this half: loaded once with a scalar load (written before the launch)"""
-        if not nh_:
-            nh_.append(
-                llvm.load(
-                    i32,
-                    llvm.getelementptr(
-                        p4, A("cnt", p4), [add(hh, 2)], [-2147483648], i32, 0
-                    ),
-                    alignment=4,
-                    invariant=True,
-                )
-            )
-        return nh_[0]
-
-    def job_dyn(j):
-        S = {"t": z4}
-
-        def ld(S):
-            S["t"] = llvm.load(
-                v4i,
-                llvm.getelementptr(
-                    p4, A("jobs", p4), [add(mul(j, 2), hh)], [-2147483648], v4i, 0
-                ),
-                alignment=16,
-                invariant=True,
-            )
-
-        IF(cmp("slt", j, n_half()), S, ld)
-        return S["t"]
-
-    def job(r):
-        p = add(bid, mul(r, A("n_wg")))
+    def job_at(p, ok):
         S = {"t": z4}
 
         def ld(S):
@@ -403,8 +332,26 @@ def body(
                 invariant=True,
             )
 
-        IF(cmp("slt", p, A("n_jobs")), S, ld)
+        IF(ok, S, ld)
         return S["t"]
+
+    def job(r):
+        p = add(bid, mul(r, A("n_wg")))
+        return job_at(p, cmp("slt", p, A("n_jobs")))
+
+    def unit_pos(idx):
+        q_ = band(idx, 255)
+        hh = lshr(q_, 7)
+        rr = band(q_, 127)
+        u = add(
+            mul(lshr(rr, 2), 8),
+            sel(
+                cmp("eq", hh, 0),
+                sel(cmp("eq", band(rr, 3), 0), 0, add(band(rr, 3), 4)),
+                add(band(rr, 3), 1),
+            ),
+        )
+        return add(sub(idx, q_), u)
 
     li = add(
         add(mul(add(w, mul(lshr(lane, 4), 6)), 16), mul(band(lane, 7), 2)),
@@ -414,7 +361,7 @@ def body(
     def gi_of(t):
         t1, t2 = ext(t, 1), ext(t, 2)
         r = add(t1, sel(cmp("slt", li, t2), li, sub(t2, 1)))
-        gp = llvm.getelementptr(p1, A("gi", p1), [r], [-2147483648], i32, 0)
+        gp = llvm.getelementptr(p1, A("gi", p1), [shl(r, 1)], [-2147483648], i32, 0)
         return llvm.load(i32, gp, alignment=4)
 
     def rows_of(t, p):
@@ -482,9 +429,7 @@ def body(
             )
             S["n"] = c32(1)
             S["nt"] = cmp("ne", band(lshr(t3, 4), 1), 0)
-            S["g1"] = dim(
-                mul(band(lshr(t3, 5), 1), 3) if mc and mask else 0, 1024, nb, nb, 28672
-            )
+            S["g1"] = dim(0, 1024, nb, nb, 28672)
 
         def w6(S):
             S["ga"] = gaddr(
@@ -500,14 +445,7 @@ def body(
         def wx(S):
             g = ashr(add(ext(t, 2), 15), 4)
             v = rows_of(t, gp)
-            if xplain:
-                rb = add(
-                    arith.remsi(mul(lshr(ext(t, 1), 4), 37), sub(A("M"), 192)),
-                    mul(w, 16),
-                )
-                S["ga"] = gaddr(arith.addi(A("x"), arith.muli(zx64(rb), zx64(A("sx")))))
-            else:
-                S["ga"] = gaddr(A("x"))
+            S["ga"] = gaddr(A("x"))
             S["n"] = add(
                 arith.extui(i32, cmp("slt", w, g)),
                 arith.extui(i32, cmp("slt", add(w, 6), g)),
@@ -532,7 +470,7 @@ def body(
             tload(1, S["d"], S["ga"], S["g1"], z4, z4, cp=1)
 
         def rt(_):
-            tload(1, S["d"], S["ga"], S["g1"], z4, z4, cp=wcp)
+            tload(1, S["d"], S["ga"], S["g1"], z4, z4)
 
         IF(S["nt"], {}, nt, rt)
         S["ga"] = arith.addi(S["ga"], c64(1024))
@@ -541,8 +479,6 @@ def body(
 
     def load_x(S, sc, second, w):
         """one round of x or weight scales; sc: with the scales of x. Returns when only these loads are open"""
-        if part & 8:
-            return  # diagnostic: weight loads only (no x, x scale or weight scale loads)
 
         def w6(S):
             def has(_):
@@ -569,49 +505,25 @@ def body(
                 IF(
                     cmp("sgt", n, 0),
                     {},
-                    lambda _: tload(K, ds, gs, g, S["i0"], S["i1"], cp=xcp),
+                    lambda _: tload(K, ds, gs, g, S["i0"], S["i1"]),
                 )
                 IF(
                     cmp("sgt", n, 1),
                     {},
-                    lambda _: tload(
-                        K, add(ds, 6 * 16 * S_P), gs, g, S["i2"], S["i3"], cp=xcp
-                    ),
+                    lambda _: tload(K, add(ds, 6 * 16 * S_P), gs, g, S["i2"], S["i3"]),
                 )
-            if xplain:
-                g16r = dim(g1w0_4, 128, 16, 16, A("sx"))
-                IF(cmp("sgt", n, 0), {}, lambda _: tload(1, d, S["ga"], g16r, z4, z4))
-                IF(
-                    cmp("sgt", n, 1),
-                    {},
-                    lambda _: tload(
-                        1,
-                        add(d, 6 * 16 * X_P),
-                        arith.addi(S["ga"], arith.muli(c64(96), zx64(A("sx")))),
-                        g16r,
-                        z4,
-                        z4,
-                    ),
-                )
-            else:
-                IF(
-                    cmp("sgt", n, 0),
-                    {},
-                    lambda _: tload(K, d, S["ga"], S["g1"], S["i0"], S["i1"], cp=xcp),
-                )
-                IF(
-                    cmp("sgt", n, 1),
-                    {},
-                    lambda _: tload(
-                        K,
-                        add(d, 6 * 16 * X_P),
-                        S["ga"],
-                        S["g1"],
-                        S["i2"],
-                        S["i3"],
-                        cp=xcp,
-                    ),
-                )
+            IF(
+                cmp("sgt", n, 0),
+                {},
+                lambda _: tload(K, d, S["ga"], S["g1"], S["i0"], S["i1"]),
+            )
+            IF(
+                cmp("sgt", n, 1),
+                {},
+                lambda _: tload(
+                    K, add(d, 6 * 16 * X_P), S["ga"], S["g1"], S["i2"], S["i3"]
+                ),
+            )
             if sc:
                 twait(mul(n, 2))
             else:
@@ -666,24 +578,16 @@ def body(
     def step(X, h, first, last, S, nxt):
         """start of step 2 X + h: wait for the others, refill the ring slot that they released, signal"""
         bwait()
-        if mc and mca and not last:
-            sx = 2 * X + h if isinstance(X, int) else add(mul(X, 2), h)
-            on = cmp("ne", band(ext(S["cur"], 3), 32), 0)
-            if isinstance(sx, int):
-                if sx % mca == 0:
-                    IF(
-                        on,
-                        {},
-                        lambda _: (cluster_signal_once_per_wg(), cluster_wait(), cb()),
-                    )
-            else:
-                on = arith.andi(on, cmp("eq", band(sx, mca - 1), 0))
-                IF(
-                    on,
-                    {},
-                    lambda _: (cluster_signal_once_per_wg(), cluster_wait(), cb()),
-                )
         w = opq(w0, True, "=s,0")
+        if dyn_tail > 0 and first and h == 0:
+            IF(
+                arith.andi(cmp("eq", tid, 0), S["dyn_on"]),
+                {},
+                lambda _: (
+                    llvm.store(S["dyn_idx"], lds_ptr(O_DYN), alignment=4),
+                    wait_ds(0),
+                ),
+            )
         prv2 = ext(S["prv"], 2)
         if first and h == 0:
 
@@ -924,12 +828,7 @@ def body(
         "i2": llvm.mlir_poison(v4i),
         "i3": llvm.mlir_poison(v4i),
     }
-    if mc:
-        cb()
-        cluster_signal_once_per_wg()
-        cluster_wait()
-        cb()
-    cur0 = job_dyn(qr) if dyn else job(0)
+    cur0 = job(0)
 
     def main(_):
         S = dict(poison)
@@ -946,26 +845,50 @@ def body(
                 load_x(S, X == 0, 0, w0)
 
         IF(cmp("eq", w, 7), S, pro7, prox)
+        # the whole code into the instruction cache, behind the first loads (a kernel before this one evicted it)
+        prefetch_kernel_code(8)
         S.update(prv=z4, cur=cur0, njob=c32(0), cw=c32(0), cx=c32(OX))
-        if dyn:
-            S["inx"] = add(qr, 128)
+        if dyn_tail > 0:
+            j13n = llvm.load(
+                i32,
+                llvm.getelementptr(
+                    p4,
+                    A("jobs", p4),
+                    [unit_pos(sub(A("n_jobs"), 1))],
+                    [-2147483648],
+                    v4i,
+                    0,
+                ),
+                alignment=16,
+                invariant=True,
+            )
+            n_rnd = lshr(add(j13n, 255), 8)
+            r_stat = sel(cmp("sgt", n_rnd, dyn_tail), sub(n_rnd, dyn_tail), c32(1))
+            cut_dyn = mul(r_stat, 256)
 
         def job_body(S):
-            nxt = job_dyn(S["inx"]) if dyn else job(add(S["njob"], 1))
-            lead = arith.andi(cmp("eq", w0, 0), cmp("eq", lane, 0))
-            if dyn:
-                AT = {"v": c32(0)}
+            r_nxt = add(S["njob"], 1)
+            if dyn_tail > 0:
+                S["dyn_on"] = cmp("sge", r_nxt, r_stat)
+                D_ = {"idx": c32(0)}
 
-                def grab(AT):
-                    AT["v"] = llvm.atomicrmw(
-                        llvm.AtomicBinOp.add,
-                        cntp(0),
-                        c32(1),
-                        llvm.AtomicOrdering.monotonic,
-                        syncscope="agent",
+                def fetch_dyn(D_):
+                    # one lane of the workgroup takes the next job; inline asm keeps the atomic and its wait together in this
+                    # branch, so nothing is in flight at the barriers after it (llvm.atomicrmw leaves the wait to the compiler)
+                    off = llvm.inline_asm(
+                        i32,
+                        [c32(0), c32(1), A("dbg", p1)],
+                        "global_atomic_add_u32 $0, $1, $2, $3 th:TH_ATOMIC_RETURN scope:SCOPE_DEV\n\ts_wait_loadcnt 0x0",
+                        "=&v,v,v,s",
+                        has_side_effects=True,
                     )
+                    D_["idx"] = add(cut_dyn, off)
 
-                IF(lead, AT, grab)
+                IF(arith.andi(cmp("eq", tid, 0), S["dyn_on"]), D_, fetch_dyn)
+                S["dyn_idx"] = D_["idx"]
+                nxt = z4
+            else:
+                nxt = job(r_nxt)
             IF(
                 cmp("eq", w, 7),
                 {},
@@ -1024,24 +947,7 @@ def body(
 
                     def group(i, S):
                         if i and i + 2 < RG:
-                            if guard:
-                                XV = {
-                                    "v": (
-                                        xv[i + 2]
-                                        if xv[i + 2] is not None
-                                        else llvm.mlir_poison(V(8, i32))
-                                    ),
-                                    "s": llvm.mlir_poison(i32),
-                                }
-
-                                def gl(XV, i=i):
-                                    lx(i + 2)
-                                    XV["v"], XV["s"] = xv[i + 2], xsc[i + 2]
-
-                                IF(cmp("sgt", nrgl[0], i + 2), XV, gl)
-                                xv[i + 2], xsc[i + 2] = XV["v"], XV["s"]
-                            else:
-                                lx(i + 2)
+                            lx(i + 2)
                         for b in range(4):
                             c = zero if first and h == 0 else S[f"a{4 * i + b}"]
                             S[f"a{4 * i + b}"] = rocdl.wmma_scale_f32_32x16x128_f4(
@@ -1054,16 +960,6 @@ def body(
                     group(0, S)
                     wait_ds(0)
 
-                if part & 1:
-
-                    def one_read(_):
-                        v = arith.xori(
-                            arith.xori(ld4(aw), ld4(ax)), arith.xori(ld4(as_), ld4(axs))
-                        )
-                        llvm.inline_asm(None, [v], "", "v", has_side_effects=True)
-
-                    IF(cmp("ne", nrgl[0], 0), {}, one_read)
-                    return
                 A_ = {k: S[k] for k in S if k[0] == "a" and k[1:].isdigit()}
                 IF(cmp("ne", nrgl[0], 0), A_, run)
                 S.update(A_)
@@ -1087,16 +983,17 @@ def body(
                 S["cx"] = sel(cmp("eq", ncx, OXS), OX, ncx)
 
             rnd(0, True, S)
-            if dyn:
-                IF(
-                    lead,
-                    {},
-                    lambda _: llvm.store(
-                        AT["v"],
-                        lds_ptr(add(O_NX, mul(band(S["njob"], 1), 4))),
-                        alignment=4,
-                    ),
-                )
+            if dyn_tail > 0:
+                N_ = {"t": z4}
+
+                def ld_dyn(N_):
+                    idx = rocdl.readfirstlane(i32, ld4(O_DYN))
+                    N_["t"] = job_at(unit_pos(idx), cmp("slt", idx, j13n))
+
+                IF(S["dyn_on"], N_, ld_dyn, lambda N_: N_.__setitem__("t", job(r_nxt)))
+                nxt = N_["t"]
+                del S["dyn_on"]
+                del S["dyn_idx"]
 
             def newgp(S):
                 S["gp"] = gi_of(nxt)
@@ -1132,23 +1029,11 @@ def body(
                 if i + 1 < RG:
                     IF(cmp("sgt", nrg, i + 1), {}, lambda _: epi(i + 1, None))
 
-            if part & 4:
-                if not part & 1:
-                    tt = cf(0.0)
-                    for a_ in range(4 * RG):
-                        for z in range(16):
-                            tt = arith.addf(tt, ext(S[f"a{a_}"], z))
-                    llvm.store(tt, lds_ptr(oy), alignment=4)
-            else:
-                IF(cmp("sgt", nrg, 0), {}, lambda _: epi(0, None))
+            IF(cmp("sgt", nrg, 0), {}, lambda _: epi(0, None))
             for a in range(4 * RG):
                 del S[f"a{a}"]
             S["prv"] = S["cur"]
             S["cur"] = nxt
-            if dyn:
-                S["inx"] = rocdl.readfirstlane(
-                    i32, ld4(add(O_NX, mul(band(S["njob"], 1), 4)))
-                )
             S["njob"] = add(S["njob"], 1)
             return cmp("ne", ext(nxt, 2), 0)
 
@@ -1162,246 +1047,64 @@ def body(
         )
 
     IF(cmp("ne", ext(cur0, 2), 0), {}, main)
-    if mc:
-        # every wave of both members: own tensor and LDS operations done, workgroup barrier closed, then the final meet
-        llvm.inline_asm(
-            None, [], "s_wait_tensorcnt 0", "~{memory}", has_side_effects=True
+
+
+# dyn_tail=D > 0: the jobs of the last D rounds come from a counter in dbg word 0; the router (count13) writes the job count at the
+# last list entry; 256 workgroups and a list size that is a multiple of 256
+def build(exact=True, dyn_tail=0):
+    @flyc.kernel(name="k_w13_fly" if exact else "k_w13_fly_tanh")
+    def k_w13(
+        x: fx.Pointer,
+        xs: fx.Pointer,
+        w: fx.Pointer,
+        ws: fx.Pointer,
+        gi: fx.Pointer,
+        jobs: fx.Pointer,
+        y: fx.Pointer,
+        ys: fx.Pointer,
+        n_jobs: fx.Int32,
+        M: fx.Int32,
+        n_wg: fx.Int32,
+        sx: fx.Int32,
+        sxs: fx.Int32,
+        dbg: fx.Pointer,
+    ):
+        shared = fx.SharedAllocator(static=True).allocate(
+            LDS_B + (16 if dyn_tail > 0 else 0), alignment=256
         )
-        wait_ds(0)
-        bsig()
-        bwait()
-        cluster_signal_once_per_wg()
-        cluster_wait()
-        cb()
+        lds = fx.as_ir_value(
+            fx.Int32(fx.ptrtoint(object.__getattribute__(shared, "_ptr")))
+        )
+        body(
+            lds,
+            exact,
+            dyn_tail=dyn_tail,
+        )
 
-
-def build(
-    exact=True,
-    part=0,
-    xplain=False,
-    dyn=False,
-    mc=False,
-    xcp=0,
-    wcp=0,
-    guard=False,
-    mca=0,
-    mask=True,
-):
-    assert mca in (0, 1, 2, 4, 8) and (mc or not mca) and (mc or mask)
-    name = (
-        ("k_w13_fly" if exact else "k_w13_fly_tanh")
-        + (f"_p{part}" if part else "")
-        + ("_xp" if xplain else "")
-        + ("_dyn" if dyn else "")
-        + ("_mc" if mc else "")
-        + (f"_a{mca}" if mca else "")
-        + ("" if mask else "_m0")
-    )
-    name += (
-        (f"_x{xcp}" if xcp else "")
-        + (f"_w{wcp}" if wcp else "")
-        + ("_g" if guard else "")
-    )
-    nb = LDS_B + (16 if dyn else 0)
-
-    if dyn:
-
-        @flyc.kernel(name=name)
-        def k_w13(
-            x: fx.Pointer,
-            xs: fx.Pointer,
-            w: fx.Pointer,
-            ws: fx.Pointer,
-            gi: fx.Pointer,
-            jobs: fx.Pointer,
-            y: fx.Pointer,
-            ys: fx.Pointer,
-            n_jobs: fx.Int32,
-            M: fx.Int32,
-            n_wg: fx.Int32,
-            sx: fx.Int32,
-            sxs: fx.Int32,
-            dbg: fx.Pointer,
-            cnt: fx.Pointer,
-        ):
-            shared = fx.SharedAllocator(static=True).allocate(nb, alignment=256)
-            lds = fx.as_ir_value(
-                fx.Int32(fx.ptrtoint(object.__getattribute__(shared, "_ptr")))
-            )
-            body(lds, exact, part, xplain, dyn)
-
-        @flyc.jit
-        def launch(
-            x: fx.Pointer,
-            xs: fx.Pointer,
-            w: fx.Pointer,
-            ws: fx.Pointer,
-            gi: fx.Pointer,
-            jobs: fx.Pointer,
-            y: fx.Pointer,
-            ys: fx.Pointer,
-            n_jobs: fx.Int32,
-            M: fx.Int32,
-            n_wg: fx.Int32,
-            sx: fx.Int32,
-            sxs: fx.Int32,
-            dbg: fx.Pointer,
-            cnt: fx.Pointer,
-            stream: fx.Stream,
-        ):
-            k_w13(
-                x, xs, w, ws, gi, jobs, y, ys, n_jobs, M, n_wg, sx, sxs, dbg, cnt
-            ).launch(
-                grid=(n_wg, 1, 1),
-                block=(arith.constant(ir.IndexType.get(), 256), 1, 1),
-                stream=stream,
-            )
-
-    elif mc:
-
-        @flyc.kernel(name=name)
-        def k_w13(
-            x: fx.Pointer,
-            xs: fx.Pointer,
-            w: fx.Pointer,
-            ws: fx.Pointer,
-            gi: fx.Pointer,
-            jobs: fx.Pointer,
-            y: fx.Pointer,
-            ys: fx.Pointer,
-            n_jobs: fx.Int32,
-            M: fx.Int32,
-            n_wg: fx.Int32,
-            sx: fx.Int32,
-            sxs: fx.Int32,
-            dbg: fx.Pointer,
-        ):
-            shared = fx.SharedAllocator(static=True).allocate(nb, alignment=256)
-            lds = fx.as_ir_value(
-                fx.Int32(fx.ptrtoint(object.__getattribute__(shared, "_ptr")))
-            )
-            body(lds, exact, part, xplain, dyn, mc, mca=mca, mask=mask)
-
-        @flyc.jit
-        def launch(
-            x: fx.Pointer,
-            xs: fx.Pointer,
-            w: fx.Pointer,
-            ws: fx.Pointer,
-            gi: fx.Pointer,
-            jobs: fx.Pointer,
-            y: fx.Pointer,
-            ys: fx.Pointer,
-            n_jobs: fx.Int32,
-            M: fx.Int32,
-            n_wg: fx.Int32,
-            sx: fx.Int32,
-            sxs: fx.Int32,
-            dbg: fx.Pointer,
-            stream: fx.Stream,
-        ):
-            k_w13(
-                x,
-                xs,
-                w,
-                ws,
-                gi,
-                jobs,
-                y,
-                ys,
-                n_jobs,
-                M,
-                n_wg,
-                sx,
-                sxs,
-                dbg,
-                value_attrs={"rocdl.cluster_dims": "2,1,1"},
-            ).launch(
-                grid=(n_wg, 1, 1),
-                block=(arith.constant(ir.IndexType.get(), 256), 1, 1),
-                stream=stream,
-                cluster=(2, 1, 1),
-            )
-
-    else:
-
-        @flyc.kernel(name=name)
-        def k_w13(
-            x: fx.Pointer,
-            xs: fx.Pointer,
-            w: fx.Pointer,
-            ws: fx.Pointer,
-            gi: fx.Pointer,
-            jobs: fx.Pointer,
-            y: fx.Pointer,
-            ys: fx.Pointer,
-            n_jobs: fx.Int32,
-            M: fx.Int32,
-            n_wg: fx.Int32,
-            sx: fx.Int32,
-            sxs: fx.Int32,
-            dbg: fx.Pointer,
-        ):
-            shared = fx.SharedAllocator(static=True).allocate(nb, alignment=256)
-            lds = fx.as_ir_value(
-                fx.Int32(fx.ptrtoint(object.__getattribute__(shared, "_ptr")))
-            )
-            body(lds, exact, part, xplain, dyn, False, xcp, wcp, guard)
-
-        @flyc.jit
-        def launch(
-            x: fx.Pointer,
-            xs: fx.Pointer,
-            w: fx.Pointer,
-            ws: fx.Pointer,
-            gi: fx.Pointer,
-            jobs: fx.Pointer,
-            y: fx.Pointer,
-            ys: fx.Pointer,
-            n_jobs: fx.Int32,
-            M: fx.Int32,
-            n_wg: fx.Int32,
-            sx: fx.Int32,
-            sxs: fx.Int32,
-            dbg: fx.Pointer,
-            stream: fx.Stream,
-        ):
-            k_w13(x, xs, w, ws, gi, jobs, y, ys, n_jobs, M, n_wg, sx, sxs, dbg).launch(
-                grid=(n_wg, 1, 1),
-                block=(arith.constant(ir.IndexType.get(), 256), 1, 1),
-                stream=stream,
-            )
+    @flyc.jit
+    def launch(
+        x: fx.Pointer,
+        xs: fx.Pointer,
+        w: fx.Pointer,
+        ws: fx.Pointer,
+        gi: fx.Pointer,
+        jobs: fx.Pointer,
+        y: fx.Pointer,
+        ys: fx.Pointer,
+        n_jobs: fx.Int32,
+        M: fx.Int32,
+        n_wg: fx.Int32,
+        sx: fx.Int32,
+        sxs: fx.Int32,
+        dbg: fx.Pointer,
+        stream: fx.Stream,
+    ):
+        k_w13(x, xs, w, ws, gi, jobs, y, ys, n_jobs, M, n_wg, sx, sxs, dbg).launch(
+            grid=(n_wg, 1, 1),
+            block=(arith.constant(ir.IndexType.get(), 256), 1, 1),
+            stream=stream,
+        )
 
     launch.compile_hints["waves_per_eu"] = (2, 2)
     launch.compile_hints["llvm_options"] = {"vectorize-slp": False}
     return launch
-
-
-def compile_args(dyn=False):
-    P = lambda: flyc.from_c_void_p(fx.Uint8, 0)
-    return (
-        [P(), P(), P(), P(), P(), P(), P(), P(), 1, 1, 256, 1792, 24, P()]
-        + ([P()] if dyn else [])
-        + [fx.Stream(0)]
-    )
-
-
-if __name__ == "__main__":
-    import sys
-
-    exact = "tanh" not in sys.argv[1:]
-    dyn = "dyn" in sys.argv[1:]
-    mc = "mc" in sys.argv[1:]
-    mca = int(next((v[3:] for v in sys.argv[1:] if v.startswith("mca")), 0))
-    part = int(next((v[4:] for v in sys.argv[1:] if v.startswith("part")), 0))
-    mask = "nomask" not in sys.argv[1:]
-    flyc.compile(
-        build(exact, part=part, dyn=dyn, mc=mc or mca > 0, mca=mca, mask=mask),
-        *compile_args(dyn),
-        compile_only=True,
-    )
-    print(
-        "compiled w13 (exact={}); dump dir: {}".format(
-            exact, os.environ.get("FLYDSL_DUMP_DIR")
-        )
-    )

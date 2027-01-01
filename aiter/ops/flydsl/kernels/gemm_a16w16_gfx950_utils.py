@@ -24,6 +24,12 @@ def wait_vmcnt_and_barrier(vmcnt=0):
     rocdl.s_barrier()
 
 
+def wait_lds_and_barrier():
+    # s_barrier does not wait for the LDS reads and writes of the wave.
+    rocdl.s_waitcnt(lgkmcnt=0)
+    rocdl.s_barrier()
+
+
 def get_llvm_ptr(ptr, offset, dtype_bytes):
     byte_offset = fx.Int64(offset) * dtype_bytes
     address = buf_base_i64(ptr) + byte_offset

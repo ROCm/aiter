@@ -623,7 +623,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if (
             not use_general_path
             and can_use_custom_ar
-            and ca_comm.should_custom_ar(input_, prefill_support)
+            and ca_comm.should_custom_fused_ar(input_, prefill_support)
         ):
             _route(
                 "fused_allreduce_rmsnorm",
@@ -846,7 +846,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and total_bytes <= fused_quant_bytes_limit
             and (prefill_support or total_bytes <= no_prefill_quant_bytes_limit)
             and ca_comm.should_fuse_ar_rms(input_, hidden_dim, hidden_dim)
-            and ca_comm.should_custom_ar(input_, prefill_support)
+            and ca_comm.should_custom_fused_ar(input_, prefill_support)
         ):
             total_bytes_limit = (
                 self._ar_1stage_max_bytes
@@ -928,8 +928,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         of the AR + RMSNorm it runs followed by that quant. One launch of the
         Lamport one-shot where it has the epilogue and can take the call
         (should_lamport_ar_rms), else of the Gluon kernel where that has it and
-        takes the call (_use_gluon_ar_norm), else fused_allreduce_rmsnorm and then
-        the quant. Lamport goes first: its MXFP8 kernel was as fast as the Gluon
+        takes the call (_use_gluon_ar_norm), else, for Gemma MXFP8, of the pull
+        AR + RMSNorm where it serves the call (should_fly_pull_rmsnorm), else
+        fused_allreduce_rmsnorm and then the quant. Lamport goes first: its MXFP8 kernel was as fast as the Gluon
         one or faster at every measured shape (TP4 graph replay, hidden 1024 to
         8192, 1 to 256 rows, and up to the 8 MiB cap)."""
         spec = ar_rms_quant.GROUP_QUANTS[quant]
@@ -966,6 +967,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 self.cpu_group,
                 *self.gluon_ar_plain,
             )
+        # Gemma on the exact bf16 pull schedule has the MXFP8 epilogue (gfx950
+        # TP4, graph captures entered through capture() only). Its predicate
+        # (the engine's ``accepts``) is the one source of the shapes, strides
+        # and dtypes it serves, as for the bf16 pull route.
+        if (
+            quant == "mxfp8"
+            and gemma_norm
+            and ca_comm is not None
+            and not ca_comm.disabled
+            and ca_comm.should_fly_pull_rmsnorm(input_, res_inp_, weight_, mxfp8=True)
+        ):
+            _route(route, "fly_pull_mxfp8", input_, gemma_norm)
+            out, scale, res_out = ca_comm.fly_pull_rmsnorm_mxfp8(
+                input_, res_inp_, weight_, eps
+            )
+            return out, res_out, scale
         # the norm half is routed (and traced) as fused_allreduce_rmsnorm
         _route(route, f"fused_allreduce_rmsnorm+hip_{quant}", input_, gemma_norm)
         out, res_out = self.fused_allreduce_rmsnorm(
@@ -1183,7 +1200,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             ca_comm is not None
             and not ca_comm.disabled
             and ca_comm.has_old_arch_fused_kernels
-            and ca_comm.should_custom_ar(input_, prefill_support)
+            and ca_comm.should_custom_fused_ar(input_, prefill_support)
             and self.world_size != 6
             and (prefill_support or total_bytes <= 64 * 1024 * 1024)
             and (can_1stage or can_2stage)

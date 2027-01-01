@@ -46,6 +46,11 @@ autotuned config that has a ``pre_hook``; launches of a kernel built under
 ``TRITON_INTERPRET=1``; launches with a tuple argument or with an argument that
 cannot be hashed, after which the wrapper stays on the ordinary path.
 
+A function whose launch follows from the shapes, strides and dtypes of its tensors
+and from its options can keep a plan per ``call_key`` of these. ``_kernel.plan(grid,
+x, y, ...)`` launches and returns ``launch(x, y)`` for other tensors, which skips the
+work of the function and the key over all arguments, but none of the checks above.
+
 A hit checks those globals by identity against the objects seen at the last
 full check, and runs Triton's equality check only after a rebind. A global
 changed in place, which Triton's own check would catch, is therefore not
@@ -128,6 +133,17 @@ def _wide_int_spec(v: int) -> str:
 def _tensor_spec(v) -> tuple:
     """What `HIPBackend.get_tensor_specialization` reads off a tensor."""
     return (v.dtype, v.data_ptr() % 16 == 0, v.untyped_storage().nbytes() <= _MAX_INT32)
+
+
+def call_key(*args) -> tuple:
+    """All that a function can derive a launch from, but for the addresses."""
+    key = []
+    for v in args:
+        if isinstance(v, _Tensor):
+            key += (v.shape, v.stride(), v.dtype, v.device)
+        else:
+            key += (type(v), v)
+    return tuple(key)
 
 
 def _same_objects(groups) -> bool:
@@ -227,30 +243,9 @@ class _FastLaunch:
             # error under fullgraph=True.
             if torch.compiler.is_compiling():
                 return self._kernel[grid](*args, **kwargs)
-            # The ordinary path runs the hooks. An empty HookChain is no hook.
-            runtime = knobs.runtime
-            if (
-                self._disabled
-                or _BYPASS
-                or self._jit.pre_run_hooks
-                or runtime.add_stages_inspection_hook is not None
-                or (
-                    h.calls
-                    if isinstance(h := runtime.launch_enter_hook, HookChain)
-                    else h is not None
-                )
-                or (
-                    h.calls
-                    if isinstance(h := runtime.launch_exit_hook, HookChain)
-                    else h is not None
-                )
-            ):
+            if self._ordinary():
                 return self._kernel[grid](*args, **kwargs)
-            get_device = self._get_device
-            if get_device is None:
-                get_device = self._get_device = driver.active.get_current_device
-                self._get_stream = driver.active.get_current_stream
-            device = get_device()
+            device = self._device()
             try:
                 key = self._key(device, args, kwargs)
                 entry = self._cache.get(key)
@@ -296,6 +291,98 @@ class _FastLaunch:
             )
             return compiled
 
+        return launch
+
+    def _ordinary(self) -> bool:
+        """Whether launches go through ``kernel[grid]``, which runs the hooks. An empty
+        HookChain is no hook."""
+        runtime = knobs.runtime
+        return bool(
+            self._disabled
+            or _BYPASS
+            or self._jit.pre_run_hooks
+            or runtime.add_stages_inspection_hook is not None
+            or (
+                h.calls
+                if isinstance(h := runtime.launch_enter_hook, HookChain)
+                else h is not None
+            )
+            or (
+                h.calls
+                if isinstance(h := runtime.launch_exit_hook, HookChain)
+                else h is not None
+            )
+        )
+
+    def _device(self):
+        if self._get_device is None:
+            self._get_device = driver.active.get_current_device
+            self._get_stream = driver.active.get_current_stream
+        return self._get_device()
+
+    def plan(self, grid: tuple, *args, **kwargs):
+        """Launch, and return ``launch(*tensors)``, which does it again with other tensors,
+        in the order of this call. All other arguments and the grid stay, so the caller
+        keeps one plan per ``call_key`` of what they follow from."""
+        values = (*args, *kwargs.values())
+        slots = [i for i, v in enumerate(values) if isinstance(v, _Tensor)]
+        fixed = [None if isinstance(v, _Tensor) else v for v in values]
+        n_args, names = len(args), tuple(kwargs)
+        steps = {}  # state of the knobs and of the tensors -> what a hit launches
+
+        def fill(values, slots, tensors):
+            values = values.copy()
+            for i, t in zip(slots, tensors, strict=True):
+                values[i] = t
+            return values
+
+        def ordinary(tensors, key):
+            values = fill(fixed, slots, tensors)
+            args, kwargs = values[:n_args], dict(zip(names, values[n_args:]))
+            self[grid](*args, **kwargs)
+            if key is None or self._disabled:
+                return
+            entry = self._cache.get(self._key(key[0], args, kwargs))
+            if entry is not None:
+                # In the order of the kernel's parameters
+                given = {n: n_args + i for i, n in enumerate(names)}
+                order = [*range(n_args), *(given.get(n) for n in entry.rest)]
+                rest = zip(order[n_args:], entry.rest)
+                bound = [entry.frozen[n] if i is None else fixed[i] for i, n in rest]
+                at = [order.index(i) for i in slots]
+                if len(steps) >= 64:
+                    steps.clear()
+                steps[key] = entry, [*fixed[:n_args], *bound], at
+
+        def launch(*tensors):
+            if torch.compiler.is_compiling() or self._ordinary():
+                return ordinary(tensors, None)
+            key = [
+                self._device(),
+                knobs.runtime.debug,
+                knobs.compilation.instrumentation_mode,
+                knobs.compilation.fpsan_homomorphic_casts if _FPSAN else None,
+                knobs.amd.use_buffer_ops,
+            ]
+            for t in tensors:
+                key += _tensor_spec(t)
+            key = tuple(key)
+            step = steps.get(key)
+            if step is None or (self._jit.used_global_vals and self._globals_changed()):
+                return ordinary(tensors, key)
+            entry, values, at = step
+            entry.run(
+                *(*grid, 1, 1)[:3],
+                self._get_stream(key[0]),  # asked per launch, like above
+                entry.function,
+                entry.metadata,
+                None,
+                None,
+                None,
+                *fill(values, at, tensors),
+            )
+
+        launch(*[values[i] for i in slots])
         return launch
 
     def _globals_changed(self) -> bool:

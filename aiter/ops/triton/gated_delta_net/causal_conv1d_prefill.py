@@ -38,6 +38,7 @@ from aiter.ops.triton._triton_kernels.gated_delta_net.prefill.causal_conv1d_fwd_
 )
 from aiter.ops.triton.utils.conv_config_utils import get_conv_config, has_conv_config
 from aiter.ops.triton.utils.device_info import get_num_xcds
+from aiter.ops.triton.utils.fast_launch import call_key, fast_launch
 from aiter.plugin import route as _route
 
 __all__ = [
@@ -45,6 +46,13 @@ __all__ = [
     "causal_conv1d_split_qkv_triton_fn",
     "causal_conv1d_split_qkv_triton_tile_fn",
 ]
+
+# One launch per layer with the same sizes: skip Triton's dispatch when they repeat
+_window_launch = fast_launch(
+    _causal_conv1d_fwd_split_qkv_window_kernel, by_specialization=True
+)
+_WINDOW_PLANS = {}  # call_key -> launch, dtype of the output
+_WINDOW_ENV = "AITER_CONV1D_SPLIT_QKV_WINDOW"
 
 
 def causal_conv1d_split_qkv_triton_fn(
@@ -169,11 +177,7 @@ def _build_chunk_schedule(
     return tot, batch_ptr, tco
 
 
-# Routed on this public entry, the one KDA's vLLM prefill imports. The op name
-# drops the backend: a provider serves the split conv, not this Triton tiling,
-# so block_m, block_n and num_warps are hints it may ignore.
-@_route(op="causal_conv1d_split_qkv")
-def causal_conv1d_split_qkv_triton_tile_fn(
+def _causal_conv1d_split_qkv_native(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -184,38 +188,51 @@ def causal_conv1d_split_qkv_triton_tile_fn(
     cache_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     activation: str | None = "silu",
-    pad_slot_id: int = PAD_SLOT_ID,
+    pad_slot_id: int | None = PAD_SLOT_ID,
     block_m: int = 64,
     block_n: int = 32,
     num_warps: int = 4,
-    metadata=None,
+    metadata: CausalConvPrefillMetadata | None = None,
     preserve_input_dtype: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """2D-tiled prefill causal conv1d with fused split q/k/v output.
+    """2D-tiled prefill causal conv1d with fused split q/k/v output -- the native body.
 
-    Drop-in alternative to the 1D ``causal_conv1d_split_qkv_triton_fn``.
+    Shapes and meanings are those of
+    :func:`causal_conv1d_split_qkv_triton_tile_fn`. ``metadata`` memoizes
+    AITER's own chunk schedule and is read only here: see
+    :func:`_causal_conv1d_split_qkv_routed`.
 
-    x: [dim, cu_seqlen] bf16, channels packed ``[Q | K | V]``.
-    weight: [dim, width] (width in {2,3,4}); conv_states: [lines, dim, width-1].
-    Returns contiguous (q, k, v) of shapes [cu_seqlen, k_dim] / [cu_seqlen, v_dim].
-
-    preserve_input_dtype: return q/k/v in x's dtype to match vLLM
-
-    Channel-contiguous x with conv width 4 runs the sliding-window kernel (tuned config; block_m, block_n,
-    num_warps and metadata unused). AITER_CONV1D_SPLIT_QKV_WINDOW=0 turns it off.
-
-    Contract for a provider: returns three new tensors (q, k, v) in x's dtype
-    when ``preserve_input_dtype`` else in ``conv_states``' dtype, and writes
-    ``conv_states`` in place -- each sequence's line ``cache_indices[i]`` ends
-    holding its last ``width - 1`` inputs, read first when
-    ``has_initial_state[i]``. A ``cache_indices`` entry equal to
-    ``pad_slot_id`` marks a padded sequence: its state line is neither read
-    nor written and its q/k/v rows are left unwritten. ``metadata`` only memoizes AITER's own chunk schedule; a provider
-    reads ``query_start_loc`` instead.
+    Returns three newly allocated (q, k, v) tensors and writes ``conv_states``
+    in place.
     """
+    key = None
+    if (
+        bias is None
+        and cache_indices is not None
+        and has_initial_state is not None
+        and not torch.compiler.is_compiling()
+    ):
+        tensors = (x, weight, conv_states, cache_indices, has_initial_state)
+        tensors += (query_start_loc,)
+        key = call_key(
+            *tensors,
+            k_dim,
+            v_dim,
+            activation,
+            pad_slot_id,
+            preserve_input_dtype,
+            os.environ.get(_WINDOW_ENV),
+        )
+        if key in _WINDOW_PLANS:
+            launch, out_dtype = _WINDOW_PLANS[key]
+            out = torch.empty(x.shape[0] * x.shape[1], dtype=out_dtype, device=x.device)
+            qkv = _split_qkv(out, x.shape[1], k_dim, v_dim)
+            launch(*tensors, out)
+            return qkv
     window_config = _window_config(x, weight, conv_states, k_dim, v_dim, pad_slot_id)
     if window_config is not None:
         return _causal_conv1d_split_qkv_window(
+            key,
             window_config,
             x,
             weight,
@@ -364,6 +381,199 @@ def causal_conv1d_split_qkv_triton_tile_fn(
     )
 
 
+def _causal_conv1d_split_qkv_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    k_dim: int,
+    v_dim: int,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int | None = PAD_SLOT_ID,
+    block_m: int = 64,
+    block_n: int = 32,
+    num_warps: int = 4,
+    preserve_input_dtype: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The three (q, k, v) tensors the routed contract returns, shaped but not filled.
+
+    No schema a custom op can declare expresses ``metadata`` (it is not one
+    of ``infer_schema``'s Tensor/int/float/bool/str/device/dtype -- or
+    Optional/List/Union of those -- parameter types), and the routed contract
+    does not need it anyway: a provider recomputes the chunk schedule from
+    ``query_start_loc`` instead, as the docstring on the public entry already
+    says. See :func:`_causal_conv1d_split_qkv_routed`.
+    """
+    cu_seqlen = x.shape[1]
+    out_dtype = x.dtype if preserve_input_dtype else conv_states.dtype
+    return (
+        torch.empty(cu_seqlen, k_dim, device=x.device, dtype=out_dtype),
+        torch.empty(cu_seqlen, k_dim, device=x.device, dtype=out_dtype),
+        torch.empty(cu_seqlen, v_dim, device=x.device, dtype=out_dtype),
+    )
+
+
+# Routed on this public entry, the one KDA's vLLM prefill imports. The op name
+# drops the backend: a provider serves the split conv, not this Triton tiling,
+# so block_m, block_n and num_warps are hints it may ignore.
+#
+# Version 2: v1 had no annotation on ``metadata``, so `infer_schema` had
+# nothing to build a schema from. ``metadata`` is dropped from this contract
+# rather than annotated, because no annotation would have helped: it holds a
+# ``CausalConvPrefillMetadata`` (or any object with a ``nums_dict`` attribute),
+# and neither is one of the types `infer_schema` can express (see
+# `aiter/plugin/__init__.py`). It is also AITER-native-only: the docstring on
+# the public entry already says a provider reads ``query_start_loc`` instead
+# of ``metadata``. ``causal_conv1d_split_qkv_triton_tile_fn`` below keeps
+# ``metadata`` for back-compat and bypasses routing whenever it is given, the
+# same way an output buffer bypasses routing elsewhere in this tree.
+@_route(
+    op="causal_conv1d_split_qkv",
+    version=2,
+    supersedes={
+        1: "adds annotations, drops the unexpressible metadata hint from the "
+        "registered contract (a v1 provider never read it either -- the "
+        "docstring already says it recomputes from query_start_loc), and "
+        "declares conv_states as the written argument"
+    },
+    fake=_causal_conv1d_split_qkv_fake,
+    mutates_args=["conv_states"],
+)
+def _causal_conv1d_split_qkv_routed(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    k_dim: int,
+    v_dim: int,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int | None = PAD_SLOT_ID,
+    block_m: int = 64,
+    block_n: int = 32,
+    num_warps: int = 4,
+    preserve_input_dtype: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """2D-tiled prefill causal conv1d with fused split q/k/v output -- the routed contract.
+
+    Shapes and meanings are those of
+    :func:`causal_conv1d_split_qkv_triton_tile_fn`, minus its ``metadata``
+    argument.
+
+    Returns three newly allocated (q, k, v) tensors, in x's dtype when
+    ``preserve_input_dtype`` else in ``conv_states``' dtype, and writes
+    ``conv_states`` in place -- each sequence's line ``cache_indices[i]`` ends
+    holding its last ``width - 1`` inputs, read first when
+    ``has_initial_state[i]``. A ``cache_indices`` entry equal to
+    ``pad_slot_id`` marks a padded sequence: its state line is neither read
+    nor written and its q/k/v rows are left unwritten.
+    """
+    return _causal_conv1d_split_qkv_native(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        k_dim,
+        v_dim,
+        cache_indices,
+        has_initial_state,
+        activation,
+        pad_slot_id,
+        block_m,
+        block_n,
+        num_warps,
+        None,
+        preserve_input_dtype,
+    )
+
+
+def causal_conv1d_split_qkv_triton_tile_fn(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    k_dim: int,
+    v_dim: int,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int | None = PAD_SLOT_ID,
+    block_m: int = 64,
+    block_n: int = 32,
+    num_warps: int = 4,
+    metadata: CausalConvPrefillMetadata | None = None,
+    preserve_input_dtype: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """2D-tiled prefill causal conv1d with fused split q/k/v output.
+
+    Drop-in alternative to the 1D ``causal_conv1d_split_qkv_triton_fn``.
+
+    x: [dim, cu_seqlen] bf16, channels packed ``[Q | K | V]``.
+    weight: [dim, width] (width in {2,3,4}); conv_states: [lines, dim, width-1].
+    Returns contiguous (q, k, v) of shapes [cu_seqlen, k_dim] / [cu_seqlen, v_dim].
+
+    preserve_input_dtype: return q/k/v in x's dtype to match vLLM
+
+    Channel-contiguous x with conv width 4 runs the sliding-window kernel (tuned config; block_m, block_n,
+    num_warps and metadata unused). AITER_CONV1D_SPLIT_QKV_WINDOW=0 turns it off.
+
+    Contract for a provider: returns three new tensors (q, k, v) in x's dtype
+    when ``preserve_input_dtype`` else in ``conv_states``' dtype, and writes
+    ``conv_states`` in place -- each sequence's line ``cache_indices[i]`` ends
+    holding its last ``width - 1`` inputs, read first when
+    ``has_initial_state[i]``. A ``cache_indices`` entry equal to
+    ``pad_slot_id`` marks a padded sequence: its state line is neither read
+    nor written and its q/k/v rows are left unwritten. ``metadata`` only
+    memoizes AITER's own chunk schedule; a provider reads ``query_start_loc``
+    instead -- passing it bypasses routing and runs the native body directly,
+    the same way naming an output buffer bypasses routing on other routed ops
+    in this tree.
+    """
+    if metadata is None:
+        return _causal_conv1d_split_qkv_routed(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            k_dim,
+            v_dim,
+            cache_indices,
+            has_initial_state,
+            activation,
+            pad_slot_id,
+            block_m,
+            block_n,
+            num_warps,
+            preserve_input_dtype,
+        )
+    return _causal_conv1d_split_qkv_native(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        k_dim,
+        v_dim,
+        cache_indices,
+        has_initial_state,
+        activation,
+        pad_slot_id,
+        block_m,
+        block_n,
+        num_warps,
+        metadata,
+        preserve_input_dtype,
+    )
+
+
 _WINDOW_CONFIG_NAME = "CAUSAL_CONV1D_SPLIT_QKV"
 
 
@@ -371,7 +581,7 @@ def _window_config(x, weight, conv_states, k_dim, v_dim, pad_slot_id) -> dict | 
     """Window kernel config, or None if it does not apply"""
     dim, cu_seqlen = x.shape
     if (
-        os.environ.get("AITER_CONV1D_SPLIT_QKV_WINDOW", "1") == "0"
+        os.environ.get(_WINDOW_ENV, "1") == "0"
         or not has_conv_config(_WINDOW_CONFIG_NAME)
         or pad_slot_id is None
         or weight.dim() != 2
@@ -398,7 +608,14 @@ def _window_config(x, weight, conv_states, k_dim, v_dim, pad_slot_id) -> dict | 
     return config
 
 
+def _split_qkv(out, rows, k_dim, v_dim):
+    dims = (k_dim, k_dim, v_dim)
+    parts = out.split_with_sizes([rows * n for n in dims])
+    return tuple(part.view(rows, n) for part, n in zip(parts, dims))
+
+
 def _causal_conv1d_split_qkv_window(
+    key,
     config,
     x,
     weight,
@@ -417,9 +634,7 @@ def _causal_conv1d_split_qkv_window(
     dim, cu_seqlen = x.shape
     n_seq = query_start_loc.numel() - 1
     out = torch.empty(cu_seqlen * dim, dtype=out_dtype, device=x.device)
-    q = out[: cu_seqlen * k_dim].view(cu_seqlen, k_dim)
-    k = out[cu_seqlen * k_dim : 2 * cu_seqlen * k_dim].view(cu_seqlen, k_dim)
-    v = out[2 * cu_seqlen * k_dim :].view(cu_seqlen, v_dim)
+    q, k, v = _split_qkv(out, cu_seqlen, k_dim, v_dim)
     if cu_seqlen == 0 or n_seq == 0:
         return q, k, v
     if cache_indices is None:
@@ -438,7 +653,8 @@ def _causal_conv1d_split_qkv_window(
     n_head_programs = (
         triton.cdiv(triton.cdiv(n_seq, block_r) * n_blocks, num_xcds) * num_xcds
     )
-    _causal_conv1d_fwd_split_qkv_window_kernel[(n_head_programs + n_tiles * n_blocks,)](
+    launch = _window_launch.plan(
+        (n_head_programs + n_tiles * n_blocks,),
         x,
         weight,
         bias,
@@ -465,4 +681,8 @@ def _causal_conv1d_split_qkv_window(
         num_warps=num_warps,
         **config,
     )
+    if key is not None:
+        if len(_WINDOW_PLANS) >= 256:
+            _WINDOW_PLANS.clear()
+        _WINDOW_PLANS[key] = launch, out_dtype
     return q, k, v

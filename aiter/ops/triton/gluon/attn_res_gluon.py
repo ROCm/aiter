@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
+
 import torch
 import triton
 
@@ -9,6 +11,11 @@ from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res import (
     _attn_res_kernel,
     _attn_res_produce_kernel,
 )
+from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res_dense import (
+    _attn_res_direct,
+    _attn_res_pipeline,
+)
+from aiter.ops.triton.fusions import attn_res as _ar
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
@@ -16,10 +23,150 @@ from aiter.ops.triton.utils.config_utils import (
 )
 
 
-def _config(key, T=0, residual_added=False):
-    cfg = load_config_json(
+@functools.cache
+def _table():
+    """The launch table, resolved and loaded once per process."""
+    return load_config_json(
         f"{resolve_config_dir('fusions', 'ATTN_RES', backend='gluon')}/DEFAULT.json"
     )
+
+
+# Repeated attn_res() calls. All that a call derives for its launch follows from
+# _plan_key(), so that a later call with an equal key only passes on its own tensors.
+_PLANS = {}
+_MAX_PLANS = 1024
+
+
+def _plan_key(tensors, *options):
+    specs = [
+        None if x is None else (x.shape, x.stride(), x.device, _ar._tensor_spec(x))
+        for x in tensors
+    ]
+    return (*options, *specs)
+
+
+class _Plan:
+    """The launch of an attn_res() call without its tensors."""
+
+    def __init__(self, key):
+        self.key = key
+
+    def save(self, key, grid, argv, kernel, num_warps):
+        # The producer also takes the norm weight again and two buffers it does not use.
+        self.spare = kernel is _attn_res_produce_kernel
+        self.after = argv[11:] if self.spare else argv[7:]
+        self.launch = (key, grid, {"num_warps": num_warps}, kernel, kernel.arg_names)
+        if len(_PLANS) >= _MAX_PLANS:
+            _PLANS.clear()
+        _PLANS[self.key] = self
+
+    def replay(self, prefix, delta, blocks, *weights):
+        out = torch.empty_like(prefix, memory_format=torch.contiguous_format)
+        argv = (prefix, delta, blocks, *weights, out)
+        if self.spare:
+            mix, stats = (
+                torch.empty((1,), device=prefix.device, dtype=torch.float32)
+                for _ in range(2)
+            )
+            argv += (None, weights[0], mix, stats)
+        key, grid, tune, kernel, names = self.launch
+        _ar._launch_attn_res(key, grid, argv + self.after, tune, kernel, names)
+        return out
+
+
+class _ScheduledLaunch:
+    """Save static arguments only. Each call supplies live inputs and outputs."""
+
+    def __init__(self):
+        self.workspace = None
+        self.launch = None
+
+    def save(self, key, grid, argv, kernel, num_warps):
+        # Only the producer and consumer use the schedule's mixture buffers.
+        pos = kernel.arg_names.index("output_ptr")
+        self.before = argv[3:pos]
+        self.after = argv[pos + 2 :]
+        self.signature = self._signature(*argv[:3], *argv[pos : pos + 2])
+        self.launch = (key, grid, {"num_warps": num_warps}, kernel, kernel.arg_names)
+
+    @staticmethod
+    def _signature(prefix, delta, blocks, out, scale):
+        return tuple(
+            (
+                None
+                if x is None
+                else (x.shape, x.stride(), x.get_device(), _ar._tensor_spec(x))
+            )
+            for x in (prefix, delta, blocks, out, scale)
+        )
+
+    def replay(self, prefix, delta, blocks, out, scale):
+        if self.signature != self._signature(prefix, delta, blocks, out, scale):
+            return False
+        key, grid, tune, kernel, names = self.launch
+        argv = (prefix, delta, blocks, *self.before, out, scale, *self.after)
+        _ar._launch_attn_res(key, grid, argv, tune, kernel, names)
+        return True
+
+
+def _check_schedule(calls, num_tokens):
+    if type(num_tokens) is not int or num_tokens <= 0 or not calls:
+        raise ValueError("expected nonempty calls and a positive num_tokens")
+    device = calls[0]["norm_weight"].device
+    if device.type != "cuda" or any(
+        w.device != device or w.shape != (7168,)
+        for call in calls
+        for w in (call["norm_weight"], call["qk_weight"], call["output_norm_weight"])
+        if w is not None
+    ):
+        raise ValueError("prepared AttnRes requires 7168-element vectors on one GPU")
+
+
+def _prepare(calls, groups, num_tokens):
+    device = calls[0]["norm_weight"].device
+    steps = [_ScheduledLaunch() for _ in calls]
+    if groups:
+        # Groups do not overlap. Use the current group's stride, also at the tail.
+        size = num_tokens * max(end - first for first, end, _ in groups)
+        hidden = groups[0][2].shape[1]
+        mix = torch.empty((size, hidden), dtype=torch.float32, device=device)
+        stats = torch.empty((size, 2), dtype=torch.float32, device=device)
+        for first, end, _ in groups:
+            k = end - first
+            rows = num_tokens * k
+            steps[first - 1].workspace = (
+                mix[:rows].view(num_tokens, k, hidden),
+                stats[:rows].view(num_tokens, k, 2),
+            )
+    return steps, triton.runtime.driver.active.get_current_stream(device.index)
+
+
+def _launch(kernel, grid, num_warps, *args, _step=None, _plan=None, **constexprs):
+    """kernel[(grid,)](*args, **constexprs) through the Triton path's launch cache."""
+    argv = args + tuple(constexprs[n] for n in kernel.arg_names[len(args) :])
+    key = None
+    if _ar._LAUNCH_CACHE_ENABLED:
+        # What Triton specializes on: tensor specs, T as an int spec, the rest by value.
+        key = (kernel, num_warps) + tuple(
+            (
+                _ar._tensor_spec(v)
+                if isinstance(v, torch.Tensor)
+                else _ar._int_spec(v) if n == "T" else v
+            )
+            for n, v in zip(kernel.arg_names, argv)
+        )
+    _ar._launch_attn_res(
+        key, grid, argv, {"num_warps": num_warps}, kernel, kernel.arg_names
+    )
+    for saved in (_step, _plan):
+        if saved is not None and key is not None:
+            saved.save(key, grid, argv, kernel, num_warps)
+
+
+@functools.lru_cache
+def _config(key, T=0, residual_added=False, dense=False):
+    """Reuse resolved settings across calls of one size. Treat them as read-only."""
+    cfg = _table()
     if key == "ahead_k":
         return cfg[key]
     kind = (
@@ -32,6 +179,8 @@ def _config(key, T=0, residual_added=False):
             **tuned,
             **select_leq_config(cfg["residual_added"], T, prefix="T_LEQ_").get(key, {}),
         }
+    if dense:
+        tuned = {**tuned, **select_leq_config(cfg["scheduled_n1b"], T, prefix="T_LEQ_")}
     return {**cfg[kind], **tuned}
 
 
@@ -147,6 +296,8 @@ def attn_res_produce(
     out=None,
     out_scale=None,
     launch=None,
+    _step=None,
+    _plan=None,
 ):
     """One call; with w_next [K, H] it also returns the mixtures [T, K, H] and stats [T, K, 2] of the next K calls."""
     norm_weight, qk_weight, output_norm_weight = _check(
@@ -166,12 +317,15 @@ def attn_res_produce(
     )
     k = w_next.shape[0] if ahead else 0
     out, scale, qmax = _out(prefix, quant_dtype, out, out_scale)
-    mix = torch.empty(
-        (T, k, H) if ahead else (1,), device=prefix.device, dtype=torch.float32
-    )
-    stats = torch.empty(
-        (T, k, 2) if ahead else (1,), device=prefix.device, dtype=torch.float32
-    )
+    if ahead and _step is not None:
+        mix, stats = _step.workspace
+    else:
+        mix = torch.empty(
+            (T, k, H) if ahead else (1,), device=prefix.device, dtype=torch.float32
+        )
+        stats = torch.empty(
+            (T, k, 2) if ahead else (1,), device=prefix.device, dtype=torch.float32
+        )
     if launch is None:
         launch = _config(f"h{num_blocks}" if ahead else "produce", T, residual_added)
     nslot, num_warps, ctas_per_cu = launch["nslot"], launch["num_warps"], launch["cpc"]
@@ -191,7 +345,10 @@ def attn_res_produce(
     cus = torch.cuda.get_device_properties(prefix.device).multi_processor_count
     ks = launch.get("ks", 1) if T * launch.get("ks", 1) <= cus else 1
     grid = min(T, cpc * cus) * ks
-    _attn_res_produce_kernel[(grid,)](
+    _launch(
+        _attn_res_produce_kernel,
+        grid,
+        num_warps,
         prefix,
         delta,
         blocks,
@@ -211,6 +368,8 @@ def attn_res_produce(
         out.stride(0),
         eps,
         output_norm_eps,
+        _step=_step,
+        _plan=_plan,
         HIDDEN=H,
         NUM_BLOCKS=num_blocks,
         BLOCK_WRITE_IDX=max(block_write_idx, 0),
@@ -232,7 +391,6 @@ def attn_res_produce(
         EARLY=launch.get("early", 0),
         UB=launch["ub"],
         KSPLIT=ks,
-        num_warps=num_warps,
     )
     res = (out,) if scale is None else (out, scale)
     return res + ((mix, stats) if ahead else ())
@@ -256,6 +414,7 @@ def attn_res_consume(
     residual_added=False,
     out=None,
     out_scale=None,
+    _step=None,
 ):
     """One call that reads one mixture row mix [T, H] and stats [T, 2] instead of the blocks."""
     norm_weight, qk_weight, output_norm_weight = _check(
@@ -288,7 +447,10 @@ def attn_res_consume(
     grid = min(
         T, cpc * torch.cuda.get_device_properties(prefix.device).multi_processor_count
     )
-    _attn_res_consume_kernel[(grid,)](
+    _launch(
+        _attn_res_consume_kernel,
+        grid,
+        num_warps,
         prefix,
         delta,
         blocks,
@@ -308,6 +470,7 @@ def attn_res_consume(
         out.stride(0),
         eps,
         output_norm_eps,
+        _step=_step,
         HIDDEN=H,
         BLOCK_WRITE_IDX=max(block_write_idx, 0),
         WRITE_BLOCK=block_write_idx >= 0,
@@ -323,9 +486,49 @@ def attn_res_consume(
         NSLOT=nslot,
         PBD=pbd,
         NUM_WARPS=num_warps,
-        num_warps=num_warps,
     )
     return out if scale is None else (out, scale)
+
+
+@functools.lru_cache(maxsize=1024)
+def _standalone_plan(device, T, depth):
+    """Choose a dense single-call kernel. Keep the original reduction geometry."""
+    cfg = _table()["standalone_bf16"]
+    # Direct entries give inclusive row bounds. Pipelines also specify CTAs/CU.
+    direct = cfg["direct"].get(str(depth))
+    pipe = cfg["pipeline"].get(str(depth))
+    use_direct = direct is not None and direct[0] <= T <= direct[1]
+    if not use_direct and not (pipe is not None and pipe[0] <= T <= pipe[1]):
+        return None
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    limit = triton.runtime.driver.active.utils.get_device_properties(device.index)[
+        "max_shared_mem"
+    ]
+    if cus != cfg["cu_count"] or limit < cfg["min_lds"]:
+        return None
+    base = _config(f"n{depth}b", T)
+    waves = base["num_warps"]
+    if waves != (4 if depth <= 2 else 8):
+        return None
+    if depth == 1:
+        if base["kernel"] != "produce" or base.get("ks", 1) != 1:
+            return None
+    elif base["kernel"] != "plain" or base["nslot"] != 2:
+        return None
+    nbp, bd, (ps, pw) = _block_tiles(depth, 7168, 7, 1024, limit)
+    params = {"DEPTH": depth, "NBP": nbp, "WAVES": waves}
+    if use_direct:
+        return _attn_res_direct, T, waves, params
+    slots = 1 if depth == 1 else 2
+    if 2 * slots * (2 * bd + nbp * sum(pw)) + 1024 > limit:
+        return None
+    grid = min(T, cus * pipe[2])
+    lo, hi = cfg["balance_deep"]
+    if depth > 4 and lo <= T <= hi:
+        # Keep the iteration count and distribute the last rows more evenly.
+        grid = triton.cdiv(T, triton.cdiv(T, grid))
+    params.update(PS=tuple(ps), PW=tuple(pw))
+    return _attn_res_pipeline, grid, waves, params
 
 
 def attn_res(
@@ -345,14 +548,119 @@ def attn_res(
     residual_added=False,
     out=None,
     out_scale=None,
+    _step=None,
 ):
     """One AttnRes call. Returns out, or (out, scale) with quant_dtype."""
+    plan = None
+    if (
+        _step is None
+        and quant_dtype is None
+        and out is None
+        and out_scale is None
+        and _ar._LAUNCH_CACHE_ENABLED
+    ):
+        weights = (norm_weight, qk_weight, output_norm_weight)
+        key = _plan_key(
+            (prefix, delta, blocks, *weights),
+            num_blocks,
+            block_write_idx,
+            eps,
+            output_norm_eps,
+            store_prefix,
+            residual_added,
+        )
+        plan = _PLANS.get(key)
+        if plan is not None:
+            return plan.replay(prefix, delta, blocks, *weights)
+        if all(w is None or w.is_contiguous() for w in weights):
+            plan = _Plan(key)
     T, H = prefix.shape
     if T == 0:
         out, scale, _ = _out(prefix, quant_dtype, out, out_scale)
         return out if scale is None else (out, scale)
+    # Prepared schedules have their own replay ABI and one-block producer.
+    if (
+        _step is None
+        and quant_dtype is None
+        and not residual_added
+        and block_write_idx < 0
+        and store_prefix
+        and delta is not None
+        and H == 7168
+        and (dense := _standalone_plan(prefix.device, T, num_blocks)) is not None
+        and blocks.ndim == 3
+        and blocks.shape[1] == 8
+        and prefix.is_contiguous()
+        and delta.is_contiguous()
+        and blocks.is_contiguous()
+        and prefix.dtype == delta.dtype == blocks.dtype == torch.bfloat16
+        and norm_weight is not None
+        and qk_weight is not None
+        and output_norm_weight is not None
+        and norm_weight.dtype
+        == qk_weight.dtype
+        == output_norm_weight.dtype
+        == torch.bfloat16
+        and (
+            out is None
+            or (
+                out.shape == prefix.shape
+                and out.is_contiguous()
+                and out.dtype == prefix.dtype
+                and out.device == prefix.device
+            )
+        )
+    ):
+        weights = _check(
+            prefix,
+            delta,
+            blocks,
+            (norm_weight, qk_weight, output_norm_weight),
+            num_blocks,
+            block_write_idx,
+            quant_dtype,
+            residual_added,
+        )
+        out, _, _ = _out(prefix, None, out)
+        kernel, grid, waves, params = dense
+        _launch(
+            kernel,
+            grid,
+            waves,
+            prefix,
+            delta,
+            blocks,
+            *weights,
+            out,
+            T,
+            eps,
+            output_norm_eps,
+            _plan=plan,
+            **params,
+        )
+        return out
+    dense = (
+        _step is not None
+        and num_blocks == 1
+        and quant_dtype is None
+        and delta is not None
+        and block_write_idx < 0
+        and store_prefix
+        and output_norm_weight is not None
+        and prefix.is_contiguous()
+        and delta.is_contiguous()
+        and blocks.is_contiguous()
+        and blocks.shape[1] == 8
+        and (out is None or (out.shape == prefix.shape and out.is_contiguous()))
+        and blocks.shape[0] == T
+        and delta.dtype == prefix.dtype
+        and H == 7168
+    )
     c = _config(
-        f"n{num_blocks}{'f' if quant_dtype is not None else 'b'}", T, residual_added
+        f"n{num_blocks}{'f' if quant_dtype is not None else 'b'}",
+        T,
+        residual_added,
+        dense,
     )
     nslot, early, ub, num_warps, cpc = (
         c["nslot"],
@@ -377,6 +685,8 @@ def attn_res(
             store_prefix=store_prefix,
             residual_added=residual_added,
             launch=c,
+            _step=_step,
+            _plan=plan,
             out=out,
             out_scale=out_scale,
         )
@@ -408,7 +718,10 @@ def attn_res(
     grid = min(
         T, cpc * torch.cuda.get_device_properties(prefix.device).multi_processor_count
     )
-    _attn_res_kernel[(grid,)](
+    _launch(
+        _attn_res_kernel,
+        grid,
+        num_warps,
         prefix,
         delta,
         blocks,
@@ -424,6 +737,8 @@ def attn_res(
         out.stride(0),
         eps,
         output_norm_eps,
+        _step=_step,
+        _plan=plan,
         HIDDEN=H,
         NUM_BLOCKS=num_blocks,
         BLOCK_WRITE_IDX=max(block_write_idx, 0),
@@ -443,7 +758,6 @@ def attn_res(
         NUM_WARPS=num_warps,
         EARLY=early,
         UB=ub,
-        num_warps=num_warps,
     )
     return out if scale is None else (out, scale)
 
@@ -516,8 +830,10 @@ def attn_res_gate(
     return attn_res(*args, output_rms_eps, store_prefix=False)
 
 
-def attn_res_schedule(calls, use_ahead=True, *, residual_added=False):
+def attn_res_schedule(calls, use_ahead=True, *, residual_added=False, num_tokens=None):
     """Mix-ahead plan and state for one model forward; pass it to attn_res_inplace with each call's index."""
+    if num_tokens is not None:
+        _check_schedule(calls, num_tokens)
     ahead_k = {int(n): k for n, k in _config("ahead_k").items()}
     role, src, groups, i = ["plain"] * len(calls), [None] * len(calls), [], 0
     while i < len(calls):
@@ -557,7 +873,10 @@ def attn_res_schedule(calls, use_ahead=True, *, residual_added=False):
         )
         for c in calls
     ]
+    prepared = None if num_tokens is None else _prepare(calls, groups, num_tokens)
     return {
+        "prepared": prepared,
+        "num_tokens": num_tokens,
         "calls": calls,
         "keys": keys,
         "residual_added": residual_added,
@@ -646,6 +965,31 @@ def attn_res_inplace(
     schedule["last"] = i
     T = prefix.shape[0]
     role, src, groups = schedule["role"], schedule["src"], schedule["groups"]
+    r = role[i]
+    if r == "consume":
+        g, s = src[i]
+        ent = schedule["mix"].get(g)
+        if ent is None or ent[2] != blocks.data_ptr() or ent[3] != T:
+            r = "plain"
+    step = None
+    if T == schedule.get("num_tokens") and r == role[i]:
+        steps, stream = schedule["prepared"]
+        if (
+            triton.runtime.driver.active.get_current_stream(prefix.get_device())
+            != stream
+        ):
+            raise ValueError("use the stream that created the AttnRes schedule")
+        step = steps[i]
+        if _ar._LAUNCH_CACHE_ENABLED and step.launch is not None:
+            out, scale, _ = _out(prefix, quant_dtype, out, out_scale)
+            if step.replay(prefix, delta, blocks, out, scale):
+                if r == "produce":
+                    schedule["mix"][src[i][0]] = (*step.workspace, blocks.data_ptr(), T)
+                elif r == "consume" and s == ent[0].shape[1] - 1:
+                    del schedule["mix"][g]
+                return out if scale is None else (out, scale)
+            out_scale = scale
+
     w = (c["norm_weight"], c["qk_weight"], c["output_norm_weight"])
     kw = {
         "quant_dtype": c["quant_dtype"],
@@ -653,14 +997,9 @@ def attn_res_inplace(
         "residual_added": schedule["residual_added"],
         "out": out,
         "out_scale": out_scale,
+        "_step": step,
     }
     args = (c["block_write_idx"], c["eps"], c["output_norm_eps"])
-    r = role[i]
-    if r == "consume":
-        g, s = src[i]
-        ent = schedule["mix"].get(g)
-        if ent is None or ent[2] != blocks.data_ptr() or ent[3] != T:
-            r = "plain"
     if r == "plain":
         out = attn_res(prefix, delta, blocks, *w, c["n"], *args, **kw)
     elif r == "produce":

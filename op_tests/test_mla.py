@@ -12,7 +12,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx, get_num_xcds
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, get_num_xcds
 from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -106,7 +106,9 @@ def check_asm_decode_rejects_unsupported_widths():
         )
 
 
-def check_merges_only_written_splits(dtype, nhead: int, tile: int) -> None:
+def check_merges_only_written_splits(
+    dtype, nhead: int, tile: int, qlen: int = 1, causal: bool = True
+) -> None:
     """Decode with more KV splits than a row's KV fills: stage 2 must merge only
     the splits stage 1 wrote. Stage 1 deals `tile`-token KV tiles to the splits.
     The split buffers come from torch.empty, so they are pre-filled with NaN to
@@ -116,13 +118,13 @@ def check_merges_only_written_splits(dtype, nhead: int, tile: int) -> None:
     qk_head_dim = kv_lora_rank + qk_rope_head_dim
     # One or two tiles per row, never all 5 splits.
     kv_lens = torch.randint(tile // 2 + 1, 2 * tile, (batch_size,), dtype=torch.int)
-    qo_indptr = torch.arange(batch_size + 1, dtype=torch.int)
+    qo_indptr = torch.arange(batch_size + 1, dtype=torch.int) * qlen
     kv_indptr = torch.zeros(batch_size + 1, dtype=torch.int)
     kv_indptr[1:] = torch.cumsum(kv_lens, dim=0)
     total_kv = int(kv_indptr[-1])
     kv_indices = torch.randperm(total_kv, dtype=torch.int)
     kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
-    q = torch.randn((batch_size, nhead, qk_head_dim)).to(dtype)
+    q = torch.randn((batch_size * qlen, nhead, qk_head_dim)).to(dtype)
     kv_buffer = torch.randn((total_kv, 1, 1, qk_head_dim)).to(dtype)
     sm_scale = 1.0 / qk_head_dim**0.5
     scale = torch.ones(1, dtype=torch.float) if dtype == dtypes.fp8 else None
@@ -137,15 +139,15 @@ def check_merges_only_written_splits(dtype, nhead: int, tile: int) -> None:
         kv_lora_rank,
         qk_rope_head_dim,
         torch.bfloat16,
-        is_causal=False,
+        is_causal=causal,
     )
 
     for shape in (
-        (batch_size, num_kv_splits, nhead, kv_lora_rank),
-        (batch_size, num_kv_splits, nhead, 1),
+        (batch_size * qlen, num_kv_splits, nhead, kv_lora_rank),
+        (batch_size * qlen, num_kv_splits, nhead, 1),
     ):
         torch.full(shape, float("nan"), dtype=torch.float)
-    out = torch.empty((batch_size, nhead, kv_lora_rank), dtype=torch.bfloat16)
+    out = torch.empty((batch_size * qlen, nhead, kv_lora_rank), dtype=torch.bfloat16)
     _, lse = aiter.mla.mla_decode_fwd(
         q,
         kv_buffer,
@@ -154,14 +156,15 @@ def check_merges_only_written_splits(dtype, nhead: int, tile: int) -> None:
         kv_indptr,
         kv_indices,
         kv_last_page_lens,
-        1,
+        qlen,
         sm_scale=sm_scale,
         num_kv_splits=num_kv_splits,
         q_scale=scale,
         kv_scale=scale,
         return_lse=True,
+        causal=causal,
     )
-    msg = f"{dtype} gqa{nhead} short-KV multi-split"
+    msg = f"{dtype} gqa{nhead} qlen{qlen} causal={causal} short-KV multi-split"
     assert torch.isfinite(out).all(), f"{msg}: merged a split stage 1 never wrote"
     assert torch.isfinite(lse).all(), f"{msg}: merged a split stage 1 never wrote"
     tol = 5e-2 if dtype == dtypes.fp8 else 1e-2
@@ -234,10 +237,10 @@ def ref_masked_attention(
     if is_causal:
         s_q = query.shape[0]
         s_k = key.shape[0]
-        attn_bias = torch.zeros(s_q, s_k, dtype=query.dtype)
+        # Float like attn_weights: fp8 has no masked_fill_.
+        attn_bias = torch.zeros(s_q, s_k, dtype=torch.float)
         temp_mask = torch.ones(s_q, s_k, dtype=torch.bool).tril(diagonal=s_k - s_q)
         attn_bias.masked_fill_(temp_mask.logical_not(), float("-inf"))
-        attn_bias.to(query.dtype)
         attn_weights += attn_bias
     lse = attn_weights.logsumexp(dim=-1)
     attn_weights = torch.softmax(attn_weights, dim=-1)
@@ -1519,6 +1522,18 @@ def main():
         aiter.logger.info("mla_decode_stage1_asm_fwd width checks: passed")
         check_merges_only_written_splits(torch.bfloat16, nhead=32, tile=32)
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
+    # Stage 1 picks the gqa128 kernel from the live device, whatever GPU_ARCHS says.
+    if get_gfx_runtime() == "gfx950":
+        check_merges_only_written_splits(torch.bfloat16, nhead=128, tile=32)
+        # msk0 build of the same 32-token-tile kernel.
+        check_merges_only_written_splits(
+            torch.bfloat16, nhead=128, tile=32, qlen=4, causal=False
+        )
+        # Masked subQ128 prefill build, 16-token tiles.
+        check_merges_only_written_splits(
+            torch.bfloat16, nhead=128, tile=16, qlen=4, causal=True
+        )
+        aiter.logger.info("bf16 gqa128 short-KV multi-split merge: passed")
     if get_gfx() == "gfx950":
         check_fp8_gqa16_multi_tile_output()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")

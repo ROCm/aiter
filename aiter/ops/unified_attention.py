@@ -52,6 +52,7 @@ def unified_attention(
     force_fp8_pv_on_fp4_kv_cache: bool = False,
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
+    bidirectional_query_block: bool = False,
 ):
     """Compute paged variable-length scaled dot-product attention into ``out``.
 
@@ -91,6 +92,10 @@ def unified_attention(
     are forwarded to Triton/Gluon. FlyDSL implements none of the last three, so
     when any is set auto routing uses Triton/Gluon and ``backend="flydsl"``
     raises RuntimeError. ``equal_seqlen_q`` and ``attn_work`` do not affect routing.
+
+    ``bidirectional_query_block=True`` keeps the causal or sliding left context
+    of each query row. It also makes all keys in that request's current query
+    block visible to every row. FlyDSL does not support this mode.
 
     Decode (max_seqlen_q == 1) runs on the fmha kernel as 1-token rows, or on
     FlyDSL pa_decode once ``pa_decode`` sets ``SUPPORTS_FP8_QUERY``. In that
@@ -136,6 +141,7 @@ def unified_attention(
             ("output_gate", output_gate is not None),
             ("output_rows", output_rows is not None),
             ("force_fp8_pv_on_fp4_kv_cache", force_fp8_pv_on_fp4_kv_cache),
+            ("bidirectional_query_block", bidirectional_query_block),
         )
         if used
     ]
@@ -231,5 +237,6 @@ def unified_attention(
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
         output_gate=output_gate,
         output_rows=output_rows,
+        bidirectional_query_block=bidirectional_query_block,
     )
     return result

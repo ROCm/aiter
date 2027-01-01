@@ -10,18 +10,28 @@
 set -euo pipefail
 cd /flash-attention || exit 2
 export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE
-export FLASH_ATTENTION_TRITON_AMD_AUTOTUNE=0
+# These tests run the default, which is autotune off. Stop if autotune is on.
+python -c "from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import AUTOTUNE; assert AUTOTUNE == 'off', 'autotune is on: unset FLASH_ATTENTION_TRITON_AMD_AUTOTUNE'"
 V2=tests/test_flash_attn_triton_amd.py
 V3=hopper/test_flash_attn_triton_amd.py
 status=0
 # Triton 3.9: these fault or hang in bwd_kernel_fused_causal (LLVM miscompile, fix pending in
-# https://github.com/llvm/llvm-project/pull/226689). The alibi=True twins abort the same way
-# (dropout 0.17, d 128, causal, mha), and an abort ends the whole pytest line.
+# https://github.com/llvm/llvm-project/pull/226689). All are dropout 0.17, causal, mha, in pairs
+# over kvpacked: d 96 and 111 without alibi, d 128 with and without, d 160 and 192 with alibi.
+# An abort ends the whole pytest line.
 OUTPUT_KNOWN_FAIL=(
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-96-True-False-False-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-96-True-False-False-False-mha-dtype0-False]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-111-True-False-False-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-111-True-False-False-False-mha-dtype0-False]"
     --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-False-False-mha-dtype0-True]"
     --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-False-False-mha-dtype0-False]"
     --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-True-False-mha-dtype0-True]"
     --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-True-False-mha-dtype0-False]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-160-True-False-True-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-160-True-False-True-False-mha-dtype0-False]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-192-True-False-True-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-192-True-False-True-False-mha-dtype0-False]"
 )
 VARLEN_KNOWN_FAIL=(--deselect "test_flash_attn_triton_amd.py::test_flash_attn_varlen_output[0.0-0.17-1024-1024-32-True-False-True-False-mha-dtype0-False]")
 

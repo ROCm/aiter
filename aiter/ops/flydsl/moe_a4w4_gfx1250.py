@@ -1,23 +1,38 @@
 """Routed A4W4 MoE layer on gfx1250 with the FlyDSL router, GEMM1 (W13 + SiTU) and GEMM2 (W2).
 
 Choice by rows M (every output value equal to forward_routed_a4w4 of the a4w4_prefill package):
-  M <= 2048: FlyDSL router (16 workgroups up to 128 rows), then the a4w4_prefill GEMMs of that M;
-  2048 < M <= 8192: FlyDSL router with fused job lists, FlyDSL GEMM1 and GEMM2, a4w4_prefill combine;
+  M <= 768: FlyDSL router (16 workgroups up to 128 rows), then the a4w4_prefill GEMMs of that M;
+  768 < M <= 8192: FlyDSL router with fused job lists, FlyDSL GEMM1 and GEMM2, a4w4_prefill combine
+    (dyn_tail: GEMM1 takes the jobs of its last rounds from a counter, exact SiTU only);
   M > 8192, bf16 router logits or fewer than 256 compute units: forward_routed_a4w4 itself.
 No host syncs: safe to capture in a CUDA graph and replay with new inputs.
-Every call has its own zeroed router state and metadata block: no state is shared between calls or streams.
+A router watchdog timeout (wrong outputs of that call) is recorded per device: moe_a4w4_router_errors() reads it, and a later
+eager call raises.
+The FlyDSL kernels prefetch their whole code into the instruction cache at their start. Above 768 rows the router writes one
+8-byte [gather, gate] record per sorted row for the FlyDSL GEMMs. Up to 256 rows each stream keeps one routing block, zeroed at
+its first use outside a graph capture (the router clears its counters at the end of every call and rewrites every entry the
+later kernels read, zeros after a watchdog stop); above 256 rows every call has its own zeroed block.
 """
 
-import torch
+import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 
 from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     kernels_halfk_lowreg as khl,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     kernels_persist_w2_v2 as kpw2,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     kernels_v2 as kv2,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     reduce_v2 as rv2,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     variant_model as k4,
 )
 from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill.moe_a4w4_fast import (
@@ -32,14 +47,20 @@ from aiter.ops.triton.moe.moe_routing.routing import (
 from .kernels import moe_a4w4_gemm1_gfx1250 as gemm1
 from .kernels import moe_a4w4_gemm2_gfx1250 as gemm2
 from .kernels import moe_a4w4_router_gfx1250 as router
+from .kernels.tensor_shim import current_raw_stream
 
 # Shapes the kernels are built for: experts, hidden size, 2 x intermediate size, top-k
 E, D, N13, TOPK = 896, 3584, 1536, 16
 # GEMM workgroups and job-list consumers: one per compute unit
 N_WG = 256
-FLY_MIN_M, FLY_MAX_M = 2049, 32 * N_WG
+# from here on the FlyDSL GEMMs are faster, measured in a whole layer (norm, front GEMMs, this op, shared down, latent up)
+FLY_MIN_M, FLY_MAX_M = 769, 32 * N_WG
+# GEMM1's dynamic tail from this many rows
+DYN_MIN_M = 2049
 # Values the kernels implement
 SITU_BETA, SITU_LINEAR_BETA = 4.0, 25.0
+# GEMM1 rounds whose jobs come from a counter with dyn_tail=True
+DYN_TAIL = 2
 
 _compiled = {}
 _state = {}
@@ -47,14 +68,22 @@ _state = {}
 _keep = []
 
 
-def _run(dev, key, build, args):
+class _Ptr(int):
+    """The address of a buffer among the launch arguments."""
+
+
+def _run(dev, key, build, args, capturing):
     handle = _compiled.get((dev, key))
     if handle is None:
-        # flyc.compile with device arguments compiles and launches once
-        _compiled[(dev, key)] = flyc.compile(build(), *args)
+        # flyc.compile with device arguments compiles and launches once. Only this call
+        # needs typed pointers, the compiled launcher takes addresses.
+        typed = [
+            flyc.from_c_void_p(fx.Uint8, a) if isinstance(a, _Ptr) else a for a in args
+        ]
+        _compiled[(dev, key)] = flyc.compile(build(), *typed)
     else:
         handle(*args)
-    if torch.cuda.is_current_stream_capturing():
+    if capturing:
         _keep.append(args)
 
 
@@ -66,13 +95,60 @@ def _device_state(dev):
             raise RuntimeError(
                 f"moe_a4w4_forward needs gfx1250, got {props.gcnArchName}"
             )
-        st = dict(fly=props.multi_processor_count >= N_WG)
+        st = {"fly": props.multi_processor_count >= N_WG}
+        # router watchdog timeouts of any call on this device (the outputs of that call are wrong), read lazily
+        st["err"] = torch.zeros(1, dtype=torch.int32, device=dev)
+        st["err_host"] = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        st["err_stream"] = torch.cuda.Stream(dev)
+        st["err_evt"], st["err_done"] = torch.cuda.Event(), torch.cuda.Event()
+        st["err_calls"], st["err_pending"], st["err_failed"] = 0, False, False
+        # up to 256 rows: the routing block of each stream (kept for the life of the process: graphs may replay into it)
+        st["zo"] = {}
         _state[dev] = st
     return st
 
 
+def moe_a4w4_router_errors(device=None, reset=True):
+    """Number of router watchdog timeouts (0 or 1) since the last reset on this device, with a host sync.
+    A timeout means a call's outputs are wrong; moe_a4w4_forward also raises at a later eager call.
+    """
+    dev = torch.device(
+        "cuda",
+        torch.cuda.current_device() if device is None else torch.device(device).index,
+    )
+    st = _device_state(dev)
+    n = int(st["err"].item())
+    if reset:
+        st["err"].zero_()
+        st["err_failed"] = False
+    return n
+
+
+def _watch_router(st, dev, capturing):
+    # eager calls only, no host sync: every 32nd call copies the error word to the host behind the router on a side
+    # stream, and a later call raises once that copy shows a timeout
+    if capturing:
+        return
+    if st["err_pending"] and st["err_evt"].query():
+        st["err_pending"] = False
+        st["err_failed"] |= bool(st["err_host"][0])
+    if st["err_failed"]:
+        raise RuntimeError(
+            "moe_a4w4_forward: the router's grid-wide wait timed out in an earlier call, whose outputs are wrong; "
+            "see moe_a4w4_router_errors()"
+        )
+    st["err_calls"] += 1
+    if not st["err_pending"] and st["err_calls"] % 32 == 1:
+        st["err_done"].record(torch.cuda.current_stream(dev))
+        st["err_stream"].wait_event(st["err_done"])
+        with torch.cuda.stream(st["err_stream"]):
+            st["err_host"].copy_(st["err"], non_blocking=True)
+        st["err_evt"].record(st["err_stream"])
+        st["err_pending"] = True
+
+
 def _ptr(t):
-    return flyc.from_c_void_p(fx.Uint8, t.data_ptr())
+    return _Ptr(t.data_ptr())
 
 
 def _dense(t):
@@ -83,13 +159,20 @@ def _dense(t):
     return t.clone(memory_format=torch.contiguous_format)
 
 
+# Weight layouts that _check_weights accepted
+_layouts = set()
+
+
 def _check_weights(w):
-    want = dict(
-        w13=(E, D // 2 * 16, N13 // 16),
-        w2=(E, N13 // 4 * 16, D // 16),
-        w13_scale=(E, D, N13 // 32),
-        w2_scale=(E, N13 // 2, D // 32),
-    )
+    layout = tuple([(k, t.dtype, t.shape, t.stride()) for k, t in w.items()])
+    if layout in _layouts:
+        return
+    want = {
+        "w13": (E, D // 2 * 16, N13 // 16),
+        "w2": (E, N13 // 4 * 16, D // 16),
+        "w13_scale": (E, D, N13 // 32),
+        "w2_scale": (E, N13 // 2, D // 32),
+    }
     for k, shape in want.items():
         t = w[k]
         if t.dtype != torch.uint8 or tuple(t.shape) != shape:
@@ -101,6 +184,30 @@ def _check_weights(w):
             raise ValueError(
                 f"weights[{k!r}] must be a transposed view of contiguous storage"
             )
+    _layouts.add(layout)
+
+
+@functools.lru_cache(maxsize=4096)
+def _sizes(M, bm, fly):
+    """Tiles, job counts and the regions of the zeroed int32 block of a call, all in elements."""
+    n = M * TOPK
+    # sizes as _compute_expt_data_internal; job lists hold every list for n rows
+    _, _, pid0, _, blk, bm_log2 = _compute_expt_data_internal(E, n, bm, "meta")
+    tiles = n // 192 + E + 1
+    c13, c2 = ((6 * tiles + 256 + 255) // 256) * 256, ((7 * tiles + 255) // 256) * 256
+    nt, no, nj = pid0.shape[0], -(-(E + 1) // blk) * blk, (c13 + c2) * 4 if fly else 0
+    # regions start 256-byte aligned
+    ntp, ep, sw = (
+        -(-nt // 64) * 64,
+        -(-E // 64) * 64,
+        -(-router.state_words(E) // 64) * 64,
+    )
+    m0 = sw + ep + 64
+    # the FlyDSL GEMMs read [gather, gate] records (2 n words), the older GEMMs gather and scatter as one 2 n buffer
+    ng = 3 * n if fly else 2 * n
+    p0 = m0 + 2 * no
+    g0 = p0 + ntp + ep
+    return bm_log2, c13, c2, nt, no, ntp, ep, sw, m0, p0, g0, ng, g0 + ng + nj
 
 
 def moe_a4w4_forward(
@@ -115,6 +222,7 @@ def moe_a4w4_forward(
     situ_linear_beta=25.0,
     pow2_scale=True,
     exact_situ=True,
+    dyn_tail=True,
 ):
     """Routed MoE layer on gfx1250: sigmoid(+bias) top-16 routing with renorm (ties keep the
     lower expert id), MXFP4 activations, SiTU GEMM1, GEMM2 and the weighted sum over top_k.
@@ -122,6 +230,8 @@ def moe_a4w4_forward(
     weights: the dict of moe_a8w4_forward (w13, w13_scale, w2, w2_scale views).
     exact_situ=True: GEMM1's SiTU in the operation order of forward_routed_a4w4 (equal output);
     False: a v_tanh_f32 SiTU, faster above 2048 rows, not bit-identical.
+    dyn_tail=True (with exact_situ=True, above 2048 rows): GEMM1 runs the jobs of its last DYN_TAIL rounds in the order
+    workgroups finish (a global counter) instead of the static list: same output values, faster on skewed routing.
     Supported: top_k=16, routed_scaling_factor=1.0, situ_beta=4.0, situ_linear_beta=25.0,
     pow2_scale=True (MXFP4 scales are powers of two). Returns [M, 3584] bf16."""
     M = hidden_states.shape[0]
@@ -182,50 +292,61 @@ def moe_a4w4_forward(
     nw = 8 if M <= 8 * n_wg else 16 if M <= 16 * n_wg else 32
     tree = M <= 256
 
-    e = lambda shape, dt: torch.empty(shape, dtype=dt, device=dev)  # noqa: E731
+    e = lambda shape, dt: torch.empty(shape, dtype=dt, device=dev)
     hq, hs = e((M, D // 2), torch.uint8), e((M, D // 32), torch.uint8)
     ids = e((M, TOPK), torch.int16)
     gate = e((n + 31) // 32 * 32, torch.float32)[:n]
-    # sizes as _compute_expt_data_internal; job lists hold every list for n rows
-    _, _, pid0, _, blk, bm_log2 = _compute_expt_data_internal(E, n, bm, "meta")
-    tiles = n // 192 + E + 1
-    c13, c2 = ((6 * tiles + 256 + 255) // 256) * 256, ((7 * tiles + 255) // 256) * 256
-    nt, no, nj = pid0.shape[0], -(-(E + 1) // blk) * blk, (c13 + c2) * 4 if fly else 0
-    # regions start 256-byte aligned
-    ntp, ep, sw = (
-        -(-nt // 64) * 64,
-        -(-E // 64) * 64,
-        -(-router.state_words(E) // 64) * 64,
-    )
+    bm_log2, c13, c2, nt, no, ntp, ep, sw, m0, p0, g0, ng, size = _sizes(M, bm, fly)
     # one zeroed block per call: router state, zero bias, debug words and everything later kernels index with
     # (a router watchdog stop leaves no undefined entry; calls on different streams share nothing)
-    m0 = sw + ep + 64
-    meta = torch.zeros(
-        m0 + 2 * no + ntp + ep + 2 * n + nj, dtype=torch.int32, device=dev
-    )
-    state, dbg = meta[:sw], meta[sw + ep : sw + ep + 32]
-    b = meta[sw : sw + E].view(torch.float32) if bias is None else bias.float()
-    b = _dense(b)
-    offs, offs_pad = meta[m0 : m0 + E + 1], meta[m0 + no : m0 + no + E + 1]
-    p0 = m0 + 2 * no
-    pid_map, hist = meta[p0 : p0 + nt], meta[p0 + ntp : p0 + ntp + E]
+    pz = tree
+    zk = current_raw_stream(dev)
+    capturing = torch.cuda.is_current_stream_capturing()
+    meta = st["zo"].get(zk) if pz else None
+    if meta is None or meta.numel() < size:
+        if pz and zk not in st["zo"] and not capturing:
+            # sized for the largest M of this path (256 rows: bm 16, n 4096)
+            _, _, pmx, _, bmx, _ = _compute_expt_data_internal(
+                E, 256 * TOPK, 16, "meta"
+            )
+            big = (
+                m0
+                + 2 * (-(-(E + 1) // bmx) * bmx)
+                + (-(-pmx.shape[0] // 64) * 64)
+                + ep
+                + 2 * 256 * TOPK
+            )
+            st["zo"][zk] = torch.zeros(max(big, size), dtype=torch.int32, device=dev)
+            meta = st["zo"][zk]
+        else:
+            meta = torch.zeros(size, dtype=torch.int32, device=dev)
+    base = meta.data_ptr()
+
+    def at(i):
+        return _Ptr(base + 4 * i)
+
     # GEMM1 of the a4w4_prefill package reads gather and scatter as one 2 n buffer
-    g0 = p0 + ntp + ep
-    gath, scat = meta[g0 : g0 + n], meta[g0 + n : g0 + 2 * n]
-    s = fx.Stream(torch.cuda.current_stream(dev).cuda_stream)
+    scat = meta[g0 + ng - n : g0 + ng]
+    b = None if bias is None else _dense(bias.float())
+    s = fx.Stream(zk)
     args = [
-        _ptr(lg), _ptr(x), _ptr(b), _ptr(state), _ptr(hq), _ptr(hs), _ptr(ids),
-        _ptr(hist), _ptr(offs), _ptr(offs_pad), _ptr(pid_map), _ptr(gath), _ptr(scat),
-        _ptr(gate), M, n_wg, lg.stride(0) * 4, x.stride(0) * 2, bm_log2, pid_map.shape[0],
+        _ptr(lg), _ptr(x), at(sw) if b is None else _ptr(b), at(0), _ptr(hq), _ptr(hs), _ptr(ids),
+        at(p0 + ntp), at(m0), at(m0 + no), at(p0), at(g0), at(g0 + ng - n),
+        _ptr(gate), M, n_wg, lg.stride(0) * 4, x.stride(0) * 2, bm_log2, nt,
     ]  # fmt: skip
     di = dev.index if dev.index is not None else torch.cuda.current_device()
     if not fly:
         _run(
             di,
-            ("router", nw, False, tree),
-            lambda: router.build(nw, False, jobs=False, decode_tree=tree),
-            (*args, s),
+            ("router", nw, False, tree, pz),
+            lambda: router.build(nw, jobs=False, decode_tree=tree, persist=pz),
+            (*args, _ptr(st["err"]), s),
+            capturing,
         )
+        _watch_router(st, dev, capturing)
+        offs, offs_pad = meta[m0 : m0 + E + 1], meta[m0 + no : m0 + no + E + 1]
+        pid_map, hist = meta[p0 : p0 + nt], meta[p0 + ntp : p0 + ntp + E]
+        gath = meta[g0 : g0 + ng - n]
         rd = RoutingData(
             block_m=bm, gate_scal=gate, expt_hist=hist, n_expts_tot=E, n_expts_act=TOPK,
             expt_data=ExptData(hist, offs, offs_pad, pid_map), topk_ids=ids,
@@ -262,30 +383,32 @@ def moe_a4w4_forward(
         )
 
     # FlyDSL GEMMs on the router's job lists: n_wg workgroups, a list entry is 4 int32
-    j0 = g0 + 2 * n
-    j13, j2 = meta[j0 : j0 + 4 * c13].view(c13, 4), meta[j0 + 4 * c13 : j0 + nj].view(
-        c2, 4
-    )
+    j13, j2 = at(g0 + ng), at(g0 + ng + 4 * c13)
     yq, ys, o = (
         e((n, N13 // 4), torch.uint8),
         e((n, N13 // 64), torch.uint8),
         e((n, D), torch.int16),
     )
+    d13 = DYN_TAIL if dyn_tail and exact_situ and M >= DYN_MIN_M else 0
+    # the job-list router has 16 or 32 waves per workgroup
+    nw = max(nw, 16)
     _run(
         di,
-        ("router", nw, True, False),
-        lambda: router.build(nw, False, jobs=True),
-        (*args, _ptr(j13), _ptr(j2), c13, c2, s),
+        ("router", nw, True, False, d13 > 0),
+        lambda: router.build(nw, jobs=True, count13=d13 > 0),
+        (*args, j13, j2, c13, c2, _ptr(st["err"]), s),
+        capturing,
     )
+    _watch_router(st, dev, capturing)
     _run(
-        di, ("gemm1", exact_situ), lambda: gemm1.build(exact=exact_situ),
-        (_ptr(hq), _ptr(hs), _ptr(weights["w13"]), _ptr(weights["w13_scale"]), _ptr(gath), _ptr(j13),
-         _ptr(yq), _ptr(ys), c13, M, N_WG, hq.stride(0), hs.stride(0), _ptr(dbg), s),
+        di, ("gemm1", exact_situ, d13), lambda: gemm1.build(exact=exact_situ, dyn_tail=d13),
+        (_ptr(hq), _ptr(hs), _ptr(weights["w13"]), _ptr(weights["w13_scale"]), at(g0), j13,
+         _ptr(yq), _ptr(ys), c13, M, N_WG, hq.stride(0), hs.stride(0), at(sw + ep), s), capturing,
     )  # fmt: skip
     _run(
-        di, ("gemm2",), lambda: gemm2.build(3, 0),
-        (_ptr(yq), _ptr(ys), _ptr(weights["w2"]), _ptr(weights["w2_scale"]), _ptr(gate), _ptr(j2),
-         _ptr(o), c2, N_WG, _ptr(dbg), s),
+        di, ("gemm2",), lambda: gemm2.build(),
+        (_ptr(yq), _ptr(ys), _ptr(weights["w2"]), _ptr(weights["w2_scale"]), at(g0), j2,
+         _ptr(o), c2, N_WG, at(sw + ep), s), capturing,
     )  # fmt: skip
     return rv2.launch_reduce_exact_split(
         o.view(torch.bfloat16), scat, n_split=14, num_warps=1, cache_mod=".cv"

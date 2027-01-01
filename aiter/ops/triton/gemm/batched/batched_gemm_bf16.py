@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import logging
 import os
 
 import torch
@@ -14,10 +15,12 @@ from aiter.ops.triton._triton_kernels.gemm.batched.batched_gemm_bf16 import (
     _get_config,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.fast_launch import call_key
 from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
+_TDM_PLANS = {}  # call_key -> launch of the FlyDSL kernel
 
 _GLUON_SUPPORTED_ARCHS = (
     "gfx1250",
@@ -66,6 +69,18 @@ def batched_gemm_bf16(
         torch.Tensor: Output batch with shape (B, M, N).
     """
     _LOGGER.info("BATCHED_GEMM_BF16: x=%s w=%s", tuple(XQ.shape), tuple(WQ.shape))
+
+    key = None
+    if (
+        YQ is not None
+        and config is None
+        and not torch.compiler.is_compiling()
+        and not _LOGGER.get_logger().isEnabledFor(logging.INFO)  # logs every call
+    ):
+        key = call_key(XQ, WQ, bias, dtype, splitK, YQ, kernel_type, backend)
+        launch = _TDM_PLANS.get(key)
+        if launch is not None and launch(XQ, WQ.transpose(1, 2), YQ) is not None:
+            return YQ
 
     assert XQ.shape[0] == WQ.shape[0], "Incompatible Batch dimensions!!!"
     assert XQ.shape[2] == WQ.shape[2], "Incompatible K dimensions!!!"
@@ -123,6 +138,24 @@ def batched_gemm_bf16(
             config, _ = get_gemm_config(
                 "BATCHED_GEMM-A16W16", M, N, K, B=B, backend="gluon"
             )
+
+        # "TDM_TILE": [tile_m, tile_n, waves_m, slots] selects the FlyDSL kernel where it is faster
+        tile = config.pop("TDM_TILE", None)
+        if tile and bias is None:
+            from aiter.ops.flydsl.batched_gemm_bf16_tdm import (
+                batched_gemm_bf16_tdm_plan,
+            )
+
+            if YQ is None:
+                YQ = torch.empty((B, M, N), dtype=dtype, device=XQ.device)
+            launch = batched_gemm_bf16_tdm_plan(XQ, WQ, YQ, *tile)
+            # None: a call that it does not support
+            if launch is not None and launch(XQ, WQ, YQ) is not None:
+                if key is not None:
+                    if len(_TDM_PLANS) >= 256:
+                        _TDM_PLANS.clear()
+                    _TDM_PLANS[key] = launch
+                return YQ
 
         kernel_type_from_config = config.pop("kernel_type", None)
         if kernel_type_from_config is not None:

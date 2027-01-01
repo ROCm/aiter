@@ -36,6 +36,22 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx
 from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
+_CLI_TO_DTYPES = {"f16": "fp16", "f32": "fp32", "bf16": "bf16", "fp8": "fp8"}
+
+
+def dtype_cell(value) -> str:
+    """A ``--indtype`` / ``--outdtype`` as a tuned table's dtype cell.
+
+    ``value`` is the CLI name (``fp8``) or the torch dtype ``gemm_tuner.py``
+    converts it to before calling the tuner. The cell is ``str`` of the torch
+    dtype (``torch.float8_e4m3fn``, the arch's fp8): the form the shipped
+    tables use and ``tuned_gemm`` compares with ``str(tensor.dtype)``, so a
+    row written as ``dtypes.fp8`` would never be found at runtime.
+    """
+    if isinstance(value, str):
+        value = getattr(dtypes, _CLI_TO_DTYPES[value])
+    return str(value)
+
 
 def generate_data(
     m,
@@ -597,16 +613,10 @@ class GemmTuner(GemmCommonTuner):
                 self.untunedf["outdtype"] = self.untunedf["dtype"]
             if "scaleAB" not in self.untunedf.columns:
                 self.untunedf["scaleAB"] = False
-            _cli_to_dtypes = {
-                "f16": "fp16",
-                "f32": "fp32",
-                "bf16": "bf16",
-                "fp8": "fp8",
-            }
             if args.indtype is not None:
-                self.untunedf["dtype"] = f"dtypes.{_cli_to_dtypes[args.indtype]}"
+                self.untunedf["dtype"] = dtype_cell(args.indtype)
             if args.outdtype is not None:
-                self.untunedf["outdtype"] = f"dtypes.{_cli_to_dtypes[args.outdtype]}"
+                self.untunedf["outdtype"] = dtype_cell(args.outdtype)
 
             if args.all_bias:
                 for i in range(len(self.untunedf)):

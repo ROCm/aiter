@@ -28,7 +28,7 @@ from aiter.jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
-from aiter.ops.gemm_op_common import get_padded_m
+from aiter.ops.gemm_op_common import get_padded_m, warm_up_tuned_shape
 from aiter.plugin import route as _route
 
 try:
@@ -293,6 +293,18 @@ def get_GEMM_A16W16_config(
     cu_num = get_cu_num() if cu_num is None else cu_num
     if gfx is None:
         gfx = get_gfx_runtime()
+    warm_up_tuned_shape(
+        AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE,
+        N,
+        K,
+        gfx,
+        cu_num,
+        bias=bias,
+        dtype=dtype,
+        outdtype=otype,
+        scaleAB=scaleAB,
+        bpreshuffle=bpreshuffle,
+    )
     config = get_GEMM_A16W16_tuned_config(
         M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx, cu_num
     )

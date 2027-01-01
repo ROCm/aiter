@@ -1,5 +1,23 @@
 {
     "ahead_k": {"5": 23, "6": 23, "7": 23, "8": 17},
+    "standalone_bf16": {
+        "cu_count": 256,
+        "min_lds": 327680,
+        "direct": {
+            "5": [129, 512], "6": [129, 512], "7": [129, 256], "8": [192, 256]
+        },
+        "pipeline": {
+            "1": [768, 2688, 3], "2": [768, 4095, 2],
+            "5": [513, 8192, 1], "6": [513, 8192, 1],
+            "7": [257, 8192, 1], "8": [257, 8192, 1]
+        },
+        "balance_deep": [1536, 4095]
+    },
+    "scheduled_n1b": {
+        "T_LEQ_767": {},
+        "T_LEQ_2688": {"early": 2, "cpc": 3},
+        "any": {}
+    },
     "plain": {"kernel": "plain", "nslot": 2, "early": 0, "num_warps": 8, "cpc": 0, "ub": 0},
     "consume": {"nslot": 1, "num_warps": 4, "cpc": 3, "cpc_no_delta": 4},
     "produce": {"nslot": 2, "num_warps": 8, "cpc": 0, "ub": 0, "ks": 1},

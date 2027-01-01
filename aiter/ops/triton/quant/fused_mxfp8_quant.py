@@ -15,6 +15,7 @@ from aiter.ops.triton._triton_kernels.quant.fused_mxfp8_quant import (
     _k3_mla_640_gather_kernel,
     _k3_mla_640_pack_kernel,
 )
+from aiter.ops.triton.utils.fast_launch import call_key, fast_launch
 from aiter.plugin import route as _route
 
 __all__ = [
@@ -345,6 +346,9 @@ def fused_flatten_mxfp8_quant(
     return out, out_scales
 
 
+_pack_launch = fast_launch(_k3_mla_640_pack_kernel, by_specialization=True)
+_CACHE_PLANS = {}  # call_key -> launch of k3_mla_640_concat_and_cache
+
 K3_MLA_640_REC = 640
 K3_MLA_640_NOPE = 512
 K3_MLA_640_ROPE = 64
@@ -390,13 +394,25 @@ def k3_mla_640_concat_and_cache(
 ) -> None:
     """Quantize kv_c [T, 512] and k_pe [T, 64] bf16 into fp8_k3_mla_640 records.
     A negative slot is skipped."""
+    tensors = (kv_c, k_pe, slot_mapping, kv_cache)
+    key = None
+    if (
+        not torch.compiler.is_compiling()
+        and slot_mapping.dtype == torch.int64
+        and slot_mapping.is_contiguous()
+    ):
+        key = call_key(*tensors)
+        if key in _CACHE_PLANS:
+            _CACHE_PLANS[key](*tensors)
+            return
     cache = _k3_mla_640_cache(kv_cache)
     T = slot_mapping.shape[0]
     if T == 0:
         return
     nope = _k3_rows(kv_c, T, K3_MLA_640_NOPE, "kv_c")
     rope = _k3_rows(k_pe, T, K3_MLA_640_ROPE, "k_pe")
-    _k3_mla_640_pack_kernel[(T,)](
+    launch = _pack_launch.plan(
+        (T,),
         nope,
         rope,
         slot_mapping.to(torch.int64).contiguous(),
@@ -408,6 +424,12 @@ def k3_mla_640_concat_and_cache(
         HAS_SLOTS=True,
         num_warps=1,
     )
+    # Only a launch with the tensors of the call themselves: no copies, no other dtype
+    own = nope.data_ptr() == kv_c.data_ptr() and rope.data_ptr() == k_pe.data_ptr()
+    if key is not None and own and kv_cache.dtype == torch.uint8:
+        if len(_CACHE_PLANS) >= 256:
+            _CACHE_PLANS.clear()
+        _CACHE_PLANS[key] = launch
 
 
 def k3_mla_640_q_pack(

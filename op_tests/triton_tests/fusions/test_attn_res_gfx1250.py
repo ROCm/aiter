@@ -53,6 +53,87 @@ def _check(out, ref):
     )
 
 
+def generate_attn_res_standalone_inputs(T):
+    """A single BF16 call with dense rows and eight block slots."""
+
+    def rand(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+
+    weights = (rand(H), rand(H) * 0.01, rand(H))
+    return rand(T, H), rand(T, H), rand(T, 8, H), *weights
+
+
+@pytest.mark.parametrize(
+    "T,n",
+    [
+        (129, 5),
+        (512, 6),
+        (256, 7),
+        (192, 8),
+        (1707, 1),
+        (1952, 2),
+        (513, 5),
+        (1537, 6),
+        (257, 7),
+        (3500, 8),
+        (128, 5),
+        (191, 8),
+        (767, 2),
+        (2689, 1),
+        (4096, 2),
+    ],
+)
+def test_attn_res_standalone(T, n):
+    prefix, delta, blocks, nw, qkw, onw = generate_attn_res_standalone_inputs(T)
+    before = blocks.clone()
+    expected = prefix + delta
+    ref = _ref(expected, blocks, nw, qkw, onw, n, -1, 1e-6, 1e-5, None)
+    out = torch.empty_like(prefix)
+    result = attn_res_inplace(
+        prefix,
+        delta,
+        blocks,
+        nw,
+        qkw,
+        onw,
+        n,
+        -1,
+        1e-6,
+        1e-5,
+        backend="gluon",
+        out=out,
+    )
+    assert result.data_ptr() == out.data_ptr()
+    assert torch.equal(expected, prefix)
+    assert torch.equal(before, blocks)
+    _check(result, ref)
+
+
+def test_attn_res_standalone_strided_output():
+    T = 513
+    prefix, delta, blocks, nw, qkw, onw = generate_attn_res_standalone_inputs(T)
+    expected = prefix + delta
+    ref = _ref(expected, blocks, nw, qkw, onw, 5, -1, 1e-6, 1e-5, None)
+    dst = torch.zeros((T, H + 32), dtype=torch.bfloat16, device="cuda")
+    result = attn_res_inplace(
+        prefix,
+        delta,
+        blocks,
+        nw,
+        qkw,
+        onw,
+        5,
+        -1,
+        1e-6,
+        1e-5,
+        backend="gluon",
+        out=dst[:, :H],
+    )
+    assert torch.equal(expected, prefix)
+    assert torch.count_nonzero(dst[:, H:]) == 0
+    _check(result, ref)
+
+
 def _model(T, seed):
     """A 187-call forward (93 layers x attention and MLP, then the final call) and its inputs."""
     g = torch.Generator(device="cuda").manual_seed(seed)
@@ -157,7 +238,9 @@ def _forward(calls, deltas, x0, blocks, sched, residual_added=False):
 
 
 @pytest.mark.parametrize("T", [8, 1728])
-@pytest.mark.parametrize("mode", [{}, {"residual_added": True}, {"mixed_eps": True}])
+@pytest.mark.parametrize(
+    "mode", [{}, {"residual_added": True}, {"mixed_eps": True}, {"prepared": True}]
+)
 def test_attn_res_inplace_forward(T, mode):
     calls, deltas, x0, blocks = _model(T, seed=T)
     mode = dict(mode)
@@ -165,9 +248,15 @@ def test_attn_res_inplace_forward(T, mode):
         for i, c in enumerate(calls):
             c["eps"] = 4.0 if i % 2 else 1e-6
     residual_added = mode.get("residual_added", False)
-    outs = _forward(
-        calls, deltas, x0, blocks, attn_res_schedule(calls, **mode), residual_added
-    )
+    if mode.pop("prepared", False):
+        # Exercise one dense BF16 call among strided inputs. Warm the launch
+        # metadata with different data and allocations before the checked run.
+        deltas[3] = deltas[3].contiguous()
+        sched = attn_res_schedule(calls, num_tokens=T)
+        _forward(calls, deltas, -x0, blocks, sched)
+    else:
+        sched = attn_res_schedule(calls, **mode)
+    outs = _forward(calls, deltas, x0, blocks, sched, residual_added)
     prefix, blocks = x0.clone(), blocks.clone()
     for i, c in enumerate(calls):
         p = (
@@ -186,6 +275,15 @@ def test_attn_res_inplace_forward(T, mode):
         _check(outs[i], _ref(p, blocks, *args, c["output_norm_eps"], c["quant_dtype"]))
         if c["store_prefix"] or residual_added:
             prefix = p
+
+
+def test_attn_res_prepared_inputs():
+    calls, _, _, _ = _model(8, seed=1)
+    with pytest.raises(ValueError, match="positive num_tokens"):
+        attn_res_schedule(calls, num_tokens=0)
+    calls[0]["norm_weight"] = calls[0]["norm_weight"].view(1, H)
+    with pytest.raises(ValueError, match="vectors"):
+        attn_res_schedule(calls, num_tokens=8)
 
 
 @pytest.mark.parametrize("L", [2, 9])

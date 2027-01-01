@@ -1023,10 +1023,7 @@ def _v4_auto_tries_asm(
     )
 
 
-# Routed below the backend pin, as `mla_sparse_prefill_v41` is. The native body
-# keeps the default choice between asm and opus.
-@_route(op="mla_sparse_prefill_v4", version=1)
-def _mla_sparse_prefill_v4_routed(
+def _mla_sparse_prefill_v4_native(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     unified_kv_nope: torch.Tensor,
@@ -1039,16 +1036,14 @@ def _mla_sparse_prefill_v4_routed(
     kv_indptr_extend: torch.Tensor,
     attn_sink: torch.Tensor | None,
     softmax_scale: float,
-    out: torch.Tensor | None = None,
-    num_kv_splits: int | None = None,
+    out: torch.Tensor | None,
+    num_kv_splits: int | None,
 ) -> torch.Tensor:
-    """MLA v4 sparse prefill, below the backend pin.
+    """MLA v4 sparse prefill, below the backend pin and the routing dispatch.
 
     Shapes and meanings are those of :func:`mla_sparse_prefill_v4`, minus its
-    ``backend`` argument. The second argument is ``q_rope``, the bf16 RoPE
-    part of the query: ``mla_sparse_prefill_v41`` has the same arity, and its
-    second argument is ``q_scale``. ``out`` is written in place when given and
-    returned either way, so a provider returns what it wrote.
+    ``backend`` argument. ``out`` is written in place when given and returned
+    either way, so a caller that supplies it gets back the same tensor.
     """
     args = (
         q_nope,
@@ -1071,6 +1066,95 @@ def _mla_sparse_prefill_v4_routed(
         except RuntimeError as e:  # asm is stricter about dtypes and shapes than opus
             _warn_asm_fallback(str(e))
     return _opus_sparse_prefill_v4(*args, num_kv_splits)
+
+
+def _mla_sparse_prefill_v4_contract_fake(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    unified_kv_nope: torch.Tensor,
+    unified_kv_rope: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv_nope: torch.Tensor,
+    kv_rope: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    num_kv_splits: int | None = None,
+) -> torch.Tensor:
+    """The tensor the routed contract returns, shaped but not filled.
+
+    Allocating rather than handing back an argument is the whole reason v2
+    carries no output buffer: see :func:`_mla_sparse_prefill_v4_routed`.
+    """
+    t, h, _ = q_nope.shape
+    return torch.empty((t, h, 512), dtype=torch.bfloat16, device=q_nope.device)
+
+
+# Routed below the backend pin, as `mla_sparse_prefill_v41` is. The native body
+# keeps the default choice between asm and opus.
+#
+# Version 2: v1 carried the ``out=`` buffer at this layer, which is why it had
+# no ``fake=`` -- a fake that allocates leaves a caller's named buffer
+# UNWRITTEN while still returning the right value, and a fake that hands the
+# argument back only works by asserting an aliasing the schema denies (see
+# `fused_dual_rmsnorm_mxfp8_quant` in
+# `aiter/ops/triton/quant/fused_mxfp8_quant.py`). v2 drops the buffer instead
+# of picking a side of that contradiction. Removing an OPTIONAL output buffer
+# does not change what a v1 provider is asked to do -- it never saw ``out``
+# at this layer either, since the dispatcher always offered it ``out=None``
+# here -- so v1 stays acceptable.
+@_route(
+    op="mla_sparse_prefill_v4",
+    version=2,
+    supersedes={1: "removing an optional out= buffer changes no provider's contract"},
+    fake=_mla_sparse_prefill_v4_contract_fake,
+    mutates_args=[],
+)
+def _mla_sparse_prefill_v4_routed(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    unified_kv_nope: torch.Tensor,
+    unified_kv_rope: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv_nope: torch.Tensor,
+    kv_rope: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    num_kv_splits: int | None = None,
+) -> torch.Tensor:
+    """MLA v4 sparse prefill, below the backend pin -- the routed contract.
+
+    Shapes and meanings are those of :func:`mla_sparse_prefill_v4`, minus its
+    ``backend`` argument and its ``out=`` buffer. The second argument is
+    ``q_rope``, the bf16 RoPE part of the query: ``mla_sparse_prefill_v41``
+    has the same arity, and its second argument is ``q_scale``.
+
+    Returns a newly allocated ``[T, H, 512]`` bf16 tensor. It writes through
+    none of its arguments: a provider serving this contract must allocate its
+    result too, and a caller that wants the result in a buffer it owns passes
+    ``out=`` to :func:`mla_sparse_prefill_v4`, which does not route.
+    """
+    return _mla_sparse_prefill_v4_native(
+        q_nope,
+        q_rope,
+        unified_kv_nope,
+        unified_kv_rope,
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv_nope,
+        kv_rope,
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
+        softmax_scale,
+        None,
+        num_kv_splits,
+    )
 
 
 @torch_compile_guard(mutates_args=["out"], gen_fake=_mla_sparse_prefill_v4_fake)
@@ -1111,6 +1195,9 @@ def mla_sparse_prefill_v4(
         for no sink (opus; ``None`` makes the default backend opus).
       softmax_scale:     float scalar applied to the QK^T scores.
       out:               Optional ``[T, H, 512]`` bf16 output; allocated if ``None``.
+        Naming it bypasses routing: the registered contract carries no output
+        buffer (see :func:`_mla_sparse_prefill_v4_routed`), so a provider is
+        only offered the allocating form.
       num_kv_splits:     as in :func:`mla_sparse_prefill` (opus only).
       backend:           ``"asm"``, ``"opus"`` or ``None``. Enabled plugins are
         tried first only with ``None``; they do not receive this native pin.
@@ -1135,7 +1222,23 @@ def mla_sparse_prefill_v4(
         out,
     )
     if backend is None:
-        return _mla_sparse_prefill_v4_routed(*args, num_kv_splits)
+        if out is None:
+            return _mla_sparse_prefill_v4_routed(
+                q_nope,
+                q_rope,
+                unified_kv_nope,
+                unified_kv_rope,
+                kv_indices_prefix,
+                kv_indptr_prefix,
+                kv_nope,
+                kv_rope,
+                kv_indices_extend,
+                kv_indptr_extend,
+                attn_sink,
+                softmax_scale,
+                num_kv_splits,
+            )
+        return _mla_sparse_prefill_v4_native(*args, num_kv_splits)
     if backend == "asm":
         if num_kv_splits not in (None, 1):
             raise RuntimeError("the asm backend has no split-K")

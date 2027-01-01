@@ -1,0 +1,194 @@
+{
+    "M_LEQ_8": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 64,
+        "BLOCK_K": 256,
+        "NUM_BUFFERS": 6,
+        "num_warps": 2,
+        "kernel_type": "bandwidth_bound",
+        "waves_per_eu": 1,
+        "REGISTER_STORE": 0,
+        "num_ctas": 2,
+        "GROUP_SIZE_M": 1,
+        "B2B_WMMA": 0,
+        "TDM_STORE": 0,
+        "SLICED_K": 0,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0
+    },
+    "M_LEQ_16": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "BLOCK_K": 256,
+        "NUM_BUFFERS": 7,
+        "num_warps": 4,
+        "kernel_type": "compute_bound_cluster",
+        "waves_per_eu": 4,
+        "REGISTER_STORE": 0,
+        "num_ctas": 1,
+        "GROUP_SIZE_M": 1,
+        "B2B_WMMA": 0,
+        "TDM_STORE": 0,
+        "SLICED_K": 0,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 4,
+        "SPLIT_TAIL": 0
+    },
+    "M_LEQ_32": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "BLOCK_K": 256,
+        "NUM_BUFFERS": 6,
+        "num_warps": 4,
+        "kernel_type": "bandwidth_bound",
+        "waves_per_eu": 6,
+        "REGISTER_STORE": 0,
+        "num_ctas": 2,
+        "GROUP_SIZE_M": 1,
+        "B2B_WMMA": 1,
+        "TDM_STORE": 0,
+        "SLICED_K": 0,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0
+    },
+    "M_LEQ_64": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "BLOCK_K": 256,
+        "NUM_BUFFERS": 4,
+        "num_warps": 2,
+        "kernel_type": "compute_bound",
+        "waves_per_eu": 1,
+        "REGISTER_STORE": 1,
+        "num_ctas": 2,
+        "GROUP_SIZE_M": 1,
+        "B2B_WMMA": 0,
+        "TDM_STORE": 0,
+        "SLICED_K": 1,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0,
+        "TDM_RING": [
+            [64, 64, 64, 1, 4]
+        ]
+    },
+    "M_LEQ_128": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 128,
+        "NUM_BUFFERS": 8,
+        "num_warps": 4,
+        "kernel_type": "compute_bound",
+        "waves_per_eu": 1,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "GROUP_SIZE_M": 1,
+        "B2B_WMMA": 0,
+        "TDM_STORE": 0,
+        "SLICED_K": 1,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0,
+        "TDM_RING": [
+            [128, 64, 128, 2, 4]
+        ]
+    },
+    "M_LEQ_256": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 256,
+        "kernel_type": "bandwidth_bound",
+        "NUM_BUFFERS": 3,
+        "num_warps": 4,
+        "waves_per_eu": 1,
+        "num_ctas": 1,
+        "GROUP_SIZE_M": 0,
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [256, 64, 160, 4, 4]
+        ]
+    },
+    "M_LEQ_512": {
+        "BLOCK_K": 128,
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "NUM_BUFFERS": 4,
+        "kernel_type": "compute_bound",
+        "num_warps": 4,
+        "waves_per_eu": 2,
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [512, 128, 160, 4, 4]
+        ]
+    },
+    "M_LEQ_1024": {
+        "BLOCK_K": 128,
+        "BLOCK_M": 128,
+        "BLOCK_N": 256,
+        "NUM_BUFFERS": 3,
+        "kernel_type": "compute_bound",
+        "num_warps": 4,
+        "waves_per_eu": 0,
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [768, 64, 160, 4, 4],
+            [1024, 128, 160, 4, 4]
+        ]
+    },
+    "M_LEQ_2048": {
+        "BLOCK_K": 64,
+        "BLOCK_M": 256,
+        "BLOCK_N": 256,
+        "NUM_BUFFERS": 4,
+        "kernel_type": "compute_bound",
+        "num_warps": 4,
+        "waves_per_eu": 1,
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [1536, 128, 160, 4, 4],
+            [2048, 256, 160, 4, 4]
+        ]
+    },
+    "M_LEQ_4096": {
+        "BLOCK_K": 128,
+        "BLOCK_M": 128,
+        "BLOCK_N": 256,
+        "NUM_BUFFERS": 3,
+        "kernel_type": "compute_bound",
+        "num_warps": 4,
+        "waves_per_eu": 0,
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [2304, 192, 256, 4, 4],
+            [4096, 256, 224, 4, 4]
+        ]
+    },
+    "M_LEQ_8192": {
+        "BLOCK_K": 64,
+        "BLOCK_M": 256,
+        "BLOCK_N": 256,
+        "NUM_BUFFERS": 4,
+        "kernel_type": "compute_bound",
+        "num_warps": 4,
+        "waves_per_eu": 0,
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [5376, 192, 256, 4, 4],
+            [5632],
+            [7168, 256, 128, 4, 4],
+            [8192, 256, 224, 4, 4]
+        ]
+    },
+    "any": {
+        "BLOCK_K": 64,
+        "BLOCK_M": 256,
+        "BLOCK_N": 256,
+        "NUM_BUFFERS": 4,
+        "kernel_type": "compute_bound",
+        "num_warps": 4,
+        "waves_per_eu": 0,
+        "SPLIT_TAIL": 1
+    }
+}

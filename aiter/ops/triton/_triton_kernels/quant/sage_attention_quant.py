@@ -19,7 +19,7 @@ def mha_v4_per_tensor_amax_kernel(
     numel,
     BLOCK_SIZE: tl.constexpr,
 ):
-    block = tl.program_id(0)
+    block = tl.program_id(0).to(tl.int64)
     offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     values = tl.load(input_ptr + offsets, mask=offsets < numel, other=0.0).to(
         tl.float32
@@ -69,7 +69,7 @@ def mha_v4_per_tensor_quant_kernel(
     IS_INT8: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    block = tl.program_id(0)
+    block = tl.program_id(0).to(tl.int64)
     offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < numel
     values = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)

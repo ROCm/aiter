@@ -52,6 +52,23 @@ class GraphCaptureContext:
     stream: torch.cuda.Stream
 
 
+# The stream a capture runs on when its caller passes no `GraphCaptureContext`: one per
+# device, made on first use. A new `torch.cuda.Stream()` for every capture left behind what is
+# cached per stream (keyed by the stream's handle and never dropped with the stream: the
+# fused_moe `_STAGE2_SCRATCH`, the `tuned_gemm`, `topk_per_row_decode` and `mega_mhc`
+# scratch), about 0.25 GiB per rank for every re-capture of an engine on DeepSeek-V4.1.
+# The capture stream carries nothing from one capture to the next, and the captures on a
+# device run one after another, so one stream serves them all.
+_CAPTURE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _capture_stream() -> torch.cuda.Stream:
+    device = torch.cuda.current_device()
+    if device not in _CAPTURE_STREAMS:
+        _CAPTURE_STREAMS[device] = torch.cuda.Stream()
+    return _CAPTURE_STREAMS[device]
+
+
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 
@@ -796,7 +813,7 @@ class GroupCoordinator:
     @contextmanager
     def graph_capture(self, graph_capture_context: GraphCaptureContext | None = None):
         if graph_capture_context is None:
-            stream = torch.cuda.Stream()
+            stream = _capture_stream()
             graph_capture_context = GraphCaptureContext(stream)
         else:
             stream = graph_capture_context.stream

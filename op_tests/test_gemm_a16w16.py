@@ -731,6 +731,89 @@ def test_gemm_compile_packed_params(m=256, n=512, k=1024, layers=3):
     return rows
 
 
+def test_gemm_tdm():
+    """FlyDSL ring and split-K GEMM through the public op, at rows of the gfx1250 tables.
+
+    Bucket edges and partly filled row groups and tiles, in the output dtype each
+    table serves. The output lies between two guard rows, and a second launch must
+    repeat the first.
+    """
+    from aiter.ops.flydsl.gemm_a16w16_tdm import gemm_a16w16_tdm_ring
+    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+    from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+
+    rows = []
+    if get_gfx() != "gfx1250":
+        return rows
+    bf16, fp32 = dtypes.bf16, dtypes.fp32
+    shapes = (
+        (3584, 7168, bf16),
+        (3072, 7168, bf16),
+        (5184, 7168, bf16),
+        (7168, 8448, bf16),
+        (896, 7168, fp32),
+    )
+    for n, k, dtype in shapes:
+        w = torch.randn(n, k, dtype=dtypes.bf16, device="cuda") * 0.05
+        for m in (65, 100, 128, 129, 200, 256, 1707, 4096):
+            config, _ = get_gemm_config(
+                "GEMM-A16W16", m, n, k, backend="gluon", layout="TN"
+            )
+            ring = next((r for r in config.get("TDM_RING", ()) if m <= r[0]), ())
+            if len(ring) < 5:  # Gluon
+                continue
+            kind = "split-K" if len(ring) > 5 else "ring"
+            x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
+            ref = x.float() @ w.float().T
+            block = torch.full((m + 2, n), 7.0, dtype=dtype, device="cuda")
+            case = f"{kind} N={n} K={k} M={m} {dtype}"
+            kwargs = {"dtype": dtype, "y": block[1:-1], "backend": "gluon"}
+            first = gemm_a16w16(x, w, **kwargs).clone()
+            again = gemm_a16w16(x, w, **kwargs)
+            assert again.data_ptr() == block[1].data_ptr(), case
+            assert torch.equal(first, again), f"{case}: not repeatable"
+            assert (block[0] == 7).all() and (block[-1] == 7).all(), case
+            err = checkAllclose(ref, first.float(), rtol=2e-2, atol=5e-2, msg=case)
+            if dtype == bf16:
+                # BF16 output must be the correctly rounded product: error in units
+                # of the last BF16 place against FP64, over the non-tiny values
+                exact = x.double() @ w.double().T
+                big = exact.abs() > 1e-3 * exact.abs().max()
+                ulp = torch.exp2(torch.floor(torch.log2(exact[big].abs())) - 7)
+                d = (first.double()[big] - exact[big]) * exact[big].sign() / ulp
+                rounding = (
+                    f"mean {d.mean().item():+.3f}, max {d.abs().max().item():.3f}"
+                )
+                assert (
+                    d.abs().max() <= 0.6 and d.mean().abs() <= 0.05
+                ), f"{case}: BF16 rounding off by {rounding} ulp"
+            rows.append({"case": case, "err": err})
+
+    # The tuned large-M schedule must give the same bits as the default one
+    for n, k, dtype, residual in (
+        (12448, 7168, bf16, False),
+        (3072, 7168, bf16, False),
+        (896, 7168, fp32, False),
+        (1792, 3584, bf16, True),
+    ):
+        w = torch.randn(n, k, dtype=bf16, device="cuda") * 0.05
+        for m in (7680, 7722, 7744):
+            x = torch.randn(m, k, dtype=bf16, device="cuda")
+            wide = torch.randn(m, 4 * n if residual else n, device="cuda").to(dtype)
+            outs = [wide.clone(), wide.clone()]
+            for tuned, out in enumerate(outs):
+                y = out[:, n : 2 * n] if residual else out
+                tile = (128, 224, 4, 4)
+                done = gemm_a16w16_tdm_ring(
+                    x, w, y, dtype, *tile, add_residual=residual, tuned=bool(tuned)
+                )
+                assert done is not None, (n, k, m, tuned)
+            case = f"tuned N={n} K={k} M={m} {dtype}"
+            rows.append({"case": case, "err": int(not torch.equal(*outs))})
+    assert all(r["err"] == 0 for r in rows), rows
+    return rows
+
+
 def _asm_kernels(split_k):
     """Rows of this arch's asm kernel table, the table the launcher reads.
 
@@ -831,7 +914,7 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
+    choices=["normal", "skinny", "out", "empty", "compile", "tdm", "asm_4g"],
     default=["normal", "asm_4g"],
     help="""Select test to run.
     e.g.: -t normal asm_4g    # default
@@ -839,6 +922,7 @@ parser.add_argument(
           or -t out    # tgemm.mm(out=) on every backend
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
+          or -t tdm    # FlyDSL ring and split-K GEMM of the gfx1250 tables
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
                           # an allocation with a 1-row last tile""",
 )
@@ -932,6 +1016,8 @@ for test in args.test:
         df += test_gemm_empty_m()
     elif test == "compile":
         df += test_gemm_compile_packed_params()
+    elif test == "tdm":
+        df += test_gemm_tdm()
     elif test == "asm_4g":
         test_asm_last_tile_at_allocation_end()
         test_asm_4gib_operands()

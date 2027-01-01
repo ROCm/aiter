@@ -190,16 +190,24 @@ def _decide(entry, call):
 
 
 def test_every_entry_parameter_has_one_class():
-    assert set(call_cache.ENTRY_FUNCTIONS) == set(paths.ENTRIES)
+    assert not set(call_cache.ENTRY_FUNCTIONS) & call_cache.UNCACHED_ENTRIES
+    assert set(call_cache.ENTRY_FUNCTIONS) | call_cache.UNCACHED_ENTRIES == set(
+        paths.ENTRIES
+    )
     assert set(call_cache.PARAMS.values()) <= set(call_cache.KINDS)
     seen = set()
-    for entry in paths.ENTRIES:
+    for entry in call_cache.ENTRY_FUNCTIONS:
         params = call_cache.entry_params(entry)
         assert not set(params) - set(call_cache.PARAMS), entry
         names = call_cache._projection(entry).names
         assert sorted(n for kind in names.values() for n in kind) == sorted(params)
         seen.update(params)
     assert not set(call_cache.PARAMS) - seen, "PARAMS names no entry parameter"
+
+
+def test_comm_fused_calls_are_not_cached():
+    call = {"runtime": object(), "moe_args": ()}
+    assert call_cache.signature(call, "comm_fused") is None
 
 
 def _changed(name, value, kind):
@@ -298,16 +306,20 @@ def test_the_signature_reads_each_variable_the_decision_reads_per_call(
     monkeypatch, tokens
 ):
     """A variable the dispatch caches read on a miss is frozen until `clear_cache()`
-    anyway; one read on every decision must be read for the signature too."""
+    anyway; one read on every decision must be read for the signature too, which reads
+    them once until `call_cache.clear()`."""
     monkeypatch.setenv("AITER_USE_GROUPED_GEMM", "0")
     for entry, call in _calls(tokens):
         _decide(entry, call)
         with _env_reads() as decided:
             _decide(entry, call)
-        call_cache.signature(call, entry)
+        call_cache.clear()
         with _env_reads() as keyed:
             call_cache.signature(call, entry)
         assert decided <= keyed, (entry, sorted(decided - keyed))
+        with _env_reads() as again:
+            call_cache.signature(call, entry)
+        assert not again, (entry, sorted(again))
 
 
 def test_the_activation_memo_keys_each_variable_the_policy_reads():
@@ -341,16 +353,51 @@ def test_the_activation_memo_follows_its_variables(monkeypatch):
     )
     monkeypatch.setattr(call_cache, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "256")
-    assert call_cache._activation_dtype(call) == dtypes.fp8
+    call_cache.clear()
+    assert call_cache._activation_dtype(call, call_cache.environment()) == dtypes.fp8
     monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "1024")
-    assert call_cache._activation_dtype(call) == dtypes.bf16
+    assert call_cache._activation_dtype(call, call_cache.environment()) == dtypes.fp8
+    call_cache.clear()
+    assert call_cache._activation_dtype(call, call_cache.environment()) == dtypes.bf16
 
 
-def test_state_the_decision_reads_is_in_the_signature():
+def test_env_read_call_reads_the_environment_on_every_call(monkeypatch):
+    entry, call = _calls()[0]
+    monkeypatch.setenv(call_cache.AITER_MOEV2_ENV_READ, call_cache.EACH_CALL)
+    call_cache.clear()
+    key = call_cache.signature(call, entry)
+    with monkeypatch.context() as env:
+        env.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+        assert call_cache.signature(call, entry) != key
+    assert call_cache.signature(call, entry) == key
+    monkeypatch.setenv("AITER_USE_GROUPED_GEMM", "0")
+    _decide(entry, call)
+    with _env_reads() as decided:
+        _decide(entry, call)
+    with _env_reads() as keyed:
+        call_cache.signature(call, entry)
+    assert decided <= keyed, sorted(decided - keyed)
+
+
+def test_state_the_decision_reads_is_in_the_signature(monkeypatch):
     from moe_dispatch import arch_sim
 
     entry, call = _calls()[0]
     key = call_cache.signature(call, entry)
+    # The stage 2 environment variables legacy reads on every call (`MoeProblem.call`).
+    for name, value in (
+        ("AITER_FLYDSL_FORCE_REDUCE", "1"),
+        ("AITER_FLYDSL_STAGE2_FP8", "1"),
+        ("AITER_MXFP4_INTERMEDIATE", "1"),
+        ("AITER_OPUS_STAGE2_FP8", "0"),
+    ):
+        with monkeypatch.context() as env:
+            env.setenv(name, value)
+            assert call_cache.signature(call, entry) == key, name
+            call_cache.clear()
+            assert call_cache.signature(call, entry) != key, name
+        call_cache.clear()
+        assert call_cache.signature(call, entry) == key
     register_presorted_moe({"M": 2})
     try:
         assert call_cache.signature(call, entry) != key
@@ -384,14 +431,16 @@ def test_check_mode_raises_where_the_signature_misses_an_input(monkeypatch):
         paths.route_to_v2({**call, "splitk": 1}, "op")
     # What check mode guards against: the hit the default mode returns.
     monkeypatch.setenv(MODE, "1")
+    call_cache.clear()
+    assert paths.route_to_v2(dict(call), "op") is stub
     assert paths.route_to_v2({**call, "splitk": 1}, "op") is stub
     monkeypatch.setenv(MODE, "0")
+    call_cache.clear()
     assert paths.route_to_v2({**call, "splitk": 1}, "op") is None
 
 
 def _stub_execution(monkeypatch):
-    for name in ("run_two_stage", "run_one_stage", "run_mxfp4"):
-        monkeypatch.setattr(executor, name, lambda *a, **k: "ran")
+    monkeypatch.setattr(executor, "run", lambda *a, **k: "ran")
 
 
 def test_check_mode_compares_the_dispatch_decision(monkeypatch):
@@ -434,9 +483,9 @@ def test_a_hit_skips_only_the_decision(monkeypatch, mode):
     )
     prologue = executor.prologue
 
-    def counting_prologue(call, quant_remap, prepare=True):
+    def counting_prologue(call, quant_remap, prepare=True, derived=None):
         counts["prepared"] += prepare
-        return prologue(call, quant_remap, prepare=prepare)
+        return prologue(call, quant_remap, prepare=prepare, derived=derived)
 
     monkeypatch.setattr(executor, "prologue", counting_prologue)
     dispatch = a8w8_pt.LOCAL.dispatch

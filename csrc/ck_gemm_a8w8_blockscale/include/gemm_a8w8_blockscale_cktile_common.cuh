@@ -329,7 +329,7 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
 
     // Declared at function scope so the transposed tensor stays alive
     // through the async kernel launch.
-    torch::Tensor x_scale_t;
+    torch::Tensor x_scale_t = x_scale;
 
     if constexpr(aq_col_major)
     {
@@ -348,7 +348,15 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     {
         if(PreshuffleB)
         {
-            x_scale_t   = x_scale.view({x_scale.size(1), x_scale.size(0)}).transpose(0, 1).contiguous();
+            TORCH_CHECK(x_scale.is_contiguous() ||
+                            (x_scale.stride(0) == 1 && x_scale.stride(1) == x_scale.size(0)),
+                        "CKTile blockscale GEMM: x_scale must be column-major [M, K/128] "
+                        "(contiguous or strides=[1, M]), got strides=[",
+                        x_scale.stride(0),
+                        ",",
+                        x_scale.stride(1),
+                        "]");
+            x_scale_t   = x_scale.as_strided(x_scale.sizes(), {1, x_scale.size(0)}).contiguous();
             args.aq_ptr = x_scale_t.data_ptr();
         }
         else
@@ -382,7 +390,7 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     const int stride_A  = XQ.stride(0);
     const int stride_B  = WQ.stride(0);
     const int stride_C  = Y.stride(0);
-    const int stride_AQ = aq_col_major ? M : static_cast<int>(x_scale.stride(0));
+    const int stride_AQ = aq_col_major ? M : static_cast<int>(x_scale_t.stride(0));
     const int stride_BQ = w_scale.stride(0);
 
     args.QK_A      = AQK;

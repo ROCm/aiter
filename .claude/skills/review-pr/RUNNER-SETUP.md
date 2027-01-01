@@ -35,9 +35,9 @@ Optional, and worth knowing before you change one: the review's time budget. A f
 names whichever of these is the one that actually helps, so follow the message rather than
 guessing.
 
-    AITER_AGENT_TIMEOUT=2400   # per agent attempt (40 min). Raising it past the budget below
+    AITER_AGENT_TIMEOUT=3300   # per agent attempt (55 min). Raising it past the budget below
                                #   makes the budget refuse to start attempts SOONER, not later.
-    AITER_RUN_BUDGET=6000      # whole run (100 min), counted from the start of run_one.sh and
+    AITER_RUN_BUDGET=6900      # whole run (115 min), counted from the start of run_one.sh and
                                #   shared by fetch, worker and refuter. Must stay under the
                                #   review job's `timeout-minutes` (120) -- check_prompts.py
                                #   asserts this, because a run killed at the job cap dies with

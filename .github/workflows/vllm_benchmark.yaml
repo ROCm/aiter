@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Wait for Checks workflow
         run: ./.github/scripts/check_signal.sh
@@ -59,7 +59,7 @@ jobs:
     runs-on: build-only-aiter
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -118,7 +118,7 @@ jobs:
             '
 
       - name: Upload wheel as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
           path: dist/*.whl
@@ -182,7 +182,7 @@ jobs:
         
     steps:
       - name: Checkout Docker pull retry helper
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -190,7 +190,7 @@ jobs:
             .github/scripts
 
       - name: Download Aiter wheel artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}

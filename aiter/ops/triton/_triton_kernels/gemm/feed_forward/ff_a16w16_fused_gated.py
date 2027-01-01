@@ -22,6 +22,7 @@ _ff_a16w16_fused_gated_repr = make_kernel_repr(
         "cache_modifier",
         "activation",
         "use_activation",
+        "ATOMIC_Y",
     ],
 )
 
@@ -57,9 +58,14 @@ def _ff_a16w16_fused_gated(
     cache_modifier: tl.constexpr,
     activation: tl.constexpr,
     use_activation: tl.constexpr,
+    ATOMIC_Y: tl.constexpr = True,
 ):
-    """Kernel for computing the matmul C = A x B.
-    A has shape (M, K), B has shape (K, N) and C has shape (M, N)
+    """Kernel for computing Y = (act(X x W1[:, :N/2]) * (X x W1[:, N/2:])) x W2.
+    X has shape (M, K), W1 has shape (K, N), W2 has shape (N/2, K) and Y has shape (M, K).
+
+    - ATOMIC_Y: add the partial products to Y with atomic adds (Y must hold zeros).
+      Without it, each program stores its rows of Y; this needs one program along N
+      (BLOCK_SIZE_N >= N).
     """
 
     tl.assume(stride_xm > 0)
@@ -196,8 +202,12 @@ def _ff_a16w16_fused_gated(
         y_mask = (offs_ym[:, None] < M) & (
             (offs_k[None, :] + BLOCK_SIZE_K * k_cyclic_offset) < K
         )
-        tl.atomic_add(y_ptrs, partial_sum_y, mask=y_mask, sem="relaxed", scope="gpu")
-        # tl.store(y_ptrs, partial_sum_y, mask=y_mask)
+        if ATOMIC_Y:
+            tl.atomic_add(
+                y_ptrs, partial_sum_y, mask=y_mask, sem="relaxed", scope="gpu"
+            )
+        else:
+            tl.store(y_ptrs, partial_sum_y.to(y_ptr.type.element_ty), mask=y_mask)
         k_cyclic_offset += 1
         if k_cyclic_offset >= tl.cdiv(K, BLOCK_SIZE_K):
             k_cyclic_offset = 0

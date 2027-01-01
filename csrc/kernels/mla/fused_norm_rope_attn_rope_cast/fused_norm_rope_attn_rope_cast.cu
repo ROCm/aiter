@@ -12,6 +12,16 @@
 #include <cmath>
 #include <limits>
 
+static bool supports_h64_separate(const FusedNormRopeAttnRopeCastArgs& a, bool apply_q_rope)
+{
+    return a.heads == 64 && apply_q_rope &&
+           !a.q_norm && a.sink && !a.lse && !a.max_logits && !a.debug_out && a.prefix && a.extend &&
+           a.extend_indptr && a.prefix_capacity == int64_t(a.tokens) * 512 &&
+           a.extend_capacity == int64_t(a.tokens) * 128 && a.cache.num_rows > 0xffffffffLL / 512 &&
+           a.cache.data_row_stride == 512 && a.extend_cache.data_row_stride == 512 &&
+           a.cache.scale_row_stride == 16 && a.extend_cache.scale_row_stride == 16;
+}
+
 // Try the 64-row KV, 32-head tile, or split-KV FP8 path with fused Q/output transforms.
 // Returns false when this dispatcher does not select a kernel; the caller must fall back.
 // Their first CTA phase validates indices before choosing checked/unchecked tile loops.
@@ -21,6 +31,15 @@ inline bool try_launch_fused_fp8_attention(const FusedNormRopeAttnRopeCastArgs& 
 {
     if(a.tokens == 0 || a.cache.layout != fused_kv_layout::strided_fp8_rows)
         return false;
+
+    // This two-source layout benefits from two resident 32-row workgroups per CU
+    // once the H64 grid exceeds the 256 CUs of the target MI355X.
+    if(a.tokens > 256 && a.tokens <= 768 && a.num_splits == 1 &&
+       supports_h64_separate(a, apply_q_rope))
+    {
+        HIP_CALL(launch_h64_separate_kv32(a, stream));
+        return true;
+    }
 
     // Host capacities estimate rows/query without synchronizing the device CSR.
     const int64_t index_capacity     = int64_t(a.prefix_capacity) + a.extend_capacity;
@@ -405,8 +424,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_fwd,
     AITER_CHECK(num_splits >= 1 && num_splits <= 32, "num_splits must be in [1,32]");
     AITER_CHECK(bool(workspace) == (num_splits > 1),
                 "split decode requires workspace, single split must omit it");
+    // A compact allocation explicitly requests tail-only splitting. A full-size
+    // workspace continues to use the regular split-KV path.
+    const int bulk = h64_compact_tail_base(t, num_splits);
+    const bool split_tail = bulk && workspace && workspace->dim() == 4 &&
+                            workspace->size(0) == t - bulk;
     if(workspace)
-        check_tensor(workspace, "workspace", AITER_DTYPE_fp32, {t, num_splits, h, 516}, device, 16);
+        check_tensor(workspace, "workspace", AITER_DTYPE_fp32,
+                     {split_tail ? t - bulk : t, num_splits, h, 516}, device, 16);
     if(split_flags)
     {
         // Zeroed by the caller once; the kernel leaves it zero after each launch.
@@ -488,6 +513,13 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_fwd,
     a.num_splits    = num_splits;
     a.partial       = workspace ? static_cast<float*>(workspace->data_ptr()) : nullptr;
     a.split_flags   = split_flags ? static_cast<uint32_t*>(split_flags->data_ptr()) : nullptr;
+    if(split_tail)
+    {
+        AITER_CHECK(supports_h64_separate(a, !q_is_rotated),
+                    "compact workspace requires raw H64 two-source wide-pool decode");
+        HIP_CALL(launch_h64_split_tail(a, stream));
+        return;
+    }
     if(!try_launch_fused_fp8_attention(a, !q_is_rotated, stream))
         HIP_CALL(launch_fused_norm_rope_attn_rope_cast(&a, !q_is_rotated, stream));
 }

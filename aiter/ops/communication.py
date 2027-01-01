@@ -137,12 +137,30 @@ def _mori():
     return Communicator, CCODevCommRequirements, GDA_CONNECTION_NONE
 
 
+# the MORI device functions the big-M kernel and compile_signal_read link
+_SDMA_SYMBOLS = ("cco_sdma_put_ptr_rsig__thread", "cco_sdma_signal_slot")
+
+
 def sdma_bitcode() -> str:
-    """MORI's CCO device bitcode (code object version 6), which the big-M kernel links."""
+    """MORI's CCO device bitcode (code object version 6), which the big-M kernel links.
+    Raises if it lacks _SDMA_SYMBOLS: a code object linked against it compiles, then fails
+    to load (hipErrorNoBinaryForGpu)."""
     with _mori_env():
         from mori.cco.device.bitcode import find_cco_bitcode
 
-        return find_cco_bitcode(6)
+        path = find_cco_bitcode(6)
+    # a bitcode's string table holds names verbatim; MORI names these only where it defines them
+    with open(path, "rb") as f:
+        bc = f.read()
+    missing = [s for s in _SDMA_SYMBOLS if s.encode() not in bc]
+    if missing:
+        raise RuntimeError(
+            f"MORI's CCO device bitcode {path} lacks {', '.join(missing)}, which the "
+            "big-M MegaMoE TP kernel links. Use MORI v1.2.5 or later (ROCm/mori#786), "
+            "installed with BUILD_CCO_SDMA=ON (the default) and without BUILD_CCO_SDMA=OFF "
+            "in the environment; MORI_CCO_BC, if set, overrides the file."
+        )
+    return path
 
 
 class SdmaComm:
@@ -176,11 +194,26 @@ class SdmaComm:
     def offset(self, name: str) -> int:
         return self._slices[name].offset
 
+    def _raise_on_any_rank(self, err: str) -> None:
+        """Collective: raise on every rank if any rank's ``err`` is set."""
+        errs: list = [None] * self.world
+        dist.all_gather_object(errs, err, group=self.group)
+        bad = {r: e for r, e in enumerate(errs) if e}
+        if bad:
+            raise RuntimeError(f"SdmaComm: MORI SDMA setup failed on ranks {bad}")
+
     def commit(self) -> "SdmaComm":
+        err = ""
+        try:
+            sdma_bitcode()
+        except Exception as exc:  # noqa: BLE001 (reported on every rank below)
+            err = f"{type(exc).__name__}: {exc}"
+        # every rank checks the bitcode (precompile traces each kernel on one rank), and the
+        # ranks agree before Communicator.init, which is collective
+        self._raise_on_any_rank(err)
         uid = [self._comm_cls.get_unique_id() if self.rank == 0 else None]
         src0 = dist.get_global_rank(self.group, 0) if self.group else 0
         dist.broadcast_object_list(uid, src=src0, group=self.group)
-        err = ""
         try:
             with _mori_env():
                 # (per_rank_vmm: only a virtual-address reservation, rounded up to 4 GiB by
@@ -196,11 +229,7 @@ class SdmaComm:
                 self.dev_comm = self.comm.create_dev_comm(reqs)
         except Exception as exc:  # noqa: BLE001 (reported on every rank below)
             err = f"{type(exc).__name__}: {exc}"
-        errs: list = [None] * self.world
-        dist.all_gather_object(errs, err, group=self.group)
-        bad = {r: e for r, e in enumerate(errs) if e}
-        if bad:
-            raise RuntimeError(f"SdmaComm: MORI SDMA setup failed on ranks {bad}")
+        self._raise_on_any_rank(err)
         try:
             self.arena.commit()  # (raises on every rank if any rank fails)
         except BaseException:

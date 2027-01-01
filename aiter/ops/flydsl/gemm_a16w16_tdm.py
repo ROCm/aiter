@@ -3,12 +3,16 @@
 """Torch launch wrapper for the gfx1250 BF16/FP16 TDM GEMM."""
 
 import functools
+import json
+from pathlib import Path
 
 import torch
 
 from aiter.utility.graph_alloc import persistent_alloc
 
 from .aot_launch import aot_factory
+
+TUNED_CONFIG = Path(__file__).parent / "configs/gemm/gemm_a16w16_tdm_tuned_gfx1250.json"
 
 
 @aot_factory("gemm_a16w16_tdm_gfx1250")
@@ -22,9 +26,7 @@ def _tdm_launcher(device: torch.device, *config):
 
 
 @aot_factory("gemm_a16w16_tdm_ring_gfx1250")
-@functools.lru_cache(
-    maxsize=1024
-)  # an evicted launcher would break the CUDA graphs that captured it
+@functools.cache  # an evicted launcher would break the CUDA graphs that captured it
 def _tdm_ring_launcher(device: torch.device, *config):
     """``build_gemm_tdm_ring_gfx1250(*config)`` for ``device``, as in ``_tdm_launcher``."""
     from .kernels.gemm_a16w16_tdm_gfx1250 import build_gemm_tdm_ring_gfx1250
@@ -91,6 +93,16 @@ def _has_ring_plan(*config):
     return True
 
 
+@functools.cache
+def _tuned_tile(m, n, k, output, ldy):
+    """Tile of the tuned large-M schedule, None if it does not cover the call."""
+    # a residual output is one of four column slices of a wider matrix
+    if m < 7680 or m % 2 or ldy != (4 * n if output == "residual" else n):
+        return None
+    rows = json.loads(TUNED_CONFIG.read_text()).get(f"{n},{k},{output}", ())
+    return next((tuple(r[1:]) for r in rows if m <= r[0]), None)
+
+
 def gemm_a16w16_tdm_ring(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -104,6 +116,7 @@ def gemm_a16w16_tdm_ring(
     phases: int = 1,
     pairs: bool = False,
     add_residual: bool = False,
+    tuned: bool = False,
 ) -> torch.Tensor | None:
     """Y[M,N] = X[M,K] @ W[N,K]^T (Y += with ``add_residual``), or None if the
     call does not fit the kernel.
@@ -117,6 +130,9 @@ def gemm_a16w16_tdm_ring(
     keeps a part of X in registers and streams W, split_k workgroups of a cluster
     share K and add up their FP32 sums, with ``pairs`` two waves share their rows
     and split K once more. It needs an unpadded output.
+
+    ``tuned`` takes the schedule and the tile of the tuned config instead, for the
+    shapes and the M that it lists. Other calls run as without it.
     """
     import flydsl.expr as fx
 
@@ -128,6 +144,8 @@ def gemm_a16w16_tdm_ring(
     # Validate custom geometries before the first division in either plan.
     dims = (tile_m, tile_n, cluster_m, cluster_n, split_k, phases)
     if any(type(v) is not int or v <= 0 for v in dims) or pairs not in (0, 1):
+        return None
+    if not {cluster_m, cluster_n} <= {1, 2, 4}:  # the cluster shapes run on the GPU
         return None
     if split_k > 1:
         if tile_m not in (64, 128) or tile_n != 16:
@@ -149,6 +167,9 @@ def gemm_a16w16_tdm_ring(
         or n <= 0
         or k <= 0
         or w.shape[1] != k
+        or w.device != x.device
+        # the kernel writes all M rows of Y: a shorter or foreign Y is not ours to write
+        or (y is not None and (y.shape != (m, n) or y.device != x.device))
         or (split_k > 1 and n % 16)
         or k % RING_K
         or n * size % 16
@@ -162,6 +183,12 @@ def gemm_a16w16_tdm_ring(
         or torch.cuda.get_device_properties(x.device).multi_processor_count != RING_CUS
     ):
         return None
+    if tuned:
+        output = "residual" if add_residual else "f32" if size == 4 else "bf16"
+        tile = _tuned_tile(m, n, k, output, ldy) if split_k == 1 else None
+        tuned = tile is not None
+        if tuned:
+            tile_m, tile_n, cluster_m, cluster_n = tile
     # Even padded rows form i32 offsets before the buffer bounds check.
     # Keep every tile in range and every RING_DROP plus local offset below 2^32.
     span_m, span_n = tile_m * cluster_m, tile_n * cluster_n
@@ -202,9 +229,9 @@ def gemm_a16w16_tdm_ring(
             )
         return y
     tile = (tile_m, tile_n, cluster_m, cluster_n)
-    if not _has_ring_plan(n, k, *tile, size, add_residual, ldy):
+    if not _has_ring_plan(n, k, *tile, size, add_residual, ldy, False, tuned):
         return None
-    config = (n, k, *tile, dtype is torch.float32, add_residual, ldy)
+    config = (n, k, *tile, dtype is torch.float32, add_residual, ldy, tuned)
     with torch.cuda.device(x.device):
         _run_compiled(
             _tdm_ring_launcher.lazy(x.device, *config),
@@ -216,6 +243,72 @@ def gemm_a16w16_tdm_ring(
             fx.Stream(torch.cuda.current_stream().cuda_stream),
         )
     return y
+
+
+def gemm_a16w16_tdm_ring_plan(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    y: torch.Tensor | None,
+    dtype: torch.dtype | None,
+    tile_m: int,
+    tile_n: int,
+    cluster_m: int,
+    cluster_n: int,
+    split_k: int = 1,
+    phases: int = 1,
+    pairs: bool = False,
+    add_residual: bool = False,
+    tuned: bool = False,
+):
+    """``launch(x, w, y)`` for more calls like one that ``gemm_a16w16_tdm_ring`` has run.
+
+    All checks of that function depend on the shapes, strides, dtypes and devices only,
+    which the caller keeps equal. The alignment of the pointers is checked per launch:
+    ``launch`` returns None if it does not fit. A split-K plan takes a workspace for
+    every launch and has no plan here (None).
+    """
+    if split_k > 1:
+        return None
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
+    from .kernels.gemm_a16w16_tdm_gfx1250 import ring_workgroups
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg
+
+    device, (m, k), n = x.device, x.shape, w.shape[0]
+    dtype = y.dtype if y is not None else dtype or x.dtype
+    fp32 = dtype is torch.float32
+    out = fx.Float32 if fp32 else fx.BFloat16
+    ldy = n if y is None else y.stride(0)
+    tile = (tile_m, tile_n, cluster_m, cluster_n)
+    if tuned:
+        output = "residual" if add_residual else "f32" if fp32 else "bf16"
+        tuned_tile = _tuned_tile(m, n, k, output, ldy)
+        tile, tuned = tuned_tile or tile, tuned_tile is not None
+    launcher = _tdm_ring_launcher.lazy(
+        device, n, k, *tile, fp32, add_residual, ldy, tuned
+    )
+    groups = ring_workgroups(m, n, *tile)
+
+    def launch(x, w, y):
+        px, pw = x.data_ptr(), w.data_ptr()
+        if (px | pw) % 16 or (y is not None and y.data_ptr() % 16):
+            return None
+        if y is None:
+            y = torch.empty((m, n), dtype=dtype, device=device)
+        with torch.cuda.device(device):
+            _run_compiled(
+                launcher,
+                flyc.from_c_void_p(fx.BFloat16, px),
+                flyc.from_c_void_p(fx.BFloat16, pw),
+                flyc.from_c_void_p(out, y.data_ptr()),
+                m,
+                groups,
+                current_stream_arg(device),
+            )
+        return y
+
+    return launch
 
 
 def gemm_a16w16_tdm(
@@ -238,6 +331,8 @@ def gemm_a16w16_tdm(
     stream: torch.cuda.Stream | None = None,
     layout: str = "nt",
     interleave: bool = False,
+    swiglu_col: int | None = None,
+    out2: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """C = A[M,K] @ B[K,N]; FP16/BF16 output, optional bias.
 
@@ -255,6 +350,12 @@ def gemm_a16w16_tdm(
     All split-K calls use FP32 partial workspace, one cluster barrier,
     and a fixed-order rank0 reduction. Output is rounded before bias.
     There are no atomic-policy arguments or completion counters.
+
+    ``swiglu_col`` fuses a SwiGLU epilogue: B's columns from ``swiglu_col`` on are
+    interleaved (gate, up) pairs, and ``silu(gate) * up`` of the rounded products
+    goes to ``out2`` [M, (N - swiglu_col) / 2]. ``out`` is then [M, swiglu_col],
+    or None at ``swiglu_col == 0``, where every column is activated.
+    It requires interleave, split_k == 1, no bias and whole N tiles.
     """
     import flydsl.expr as fx
 
@@ -309,11 +410,48 @@ def gemm_a16w16_tdm(
         b_leading_stride = _leading_stride(
             b, 1, 0, n, "B does not satisfy the NN layout"
         )
-    if out is None:
+    swiglu = swiglu_col is not None
+    all_activated = swiglu and swiglu_col == 0
+    out_n = swiglu_col if swiglu else n
+    if swiglu:
+        if not interleave:
+            raise ValueError("swiglu epilogue requires interleave=True")
+        if split_k != 1:
+            raise ValueError("swiglu epilogue requires split_k == 1")
+        if bias is not None:
+            raise ValueError("swiglu epilogue does not support bias")
+        if n % block_n:
+            raise ValueError("swiglu epilogue requires N to be a multiple of block_n")
+        if not 0 <= swiglu_col < n:
+            raise ValueError("swiglu_col out of range")
+        if swiglu_col % block_n:
+            raise ValueError("swiglu_col must be a multiple of block_n")
+        if (out is None) != all_activated:
+            raise ValueError(
+                "out must be None at swiglu_col == 0 and required otherwise"
+            )
+        if out2 is None:
+            raise ValueError("swiglu epilogue requires out2")
+        if out2.shape != (m, (n - swiglu_col) // 2):
+            raise ValueError("out2 must be [M, (N - swiglu_col) / 2]")
+        if out2.dtype != a.dtype or out2.device != a.device:
+            raise ValueError("out2 must match the input dtype and device")
+    elif out2 is not None:
+        raise ValueError("out2 requires swiglu_col")
+    if all_activated:
+        # No tile takes the plain path, so the kernel never writes through out.
+        out = out2
+        out_n = out2.shape[1]
+    elif out is None:
         out = torch.empty((m, (n + 7) // 8 * 8), device=a.device, dtype=a.dtype)[:, :n]
-    if out.shape != (m, n) or out.dtype != a.dtype or out.device != a.device:
+    if out.shape != (m, out_n) or out.dtype != a.dtype or out.device != a.device:
         raise ValueError("out must be [M,N] with the input dtype and device")
-    c_leading_stride = _leading_stride(out, 1, 0, n, "out must be row-major [M,N]")
+    c_leading_stride = _leading_stride(out, 1, 0, out_n, "out must be row-major [M,N]")
+    c2_leading_stride = (
+        _leading_stride(out2, 1, 0, out2.shape[1], "out2 must be row-major")
+        if swiglu
+        else c_leading_stride
+    )
     if bias is not None and (
         bias.shape != (n,)
         or bias.dtype != a.dtype
@@ -322,6 +460,13 @@ def gemm_a16w16_tdm(
     ):
         raise ValueError("bias must be contiguous [N] with the input dtype and device")
     tensors = [a, b, out] + ([] if bias is None else [bias])
+    if swiglu and not all_activated:
+        tensors.append(out2)
+        if m * c2_leading_stride > (2**32 - 1) // 2:
+            raise ValueError("tensor offsets exceed the supported 32-bit byte range")
+        out2_lo, out2_hi = _storage_span(out2)
+        if any(_overlaps(out2_lo, out2_hi, t) for t in (a, b, out)):
+            raise ValueError("out2 must not overlap the inputs or out")
     if any(t.data_ptr() % 16 for t in tensors):
         raise ValueError("all pointers must be 16-byte aligned")
     b_rows = n if layout == "nt" else k
@@ -376,6 +521,7 @@ def gemm_a16w16_tdm(
             mma_k,
             split_k,
             interleave,
+            swiglu,
         )
         _run_compiled(
             launch,
@@ -390,6 +536,9 @@ def gemm_a16w16_tdm(
             a_leading_stride,
             b_leading_stride,
             c_leading_stride,
+            ptr_arg(out2 if swiglu else out, dtype),
+            c2_leading_stride,
+            swiglu_col if swiglu else 0,
             fx.Stream(stream.cuda_stream),
         )
         for tensor in tensors + [workspace]:

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 
 #include "aiter_hip_common.h"
 #include "asm_fmha_v4_fwd_configs.hpp"
@@ -98,12 +99,23 @@ struct ScalarSlot
 // the caller to merge by LSE. Left zero, the row walks its keys once and writes in place.
 // cu_budget is read only by a row that declares pair_split: the CUs a causal pair's kv_splits + 1
 // work-groups must fit; left zero, such a row runs every pair on kv_splits work-groups.
+// A dense causal row that declares kv_range reads only count: its grid's x covers the Q tiles
+// times count, and slice i of batch b writes its O and LSE as output batch b * count + i.
 struct KvSplitSlot
 {
     uint32_t count;
     uint32_t o_stride;
     uint32_t lse_stride;
     uint32_t cu_budget;
+};
+
+// The mask of a dense row whose mask column is 1, in blocks of `block` tokens: the query at key
+// position p = q + key_length - seqlen_q sees keys [0, (p / block + 1) * block), so 1 is the
+// causal mask. Such a row reads 0 as 1.
+struct CausalSlot
+{
+    uint32_t block;
+    uint32_t padding[3];
 };
 
 // Fixed-width slots reproduce the 656-byte kernarg layout embedded in MHA v4 code objects.
@@ -141,10 +153,11 @@ struct __attribute__((packed)) FmhaV4Kernarg
     ConstPointerSlot ptr_qseq;
     ConstPointerSlot ptr_kseq;
     ScalarSlot s_lse_Hs;
-    // ptr_qseq_padding in the v1 layout. THD rows, whose documents carry no padding, read their
-    // KV split from it.
+    // ptr_qseq_padding in the v1 layout. THD rows, whose documents carry no padding, and dense
+    // causal rows read their KV split from it.
     KvSplitSlot kv_split;
-    ConstPointerSlot ptr_kseq_padding;
+    // ptr_kseq_padding in the v1 layout.
+    CausalSlot causal;
     ConstPointerSlot ptr_q_descale;
     ConstPointerSlot ptr_k_descale;
     ConstPointerSlot ptr_v_descale;
@@ -166,6 +179,8 @@ static_assert(offsetof(FmhaV4Kernarg, kv_split) == 0x1E0);
 static_assert(offsetof(KvSplitSlot, o_stride) == 0x4 && offsetof(KvSplitSlot, lse_stride) == 0x8);
 static_assert(offsetof(KvSplitSlot, cu_budget) == 0xC);
 static_assert(sizeof(KvSplitSlot) == sizeof(ConstPointerSlot));
+static_assert(offsetof(FmhaV4Kernarg, causal) == 0x1F0);
+static_assert(sizeof(CausalSlot) == sizeof(ConstPointerSlot));
 static_assert(offsetof(FmhaV4Kernarg, ptr_q_descale) == 0x200);
 static_assert(offsetof(FmhaV4Kernarg, ptr_k_descale) == 0x210);
 static_assert(offsetof(FmhaV4Kernarg, ptr_v_descale) == 0x220);
@@ -629,6 +644,36 @@ uint32_t byte_stride(const at::Tensor& tensor, int64_t dim, const char* name)
     return fit_u32(tensor.stride(dim) * tensor.element_size(), name);
 }
 
+// The dense, block-sparse and Sol-Attn objects add a work-group's batch, head and tile offsets
+// in 32-bit arithmetic before the 64-bit base, so past 4 GiB of one buffer they wrap onto its
+// start without faulting. Each stride fitting 32 bits does not bound their sum. A row with
+// offsets64 adds the batch and head offsets in 64 bits, so only one batch (dim 0) must fit.
+// Packed K and V keep a token's bytes anywhere in its tile, so their sequence (dim 1) counts in
+// whole tiles. extra_bytes is read past the span, such as Sol-Attn's tilt planes.
+void check_offsets_fit(const at::Tensor& tensor,
+                       const char* name,
+                       bool offsets64,
+                       int64_t seq_tile    = 1,
+                       int64_t extra_bytes = 0)
+{
+    int64_t last = 0;
+    for(int64_t dim = offsets64 ? 1 : 0; dim < tensor.dim(); ++dim)
+    {
+        const int64_t tile = dim == 1 ? seq_tile : 1;
+        last += ((tensor.size(dim) + tile - 1) / tile * tile - 1) * tensor.stride(dim);
+    }
+    const int64_t span =
+        tensor.numel() == 0 ? 0 : (last + 1) * tensor.element_size() + extra_bytes;
+    TORCH_CHECK(span <= (int64_t{1} << 32),
+                "MHA v4 ",
+                name,
+                offsets64 ? " batch spans " : " spans ",
+                span,
+                " bytes, past the 4 GiB its kernel can address; launch ",
+                offsets64 ? "shorter sequences or fewer heads" : "fewer batches (or kv_splits)",
+                " at a time");
+}
+
 // Load the row's code object once per process and launch it on the current stream. One cache
 // serves every mode: a row is one (arch, symbol, object) whichever launcher dispatches it.
 void launch_row(const std::string& arch,
@@ -1069,6 +1114,16 @@ void populate_dense_kernarg(FmhaV4Kernarg& args,
     const bool bf16_qk = recipe.q_format == format_id(AttentionFormat::Bf16);
     const bool bf16_v  = recipe.v_format == format_id(AttentionFormat::Bf16);
 
+    // Packed MX operands come in 128-token tiles (64 for hd256 K), whatever the row's KV tile.
+    const int64_t kv_tile = std::lcm<int64_t>(cfg.ts_kv, 128);
+    const bool offsets64  = cfg.offsets64 != 0;
+    check_offsets_fit(q, "Q", offsets64);
+    check_offsets_fit(k, "K", offsets64, kv_tile);
+    check_offsets_fit(v, "V", offsets64, kv_tile);
+    check_offsets_fit(q_descale, "Q descale", offsets64);
+    check_offsets_fit(k_descale, "K descale", offsets64);
+    check_offsets_fit(v_descale, "V descale", offsets64);
+    check_offsets_fit(out, "output", offsets64);
     args.ptr_o.value         = out.data_ptr();
     args.ptr_q.value         = q.data_ptr();
     args.ptr_k.value         = k.data_ptr();
@@ -1202,7 +1257,8 @@ PackedMhaV4Shapes validate_packed_mha_v4(const at::Tensor& q,
                                          const at::Tensor& k_descale,
                                          const at::Tensor& v_descale,
                                          const at::Tensor& out,
-                                         const MhaV4Recipe& recipe)
+                                         const MhaV4Recipe& recipe,
+                                         int64_t kv_splits = 1)
 {
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda(),
                 "Q, K, V, and out must be GPU tensors");
@@ -1277,12 +1333,15 @@ PackedMhaV4Shapes validate_packed_mha_v4(const at::Tensor& q,
     }
     TORCH_CHECK(out.scalar_type() == at::ScalarType::BFloat16,
                 "MHA v4 currently supports BF16 output only");
-    TORCH_CHECK(
-        out.sizes() ==
-            torch::IntArrayRef({shapes.batch, shapes.seqlen_q, shapes.nhead_q, shapes.head_dim}),
-        "out must have shape [batch, query_length, query_heads, ",
-        shapes.head_dim,
-        "]");
+    TORCH_CHECK(out.sizes() == torch::IntArrayRef({shapes.batch * kv_splits,
+                                                   shapes.seqlen_q,
+                                                   shapes.nhead_q,
+                                                   shapes.head_dim}),
+                "out must have shape [batch",
+                kv_splits == 1 ? "" : " * kv_splits",
+                ", query_length, query_heads, ",
+                shapes.head_dim,
+                "]");
 
     const bool mx_qk_format = recipe.q_format == format_id(AttentionFormat::Fp6E2M3) ||
                               recipe.q_format == format_id(AttentionFormat::Fp4E2M1);
@@ -1439,8 +1498,12 @@ void fmha_v4_fwd(const at::Tensor& q,
                  int64_t v_scale_mode,
                  double softmax_scale,
                  std::optional<at::Tensor> seqlens_k,
-                 std::optional<at::Tensor> lse)
+                 std::optional<at::Tensor> lse,
+                 int64_t causal_block,
+                 int64_t kv_splits)
 {
+    TORCH_CHECK(causal_block >= 0, "MHA v4 needs causal_block >= 0, got ", causal_block);
+    TORCH_CHECK(kv_splits >= 1, "MHA v4 needs kv_splits >= 1, got ", kv_splits);
     const MhaV4Recipe recipe{q_format,
                              k_format,
                              v_format,
@@ -1455,15 +1518,27 @@ void fmha_v4_fwd(const at::Tensor& q,
                                                k_descale,
                                                v_descale,
                                                out,
-                                               recipe);
+                                               recipe,
+                                               kv_splits);
 
     // Before any device query or launch: get_gpu_arch() reads whichever device is current, and
     // every launch below inherits the current device's stream.
     const HipDeviceGuard device_guard{q.get_device()};
 
     const auto arch = get_gpu_arch();
-    const auto& cfg =
-        find_config(arch, recipe, /*mode=*/0, shapes.head_dim, /*ts_qo=*/0, /*ts_kv=*/0);
+    const auto& cfg = find_config(arch,
+                                  recipe,
+                                  /*mode=*/0,
+                                  shapes.head_dim,
+                                  /*ts_qo=*/0,
+                                  /*ts_kv=*/0,
+                                  causal_block > 0 ? 1 : 0);
+    TORCH_CHECK(kv_splits == 1 || cfg.kv_range != 0,
+                "dense MHA v4 row ",
+                cfg.knl_name,
+                " has no in-kernel KV split; pass kv_splits=1");
+    TORCH_CHECK(kv_splits == 1 || lse.has_value(),
+                "dense MHA v4 KV slices are merged by their LSE; pass one");
 
     const at::Tensor k_scale = launch_k_scale(cfg, k_descale);
     FmhaV4Kernarg args{};
@@ -1483,8 +1558,21 @@ void fmha_v4_fwd(const at::Tensor& q,
                            shapes.gqa_ratio,
                            shapes.head_dim,
                            softmax_scale);
-    set_lse_kernarg(
-        args, lse, cfg, q, shapes.batch, shapes.nhead_q, shapes.seqlen_q, "dense");
+    set_lse_kernarg(args,
+                    lse,
+                    cfg,
+                    q,
+                    shapes.batch * kv_splits,
+                    shapes.nhead_q,
+                    shapes.seqlen_q,
+                    "dense",
+                    kv_splits == 1 ? "[batch, nhead_q, seqlen_q]"
+                                   : "[batch * kv_splits, nhead_q, seqlen_q]");
+    if(causal_block > 0)
+    {
+        args.causal.block   = fit_u32(causal_block, "causal block");
+        args.kv_split.count = fit_u32(kv_splits, "kv_splits");
+    }
 
     // Per-batch key lengths are optional: the kernels read this slot only when it is non-null, so a
     // dense launch leaves it zero rather than selecting a different code object.
@@ -1510,7 +1598,7 @@ void fmha_v4_fwd(const at::Tensor& q,
                cfg,
                &args,
                sizeof(args),
-               (shapes.seqlen_q + cfg.ts_qo - 1) / cfg.ts_qo,
+               (shapes.seqlen_q + cfg.ts_qo - 1) / cfg.ts_qo * kv_splits,
                shapes.nhead_q,
                shapes.batch);
 }
@@ -2191,6 +2279,30 @@ void fmha_v4_fwd_sol(const at::Tensor& q,
         const void* shift_ptr          = shift.data_ptr();
         static_assert(sizeof(ScalarSlot) >= sizeof(shift_ptr));
         std::memcpy(&args.s_mean_v_scale_Bs, &shift_ptr, sizeof(shift_ptr));
+    }
+
+    // The approximate pass adds its pooled offsets in 32 bits as the exact pass does for K and V,
+    // on every row: no Sol-Attn object has 64-bit offsets.
+    const int64_t pooled_tile = std::lcm<int64_t>(cfg.ts_kv, 128);
+    const int64_t tilt_bytes  = tilt_rank * tilt_plane_stride;
+    check_offsets_fit(mean_k, "pooled K", false, pooled_tile, tilt_bytes);
+    check_offsets_fit(mean_v, "pooled V", false, pooled_tile, tilt_bytes);
+    check_offsets_fit(block_bitmap, "block bitmap", false);
+    if(k_needs_pooled_scale)
+    {
+        check_offsets_fit(mean_k_scale.value(), "pooled K scale", false, pooled_tile);
+    }
+    if(mean_v_scale.has_value())
+    {
+        check_offsets_fit(mean_v_scale.value(), "pooled V scale", false);
+    }
+    if(mean_k_var.has_value())
+    {
+        check_offsets_fit(mean_k_var.value(), "K variance", false, pooled_tile);
+    }
+    if(mean_k_var_scale.has_value() && k_needs_pooled_scale)
+    {
+        check_offsets_fit(mean_k_var_scale.value(), "K variance scale", false, pooled_tile);
     }
 
     launch_row(arch,

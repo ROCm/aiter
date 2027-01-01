@@ -2,7 +2,10 @@
 
 This directory contains the FlyDSL all-reduce kernels for gfx942 and gfx950.
 The kernels support bf16 payloads and world sizes (TP) of 2, 4 and 8 in one
-node.
+node. Two kernels are for gfx1250 only: the
+[exact two-shot](#exact-two-shot-gfx1250) and the
+[all-reduce + attention residual](#all-reduce--attention-residual-gfx1250). The
+other sections do not apply to them.
 
 ## Files
 
@@ -10,6 +13,9 @@ node.
 |---|---|
 | `one_shot_allreduce.py` | The exact one-shot kernel, and its plain epilogue. |
 | `one_shot_allreduce_rmsnorm.py` | The one-shot's residual-add + RMSNorm epilogue, its row geometry (`fused_*`) and the split-row exchange. |
+| `two_shot_allreduce.py` | The exact two-shot kernel for large payloads on gfx1250. |
+| `row_exchange.py` | The exchange of a few rows, in one hop or two, for gfx1250 kernels that use the sums in the same launch. |
+| `allreduce_attn_res.py` | The all-reduce of a few rows and the attention residual in one launch, on gfx1250. |
 | `quick_allreduce_mesh.py` | The quantized two-shot **mesh** kernel. |
 | `quick_allreduce_ring.py` | The quantized two-shot **ring** kernel. |
 | `quick_allreduce_epilogue.py` | The plain epilogue of the mesh and the ring, and the hooks every mesh or ring epilogue implements. |
@@ -24,6 +30,8 @@ The host classes are in `aiter/ops/flydsl/`:
 | File | Contents |
 |---|---|
 | `one_shot_allreduce.py` | `OneShotAllReduce` and `OneShotAllReduceRMSNorm`, the host classes for the one-shot kernel. |
+| `two_shot_allreduce.py` | `TwoShotAllReduce`, the host class for the exact two-shot, with its payload range and its tuned settings. |
+| `allreduce_attn_res.py` | `AllReduceAttnRes`, the host class for the all-reduce + attention residual, with the choice between one hop and two. |
 | `quick_allreduce.py` | `FlyQuickAllReduce` and `FlyQuickAllReduceRMSNorm`, the host classes for the mesh and the ring (and, fused only, the pull). |
 | `pull_allreduce_rmsnorm.py` | `PullAllReduceRMSNorm`, the engine behind `FlyQuickAllReduceRMSNorm(algorithm="pull")`. |
 | `allreduce_policy.py` | The limits and the values each kernel can build, the policy records, and the tables: the payload-size boundaries between the three kernels and the tuning ladders, for the plain and the fused all-reduce. |
@@ -44,6 +52,8 @@ The dispatchers are in `aiter/dist/device_communicators/`:
 | Kernel | Hops | Wire bytes for each rank | Accuracy | Use |
 |---|---|---|---|---|
 | One-shot | 1 | `(N-1)*S` | Exact: fp32 accumulate, one bf16 rounding | Small payloads (decode) |
+| Exact two-shot (gfx1250) | 2 | `2(N-1)/N*S` | Exact: fp32 accumulate, one bf16 rounding | Large payloads (prefill) |
+| All-reduce + attention residual (gfx1250) | 1 or 2 | `(N-1)*S` or `2(N-1)/N*S` | Exact: fp32 accumulate, one bf16 rounding | Up to 256 rows (decode), fused |
 | Mesh | 2 | `2(N-1)/N*S` | INT4, INT5, INT6 or FP16 on the wire | Medium and large payloads |
 | Ring | `2(N-1)` | `2(N-1)/N*S` | INT4, INT6 or FP16 on the wire, per lap | Large payloads, mostly on PCIe |
 
@@ -53,6 +63,63 @@ Each rank pushes its full payload into the inbox of each peer. Each rank then
 reduces the `N` copies. The kernel has no flags. An inbox slot holds a NaN
 sentinel until the data of a peer arrives. The reader polls its slot until no
 16-bit word is the sentinel.
+
+### Exact two-shot (gfx1250)
+
+Each rank owns one segment of the payload. A rank pushes the segments of its
+peers into their inboxes, reduces its own segment, and pushes the sums into the
+inboxes of all peers. The kernel has one workgroup for each compute unit, and
+each wave of a workgroup does one step only: send, reduce, push or gather. A
+wave that polls has no stores to a peer in flight, so the links stay busy.
+
+An inbox word holds the sentinel until the data arrives, as in the one-shot. The
+inbox has two reduce-scatter banks, for even and odd calls, and one all-gather
+bank. All calls of a rank must be on one stream.
+
+`CustomAllreduce` uses this kernel for plain bf16 all-reduce operations from
+3 MiB to 128 MiB at TP2 and TP4 (`TWO_SHOT_RANGE`). It does not need
+`AITER_FLY_AR`. The gfx1250 Lamport kernels do the smaller payloads, where they
+are faster.
+
+| Variable | Effect |
+|---|---|
+| `AITER_CUSTOM_AR_TWO_SHOT_MAX_SIZE` | The largest payload in bytes. It also sets the size of the inbox: about `9/4` of this value for each rank at TP4, `3/2` at TP2. `0` turns the kernel off. At TP8, which is not measured, the kernel is off until you set a size. |
+| `AITER_CUSTOM_AR_MIN_SIZE`, `AITER_CUSTOM_AR_MAX_SIZE` | If set, they limit this kernel too. |
+| `AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE` | `0` turns off this kernel with the other gfx1250 Lamport kernels. |
+
+A wait for a peer has a limit of some minutes. After the limit, the kernel stops
+and writes an error for the host. The next call raises, and
+`CustomAllreduce` ends the process, because the replay of a graph runs no
+Python code that can raise.
+
+To test and time the kernel, run
+`op_tests/multigpu_tests/gfx1250_poc/test_gfx1250_lamport_allreduce.py`.
+
+### All-reduce + attention residual (gfx1250)
+
+A rank pushes its rows into the inboxes of its peers, sums the rows of all ranks,
+and computes the attention residual from the sums in the same launch. With few
+rows, the exchange takes one hop, as in the one-shot. With more rows, it takes two
+hops: each row has an owner, which sums it and pushes the sum to all ranks.
+`row_setting` in the host file makes this choice from the number of rows, the row
+length and the world size.
+
+Each workgroup does one step only: it sends rows, sums rows, or reads the sums and
+does the remaining work. `row_exchange.py` contains the exchange, for use in other
+kernels.
+
+An inbox belongs to one row length. `CustomAllreduce.lamport_fused_ar_attn_res`
+makes it at the first call with a new row length, but not during a graph capture.
+Thus, make one call on all ranks before you capture a graph. The function uses this
+kernel for bf16 rows at TP2 and TP4, up to 256 rows, and the Lamport kernel in all
+other cases.
+
+| Variable | Effect |
+|---|---|
+| `AITER_CUSTOM_AR_ATTN_RES_MAX_ROWS` | The largest number of rows. It also sets the size of the inbox: `(3 * N + 5) * 16` KiB for each row. `0` turns the kernel off. At TP8, which is not measured, the kernel is off until you set a number. |
+
+The limit for waits is the same as in the exact two-shot. To test and time the
+kernel, run `op_tests/multigpu_tests/test_fused_ar_attn_res_lamport.py`.
 
 ### Mesh
 

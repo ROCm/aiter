@@ -11,7 +11,8 @@ the dense activation, each BF16 row against the dense output -- for both tile sh
 
 The row counts cover every V4.1-Flash tuned M bucket of the gate_up (N 4608, K 5120) and down (N 5120, K 2304)
 GEMMs up to 512 (the small-input route's rows a rank, where the kernel computes the shared expert) on both sides
-of each boundary, and a few past it.
+of each boundary, and a few past it. Rows whose tuned dense kernels cannot be reproduced by the shared tiles
+exercise the dense chain only.
 """
 
 import argparse
@@ -122,7 +123,9 @@ def _rows_to_frag(a, s, tiles, bm):
 
 def run_tile(which, ksplit, tile, tensors, rows):
     """One standalone shared GEMM (v41_shared_expert.compile_v41_shared_test): ``which`` 1 GEMM1, 2 GEMM2."""
-    bm, g1_cols, g2_cols = tile
+    bm, g1_cols, g2_cols = tile[:3]
+    nw = tile[3] if len(tile) > 3 else 4
+    ring = tuple(tile[4:8]) if len(tile) > 4 else None
     key = (which, ksplit, tile)
     if key not in _launchers:
         _launchers[key] = v41.compile_v41_shared_test(
@@ -134,6 +137,8 @@ def run_tile(which, ksplit, tile, tensors, rows):
             bm=bm,
             g1_cols=g1_cols,
             g2_cols=g2_cols,
+            nw=nw,
+            ring=ring,
         )
     exe, n_units = _launchers[key]
     tiles = (rows + bm - 1) // bm
@@ -170,10 +175,7 @@ def test_v41_shared_tiles(rows, tile):
     ksplit = v41.dense_gate_up_ksplit(rows, MODEL_DIM, INTER_DIM)
     ret = {"gfx": get_gfx_runtime(), "ksplit": ksplit}
     if ksplit == 0:
-        # The dense table runs a kernel the tiles do not reproduce here: the kernel runs those calls dense.
-        assert (
-            rows > 512
-        ), f"rows={rows}: the V4.1-Flash tuned table should give the tiles a split"
+        # These rows use the dense chain in production even within the small-input range.
         return ret
     tiles = (rows + bm - 1) // bm
     q = torch.zeros(tiles * bm * INTER_DIM, dtype=torch.uint8, device=device)
@@ -228,14 +230,20 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=list(v41.SHARED_TILES),
-        help="tiles (m-tile rows, GEMM1 unit columns, GEMM2 unit columns), e.g. -t 32,64,128",
+        help="tiles (m-tile rows, GEMM1 unit columns, GEMM2 unit columns[, waves[, GEMM1 weight lookahead,\n"
+        "GEMM1 ring stages, GEMM2 weight lookahead, GEMM2 ring stages]]), e.g. -t 32,64,128; the large-input\n"
+        "kernel's 8-wave tile is -t 64,256,512,8",
     )
     args = parser.parse_args()
-    df = [
+    results = [
         test_v41_shared_tiles(rows, tuple(tile))
         for tile, rows in itertools.product(args.tile, args.rows)
     ]
-    df = pd.DataFrame(df)
+    if args.rows == ROWS:
+        assert any(
+            result["rows"] <= 512 and result["ksplit"] for result in results
+        ), "The default sweep must compare shared tiles against a dense kernel"
+    df = pd.DataFrame(results)
     aiter.logger.info(
         "v41 shared tiles vs dense (markdown):\n%s", df.to_markdown(index=False)
     )

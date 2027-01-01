@@ -171,7 +171,7 @@ t "a refuter fault reaches the triage" "$(refuter_site 1)" "agent_fail refuter 1
 
 echo "[refuter-timeout downgrade]"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-printf 'NONE AVAILABLE -- the refuter did not finish within 2400s on this box\n' > "$tmp/independent.txt"
+printf 'NONE AVAILABLE -- the refuter did not finish within 3300s on this box\n' > "$tmp/independent.txt"
 
 # The downgrade applies exactly the sed run_one.sh uses.
 printf 'Review (advisory): \342\232\240 NEEDS WORK\n\342\232\240 a reported finding\n' > "$tmp/card.md"
