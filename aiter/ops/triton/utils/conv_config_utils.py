@@ -39,6 +39,13 @@ CONV_STANDARD_M_BOUNDS: tuple[int, ...] = (
 )
 
 
+def format_shape_key_1d(
+    batch: int, dim: int, tokens: int, width: int, dtype: str
+) -> str:
+    """Key for a causal Conv1d launch, with total packed tokens for prefill."""
+    return f"B={batch},D={dim},T={tokens},W={width},{dtype}"
+
+
 def format_shape_key(
     N: int,
     C: int,
