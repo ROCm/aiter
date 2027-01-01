@@ -19,7 +19,11 @@ from aiter.ops.triton._triton_kernels.conv.causal_conv1d_update_single_token imp
     _causal_conv1d_update_single_token_kernel,
     _reshape_causal_conv1d_update_single_token_kernel,
 )
-from aiter.ops.triton.utils.conv_config_utils import get_conv_config
+from aiter.ops.triton.utils.conv_config_utils import (
+    format_shape_key_1d,
+    get_conv_config,
+    has_conv_config,
+)
 
 
 def _default_conv_state_indices(batch: int, device: torch.device) -> torch.Tensor:
@@ -277,20 +281,13 @@ def fused_reshape_causal_conv1d_update_single_token(
     BLOCK_Z = 512
     num_program_write_z = triton.cdiv(num_v_heads * head_v_dim, BLOCK_Z)
 
-    layout = "SD" if conv_state.stride(1) == 1 else "DS"
-    config = get_conv_config(
-        "FUSED_RESHAPE_CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN",
-        shape_key=f"B={batch},D={dim},T={seqlen},W={width},{x.dtype}",
-        variants=(f"{qkvz_layout}_{layout}", layout),
-    )
-
     def grid(META):
         return (
             batch,
             1 + num_program_write_z + triton.cdiv(dim, META["BLOCK_N"]),
         )
 
-    _reshape_causal_conv1d_update_single_token_kernel[grid](
+    args = (
         x,
         ba,
         z_out,
@@ -334,16 +331,30 @@ def fused_reshape_causal_conv1d_update_single_token(
         pad_slot_id,
         num_program_write_z,
         BLOCK_Z,
-        HV=HV,
-        HAS_BIAS=bias is not None,
-        KERNEL_WIDTH=width,
-        SILU_ACTIVATION=activation in ["silu", "swish"],
-        IS_APC_ENABLED=block_idx_last_scheduled_token is not None,
-        NP2_STATELEN=np2_statelen,
-        USE_PAD_SLOT=pad_slot_id is not None,
-        INTERLEAVED_QKVZ=interleaved,
-        **config,
     )
+    meta = {
+        "HV": HV,
+        "HAS_BIAS": bias is not None,
+        "KERNEL_WIDTH": width,
+        "SILU_ACTIVATION": activation in ["silu", "swish"],
+        "IS_APC_ENABLED": block_idx_last_scheduled_token is not None,
+        "NP2_STATELEN": np2_statelen,
+        "USE_PAD_SLOT": pad_slot_id is not None,
+        "INTERLEAVED_QKVZ": interleaved,
+    }
+    config_name = "FUSED_RESHAPE_CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN"
+    if has_conv_config(config_name):
+        layout = "SD" if conv_state.stride(1) == 1 else "DS"
+        config = get_conv_config(
+            config_name,
+            shape_key=format_shape_key_1d(batch, dim, seqlen, width, str(x.dtype)),
+            variants=(f"{qkvz_layout}_{layout}", layout),
+        )
+        _reshape_causal_conv1d_update_single_token_kernel[grid](*args, **meta, **config)
+    else:
+        _reshape_causal_conv1d_update_single_token_kernel[grid](
+            *args, **meta, BLOCK_N=256
+        )
     if unsqueeze:
         out = out.squeeze(-1)
     z_out = z_out.view(original_z_shape)
