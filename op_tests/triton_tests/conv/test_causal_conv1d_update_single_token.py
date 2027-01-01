@@ -593,9 +593,10 @@ def test_causal_conv1d_update_single_token_config_per_arch(
 
 
 @cuda_ok
-@pytest.mark.parametrize("batch", [128, 256])
+@pytest.mark.parametrize("batch", [128, 256, 512])
+@pytest.mark.parametrize("state_layout", ["SD", "DS"])
 @pytest.mark.parametrize("layout", ["flat", "interleaved"])
-def test_fused_reshape_causal_conv1d_bf16(batch, layout):
+def test_fused_reshape_causal_conv1d_bf16(batch, layout, state_layout):
     torch.manual_seed(0)
     kwargs = {"device": "cuda", "dtype": torch.bfloat16}
     q, k = torch.randn(2, batch, 16, 128, **kwargs)
@@ -609,7 +610,7 @@ def test_fused_reshape_causal_conv1d_bf16(batch, layout):
         x = torch.cat((q, k, v, z), dim=2).flatten(1)
         ba = torch.cat((b, a), dim=2).flatten(1)
     weight = torch.randn(8192, 4, **kwargs)
-    state = torch.randn(batch, 3, 8192, **kwargs).transpose(1, 2)
+    state = _conv_state_in_layout(torch.randn(batch, 8192, 3, **kwargs), state_layout)
     window = torch.cat((state, qkv.unsqueeze(-1)), dim=-1)
     expected = torch.nn.functional.silu((window.float() * weight.float()).sum(-1))
     z_out = torch.empty(batch, 32, 128, **kwargs)

@@ -277,9 +277,11 @@ def fused_reshape_causal_conv1d_update_single_token(
     BLOCK_Z = 512
     num_program_write_z = triton.cdiv(num_v_heads * head_v_dim, BLOCK_Z)
 
+    layout = "SD" if conv_state.stride(1) == 1 else "DS"
     config = get_conv_config(
         "FUSED_RESHAPE_CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN",
         shape_key=f"B={batch},D={dim},T={seqlen},W={width},{x.dtype}",
+        variants=(f"{qkvz_layout}_{layout}", layout),
     )
 
     def grid(META):
