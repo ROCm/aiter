@@ -468,8 +468,10 @@ void fused_qk_rmsnorm(aiter_tensor_t& q,
                 "fused_qk_rmsnorm only supports float16 or bfloat16");
     // The kernels address element c of row r at r * stride(0) + c.
     for(const aiter_tensor_t* t : {&q, &k, &q_out, &k_out})
-        AITER_CHECK(t->stride(-1) == 1, __func__,
-                    " needs rows of adjacent elements, got a last-dim stride of ", t->stride(-1));
+        AITER_CHECK(t->stride(-1) == 1,
+                    __func__,
+                    " needs rows of adjacent elements, got a last-dim stride of ",
+                    t->stride(-1));
 
     int m        = q.size(0);
     int q_n      = q.size(1);

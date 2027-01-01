@@ -71,6 +71,16 @@ ENV_NOT_CODE = frozenset(
         # stays here and is not declared in the cache's env, since replay sets
         # it and inference leaves it unset, which would split the disk key.
         "AITER_NUM_XCDS",
+        # Read by aiter's JIT helpers, which chip_info.py (a common source)
+        # imports: the ROCm install whose tools report the arch and CU count
+        # (rocm_tools.py; HIP_PATH on Windows only), and whether a gfx11 /
+        # gfx120x WGP counts as two CUs (build_targets.py). What they select
+        # reaches an entry as the arch and CU count the fingerprint hashes. A
+        # cache whose sources include chip_info.py's imports (ATOM's mono
+        # caches) reads them.
+        "ROCM_HOME",
+        "HIP_PATH",
+        "GPU_ENABLE_WGP_MODE",
         # Read by dispatch helpers of moe_common.py (which kernels import
         # for GateMode): what they choose reaches a kernel as a factory
         # argument (the output dtype, the SwiGLU limit), which is its key.
@@ -82,6 +92,8 @@ ENV_NOT_CODE = frozenset(
         # iod_locality.mode(): whether MoE weights are placed at load time; a
         # GEMM reading a placed weight is keyed by its b_placed argument.
         "AITER_IOD_PLACE",
+        # Optional alignment probe before IOD packing.
+        "AITER_MOE_IOD_ALIGN_CHECK",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -90,6 +102,12 @@ ENV_NOT_CODE = frozenset(
 )
 
 # Lists that several caches share.
+_MOE_REDUCTION = (
+    "kernels/mxfp4_gemm_common.py",
+    "kernels/act.py",
+    "kernels/dpp_utils.py",
+    "kernels/layout_utils.py",
+)
 _A16WMIX_MOE = (
     "kernels/moe_2stage_a16wmix",
     "kernels/act.py",
@@ -380,14 +398,8 @@ AOT_CACHES = {
             "MXFP4_G2_SPART",
         ),
     },
-    "moe_reduction": {
-        "sources": (
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/act.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-        ),
-    },
+    "moe_clear_incomplete_rows": {"sources": _MOE_REDUCTION},
+    "moe_reduction": {"sources": _MOE_REDUCTION},
     "moe_silu_and_mul_fq": {
         "sources": (
             "kernels/act.py",
@@ -397,16 +409,23 @@ AOT_CACHES = {
     },
     "moe_swiglu_and_mul": {"sources": ("kernels/act.py",)},
     # gfx1250 grouped MoE
+    "iod_pack_gfx1250": {
+        "sources": ("kernels/iod/compact_math.py", "kernels/iod/device.py"),
+    },
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
             "iod_locality.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
+            "kernels/iod/compact_math.py",
             "kernels/iod/device.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/quant_utils.py",
             "../../utility/mx_types.py",
+            "kernels/gemm_a8w8_gfx1250.py",
+            "kernels/gfx1250_cluster.py",
+            "kernels/shared_expert_gfx1250.py",
         ),
         "env": (
             *_GFX1250_GEMM_ENV,
