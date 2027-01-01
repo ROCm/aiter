@@ -1320,6 +1320,19 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_qsa_sparse_paged_mqa": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/qsa_sparse_paged_mqa_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/qsa_sparse_paged_mqa.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_dsv41_indexer_query": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/dsv41_indexer_query_pybind.cu'",
