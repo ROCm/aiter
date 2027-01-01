@@ -167,6 +167,8 @@ def _check_update(
     # set seed
     seed_everything(0)
     x = torch.randn(batch, dim, seqlen, device=device, dtype=itype)
+    if channel_last:
+        x = x.transpose(1, 2).contiguous().transpose(1, 2)
     x_ref = x.clone()
     conv_state = torch.randn(batch, dim, width - 1, device=device, dtype=itype)
     if channel_last:
@@ -398,6 +400,10 @@ def test_causal_conv1d_varlen(
     assert torch.allclose(unpadded_out, out_ref_tensor, rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("batch", [128, 256])
-def test_causal_conv1d_update_bf16(batch):
-    _check_update(batch, 8192, 4, 1, False, True, torch.bfloat16, channel_last=True)
+@pytest.mark.parametrize(
+    "batch,dim,seqlen",
+    [(32, 6144, 1), (128, 8192, 1), (256, 8192, 1), (384, 4096, 4)],
+)
+@pytest.mark.parametrize("channel_last", [True, False])
+def test_causal_conv1d_update_bf16(batch, dim, seqlen, channel_last):
+    _check_update(batch, dim, 4, seqlen, False, True, torch.bfloat16, channel_last)

@@ -351,11 +351,14 @@ def causal_conv1d_update(
         state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
 
-    # Only use shape-specific tiles for channel-contiguous input and state.
     shape_key = None
-    if conv_state.stride(1) == 1 and x.stride(1) == 1 and num_accepted_tokens is None:
+    if x.stride(1) == 1 and num_accepted_tokens is None:
         shape_key = f"B={batch},D={dim},T={seqlen},W={width},{x.dtype}"
-    config = get_conv_config("CAUSAL_CONV1D_UPDATE", shape_key=shape_key)
+    config = get_conv_config(
+        "CAUSAL_CONV1D_UPDATE",
+        shape_key=shape_key,
+        variants=("SD" if conv_state.stride(1) == 1 else "DS",),
+    )
 
     def grid(META):
         return (
