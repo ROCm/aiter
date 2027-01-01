@@ -1560,6 +1560,17 @@ def _mla_decode_fwd_native(
             and get_gfx() == "gfx950"
         ):
             mgc = 128
+        # gfx950 fp8 gqa16 qlen 3-4 msk0 kernel (a8w8_qh64_qseqlen4_msk0) does the same
+        # with SUB_KV=64 tiles.
+        if (
+            nhead == 16
+            and q.dtype == dtypes.fp8
+            and kv_buffer.dtype == dtypes.fp8
+            and max_seqlen_q in (3, 4)
+            and not causal
+            and get_gfx_runtime() == "gfx950"
+        ):
+            mgc = 64
 
         # QH64's BF16 direct-output epilogue does not write LSE. Request FP32
         # partials and merge even a single split when the caller needs LSE.
