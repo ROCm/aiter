@@ -10,21 +10,33 @@ from pathlib import Path
 
 ROOT = Path.cwd()
 CONTAINER = f"aiter_revert_fast_{os.environ.get('GITHUB_RUN_ID', 'local')}"
+# Set when the image is already the job container, so there is no Docker daemon.
+IN_JOB_CONTAINER = os.environ.get("IN_JOB_CONTAINER", "").lower() == "true"
 
 
 def run(
-    args: list[str], *, check: bool = True, timeout: int | None = None
+    args: list[str],
+    *,
+    check: bool = True,
+    timeout: int | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     print("+ " + " ".join(shlex.quote(arg) for arg in args), flush=True)
-    proc = subprocess.run(args, cwd=ROOT, text=True, timeout=timeout, check=False)
+    proc = subprocess.run(
+        args, cwd=ROOT, text=True, timeout=timeout, check=False, env=env
+    )
     if check and proc.returncode != 0:
         raise SystemExit(proc.returncode)
     return proc
 
 
-def docker_exec(
+def container_exec(
     command: str, *, extra_env: dict[str, str] | None = None, timeout: int | None = None
 ) -> None:
+    if IN_JOB_CONTAINER:
+        env = {**os.environ, **(extra_env or {})}
+        run(["bash", "-lc", command], timeout=timeout, env=env)
+        return
     args = ["docker", "exec", "-w", "/workspace"]
     for key, value in (extra_env or {}).items():
         args.extend(["-e", f"{key}={value}"])
@@ -74,17 +86,10 @@ def ensure_log_header(test_files: list[str], mori_smoke: bool) -> None:
         log.write("\n")
 
 
-def main() -> int:
+def start_container() -> None:
     docker_image = os.environ.get("DOCKER_IMAGE", "").strip()
     if not docker_image:
         raise SystemExit("DOCKER_IMAGE is not set")
-
-    mori_smoke = os.environ.get("MORI_SMOKE", "").lower() == "true"
-    test_files = split_test_files(os.environ.get("TEST_FILES", ""))
-    if not mori_smoke and not test_files:
-        raise SystemExit("Either TEST_FILES must be set or MORI_SMOKE must be true")
-
-    ensure_log_header(test_files, mori_smoke)
 
     if run(["docker", "image", "inspect", docker_image], check=False).returncode != 0:
         run(
@@ -117,7 +122,21 @@ def main() -> int:
     docker_run.append(docker_image)
     run(docker_run)
 
-    docker_exec(
+
+def main() -> int:
+    mori_smoke = os.environ.get("MORI_SMOKE", "").lower() == "true"
+    test_files = split_test_files(os.environ.get("TEST_FILES", ""))
+    if not mori_smoke and not test_files:
+        raise SystemExit("Either TEST_FILES must be set or MORI_SMOKE must be true")
+
+    ensure_log_header(test_files, mori_smoke)
+
+    if IN_JOB_CONTAINER:
+        os.environ["TRITON_WHEEL_DIR"] = str(ROOT / "triton_wheels")
+    else:
+        start_container()
+
+    container_exec(
         """
         set -euo pipefail
         pip uninstall -y amd-aiter aiter || true
@@ -135,13 +154,13 @@ def main() -> int:
     )
 
     if mori_smoke:
-        docker_exec(
+        container_exec(
             "pip install 'amd-mori==1.2.5' && "
             "set -o pipefail; timeout 25m python3 op_tests/multigpu_tests/test_mori_smoke.py 2>&1 | tee -a latest_test.log",
             timeout=2100,
         )
     if test_files:
-        docker_exec(
+        container_exec(
             "set -o pipefail; "
             "./.github/scripts/aiter_test.sh 2>&1 | tee -a latest_test.log",
             extra_env={"AITER_TEST": " ".join(test_files)},
