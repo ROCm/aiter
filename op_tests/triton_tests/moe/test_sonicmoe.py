@@ -200,7 +200,18 @@ def test_topk_routing_large_k(top_k):
 )
 def test_grouped_gemm_qwen3(monkeypatch, n, k, gather, wgrad):
     monkeypatch.setenv("SONIC_MOE_USE_QWEN3_TUNED_GEMM", "1")
-    experts, rows = 16, 32
+    _check_grouped_gemm(n, k, gather, wgrad, experts=16, rows=32)
+
+
+@pytest.mark.parametrize("n", [512, 2304], ids=["medium_NK", "large_NK"])
+@pytest.mark.parametrize("wgrad", [False, True], ids=["forward", "wgrad"])
+def test_grouped_gemm_defaults(monkeypatch, n, wgrad):
+    monkeypatch.setenv("SONIC_MOE_USE_QWEN3_TUNED_GEMM", "0")
+    # Exercise a second forward tile with just one valid row on gfx1100.
+    _check_grouped_gemm(n, k=256, gather=False, wgrad=wgrad, experts=2, rows=257)
+
+
+def _check_grouped_gemm(n, k, gather, wgrad, experts, rows):
     tokens = experts * rows
     offsets = torch.arange(experts + 1, device="cuda", dtype=torch.int32) * rows
     a = torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16) * 0.02
