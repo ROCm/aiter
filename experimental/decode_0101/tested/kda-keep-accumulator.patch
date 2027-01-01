@@ -1,0 +1,16 @@
+--- a/aiter/ops/flydsl/kernels/kda/replay_decode_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/kda/replay_decode_gfx1250.py
+@@ -611,7 +611,12 @@
+         u = fx.Vector.filled((8,), 0.0, F32)
+         for j in range(4):
+             left, right = operands(j)
+-            u = _product_bf16(left, right, u)
++            previous = u
++            u = _product_bf16(left, right, previous)
++            if j:
++                # Keep C live across its WMMA to prevent the gfx1250 accumulator
++                # forwarding hazard (LLVM #250127). Verify C and D in final ISA.
++                _use(previous)
+         slope = exp2(a_log * F32(LOG2E)) * F32(-LOG2E)
+         for t in range(count):
+             x = exp2(slope * (_round_bf16(u[t]) + bias))

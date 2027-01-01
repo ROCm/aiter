@@ -1,0 +1,1731 @@
+--- a/aiter/ops/flydsl/kernels/comm/oproj_allreduce_attn_res.py
++++ b/aiter/ops/flydsl/kernels/comm/oproj_allreduce_attn_res.py
+@@ -0,0 +1,1341 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""gfx1250 1-launch fused output_proj (BF16 TDM GEMM) + Lamport Push AllReduce +
++Attention Residual + Post-LN (+ optional per-token FP8 quant) for decode M = 1..288.
++
++Architecture (grid=(256, 1, 1), block=(224, 1, 1) = 7 waves, cluster=(1, 1, 1)):
++- Hidden width is 7168 BF16 (14336 B <= 16384 B SLOT_BYTES); K is 3072 (TP4) or
++  1536 (TP8). Every physical wave owns 4 packs of 16 B (2048 B = 2 virtual waves of
++  14-wave AllReduceAttnRes), and all cross-wave reductions reproduce the exact
++  14-virtual-wave IEEE-754 tree of AllReduceAttnRes for strict 0-ULP parity on
++  AR + AttnRes + Post-LN (+ FP8 quant).
++- Phase 1 (CTAs 0..223, waves 0..3): 1-round BF16 TDM GEMM with mandatory v_nop
++  immediately behind every tensor_load_to_lds and >= 2 distinct accumulators/wave
++  (0 LLVM #250127 hazards). Epilogue stages into LDS for 64 B (1-hop) or 128 B
++  (2-hop RS) full-cache-line coalesced SCOPE_SYS Lamport pushes (ZERO .wt/.cg).
++- Phase 2 (2-hop only, CTAs 0..n_own-1, waves 0..6): RS owner awaits all world_size
++  ranks via scalar s_load_b32 scope:SCOPE_SYS pre-poll + vector SCOPE_SYS Lamport
++  _late_lanes verification, sums in deterministic FP32 rank order 0..world_size-1
++  with 1 BF16 round, and pushes to all ranks' AG slots.
++- Phase 3 (CTAs 224..255 concurrently + disjoint transitioning CTAs when needed,
++  waves 0..6): pre-scores block_residual rows in parallel with o_proj + xGMI, awaits
++  Lamport inbox via scalar s_load_b32 scope:SCOPE_SYS pre-poll + vector _late_lanes,
++  finishes exact 0-ULP AttnRes + Post-LN, and causally advances per-row calls_at[row].
++"""
++
++import math
++from dataclasses import dataclass
++from functools import partial, reduce
++from operator import or_
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import arith, llvm, vector
++from flydsl._mlir.dialects import rocdl as raw_rocdl
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import const_expr, gpu, range_constexpr, rocdl, tdm_ops
++from flydsl.expr import math as fmath
++from flydsl.expr.typing import T
++
++from ..communication_ops_utils import (
++    load_i32_lds,
++    store_i32_lds,
++    wave_uniform_i32,
++)
++from ..kernels_common import pin_i32
++from ..tensor_shim import (
++    AITER_FLYDSL_KERNARG_PRELOAD,
++    AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
++)
++from .allreduce_attn_res import MAX_BLOCK_ROWS, _add, _anew, _f32, _fill, _maxnum, _minnum
++from .row_exchange import (
++    CALLS,
++    PACK_I32,
++    PACK_ROW,
++    SLOT_BYTES,
++    await_late,
++    fence,
++    lds_barrier,
++    report_timeout,
++    row_inbox_bytes,
++)
++from .transport import (
++    _buffer_load,
++    _buffer_ptr,
++    _buffer_store,
++    atom_bf16_to_f32,
++    atom_f32_to_bf16,
++)
++from .two_shot_allreduce import _PENDING_U32, _SCOPE_DEV, _SCOPE_SYS, WAVE, _mark_sent
++
++_LOG2E = math.log2(math.e)
++
++HIDDEN = 7168
++ROW_BYTES = HIDDEN * 2  # 14336 B <= 16384 B SLOT_BYTES
++PHYS_WAVES = 7
++VIRT_WAVES = 14
++PACKS = 4  # 7 waves * 4 packs * 512 B = 14336 B
++THREADS = PHYS_WAVES * WAVE  # 224
++GRID_BLOCKS = 256
++GEMM_BLOCKS = 224
++GEMM_WAVES = 4
++RING_K = 128
++RING_STEPS = RING_K // 32  # 4 WMMA K-steps per stage
++RING_PITCH = RING_K * 2 + 16  # 272 B (odd mult of 16 B -> zero bank conflicts)
++RING_DROP = 0x7FFFFFFF  # > inbox_bytes (~76.5 MiB TP4 / 130.5 MiB TP8) -> dropped
++DIRECT_AHEAD = 6
++_VIRT_REDUCE_BYTES = 4 * VIRT_WAVES * WAVE * 4  # 7168 B (matches AllReduceAttnRes)
++
++
++@dataclass(frozen=True)
++class OProjARConfig:
++    """Compile-time configuration of one fused o_proj + AR + AttnRes variant."""
++
++    world_size: int
++    rank: int
++    k_dim: int
++    max_rows: int
++    mode: str  # "direct16", "ring64", "ring128", "ring160_2hop"
++    quant_fp8: bool = False
++
++    def __post_init__(self):
++        if self.world_size not in (2, 4, 8) or not 0 <= self.rank < self.world_size:
++            raise ValueError(f"bad rank {self.rank} of {self.world_size}")
++        if self.k_dim <= 0 or self.k_dim % RING_K != 0:
++            raise ValueError(f"k_dim must be a positive multiple of {RING_K}, got {self.k_dim}")
++        if self.max_rows <= 0 or self.max_rows % 8 != 0:
++            raise ValueError(f"max_rows must be a positive multiple of 8, got {self.max_rows}")
++        if self.mode not in ("direct16", "ring64", "ring128", "ring160_2hop"):
++            raise ValueError(f"unknown mode {self.mode!r}")
++
++    @property
++    def two_hops(self) -> bool:
++        return self.mode == "ring160_2hop"
++
++    @property
++    def rows_per_block(self) -> int:
++        return 1 if self.mode == "direct16" else 2
++
++    @property
++    def peers(self) -> list[int]:
++        n = self.world_size
++        return [(self.rank + 1 + d) % n for d in range(n - 1)]
++
++    @property
++    def all_ranks_push_order(self) -> list[int]:
++        return [*self.peers, self.rank]
++
++    @property
++    def inbox_bytes(self) -> int:
++        return row_inbox_bytes(self.world_size, self.max_rows)
++
++    @property
++    def lds_bytes(self) -> int:
++        if self.mode == "direct16":
++            steps = self.k_dim // (32 * GEMM_WAVES)
++            parts = next(
++                c for c in (4, 3, 2, 1) if steps % c == 0 and steps // c >= min(4, steps)
++            )
++            ks = steps // parts
++            pitch = ks * 64 + 16
++            wave_bytes = parts * (16 + 32) * pitch
++            total = GEMM_WAVES * wave_bytes + GEMM_WAVES * 1 * 2 * 1024
++            return max(total, _VIRT_REDUCE_BYTES)
++        tm, tn, slots = self.ring_params
++        return max(slots * (tm + tn) * RING_PITCH, _VIRT_REDUCE_BYTES)
++
++    @property
++    def ring_params(self) -> tuple[int, int, int]:
++        if self.mode == "ring64":
++            return (64, 32, 6)
++        if self.mode == "ring128":
++            return (128, 32, 5)
++        if self.mode == "ring160_2hop":
++            return (160, 64, 4)
++        raise ValueError(f"mode {self.mode} is not ring")
++
++    @property
++    def tag(self) -> str:
++        q = "fp8" if self.quant_fp8 else "bf16"
++        return (
++            f"oproj_ar_attnres_{self.mode}_ws{self.world_size}_r{self.rank}"
++            f"_k{self.k_dim}_m{self.max_rows}_{q}"
++        )
++
++
++def _vec(n, ty):
++    return ir.VectorType.get([n], ty)
++
++
++def _s_load_i32_dev(addr_i64) -> fx.Int32:
++    """Scalar s_load_b32 with scope:SCOPE_DEV (wave-uniform state read)."""
++    op = llvm.InlineAsmOp(
++        res=T.i32,
++        operands_=[fx.as_ir_value(fx.Int64(addr_i64))],
++        asm_string="s_load_b32 $0, $1, 0x0 scope:SCOPE_DEV\n\ts_wait_kmcnt 0x0",
++        constraints="=&s,s,~{memory}",
++        has_side_effects=True,
++        is_align_stack=False,
++    )
++    return fx.Int32(op.res)
++
++
++def _s_load_i32_sys_batch(addrs) -> list[fx.Int32]:
++    """Batch scalar s_load_b32 scope:SCOPE_SYS polls with one s_wait_kmcnt 0x0."""
++    n = len(addrs)
++    lines = [f"s_load_b32 ${i}, ${n + i}, 0x0 scope:SCOPE_SYS" for i in range(n)]
++    asm_str = "\n\t".join([*lines, "s_wait_kmcnt 0x0"])
++    constraints = ",".join(["=&s"] * n + ["s"] * n + ["~{memory}"])
++    operands = [fx.as_ir_value(fx.Int64(a)) for a in addrs]
++    if n == 1:
++        op = llvm.InlineAsmOp(
++            res=T.i32,
++            operands_=operands,
++            asm_string=asm_str,
++            constraints=constraints,
++            has_side_effects=True,
++            is_align_stack=False,
++        )
++        return [fx.Int32(op.res)]
++    op = llvm.InlineAsmOp(
++        res=llvm.StructType.get_literal([T.i32] * n),
++        operands_=operands,
++        asm_string=asm_str,
++        constraints=constraints,
++        has_side_effects=True,
++        is_align_stack=False,
++    )
++    return [fx.Int32(llvm.extractvalue(T.i32, op.res, [i])) for i in range(n)]
++
++
++def _pin_vec(v):
++    """Pin an LLVM vector value in VGPRs across scheduling boundaries."""
++    llvm.inline_asm(None, [v], "", "v", has_side_effects=True)
++
++
++def _dot_pair(a2, b2):
++    """Exact 2-pack dot product matching one virtual wave of 14-wave AllReduceAttnRes."""
++    parts = []
++    for x, y in zip(a2, b2):
++        acc = x[0] * y[0]
++        for j in range(1, 8):
++            acc = fmath.fma(x[j], y[j], acc)
++        parts.append(acc)
++    return parts[0] + parts[1]
++
++
++def _over_block_exact14(op, addr, wave, lane, vals_lo, vals_hi):
++    """Exact 14-virtual-wave block reduction inside 7 physical waves.
++
++    Physical wave `w` holds virtual wave `2*w` in `vals_lo` (packs 0,1) and virtual
++    wave `2*w + 1` in `vals_hi` (packs 2,3). Produces bit-identical FP32 outputs to
++    `_over_block(..., waves=14, ...)` in `allreduce_attn_res.py`.
++    """
++    count = len(vals_lo)
++    pad = (1 << (count - 1).bit_length()) - count
++    shift0 = WAVE // 2
++
++    def _lane_butterfly(values):
++        vals = list(values) + [fx.Float32(0.0)] * pad
++        shift = shift0
++        while len(vals) > 1:
++            half = len(vals) // 2
++            upper = (lane & fx.Int32(shift)) != fx.Int32(0)
++            pairs = list(zip(vals[:half], vals[half:]))
++            keep = [upper.select(high, low) for low, high in pairs]
++            give = [upper.select(low, high) for low, high in pairs]
++            vals = [op(k, g.shuffle_xor(shift, WAVE)) for k, g in zip(keep, give)]
++            shift //= 2
++        copies = 2 * shift
++        shifts = [copies >> n for n in range(1, copies.bit_length())]
++        v = vals[0]
++        for n in shifts:
++            v = op(v, v.shuffle_xor(n, WAVE))
++        return v, copies, shifts
++
++    v_lo, copies, shifts = _lane_butterfly(vals_lo)
++    v_hi, _, _ = _lane_butterfly(vals_hi)
++
++    def _word(vw):
++        return addr + fx.Int64((vw * fx.Int32(WAVE) + lane) * fx.Int32(4))
++
++    vw0 = wave * fx.Int32(2)
++    store_i32_lds(_word(vw0), v_lo.bitcast(fx.Int32))
++    store_i32_lds(_word(vw0 + fx.Int32(1)), v_hi.bitcast(fx.Int32))
++    lds_barrier()
++
++    step = -(-VIRT_WAVES // copies)
++    first = (lane & fx.Int32(copies - 1)) * fx.Int32(step)
++    got = []
++    for n in range(step):
++        w = first + fx.Int32(n)
++        there = w < fx.Int32(VIRT_WAVES)
++        v = load_i32_lds(_word(there.select(w, fx.Int32(0)))).bitcast(fx.Float32)
++        got.append(there.select(v, fx.Float32(0.0)))
++    total = reduce(op, got)
++    for n in shifts:
++        total = op(total, total.shuffle_xor(n, WAVE))
++    val_ir = total.ir_value()
++    return [
++        fx.Float32(rocdl.readlane(T.f32, val_ir, fx.Int32(n * copies).ir_value()))
++        for n in range(count)
++    ]
++
++
++@ASTRewriter.transform
++def _scalar_probe_wait(probe_addrs, active_flags, patience):
++    """Stage-1 scalar s_load_b32 scope:SCOPE_SYS pre-poll with bounded watchdog.
++
++    Each wave polls one representative dword per pending slot using scalar
++    s_load_b32 scope:SCOPE_SYS + s_sleep(1), avoiding vector fabric flooding while
++    o_proj and xGMI are in flight. Stage-2 vector await_late still verifies every
++    single dword of every lane.
++    """
++
++    def _any_pending():
++        words = _s_load_i32_sys_batch(probe_addrs)
++        pend = fx.Int32(0)
++        for w_i32, act in zip(words, active_flags):
++            w = w_i32.bitcast(fx.Uint32)
++            if const_expr(act is True):
++                p = (w >= fx.Uint32(_PENDING_U32)).select(fx.Int32(1), fx.Int32(0))
++            else:
++                p = (act & (w >= fx.Uint32(_PENDING_U32))).select(
++                    fx.Int32(1), fx.Int32(0)
++                )
++            pend = pend | p
++        return pend
++
++    left = patience
++    if left > fx.Int32(0):
++        pend = _any_pending()
++        while (pend != fx.Int32(0)) & (left > fx.Int32(0)):
++            rocdl.s_sleep(1)
++            fence()
++            pend = _any_pending()
++            left = left - fx.Int32(1)
++    return (left > fx.Int32(0)).select(patience, fx.Int32(0))
++
++
++def _sized(there, size):
++    if there is True:
++        return fx.Int32(size)
++    return there.select(fx.Int32(size), fx.Int32(0))
++
++
++def make_oproj_allreduce_attn_res_kernel(cfg: OProjARConfig):
++    """Build one compiled FlyDSL launch wrapper for `cfg`."""
++    ws = cfg.world_size
++    rank = cfg.rank
++    k_dim = cfg.k_dim
++    max_rows = cfg.max_rows
++    two_hops = cfg.two_hops
++    rpb = cfg.rows_per_block
++    quant_fp8 = cfg.quant_fp8
++    peers = cfg.peers
++    push_ranks = cfg.all_ranks_push_order
++    inbox_bytes = cfg.inbox_bytes
++    lds_bytes = cfg.lds_bytes
++    inv_h = 1.0 / HIDDEN
++    each_row = range(rpb)
++    sums_area, tops_area = 2, 3
++
++    # Reuse exact row_state_i32(max_rows) layout:
++    #   [0 .. max_rows-1]:            1-hop per-row calls_at
++    #   [max_rows .. 2*max_rows-1]:   (unused by fused kernel; kept for ABI parity)
++    #   [2*max_rows .. 3*max_rows-1]: 2-hop per-row calls_at
++    #   [3*max_rows]:                 error_at
++    #   [3*max_rows+2 .. +3]:         host_error_ptr (i64)
++    calls_base = 2 * max_rows if two_hops else 0
++    error_at = 3 * max_rows
++    rs_first_slot = 3 * ws * max_rows
++    rs_per_bank = max_rows // ws
++    ag_first_slot = (3 * ws + 3) * max_rows
++
++    @fx.struct
++    class Shared:
++        data: fx.Array[fx.Int32, lds_bytes // 4, 256]
++
++    name = cfg.tag
++
++    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
++    def oproj_ar_attn_res(
++        x_ptr: fx.Int64,
++        w_ptr: fx.Int64,
++        state_ptr: fx.Int64,
++        blocks_ptr: fx.Int64,
++        prefix_ptr: fx.Int64,
++        norm_ptr: fx.Int64,
++        qk_ptr: fx.Int64,
++        out_norm_ptr: fx.Int64,
++        inbox0: fx.Int64,
++        inbox1: fx.Int64,
++        inbox2: fx.Int64,
++        inbox3: fx.Int64,
++        block_stride: fx.Int32,
++        meta: fx.Int32,
++        limit: fx.Int32,
++        eps: fx.Float32,
++        inbox4: fx.Int64,
++        inbox5: fx.Int64,
++        inbox6: fx.Int64,
++        inbox7: fx.Int64,
++        ar_ptr: fx.Int64,
++        out_ptr: fx.Int64,
++        scale_ptr: fx.Int64,
++        out_eps: fx.Float32,
++        quant_max: fx.Float32,
++    ):
++        raw, i32, i64 = fx.as_ir_value, fx.Int32, fx.Int64
++        v4i, v8i = _vec(4, T.i32), _vec(8, T.i32)
++        v8b, v16b = _vec(8, T.bf16), _vec(16, T.bf16)
++        v4f, v8f = _vec(4, T.f32), _vec(8, T.f32)
++        ptr3 = llvm.PointerType.get(address_space=3)
++        nuw = arith.IntegerOverflowFlags.nuw
++
++        inboxes = [inbox0, inbox1, inbox2, inbox3, inbox4, inbox5, inbox6, inbox7]
++        n_blocks = meta & i32(0xFF)
++        write_at = ((meta >> i32(8)) & i32(0xFF)) - i32(1)
++        n_rows = (meta >> i32(16)) & i32(0xFFFF)
++
++        bid = i32(gpu.block_id("x"))
++        tid = i32(gpu.thread_id("x"))
++        lane = tid & i32(WAVE - 1)
++        wave = wave_uniform_i32(tid >> i32(5))
++
++        shared = fx.SharedAllocator(static=True).allocate(Shared).peek()
++        lds_i64 = i64(fx.ptrtoint(shared.data.ptr))
++        lds_i32 = i32(fx.ptrtoint(shared.data.ptr))
++
++        at_lane = lane * i32(PACK_I32)
++        wave_piece = i64(wave) * i64(PACKS * PACK_ROW)  # wave * 2048 B
++        probe_off = wave_piece + i64(PACKS * PACK_ROW - 4)  # last dword of wave slice
++
++        # ---- Low-level LDS & TDM helpers ----
++        def lds_ptr(off32):
++            return llvm.inttoptr(ptr3, raw(off32))
++
++        def add32(v, c):
++            return arith.addi(raw(v), raw(i32(c)), overflow_flags=nuw)
++
++        def ds_load_v8b(off32):
++            return llvm.load(v8b, lds_ptr(off32), alignment=16)
++
++        def ds_load_v4i(off32):
++            return llvm.load(v4i, lds_ptr(off32), alignment=16)
++
++        def ds_store_v4i(val, off32):
++            llvm.store(val, lds_ptr(off32), alignment=16)
++
++        z4, z8 = tdm_ops._zero_dgroup_v4i32(), tdm_ops._zero_dgroup_v8i32()
++
++        def tdm_load(dst_lds, addr64, g1, policy):
++            lo = i32(arith.trunci(T.i32, raw(addr64)))
++            hi = i32(arith.trunci(T.i32, arith.shrui(raw(addr64), raw(i64(32)))))
++            g0 = vector.from_elements(
++                v4i,
++                [raw(i32(1)), raw(dst_lds), raw(lo), raw((hi & 0x01FFFFFF) | i32(-(1 << 31)))],
++            )
++            rocdl.sched_barrier(0)
++            rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=policy)
++            # Mandatory gfx1250 context-save workaround: v_nop immediately after
++            # every tensor_load_to_lds, pinning [g0, g1] so LLVM cannot reorder.
++            rocdl.sched_barrier(0)
++            llvm.inline_asm(None, [g0, g1], "v_nop", "s,s", has_side_effects=True)
++            rocdl.sched_barrier(0)
++
++        # ---- Comm / Inbox helpers (SCOPE_SYS only, ZERO .wt/.cg) ----
++        def _state_buf():
++            return _buffer_ptr(state_ptr, T.i32, 4)
++
++        def _pack_at(k):
++            return at_lane + i32(k * WAVE * PACK_I32)
++
++        def _load_packs(buf, off=0, policy=0):
++            return [
++                _buffer_load(buf, _pack_at(k) + i32(off), 4, fx.Int32, policy)
++                for k in range_constexpr(PACKS)
++            ]
++
++        def _store_packs(buf, vecs, off=0, policy=0):
++            for k, vec in enumerate(vecs):
++                _buffer_store(buf, _pack_at(k) + i32(off), vec, policy)
++
++        def _row_buf(ptr, row=None, here=True):
++            there = ptr != i64(0)
++            if const_expr(here is not True):
++                there = there & here
++            off = i64(0) if row is None else i64(row) * i64(ROW_BYTES)
++            return _buffer_ptr(ptr + off + wave_piece, T.i32, 16, _sized(there, ROW_BYTES))
++
++        def _inbox_slot_buf(r, slot_idx, size=SLOT_BYTES):
++            base = inboxes[r] + i64(slot_idx) * i64(SLOT_BYTES)
++            return _buffer_ptr(base + wave_piece, T.i32, 16, size)
++
++        def _own_slots_buf(slot_idx, here=True):
++            return _inbox_slot_buf(rank, slot_idx, _sized(here, ws * SLOT_BYTES))
++
++        def _addend_bank(call):
++            bank = (call < i32(3)).select(call, call - i32(3))
++            before = (bank == i32(0)).select(i32(2), bank - i32(1))
++            return bank, before
++
++        def _addends_at(bank, who):
++            if const_expr(two_hops):
++                return i32(rs_first_slot) + (bank * i32(rs_per_bank) + who) * i32(ws)
++            return (bank * i32(max_rows) + who) * i32(ws)
++
++        def _sum_at(bank, row):
++            return i32(ag_first_slot) + bank * i32(max_rows) + row
++
++        all_rank_offs = [r * SLOT_BYTES // 4 for r in range(ws)]
++
++        def _rearm(buf, offs):
++            sentinel = fx.Vector.filled((4,), -1, fx.Int32)
++            for off in offs:
++                _store_packs(buf, [sentinel] * PACKS, off, _SCOPE_SYS)
++
++        def _push_wave(bufs, vecs):
++            rocdl.sched_barrier(0)
++            for buf in bufs:
++                _store_packs(buf, vecs, 0, _SCOPE_SYS)
++            rocdl.sched_barrier(0)
++
++        def _await_and_sum_ranks(cur_buf, patience, here=True):
++            """Await & accumulate all `ws` ranks in deterministic FP32 order 0..ws-1,
++            1 rank at a time (16 VGPRs peak instead of ws*16!), 1 BF16 rounding."""
++            awaited = None if const_expr(here is True) else [_sized(here, -1)]
++            accs = [_fill(0.0)] * PACKS
++            for r in range_constexpr(ws):
++                ld = partial(_load_packs, cur_buf, all_rank_offs[r], _SCOPE_SYS)
++                fence()
++                got_r, patience = await_late([ld], [ld()], patience, awaited)
++                accs = [acc + atom_bf16_to_f32(v) for acc, v in zip(accs, got_r[0])]
++                rocdl.sched_barrier(0)
++            return [atom_f32_to_bf16(acc) for acc in accs], patience
++
++        def _next_call(row_idx, call, here=True):
++            line = _buffer_ptr(
++                state_ptr + i64(calls_base + row_idx) * i64(4),
++                T.i32,
++                4,
++                _sized(here, 4),
++            )
++            nxt = call + i32(1)
++            nxt = (nxt == i32(CALLS)).select(i32(0), nxt)
++            _buffer_store(line, tid, fx.Vector.from_elements([nxt], fx.Int32), _SCOPE_DEV)
++
++        def _report(failed, patience):
++            report_timeout(_state_buf(), i32(error_at), bid + i32(1), failed, patience)
++
++        sys_aux = ir.IntegerAttr.get(T.i32, _SCOPE_SYS)
++        zero_soff = raw(i32(0))
++
++        def _make_inbox_rsrc(r):
++            return rocdl.get_buffer_rsrc(
++                _buffer_ptr(inboxes[r], T.i32, 16, i32(inbox_bytes))
++            )
++
++        def _epilogue_push_1hop_64b(col0, row_global, v4_marked):
++            """Push one 16B piece of a 64B-coalesced row to all `ws` ranks (SCOPE_SYS)."""
++            ok = row_global < n_rows
++            r_safe = ok.select(row_global, i32(0))
++            call = _buffer_load(
++                _state_buf(), i32(calls_base) + r_safe, 1, fx.Int32, _SCOPE_DEV
++            )[0]
++            bank = (call < i32(3)).select(call, call - i32(3))
++            slot = (bank * i32(max_rows) + r_safe) * i32(ws) + i32(rank)
++            seg_col_bytes = (col0 + (lane & i32(3)) * i32(8)) * i32(2)
++            voff = ok.select(slot * i32(SLOT_BYTES) + seg_col_bytes, i32(RING_DROP))
++            for r in push_ranks:
++                raw_rocdl.raw_ptr_buffer_store(
++                    v4_marked, _make_inbox_rsrc(r), raw(voff), zero_soff, aux=sys_aux
++                )
++
++        def _epilogue_push_2hop_128b(col0, row_band_base, lds_band_base, wn):
++            """Push 16 rows x 64 cols (128B/row coalesced) to each row's RS owner (SCOPE_SYS).
++
++            Each row `r` is sent ONLY to `owner = r % ws` (50% less TP4 / 75% less TP8
++            xGMI traffic). Wave `wn=0` serves owners `0..ws//2-1`; `wn=1` serves
++            owners `ws//2..ws-1`. Every active lane writes full 128B bursts.
++            """
++            seg = lane & i32(7)  # 8 lanes x 16B = 128B = 64 BF16
++            grp = lane >> i32(3)  # 0..3 (4 rows per wave)
++            seg_col_bytes = (col0 + seg * i32(8)) * i32(2)
++            half_ws = ws // 2
++            st_buf = _state_buf()
++
++            for oi in range_constexpr(half_ws):
++                if const_expr(ws == 4):
++                    for w_id in (0, 1):
++                        if wn == i32(w_id):
++                            owner = w_id * 2 + oi
++                            row_in_16 = grp * i32(4) + i32(owner)
++                            row_g = row_band_base + row_in_16
++                            ok = row_g < n_rows
++                            r_safe = ok.select(row_g, i32(0))
++                            v4 = ds_load_v4i(
++                                lds_band_base + row_in_16 * i32(128) + seg * i32(16)
++                            )
++                            v4m = raw(_mark_sent(fx.Vector(v4)))
++                            call = _buffer_load(
++                                st_buf, i32(calls_base) + r_safe, 1, fx.Int32, _SCOPE_DEV
++                            )[0]
++                            bank = (call < i32(3)).select(call, call - i32(3))
++                            group_idx = r_safe >> i32(2)
++                            slot = (
++                                i32(rs_first_slot)
++                                + (bank * i32(rs_per_bank) + group_idx) * i32(4)
++                                + i32(rank)
++                            )
++                            voff = ok.select(
++                                slot * i32(SLOT_BYTES) + seg_col_bytes, i32(RING_DROP)
++                            )
++                            raw_rocdl.raw_ptr_buffer_store(
++                                v4m, _make_inbox_rsrc(owner), raw(voff), zero_soff, aux=sys_aux
++                            )
++                elif const_expr(ws == 8):
++                    for w_id in (0, 1):
++                        if wn == i32(w_id):
++                            owner = w_id * 4 + oi
++                            row_in_16 = (grp & i32(1)) * i32(8) + i32(owner)
++                            row_g = row_band_base + row_in_16
++                            ok = (grp < i32(2)) & (row_g < n_rows)
++                            r_safe = ok.select(row_g, i32(0))
++                            v4 = ds_load_v4i(
++                                lds_band_base + row_in_16 * i32(128) + seg * i32(16)
++                            )
++                            v4m = raw(_mark_sent(fx.Vector(v4)))
++                            call = _buffer_load(
++                                st_buf, i32(calls_base) + r_safe, 1, fx.Int32, _SCOPE_DEV
++                            )[0]
++                            bank = (call < i32(3)).select(call, call - i32(3))
++                            group_idx = r_safe >> i32(3)
++                            slot = (
++                                i32(rs_first_slot)
++                                + (bank * i32(rs_per_bank) + group_idx) * i32(8)
++                                + i32(rank)
++                            )
++                            voff = ok.select(
++                                slot * i32(SLOT_BYTES) + seg_col_bytes, i32(RING_DROP)
++                            )
++                            raw_rocdl.raw_ptr_buffer_store(
++                                v4m, _make_inbox_rsrc(owner), raw(voff), zero_soff, aux=sys_aux
++                            )
++                else:
++                    for w_id in (0, 1):
++                        if wn == i32(w_id):
++                            owner = w_id
++                            for sub_p in (0, 1):
++                                row_in_16 = (sub_p * 4 + grp) * i32(2) + i32(owner)
++                                row_g = row_band_base + row_in_16
++                                ok = row_g < n_rows
++                                r_safe = ok.select(row_g, i32(0))
++                                v4 = ds_load_v4i(
++                                    lds_band_base + row_in_16 * i32(128) + seg * i32(16)
++                                )
++                                v4m = raw(_mark_sent(fx.Vector(v4)))
++                                call = _buffer_load(
++                                    st_buf,
++                                    i32(calls_base) + r_safe,
++                                    1,
++                                    fx.Int32,
++                                    _SCOPE_DEV,
++                                )[0]
++                                bank = (call < i32(3)).select(call, call - i32(3))
++                                group_idx = r_safe >> i32(1)
++                                slot = (
++                                    i32(rs_first_slot)
++                                    + (bank * i32(rs_per_bank) + group_idx) * i32(2)
++                                    + i32(rank)
++                                )
++                                voff = ok.select(
++                                    slot * i32(SLOT_BYTES) + seg_col_bytes, i32(RING_DROP)
++                                )
++                                raw_rocdl.raw_ptr_buffer_store(
++                                    v4m,
++                                    _make_inbox_rsrc(owner),
++                                    raw(voff),
++                                    zero_soff,
++                                    aux=sys_aux,
++                                )
++
++        # =====================================================================
++        # PHASE 1: o_proj BF16 TDM GEMM + Lamport Epilogue Push (CTAs 0..223)
++        # =====================================================================
++        def _run_oproj_direct16():
++            """Direct 4-wave K-split (M <= 16, cols = 32, mr=1, nb=2 -> 2 acc/wave)."""
++            steps = k_dim // (32 * GEMM_WAVES)
++            parts = next(
++                c for c in (4, 3, 2, 1) if steps % c == 0 and steps // c >= min(4, steps)
++            )
++            ks = steps // parts
++            part_bytes = ks * 64
++            pitch = part_bytes + 16
++            x_tile = 16 * pitch
++            w_tile = 32 * pitch
++            wave_bytes = parts * (x_tile + w_tile)
++            sums_off = GEMM_WAVES * wave_bytes
++            row_k_bytes = k_dim * 2
++
++            n_tile = (bid & i32(7)) * i32(28) + (bid >> i32(3))
++            col0 = n_tile * i32(32)
++            half = lane >> i32(4)
++
++            if wave < i32(GEMM_WAVES):
++                def g1_direct(valid, rows_const):
++                    return vector.from_elements(
++                        v8i,
++                        [
++                            raw(i32(0)),
++                            raw(i32(part_bytes << 16)),
++                            raw(valid << i32(16)),
++                            raw(i32(pitch << 16)),
++                            raw(i32(rows_const)),
++                            raw(i32(row_k_bytes)),
++                            raw(i32(1 << 16)),
++                            raw(i32(0)),
++                        ],
++                    )
++
++                k0 = i64(wave * i32(parts * part_bytes))
++                x_at = x_ptr + k0
++                w_at = w_ptr + i64(col0) * i64(row_k_bytes) + k0
++                x_lds = lds_i32 + wave * i32(wave_bytes)
++                w_lds = x_lds + i32(parts * x_tile)
++                g_x = g1_direct(n_rows, 16)
++                g_w = g1_direct(i32(32), 32)
++
++                for c in range_constexpr(parts):
++                    tdm_load(w_lds + i32(c * w_tile), w_at + i64(c * part_bytes), g_w, 1)
++                    tdm_load(x_lds + i32(c * x_tile), x_at + i64(c * part_bytes), g_x, 0)
++
++                def frag(base, at_off):
++                    v0 = ds_load_v8b(add32(base, at_off))
++                    v1 = ds_load_v8b(add32(base, at_off + 32))
++                    return llvm.shufflevector(v16b, v0, v1, list(range(16)))
++
++                zero = raw(fx.full(8, 0.0, fx.Float32))
++                acc0, acc1 = zero, zero
++                row_l = lane & i32(15)
++                for c in range_constexpr(parts):
++                    rocdl.sched_barrier(0)
++                    rocdl.s_wait_tensorcnt(2 * (parts - 1 - c))
++                    rocdl.sched_barrier(0)
++                    xb = x_lds + i32(c * x_tile) + row_l * i32(pitch) + half * i32(16)
++                    wb0 = w_lds + i32(c * w_tile) + row_l * i32(pitch) + half * i32(16)
++                    wb1 = wb0 + i32(16 * pitch)
++                    for j in range_constexpr(ks):
++                        xf = frag(xb, j * 64)
++                        wf0 = frag(wb0, j * 64)
++                        wf1 = frag(wb1, j * 64)
++                        # Two distinct accumulators acc0 -> acc1 -> acc0: 0 #250127 hazards!
++                        acc0 = raw_rocdl.wmma_f32_16x16x32_bf16_(v8f, wf0, xf, acc0)
++                        acc1 = raw_rocdl.wmma_f32_16x16x32_bf16_(v8f, wf1, xf, acc1)
++                        rocdl.sched_barrier(0)
++
++                # Store 4 wave partials to LDS sums region (exact DirectPlan K-order)
++                put = lds_i32 + i32(sums_off) + wave * i32(2 * 1024) + lane * i32(16)
++                for bi, a_val in enumerate((acc0, acc1)):
++                    for h in range_constexpr(2):
++                        part4 = llvm.bitcast(
++                            v4i,
++                            llvm.shufflevector(v4f, a_val, a_val, list(range(4 * h, 4 * h + 4))),
++                        )
++                        ds_store_v4i(part4, add32(put, bi * 1024 + h * 512))
++
++            # All 7 waves hit the barrier uniformly!
++            lds_barrier()
++
++            # Waves 0 and 1 reduce blocks 0 and 1 in exact K-order w0+w1+w2+w3,
++            # round once to BF16, mark_sent, and stage into LDS[0..1024) (16 x 64B).
++            if wave < i32(2):
++                get = lds_i32 + i32(sums_off) + lane * i32(16)
++                for b_id in (0, 1):
++                    if wave == i32(b_id):
++                        got = []
++                        for wv in range_constexpr(GEMM_WAVES):
++                            p_off = (wv * 2 + b_id) * 1024
++                            v0 = llvm.load(v4f, lds_ptr(add32(get, p_off)), alignment=16)
++                            v1 = llvm.load(v4f, lds_ptr(add32(get, p_off + 512)), alignment=16)
++                            got.append(llvm.shufflevector(v8f, v0, v1, list(range(8))))
++                        tot = arith.addf(
++                            arith.addf(arith.addf(got[0], got[1]), got[2]), got[3]
++                        )
++                        bf8 = arith.truncf(v8b, tot)
++                        v4m = raw(_mark_sent(fx.Vector(llvm.bitcast(v4i, bf8))))
++                        st_off = (
++                            lds_i32
++                            + (lane & i32(15)) * i32(64)
++                            + (i32(b_id * 2) + half) * i32(16)
++                        )
++                        ds_store_v4i(v4m, st_off)
++
++            # All 7 waves hit barrier before 64B-coalesced epilogue push!
++            lds_barrier()
++
++            if wave < i32(2):
++                failed = _s_load_i32_dev(state_ptr + i64(error_at * 4))
++                if failed == i32(0):
++                    row_in_16 = wave * i32(8) + (lane >> i32(2))
++                    seg = lane & i32(3)
++                    v4m = ds_load_v4i(lds_i32 + row_in_16 * i32(64) + seg * i32(16))
++                    _epilogue_push_1hop_64b(col0, row_in_16, v4m)
++
++            lds_barrier()
++
++        def _run_oproj_ring():
++            """Unclustered TDM Ring (ring64 / ring128 / ring160_2hop), 1 round, mr*nr >= 2."""
++            tm, tn, slots = cfg.ring_params
++            half_m, half_n = tm // 2, tn // 2
++            mr, nr = half_m // 16, half_n // 16
++            ks = k_dim // RING_K
++            slot_bytes = (tm + tn) * RING_PITCH
++            row_k_bytes = k_dim * 2
++
++            if const_expr(two_hops):
++                # 2 M-tiles x 112 N-tiles = 224 CTAs; both M-tiles of n_tile on same XCD!
++                xcd = bid & i32(7)
++                s_idx = bid >> i32(3)  # 0..27
++                m_tile = (s_idx >= i32(14)).select(i32(1), i32(0))
++                n_tile = xcd * i32(14) + (s_idx - m_tile * i32(14))
++                mt = m_tile * i32(tm)
++                col0 = n_tile * i32(tn)
++                w_policy = 0  # L2 reuse between m_tile=0 and m_tile=1 on same XCD
++            else:
++                # 1 M-tile x 224 N-tiles = 224 CTAs, XCD-balanced
++                n_tile = (bid & i32(7)) * i32(28) + (bid >> i32(3))
++                mt = i32(0)
++                col0 = n_tile * i32(tn)
++                w_policy = 1  # TH_LOAD_NT: single pass over W_o
++
++            wm = wave >> i32(1)
++            wn = wave & i32(1)
++            is_b = wave >= i32(2)
++            half_w = wave & i32(1)
++            rows_load = is_b.select(i32(half_n), i32(half_m))
++            rows_load = wave_uniform_i32(rows_load)
++            start_row = is_b.select(col0, mt) + half_w * rows_load
++            lim_row = is_b.select(i32(HIDDEN), n_rows)
++            valid_rows = fx.max(i32(0), fx.min(rows_load, lim_row - start_row))
++            src_ptr = is_b.select(w_ptr, x_ptr)
++            base_addr = src_ptr + i64((start_row < lim_row).select(start_row, i32(0))) * i64(
++                row_k_bytes
++            )
++            dst_base = lds_i32 + is_b.select(
++                i32(tm) + half_w * i32(half_n), half_w * i32(half_m)
++            ) * i32(RING_PITCH)
++            word0 = i32((1 << 20) | (5 << 22) | (3 << 25))  # 16B pad after 256B -> 272B pitch
++            width_fld = i32((RING_K * 2) << 16)
++            g1_ring = vector.from_elements(
++                v8i,
++                [
++                    raw(word0),
++                    raw(width_fld),
++                    raw(valid_rows << i32(16)),
++                    raw(width_fld),
++                    raw(rows_load),
++                    raw(i32(row_k_bytes)),
++                    raw(i32(1 << 16)),
++                    raw(i32(0)),
++                ],
++            )
++
++            # Prologue: waves 0..3 issue `slots` TDM loads
++            if wave < i32(GEMM_WAVES):
++                for s in range_constexpr(slots):
++                    tdm_load(
++                        dst_base + i32(s * slot_bytes),
++                        base_addr + i64(s * RING_K * 2),
++                        g1_ring,
++                        0,
++                    )
++
++            lane_k = (lane & i32(15)) * i32(RING_PITCH) + (lane >> i32(4)) * i32(16)
++            px_base = lds_i32 + wm * i32(half_m * RING_PITCH) + lane_k
++            pw_base = lds_i32 + (i32(tm) + wn * i32(half_n)) * i32(RING_PITCH) + lane_k
++
++            def frag_ring(base, off):
++                v0 = ds_load_v8b(add32(base, off))
++                v1 = ds_load_v8b(add32(base, off + 32))
++                return llvm.shufflevector(v16b, v0, v1, list(range(16)))
++
++            # Accumulators live across all `ks` stages (mr * nr >= 2 guaranteed -> 0 #250127!)
++            zero = raw(fx.full(8, 0.0, fx.Float32))
++            acc = [[zero for _ in range(nr)] for _ in range(mr)]
++
++            # Main K-stage loop: uniform lds_barrier() outside `if wave < 4:` so all 7 waves stay in lockstep!
++            for s in range_constexpr(ks):
++                slot = s % slots
++                if wave < i32(GEMM_WAVES):
++                    rocdl.sched_barrier(0)
++                    rocdl.s_wait_tensorcnt(min(slots - 1, ks - 1 - s))
++                    rocdl.sched_barrier(0)
++
++                lds_barrier()
++
++                if wave < i32(GEMM_WAVES):
++                    px_s = px_base + i32(slot * slot_bytes)
++                    pw_s = pw_base + i32(slot * slot_bytes)
++                    for sub in range_constexpr(RING_STEPS):
++                        k_off = sub * 64
++                        ws_f = [
++                            frag_ring(pw_s, b * 16 * RING_PITCH + k_off) for b in range(nr)
++                        ]
++                        xs_f = [
++                            frag_ring(px_s, a * 16 * RING_PITCH + k_off) for a in range(mr)
++                        ]
++                        for a in range_constexpr(mr):
++                            for b in range_constexpr(nr):
++                                acc[a][b] = raw_rocdl.wmma_f32_16x16x32_bf16_(
++                                    v8f, ws_f[b], xs_f[a], acc[a][b]
++                                )
++                        rocdl.sched_barrier(0)
++
++                if const_expr(s + slots < ks):
++                    lds_barrier()
++                    if wave < i32(GEMM_WAVES):
++                        tdm_load(
++                            dst_base + i32(slot * slot_bytes),
++                            base_addr + i64((s + slots) * RING_K * 2),
++                            g1_ring,
++                            0,
++                        )
++
++            # Free ring LDS for epilogue coalescing staging
++            lds_barrier()
++
++            # Epilogue: stage each 16-row band through LDS and push coalesced 64B/128B bursts!
++            failed_ep = _s_load_i32_dev(state_ptr + i64(error_at * 4))
++            half_l = lane >> i32(4)
++            row_l = lane & i32(15)
++
++            for a in range_constexpr(mr):
++                if wave < i32(GEMM_WAVES):
++                    if const_expr(two_hops):
++                        # tn = 64 -> 128B/row, 2048B per wm
++                        lds_band = lds_i32 + wm * i32(2048)
++                        for b in range_constexpr(nr):
++                            bf8 = arith.truncf(v8b, acc[a][b])
++                            v4 = llvm.bitcast(v4i, bf8)
++                            st_off = (
++                                lds_band
++                                + row_l * i32(128)
++                                + ((wn * i32(nr) + i32(b)) * i32(2) + half_l) * i32(16)
++                            )
++                            ds_store_v4i(v4, st_off)
++                    else:
++                        # tn = 32 -> 64B/row, 1024B per wm
++                        lds_band = lds_i32 + wm * i32(1024)
++                        bf8 = arith.truncf(v8b, acc[a][0])
++                        v4m = raw(_mark_sent(fx.Vector(llvm.bitcast(v4i, bf8))))
++                        st_off = (
++                            lds_band
++                            + row_l * i32(64)
++                            + (wn * i32(2) + half_l) * i32(16)
++                        )
++                        ds_store_v4i(v4m, st_off)
++
++                lds_barrier()
++
++                if (wave < i32(GEMM_WAVES)) & (failed_ep == i32(0)):
++                    row_band_base = mt + wm * i32(half_m) + i32(a * 16)
++                    if const_expr(two_hops):
++                        lds_band = lds_i32 + wm * i32(2048)
++                        _epilogue_push_2hop_128b(col0, row_band_base, lds_band, wn)
++                    else:
++                        lds_band = lds_i32 + wm * i32(1024)
++                        row_in_16 = wn * i32(8) + (lane >> i32(2))
++                        seg = lane & i32(3)
++                        v4m = ds_load_v4i(lds_band + row_in_16 * i32(64) + seg * i32(16))
++                        _epilogue_push_1hop_64b(col0, row_band_base + row_in_16, v4m)
++
++                lds_barrier()
++
++        # =====================================================================
++        # PHASE 2: 2-Hop RS Owner -> AG Push (CTAs 0..n_own-1, waves 0..6)
++        # =====================================================================
++        def _run_rs_owner(group_idx, row_own):
++            call = _s_load_i32_dev(state_ptr + i64(calls_base + row_own) * i64(4))
++            failed = _s_load_i32_dev(state_ptr + i64(error_at * 4))
++            patience = (failed == i32(0)).select(limit, i32(0))
++            bank, before = _addend_bank(call)
++            old_buf = _own_slots_buf(_addends_at(before, group_idx))
++            _rearm(old_buf, all_rank_offs)
++            cur_slot0 = _addends_at(bank, group_idx)
++            # Stage 1: scalar s_load_b32 scope:SCOPE_SYS pre-poll
++            probe_addrs = [
++                inboxes[rank] + i64(cur_slot0 + i32(r)) * i64(SLOT_BYTES) + probe_off
++                for r in range(ws)
++            ]
++            patience = _scalar_probe_wait(probe_addrs, [True] * ws, patience)
++            # Stage 2: vector SCOPE_SYS load + Lamport _late_lanes verification (1 rank at a time)
++            cur_buf = _own_slots_buf(cur_slot0)
++            summed, patience = _await_and_sum_ranks(cur_buf, patience, True)
++            delta = [_mark_sent(v) for v in summed]
++            ag_slot = _sum_at(call & i32(1), row_own)
++            if patience > i32(0):
++                bufs = [_inbox_slot_buf(r, ag_slot) for r in push_ranks]
++                _push_wave(bufs, delta)
++            _report(failed, patience)
++
++        # =====================================================================
++        # PHASE 3: Exact 0-ULP AttnRes + Post-LN (+ FP8 Quant) Reader (waves 0..6)
++        # =====================================================================
++        def _over_row(op, area, vals_lo, vals_hi):
++            area_addr = lds_i64 + i64(area * VIRT_WAVES * WAVE * 4)
++            return _over_block_exact14(op, area_addr, wave, lane, vals_lo, vals_hi)
++
++        def _block_rows_at(row):
++            return blocks_ptr + i64(row) * i64(block_stride) + wave_piece
++
++        def _block_buf(row, here):
++            size = n_blocks * i32(ROW_BYTES)
++            size = fx.max(size - i32(ROW_BYTES - PACKS * PACK_ROW), i32(0))
++            if const_expr(here is not True):
++                size = here.select(size, i32(0))
++            return _buffer_ptr(_block_rows_at(row), T.i32, 16, size)
++
++        def _score_rows_streamed(weight, row, here, area):
++            """Stream block_residual 1 block at a time (16 VGPRs peak vs 128 VGPRs!).
++            Pass 2 reads L2-hot blocks to accumulate `mixed`. Strict 0-ULP identical."""
++            buf = _block_buf(row, here)
++            vals_lo, vals_hi = [], []
++            for r in range_constexpr(MAX_BLOCK_ROWS):
++                vecs = _load_packs(buf, r * ROW_BYTES // 4)
++                b = _f32(vecs)
++                vals_lo += [_dot_pair(b[0:2], weight[0:2]), _dot_pair(b[0:2], b[0:2])]
++                vals_hi += [_dot_pair(b[2:4], weight[2:4]), _dot_pair(b[2:4], b[2:4])]
++                rocdl.sched_barrier(0)
++            values = _over_row(_add, area, vals_lo, vals_hi)
++            scores = [
++                (n_blocks > i32(r)).select(
++                    values[2 * r] * fmath.rsqrt(values[2 * r + 1] * fx.Float32(inv_h) + eps),
++                    fx.Float32(-math.inf),
++                )
++                for r in range(MAX_BLOCK_ROWS)
++            ]
++            top = reduce(_maxnum, scores)
++            total = fx.Float32(0.0)
++            mixed = [_fill(0.0)] * PACKS
++            for r in range_constexpr(MAX_BLOCK_ROWS):
++                share = (n_blocks > i32(r)).select(
++                    fmath.exp2((scores[r] - top) * fx.Float32(_LOG2E)), fx.Float32(0.0)
++                )
++                total = total + share
++                vecs = _load_packs(buf, r * ROW_BYTES // 4)
++                b, by = _f32(vecs), _fill(share)
++                mixed = [fmath.fma(v, by, acc) for v, acc in zip(b, mixed)]
++                rocdl.sched_barrier(0)
++            return (
++                mixed,
++                _dot_pair(mixed[0:2], mixed[0:2]),
++                _dot_pair(mixed[2:4], mixed[2:4]),
++                total,
++                top,
++            )
++
++        def _store_rows(row, here, pre, delta):
++            writes = write_at >= i32(0)
++            if const_expr(here is not True):
++                writes = writes & here
++            written = _buffer_ptr(
++                _block_rows_at(row) + i64(write_at) * i64(ROW_BYTES),
++                T.i32,
++                16,
++                writes.select(i32(ROW_BYTES), i32(0)),
++            )
++            _store_packs(_row_buf(prefix_ptr, row, here), pre)
++            _store_packs(_row_buf(ar_ptr, row, here), delta)
++            _store_packs(written, pre)
++
++        def _square(own_share, row_share, sq, both, mixed_sq, x, area):
++            apart = own_share * own_share * sq + row_share * row_share * mixed_sq
++            total = fx.Float32(2.0) * own_share * row_share * both + apart
++            safe = (total > apart * fx.Float32(1.0 / 64)) & (apart < fx.Float32(math.inf))
++            if wave_uniform_i32(safe.select(i32(1), i32(0))) == i32(0):
++                (total,) = _over_row(
++                    _add, area, [_dot_pair(x[0:2], x[0:2])], [_dot_pair(x[2:4], x[2:4])]
++                )
++            return total
++
++        def _quant_fp8(outs, rows, here):
++            outs_f = [_f32(out) for out in outs]
++            tops_lo = [
++                reduce(_maxnum, [fmath.absf(v[j]) for v in out[0:2] for j in range(8)])
++                for out in outs_f
++            ]
++            tops_hi = [
++                reduce(_maxnum, [fmath.absf(v[j]) for v in out[2:4] for j in range(8)])
++                for out in outs_f
++            ]
++            tops = _over_row(_maxnum, tops_area, tops_lo, tops_hi)
++            for i in range_constexpr(rpb):
++                size, word = i32(HIDDEN), i32(4)
++                if const_expr(here[i] is not True):
++                    size = here[i].select(size, i32(0))
++                    word = here[i].select(word, i32(0))
++                row_at = out_ptr + i64(rows[i]) * i64(HIDDEN)
++                piece = i64(wave) * i64(PACKS * PACK_ROW // 2)
++                buf = _buffer_ptr(row_at + piece, T.i32, 8, size)
++                scale = _maxnum(tops[i], fx.Float32(1e-10)) * (fx.Float32(1.0) / quant_max)
++                inv = fx.Float32(1.0) / scale
++                low = fx.Float32(0.0) - quant_max
++                for k in range_constexpr(PACKS):
++                    q = [
++                        _minnum(_maxnum(outs_f[i][k][j] * inv, low), quant_max)
++                        for j in range(8)
++                    ]
++                    words = []
++                    for h in (0, 4):
++                        w = rocdl.cvt_pk_fp8_f32(T.i32, q[h], q[h + 1], i32(0), 0)
++                        w = rocdl.cvt_pk_fp8_f32(T.i32, q[h + 2], q[h + 3], w, 1)
++                        words.append(i32(w))
++                    at = lane * i32(2) + i32(k * WAVE * 2)
++                    _buffer_store(buf, at, fx.Vector.from_elements(words, fx.Int32))
++                at_s = scale_ptr + i64(rows[i]) * i64(4)
++                _buffer_store(
++                    _buffer_ptr(at_s, T.i32, 4, word),
++                    tid,
++                    fx.Vector.from_elements([scale.bitcast(fx.Int32)], fx.Int32),
++                )
++
++        def _run_reader(rd):
++            first = rd * i32(rpb)
++            rows = [first + i32(i) for i in range(rpb)]
++            here = [True] + [r < n_rows for r in rows[1:]]
++
++            # Scalar s_load_b32 scope:SCOPE_DEV for call numbers & error word
++            calls = []
++            for row, there in zip(rows, here):
++                r_safe = row if const_expr(there is True) else there.select(row, i32(0))
++                calls.append(_s_load_i32_dev(state_ptr + i64(calls_base + r_safe) * i64(4)))
++            failed = _s_load_i32_dev(state_ptr + i64(error_at * 4))
++            patience = (failed == i32(0)).select(limit, i32(0))
++
++            # Preload norm/qk weights & rearm prior bank BEFORE scoring!
++            norm = _load_packs(_row_buf(norm_ptr))
++            qk = _load_packs(_row_buf(qk_ptr))
++            rocdl.sched_barrier(0)
++
++            for call, row, there in zip(calls, rows, here):
++                r_safe = row if const_expr(there is True) else there.select(row, i32(0))
++                if const_expr(two_hops):
++                    bank = call & i32(1)
++                    old_s = _sum_at(i32(1) - bank, r_safe)
++                    _rearm(_own_slots_buf(old_s, there), [0])
++                else:
++                    _, before = _addend_bank(call)
++                    old_s0 = _addends_at(before, r_safe)
++                    _rearm(_own_slots_buf(old_s0, there), all_rank_offs)
++
++            # Pre-score & mix block_residual rows in parallel with o_proj + xGMI!
++            weight = [a * b for a, b in zip(_f32(norm), _f32(qk))]
++            scored = [
++                _score_rows_streamed(weight, rows[i], here[i], i)
++                for i in each_row
++            ]
++
++            rocdl.sched_barrier(0)
++
++            # Receive 1 row (and 1 rank in 1-hop) at a time -> minimal VGPR/SGPR footprint!
++            deltas = []
++            for call, row, there in zip(calls, rows, here):
++                r_safe = row if const_expr(there is True) else there.select(row, i32(0))
++                if const_expr(two_hops):
++                    bank = call & i32(1)
++                    cur_s = _sum_at(bank, r_safe)
++                    p_slot = cur_s if const_expr(there is True) else there.select(cur_s, i32(0))
++                    p_addr = inboxes[rank] + i64(p_slot) * i64(SLOT_BYTES) + probe_off
++                    patience = _scalar_probe_wait([p_addr], [there], patience)
++                    buf = _own_slots_buf(cur_s, there)
++                    loads = [partial(_load_packs, buf, 0, _SCOPE_SYS)]
++                    awaited = None if const_expr(there is True) else [_sized(there, -1)]
++                    fence()
++                    got, patience = await_late(loads, [ld() for ld in loads], patience, awaited)
++                    deltas.append(got[0])
++                else:
++                    bank, _ = _addend_bank(call)
++                    cur_s0 = _addends_at(bank, r_safe)
++                    p_addrs = [
++                        inboxes[rank]
++                        + i64(
++                            (cur_s0 + i32(r))
++                            if const_expr(there is True)
++                            else there.select(cur_s0 + i32(r), i32(0))
++                        )
++                        * i64(SLOT_BYTES)
++                        + probe_off
++                        for r in range(ws)
++                    ]
++                    patience = _scalar_probe_wait(p_addrs, [there] * ws, patience)
++                    buf = _own_slots_buf(cur_s0, there)
++                    delta_i, patience = _await_and_sum_ranks(buf, patience, there)
++                    deltas.append(delta_i)
++                rocdl.sched_barrier(0)
++
++            out_norm = _load_packs(_row_buf(out_norm_ptr))
++            prefixes = [_load_packs(_row_buf(prefix_ptr, row, there)) for row, there in zip(rows, here)]
++            rocdl.sched_barrier(0)
++
++            # Exact 0-ULP AttnRes + Post-LN finish
++            has_out_norm = out_norm_ptr != i64(0)
++            has_prefix = prefix_ptr != i64(0)
++            sums_lo, sums_hi, pres = [], [], []
++            for delta, prefix, (mixed, msq_lo, msq_hi, _, _) in zip(deltas, prefixes, scored):
++                pre = [
++                    has_prefix.select(atom_f32_to_bf16(a + b), d)
++                    for a, b, d in zip(_f32(prefix), _f32(delta), delta)
++                ]
++                x = _f32(pre)
++                sums_lo += [
++                    _dot_pair(x[0:2], weight[0:2]),
++                    _dot_pair(x[0:2], x[0:2]),
++                    _dot_pair(x[0:2], mixed[0:2]),
++                    msq_lo,
++                ]
++                sums_hi += [
++                    _dot_pair(x[2:4], weight[2:4]),
++                    _dot_pair(x[2:4], x[2:4]),
++                    _dot_pair(x[2:4], mixed[2:4]),
++                    msq_hi,
++                ]
++                pres.append(pre)
++            rocdl.sched_barrier(0)
++            for i in each_row:
++                _store_rows(rows[i], here[i], pres[i], deltas[i])
++            sums = _over_row(_add, sums_area, sums_lo, sums_hi)
++            one = fx.Vector.filled((4,), 0x3F803F80, fx.Int32)
++            norms = [atom_bf16_to_f32(has_out_norm.select(v, one)) for v in out_norm]
++            outs = []
++            for i in range_constexpr(rpb):
++                dot, sq, both, mixed_sq = sums[4 * i : 4 * i + 4]
++                mixed, _, _, total, top = scored[i]
++                x = _f32(_anew(pres[i]))
++                score = dot * fmath.rsqrt(sq * fx.Float32(inv_h) + eps)
++                best = _maxnum(score, top)
++                own_share = fmath.exp2((score - best) * fx.Float32(_LOG2E))
++                row_share = fmath.exp2((top - best) * fx.Float32(_LOG2E))
++                norm_1 = fx.Float32(1.0) / (total * row_share + own_share)
++                own_share, row_share = own_share * norm_1, row_share * norm_1
++                if n_blocks > i32(0):
++                    own_by, row_by = _fill(own_share), _fill(row_share)
++                    x = [fmath.fma(m, row_by, v * own_by) for m, v in zip(mixed, x)]
++                    sq = _square(own_share, row_share, sq, both, mixed_sq, x, i)
++                rstd = has_out_norm.select(
++                    fmath.rsqrt(sq * fx.Float32(inv_h) + out_eps), fx.Float32(1.0)
++                )
++                rstd = _fill(rstd)
++                out = [atom_f32_to_bf16(v * rstd * norm) for v, norm in zip(x, norms)]
++                outs.append(out)
++                if const_expr(not quant_fp8):
++                    _store_packs(_row_buf(out_ptr, rows[i], here[i]), out)
++            if const_expr(quant_fp8):
++                _quant_fp8(outs, rows, here)
++
++            # Causal barrier before advancing per-row calls_at[row]: every wave of
++            # this CTA (and every Phase-1/2 CTA that fed it) has already read calls_at.
++            lds_barrier()
++            if patience > i32(0):
++                for call, row, there in zip(calls, rows, here):
++                    _next_call(row, call, there)
++            _report(failed, patience)
++
++        # =====================================================================
++        # PERSISTENT CTA DISPATCH (256 CTAs, SINGLE _run_reader call site!)
++        # =====================================================================
++        if bid < i32(GEMM_BLOCKS):
++            if const_expr(cfg.mode == "direct16"):
++                _run_oproj_direct16()
++            else:
++                _run_oproj_ring()
++
++        if const_expr(two_hops):
++            # Phase 2 RS Owners: CTAs 0..n_own-1 (n_own <= 72 at TP4 / 36 at TP8)
++            rem = n_rows - i32(rank)
++            n_own = (rem > i32(0)).select((rem + i32(ws - 1)) // i32(ws), i32(0))
++            if bid < n_own:
++                _run_rs_owner(bid, bid * i32(ws) + i32(rank))
++            rd = (bid >= i32(GEMM_BLOCKS)).select(
++                bid - i32(GEMM_BLOCKS),
++                (bid >= n_own).select(i32(32) + (bid - n_own), i32(-1)),
++            )
++        elif const_expr(cfg.mode == "ring128"):
++            # CTAs 224..255: readers 0..31 (concurrent); CTAs 0..31: readers 32..63
++            rd = (bid >= i32(GEMM_BLOCKS)).select(
++                bid - i32(GEMM_BLOCKS),
++                (bid < i32(32)).select(i32(32) + bid, i32(-1)),
++            )
++        else:
++            # direct16 / ring64: dedicated concurrent Reader CTAs 224..255 only!
++            rd = (bid >= i32(GEMM_BLOCKS)).select(bid - i32(GEMM_BLOCKS), i32(-1))
++
++        if (rd >= i32(0)) & (rd * i32(rpb) < n_rows):
++            _run_reader(rd)
++
++    @flyc.jit
++    def launch_oproj_ar_attn_res(
++        x_ptr: fx.Int64,
++        w_ptr: fx.Int64,
++        state_ptr: fx.Int64,
++        blocks_ptr: fx.Int64,
++        prefix_ptr: fx.Int64,
++        norm_ptr: fx.Int64,
++        qk_ptr: fx.Int64,
++        out_norm_ptr: fx.Int64,
++        inbox0: fx.Int64,
++        inbox1: fx.Int64,
++        inbox2: fx.Int64,
++        inbox3: fx.Int64,
++        block_stride: fx.Int32,
++        meta: fx.Int32,
++        limit: fx.Int32,
++        eps: fx.Float32,
++        inbox4: fx.Int64,
++        inbox5: fx.Int64,
++        inbox6: fx.Int64,
++        inbox7: fx.Int64,
++        ar_ptr: fx.Int64,
++        out_ptr: fx.Int64,
++        scale_ptr: fx.Int64,
++        out_eps: fx.Float32,
++        quant_max: fx.Float32,
++        stream: fx.Stream = fx.Stream(None),  # noqa: B008
++    ):
++        oproj_ar_attn_res(
++            x_ptr,
++            w_ptr,
++            state_ptr,
++            blocks_ptr,
++            prefix_ptr,
++            norm_ptr,
++            qk_ptr,
++            out_norm_ptr,
++            inbox0,
++            inbox1,
++            inbox2,
++            inbox3,
++            block_stride,
++            meta,
++            limit,
++            eps,
++            inbox4,
++            inbox5,
++            inbox6,
++            inbox7,
++            ar_ptr,
++            out_ptr,
++            scale_ptr,
++            out_eps,
++            quant_max,
++        ).launch(grid=(GRID_BLOCKS, 1, 1), block=(THREADS, 1, 1), stream=stream)
++
++    launch_oproj_ar_attn_res.func.__name__ = f"launch_{name}"
++    # Strictly NO amdgpu-expert-scheduling-mode!
++    launch_oproj_ar_attn_res.compile_hints["llvm_options"] = {
++        "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
++        "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
++    }
++    return launch_oproj_ar_attn_res
+--- a/aiter/ops/flydsl/oproj_allreduce_attn_res.py
++++ b/aiter/ops/flydsl/oproj_allreduce_attn_res.py
+@@ -0,0 +1,177 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Host launch wrapper for the 1-launch gfx1250 fused o_proj + Lamport Push
++AllReduce + Attention Residual + Post-LN kernel (M = 1..288)."""
++
++from __future__ import annotations
++
++import torch
++from flydsl.expr.typing import Float32, Int32, Int64
++
++from .comm_collectives_host_shared import (
++    DEFAULT_WAIT_TRIPS,
++    BoundedWaits,
++    _cuda_index,
++    check_launch_outside_capture,
++    preload_launcher,
++)
++from .kernels.comm.oproj_allreduce_attn_res import (
++    HIDDEN,
++    OProjARConfig,
++    make_oproj_allreduce_attn_res_kernel,
++)
++from .kernels.comm.row_exchange import row_host_error_at, row_state_i32
++from .kernels.comm.two_shot_allreduce import MAX_WORLD
++from .kernels.tensor_shim import _run_compiled, current_stream_arg
++
++OPROJ_MODES = ("direct16", "ring64", "ring128", "ring160_2hop")
++
++
++def select_oproj_mode(n_rows: int) -> str:
++    """Select the fused o_proj + AR + AttnRes kernel variant for *n_rows*."""
++    if n_rows <= 16:
++        return "direct16"
++    if n_rows <= 64:
++        return "ring64"
++    if n_rows <= 128:
++        return "ring128"
++    return "ring160_2hop"
++
++
++class OProjAllReduceAttnRes(BoundedWaits):
++    """1-launch fused `o_proj + Lamport Push AllReduce + AttnRes + Post-LN`.
++
++    Reuses the exact `row_inbox_bytes(world_size, max_rows)` & `row_state_i32(max_rows)`
++    ABI of `AllReduceAttnRes`. Every inbox byte must be `SENTINEL_FILL_BYTE` (`0xFF`)
++    before the first call. Supports `1 <= M <= max_rows` (default `max_rows = 288`),
++    TP4 (`K=3072`) and TP8 (`K=1536`), with arbitrary varying `M` and HIP graph replay.
++    """
++
++    def __init__(
++        self,
++        *,
++        rank: int,
++        world_size: int,
++        inbox_ptrs: list[int],
++        k_dim: int,
++        max_rows: int = 288,
++        device: torch.device,
++        wait_trips: int = DEFAULT_WAIT_TRIPS,
++    ):
++        if len(inbox_ptrs) != world_size:
++            raise ValueError(f"{len(inbox_ptrs)} inboxes for {world_size} ranks")
++        if max_rows <= 0 or max_rows > 288 or max_rows % 8 != 0:
++            raise ValueError(f"max_rows must be a multiple of 8 in 8..288, got {max_rows}")
++        if not 0 < wait_trips < 1 << 31:
++            raise ValueError(f"wait_trips must fit int32, got {wait_trips}")
++        owner = type(self).__name__
++        index = _cuda_index(device, owner=owner)
++        super().__init__(owner=owner, rank=rank, device_index=index)
++        self.world_size = world_size
++        self.hidden = HIDDEN
++        self.k_dim = k_dim
++        self.max_rows = max_rows
++        self._units = torch.cuda.get_device_properties(index).multi_processor_count
++        if self._units < 256:
++            raise RuntimeError(
++                f"{owner} requires >= 256 CUs for persistent 256-CTA liveness, got {self._units}"
++            )
++        self._wait_trips = wait_trips
++        self._inboxes = list(inbox_ptrs) + [0] * (MAX_WORLD - world_size)
++        self._state = self._new_state(
++            row_state_i32(max_rows), row_host_error_at(max_rows)
++        )
++        self._launches: dict[tuple[str, bool], object] = {}
++
++    def _launch(self, mode: str, quant_fp8: bool):
++        key = (mode, quant_fp8)
++        if key not in self._launches:
++            cfg = OProjARConfig(
++                world_size=self.world_size,
++                rank=self.rank,
++                k_dim=self.k_dim,
++                max_rows=self.max_rows,
++                mode=mode,
++                quant_fp8=quant_fp8,
++            )
++            self._launches[key] = make_oproj_allreduce_attn_res_kernel(cfg)
++        return self._launches[key]
++
++    def preload(self) -> None:
++        """Compile and load every regime before HIP graph capture."""
++        modes = {select_oproj_mode(n + 1) for n in range(self.max_rows)}
++        with torch.cuda.device(self._device_index):
++            for mode in sorted(modes):
++                for quant_fp8 in (False, True):
++                    launch = self._launch(mode, quant_fp8)
++                    preload_launcher(launch, *self._args([0] * 10, 0, 0, 0.0, 0.0))
++
++    def _args(self, ptrs, block_stride, meta, eps, out_eps, quant_max=1.0):
++        x, w, block_rows, prefix, norm, qk, out_norm, ar_out, out, scale = ptrs
++        inboxes = [Int64(p) for p in self._inboxes]
++        return (
++            Int64(x),
++            Int64(w),
++            Int64(self._state.data_ptr()),
++            *[Int64(p) for p in (block_rows, prefix, norm, qk, out_norm)],
++            *inboxes[:4],
++            Int32(block_stride),
++            Int32(meta),
++            Int32(self._wait_trips),
++            Float32(eps),
++            *inboxes[4:],
++            Int64(ar_out),
++            Int64(out),
++            Int64(scale),
++            Float32(out_eps),
++            Float32(quant_max),
++            current_stream_arg(self._device_index),
++        )
++
++    def __call__(
++        self,
++        core: torch.Tensor,
++        weight: torch.Tensor,
++        prefix: torch.Tensor | None,
++        blocks: torch.Tensor,
++        norm_weight: torch.Tensor,
++        qk_weight: torch.Tensor,
++        out_norm_weight: torch.Tensor | None,
++        num_blocks: int,
++        block_write_idx: int,
++        eps: float,
++        out_eps: float,
++        out: torch.Tensor,
++        *,
++        scale: torch.Tensor | None = None,
++        ar_out: torch.Tensor | None = None,
++        quant_max: float = 1.0,
++    ) -> None:
++        self.check()
++        n_rows, k_dim = core.shape
++        if k_dim != self.k_dim or n_rows > self.max_rows:
++            raise ValueError(
++                f"{n_rows} rows of K={k_dim} for engine (max_rows={self.max_rows}, K={self.k_dim})"
++            )
++        if tuple(weight.shape) != (self.hidden, self.k_dim):
++            raise ValueError(f"expected weight ({self.hidden}, {self.k_dim}), got {tuple(weight.shape)}")
++        write_idx = max(block_write_idx, -1) + 1
++        if not 0 <= num_blocks <= 8 or write_idx > 0xFF:
++            raise ValueError(f"no kernel for {num_blocks=}, {block_write_idx=}")
++        if n_rows == 0:
++            return
++        mode = select_oproj_mode(n_rows)
++        launch = self._launch(mode, scale is not None)
++        check_launch_outside_capture(launch, owner=self._owner)
++        tensors = (core, weight, blocks, prefix, norm_weight, qk_weight, out_norm_weight)
++        ptrs = [0 if t is None else t.data_ptr() for t in (*tensors, ar_out, out, scale)]
++        args = self._args(
++            ptrs,
++            blocks.stride(0) * blocks.element_size(),
++            num_blocks | write_idx << 8 | n_rows << 16,
++            eps,
++            out_eps,
++            quant_max,
++        )
++        _run_compiled(launch, *args)
+--- a/aiter/dist/device_communicators/custom_all_reduce.py
++++ b/aiter/dist/device_communicators/custom_all_reduce.py
+@@ -66,6 +66,7 @@
+     from aiter.ops.flydsl.kernels.comm.row_exchange import row_inbox_bytes
+     from aiter.ops.flydsl.kernels.comm.two_shot_allreduce import SENTINEL_FILL_BYTE
+     from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduce
++    from aiter.ops.flydsl.oproj_allreduce_attn_res import OProjAllReduceAttnRes
+     from aiter.ops.flydsl.query_score_gather import QueryScoreGather
+     from aiter.ops.flydsl.two_shot_allreduce import (
+         TWO_SHOT_RANGE,
+@@ -367,6 +368,10 @@
+ # Overrides the cap; it sizes the inbox, (3 * world_size + 5) * 16 KiB a row. 0
+ # turns the kernel off.
+ _FLY_ATTN_RES_MAX_ROWS_ENV = "AITER_CUSTOM_AR_ATTN_RES_MAX_ROWS"
++# Opt-in 1-launch fused o_proj + Lamport Push AR + AttnRes (M=1..288, TP4/TP8).
++# When enabled, also raises the AllReduceAttnRes cap to 288 rows (fixing M=257..288).
++_FLY_OPROJ_AR_ENV = "VLLM_K31_FUSED_OPROJ_AR"
++_FLY_OPROJ_AR_MAX_ROWS = {4: 288, 8: 288}
+ # Row cap of query_score_gather, a multiple of 8: 48 requests of 6 decode rows. It sizes
+ # the inbox, 6 * world_size * 16 KiB a row.
+ _QUERY_GATHER_MAX_ROWS = 288
+@@ -1669,6 +1674,8 @@
+         self._init_fly_two_shot()
+         # The FlyDSL AR + AttnRes per row length, None where a rank could not build it.
+         self._fly_attn_res = {}
++        self._fly_oproj_ar = {}
++        self._fly_oproj_ar_enabled = False
+         self._fly_attn_res_max_rows = self._fly_attn_res_cap()
+         self._fly_query_gather = {}  # one engine for query_score_gather
+         self._fly_expert_norm = {}  # per row length, for expert_reduce_norm
+@@ -1785,12 +1792,16 @@
+         plan = self._fly_attn_res_plan()
+         # Include the engine choice in the existing CPU plan vote. No extra collective.
+         self._fly_keys_in_gather = os.getenv("VLLM_K31_KEYS_IN_GATHER") == "1"
++        want_oproj = os.getenv(_FLY_OPROJ_AR_ENV, "0") == "1"
+         if isinstance(plan, dict):
+             if self._fly_keys_in_gather:
+                 plan["keys_in_gather"] = True
+             if os.getenv("VLLM_K31_QUERY_GATHER") == "1":
+                 plan["query_gather"] = True
++            if want_oproj:
++                plan["oproj_ar_attn_res"] = True
+         agreed = self._agree_on_fly_plan(plan, "FlyDSL AR + AttnRes")
++        self._fly_oproj_ar_enabled = bool(agreed and want_oproj)
+         return plan["max_rows"] if agreed else 0
+ 
+     def _fly_attn_res_plan(self) -> dict | str:
+@@ -1802,9 +1813,12 @@
+             return reason
+         from aiter.ops.flydsl import installed_flydsl_version
+ 
+-        rows, _ = _read_size_env(
+-            _FLY_ATTN_RES_MAX_ROWS_ENV, _FLY_ATTN_RES_MAX_ROWS.get(self.world_size, 0)
+-        )
++        default_rows = _FLY_ATTN_RES_MAX_ROWS.get(self.world_size, 0)
++        if os.getenv(_FLY_OPROJ_AR_ENV, "0") == "1":
++            default_rows = max(
++                default_rows, _FLY_OPROJ_AR_MAX_ROWS.get(self.world_size, 0)
++            )
++        rows, _ = _read_size_env(_FLY_ATTN_RES_MAX_ROWS_ENV, default_rows)
+         if rows <= 0:
+             return "no rows"
+         plan = {"flydsl": installed_flydsl_version, "max_rows": -(-rows // 8) * 8}
+@@ -3034,6 +3048,129 @@
+         )
+         return (out if scale is None else (out, scale)), ar_out
+ 
++    def _fly_oproj_ar_engine(self, k_dim: int):
++        """Opt-in 1-launch fused o_proj + Lamport Push AR + AttnRes engine."""
++        if not getattr(self, "_fly_oproj_ar_enabled", False):
++            return None
++        max_rows = getattr(self, "_fly_attn_res_max_rows", 0)
++        if max_rows <= 0 or max_rows > 288 or self.world_size not in (4, 8):
++            return None
++        if k_dim not in self._fly_oproj_ar:
++            if torch.cuda.is_current_stream_capturing():
++                return None
++
++            def build(ptrs):
++                engine = OProjAllReduceAttnRes(
++                    rank=self.rank,
++                    world_size=self.world_size,
++                    inbox_ptrs=ptrs,
++                    k_dim=k_dim,
++                    max_rows=max_rows,
++                    device=self.device,
++                )
++                engine.preload()
++                return engine
++
++            self._fly_oproj_ar[k_dim] = self._build_on_fly_inbox(
++                f"fly_oproj_ar_7168_{k_dim}",
++                row_inbox_bytes(self.world_size, max_rows),
++                build,
++            )
++        return self._fly_oproj_ar[k_dim]
++
++    def should_oproj_ar_attn_res(
++        self, core: torch.Tensor, weight: torch.Tensor, num_blocks: int
++    ) -> bool:
++        """Whether 1-launch fused o_proj + AR + AttnRes takes this call."""
++        if (
++            self.disabled
++            or not getattr(self, "_fly_oproj_ar_enabled", False)
++            or self._lamport_max_bytes <= 0
++        ):
++            return False
++        max_rows = getattr(self, "_fly_attn_res_max_rows", 0)
++        if not (
++            core.dtype == torch.bfloat16
++            and weight.dtype == torch.bfloat16
++            and core.dim() == 2
++            and weight.dim() == 2
++            and core.is_contiguous()
++            and weight.is_contiguous()
++            and 0 < core.shape[0] <= min(max_rows, 288)
++            and core.shape[1] % 128 == 0
++            and tuple(weight.shape) == (7168, core.shape[1])
++            and 0 <= num_blocks <= 8
++            and core.data_ptr() % 16 == 0
++            and weight.data_ptr() % 16 == 0
++        ):
++            return False
++        return self._fly_oproj_ar_engine(core.shape[1]) is not None
++
++    def oproj_fused_ar_attn_res(
++        self,
++        core: torch.Tensor,
++        weight: torch.Tensor,
++        prefix: torch.Tensor | None,
++        blocks: torch.Tensor,
++        norm_weight: torch.Tensor,
++        qk_weight: torch.Tensor,
++        output_norm_weight: torch.Tensor | None,
++        num_blocks: int,
++        block_write_idx: int,
++        eps: float,
++        output_norm_eps: float,
++        *,
++        quant_dtype: torch.dtype | None = None,
++        ar_out: torch.Tensor | None = None,
++    ):
++        """1-launch fused `o_proj (core @ weight.T)` + Lamport Push AR + AttnRes + Post-LN."""
++        T, K = core.shape
++        H = weight.shape[0]
++        assert H == 7168
++        if prefix is None and ar_out is None:
++            ar_out = torch.empty((T, H), dtype=core.dtype, device=core.device)
++        for t in (prefix, ar_out):
++            assert t is None or (tuple(t.shape) == (T, H) and t.is_contiguous())
++            assert t is None or t.data_ptr() % 16 == 0
++        assert blocks.dim() == 3 and blocks.shape[0] >= T and blocks.shape[2] == H
++        assert blocks.stride(2) == 1 and blocks.stride(1) == H
++        assert blocks.stride(0) % 8 == 0 and blocks.data_ptr() % 16 == 0
++        assert block_write_idx < 0 or num_blocks <= block_write_idx < blocks.shape[1]
++        out = torch.empty((T, H), dtype=quant_dtype or core.dtype, device=core.device)
++        scale = (
++            None
++            if quant_dtype is None
++            else torch.empty((T, 1), dtype=torch.float32, device=core.device)
++        )
++        onw = (
++            None if output_norm_weight is None else _lamport_aligned(output_norm_weight)
++        )
++        quant_max = 0.0 if quant_dtype is None else float(torch.finfo(quant_dtype).max)
++        core = _lamport_aligned(core)
++        norm_weight = _lamport_aligned(norm_weight)
++        qk_weight = _lamport_aligned(qk_weight)
++        engine = self._fly_oproj_ar_engine(K)
++        if engine is None:
++            raise RuntimeError("OProjAllReduceAttnRes engine unavailable")
++        engine(
++            core,
++            weight,
++            prefix,
++            blocks,
++            norm_weight,
++            qk_weight,
++            onw,
++            num_blocks,
++            block_write_idx,
++            eps,
++            output_norm_eps,
++            out,
++            scale=scale,
++            ar_out=ar_out,
++            quant_max=quant_max,
++        )
++        return (out if scale is None else (out, scale)), ar_out
++
+     def should_expert_reduce_norm_hip(self, rows: int, hidden: int) -> bool:
+         """Whether expert_reduce_norm takes *rows* tokens of *hidden* values. The first
+         call with a row length builds its engine on every rank, not inside a graph
+@@ -5069,7 +5206,12 @@
+         self._fly_pull = None
+         _close_quietly(getattr(self, "_fly_two_shot", None))
+         self._fly_two_shot = None
+-        for name in ("_fly_attn_res", "_fly_query_gather", "_fly_expert_norm"):
++        for name in (
++            "_fly_attn_res",
++            "_fly_oproj_ar",
++            "_fly_query_gather",
++            "_fly_expert_norm",
++        ):
+             for engine in getattr(self, name, {}).values():
+                 _close_quietly(engine)
+             setattr(self, name, {})

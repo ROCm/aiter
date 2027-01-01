@@ -1,0 +1,793 @@
+--- a/aiter/aot/flydsl/sources.py
++++ b/aiter/aot/flydsl/sources.py
+@@ -297,6 +297,13 @@
+         ),
+         "env": _GFX1250_GEMM_ENV,
+     },
++    "gemm_a16w16_tdm_sliced_gfx1250": {
++        "sources": (
++            "kernels/gemm_a16w16_sliced_gfx1250.py",
++            *_GFX1250_A16W16_TDM_GEMM,
++        ),
++        "env": _GFX1250_GEMM_ENV,
++    },
+     "gemm_a16w16_tdm_split_gfx1250": {
+         "sources": (
+             "kernels/gemm_a16w16_split_gfx1250.py",
+--- a/aiter/ops/flydsl/gemm_a16w16_tdm.py
++++ b/aiter/ops/flydsl/gemm_a16w16_tdm.py
+@@ -54,6 +54,15 @@
+     return build_gemm_tdm_split_gfx1250(*config, device_id=device.index)
+ 
+ 
++@aot_factory("gemm_a16w16_tdm_sliced_gfx1250")
++@functools.cache  # an evicted launcher would break the CUDA graphs that captured it
++def _tdm_sliced_launcher(device: torch.device, *config):
++    """``build_gemm_tdm_sliced_gfx1250(*config)`` for ``device``, as in ``_tdm_launcher``."""
++    from .kernels.gemm_a16w16_sliced_gfx1250 import build_gemm_tdm_sliced_gfx1250
++
++    return build_gemm_tdm_sliced_gfx1250(*config, device_id=device.index)
++
++
+ @aot_factory("gemm_a16w16_tdm_splitk_gfx1250")
+ @functools.cache  # an evicted launcher would break the CUDA graphs that captured it
+ def _tdm_splitk_launcher(device: torch.device, *config):
+@@ -118,6 +127,8 @@
+     """The plan of a kernel for few rows, None if there is none for the shape."""
+     if kind == "direct":
+         from .kernels.gemm_a16w16_direct_gfx1250 import DirectPlan as Plan
++    elif kind == "sliced":
++        from .kernels.gemm_a16w16_sliced_gfx1250 import SlicedPlan as Plan
+     else:
+         from .kernels.gemm_a16w16_split_gfx1250 import SplitPlan as Plan
+     try:
+@@ -402,6 +413,7 @@
+     rows: int,
+     part: int,
+     share: int = 1,
++    *slices: int,
+     add_residual: bool = False,
+ ) -> torch.Tensor | None:
+     """``gemm_a16w16_tdm_ring`` for at most ``rows`` rows, with one pass over W.
+@@ -409,6 +421,8 @@
+     ``kind`` "direct": a workgroup makes ``part`` columns of all rows, without an exchange between workgroups. ``share``
+     neighbours get X with one multicast.
+     ``kind`` "split": ``part`` workgroups share K and add up their FP32 sums; it needs an unpadded output.
++    ``kind`` "sliced": a workgroup makes ``part`` rows and ``share`` columns, its waves share K. ``slices`` are the other
++    numbers of ``SlicedPlan``: waves, stage, parts, share_m, share_n, batch, pairwise.
+     """
+     import flydsl.expr as fx
+ 
+@@ -425,7 +439,8 @@
+     size = 4 if dtype is torch.float32 else 2
+     if (
+         out is None
+-        or kind not in ("direct", "split")
++        or kind not in ("direct", "split", "sliced")
++        or (kind == "sliced") != (len(slices) == 7)
+         or any(type(v) is not int or v <= 0 for v in (rows, part, share))
+         or not 1 <= m <= rows  # more rows would alias the first ones
+         or x.dtype is not torch.bfloat16
+@@ -451,6 +466,9 @@
+         return None
+     if kind == "direct":
+         plan = _few_rows_plan(kind, n, k, rows, part, size, add_residual, ldy, share)
++    elif kind == "sliced":
++        tile = (rows, part, share, *slices)
++        plan = _few_rows_plan(kind, n, k, *tile, size, add_residual, ldy)
+     else:
+         plan = _few_rows_plan(kind, n, k, rows, part, size)
+     if plan is None:
+@@ -463,24 +481,28 @@
+             launcher = _tdm_direct_launcher.lazy(
+                 x.device, n, k, rows, part, size == 4, add_residual, ldy, share
+             )
++        elif kind == "sliced":
++            launcher = _tdm_sliced_launcher.lazy(
++                x.device, n, k, *tile, size == 4, add_residual, ldy
++            )
+         else:
+             launcher = _tdm_split_launcher.lazy(x.device, n, k, rows, part, size == 4)
+             args.append(ptr_arg(_sums_workspace(plan.workspace, x.device), fx.Float32))
+-        _run_compiled(
+-            launcher, *args, m, fx.Stream(torch.cuda.current_stream().cuda_stream)
+-        )
++        groups = (plan.workgroups(m),) if kind == "sliced" else ()
++        stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
++        _run_compiled(launcher, *args, m, *groups, stream)
+     return y
+ 
+ 
+ def gemm_a16w16_tdm_row(x, w, y, dtype, row, add_residual=False):
+     """Run one ``TDM_RING`` row of a GEMM config, without its largest M: the numbers of the plan, then its options.
+ 
+-    ``[rows, cols, share, "direct"]`` and ``[rows, split_k, "split"]`` are the kernels for few rows, everything else is a ring or
+-    split-K plan.
++    ``[rows, cols, share, "direct"]``, ``[rows, split_k, "split"]`` and ``[most, rows, cols, waves, stage, parts, share_m,
++    share_n, batch, pairwise, "sliced"]`` are the kernels for few rows, everything else is a ring or split-K plan.
+     """
+     plan = [v for v in row if not isinstance(v, str)]
+     options = tuple(v for v in row if isinstance(v, str))
+-    if options in (("direct",), ("split",)):
++    if options in (("direct",), ("split",), ("sliced",)):
+         return gemm_a16w16_tdm_few_rows(
+             x, w, y, dtype, *options, *plan, add_residual=add_residual
+         )
+@@ -496,14 +518,22 @@
+     options = tuple(v for v in row if isinstance(v, str))
+     if options == ("split",):
+         return None
+-    if options != ("direct",):
++    if options not in (("direct",), ("sliced",)):
+         return gemm_a16w16_tdm_ring_plan(
+             x, w, y, dtype, *plan, add_residual=add_residual, options=options
+         )
+     (m, k), n = x.shape, w.shape[0]
+-    rows, part, share = (*plan, 1)[:3]
+     dtype = y.dtype if y is not None else dtype or x.dtype
+     ldy = n if y is None else y.stride(0)
++    if options == ("sliced",):
++        fp32 = dtype is torch.float32
++        groups = _few_rows_plan(
++            "sliced", n, k, *plan, 4 if fp32 else 2, add_residual, ldy
++        ).workgroups(m)
++        config = (n, k, *plan, fp32, add_residual, ldy)
++        launcher = _tdm_sliced_launcher.lazy(x.device, *config)
++        return _again(launcher, x.device, dtype, m, n, groups)
++    rows, part, share = (*plan, 1)[:3]
+     config = (n, k, rows, part, dtype is torch.float32, add_residual, ldy, share)
+     return _again(_tdm_direct_launcher.lazy(x.device, *config), x.device, dtype, m, n)
+ 
+--- a/aiter/ops/flydsl/kernels/gemm_a16w16_tdm_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/gemm_a16w16_tdm_gfx1250.py
+@@ -2464,10 +2464,10 @@
+     grouped_lds = "grouped_lds" in opts
+     if grouped_lds and (
+         frozenset(opts) != {"single", "grouped_lds"}
+-        or fp32_out or gated or add_residual or ldy != n
++        or fp32_out or gated
+         or cluster_m not in (1, 2, 4) or cluster_n not in (1, 2, 4)
+     ):
+-        raise ValueError("grouped LDS reads require a plain single-round BF16 output")
++        raise ValueError("grouped LDS reads require a single-round BF16 output")
+     p = TdmRingPlan(
+         n, k, *tile, 4 if fp32_out else 2, add_residual, ldy, opts=opts, gated=gated
+     )
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=1792-K=3584.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=1792-K=3584.json
+@@ -10,6 +10,9 @@
+         "kernel_type": "bandwidth_bound",
+         "TDM_RING": [
+             [1, 8, 8, 4, "direct"]
++        ],
++        "TDM_SLICED": [
++            [1, 8, 8, 8, 4, 3584, 4, 1, 4, 1, 0, "sliced"]
+         ]
+     },
+     "M_LEQ_2": {
+@@ -22,6 +25,9 @@
+         "kernel_type": "bandwidth_bound",
+         "TDM_RING": [
+             [2, 8, 8, 4, "direct"]
++        ],
++        "TDM_SLICED": [
++            [2, 8, 8, 8, 4, 3584, 4, 1, 4, 1, 0, "sliced"]
+         ]
+     },
+     "M_LEQ_4": {
+@@ -34,6 +40,9 @@
+         "kernel_type": "bandwidth_bound",
+         "TDM_RING": [
+             [4, 8, 8, 4, "direct"]
++        ],
++        "TDM_SLICED": [
++            [4, 8, 8, 8, 4, 3584, 4, 1, 4, 1, 0, "sliced"]
+         ]
+     },
+     "M_LEQ_8": {
+@@ -48,6 +57,9 @@
+         "CLUSTER_N": 8,
+         "TDM_RING": [
+             [8, 8, 8, 4, "direct"]
++        ],
++        "TDM_SLICED": [
++            [8, 8, 8, 8, 4, 3584, 4, 1, 4, 1, 0, "sliced"]
+         ]
+     },
+     "M_LEQ_16": {
+@@ -59,7 +71,10 @@
+         "num_warps": 8,
+         "waves_per_eu": 0,
+         "CLUSTER_M": 1,
+-        "CLUSTER_N": 8
++        "CLUSTER_N": 8,
++        "TDM_SLICED": [
++            [16, 16, 16, 8, 8, 512, 1, 1, 4, 2, 1, "sliced"]
++        ]
+     },
+     "M_LEQ_32": {
+         "BLOCK_M": 32,
+@@ -71,7 +86,10 @@
+         "waves_per_eu": 1,
+         "num_ctas": 2,
+         "SLICED_K": 1,
+-        "REGISTER_STORE": 1
++        "REGISTER_STORE": 1,
++        "TDM_SLICED": [
++            [32, 32, 16, 16, 4, 512, 1, 2, 2, 1, 1, "sliced"]
++        ]
+     },
+     "M_LEQ_64": {
+         "BLOCK_M": 32,
+@@ -83,7 +101,10 @@
+         "waves_per_eu": 1,
+         "num_ctas": 2,
+         "SLICED_K": 1,
+-        "REGISTER_STORE": 1
++        "REGISTER_STORE": 1,
++        "TDM_SLICED": [
++            [64, 64, 32, 16, 8, 256, 1, 2, 2, 2, 1, "sliced"]
++        ]
+     },
+     "M_LEQ_128": {
+         "BLOCK_M": 64,
+@@ -95,7 +116,10 @@
+         "waves_per_eu": 1,
+         "num_ctas": 2,
+         "SLICED_K": 1,
+-        "REGISTER_STORE": 1
++        "REGISTER_STORE": 1,
++        "TDM_SLICED": [
++            [128, 128, 32, 32, 4, 256, 1, 4, 1, 1, 1, "sliced"]
++        ]
+     },
+     "M_LEQ_256": {
+         "BLOCK_M": 32,
+@@ -110,6 +134,9 @@
+         "REGISTER_STORE": 0,
+         "TDM_RING": [
+             [256, 64, 32, 4, 4]
++        ],
++        "TDM_SLICED": [
++            [256, 64, 32, 4, 4, "grouped_lds", "single"]
+         ]
+     },
+     "M_LEQ_512": {
+@@ -122,6 +149,10 @@
+         "kernel_type": "compute_bound",
+         "TDM_RING": [
+             [512, 64, 64, 4, 4]
++        ],
++        "TDM_SLICED": [
++            [384, 96, 32, 4, 4, "grouped_lds", "single"],
++            [512, 64, 64, 4, 4, "grouped_lds", "single"]
+         ]
+     },
+     "M_LEQ_1024": {
+--- a/aiter/ops/triton/gemm/basic/gemm_a16w16.py
++++ b/aiter/ops/triton/gemm/basic/gemm_a16w16.py
+@@ -88,6 +88,7 @@
+     backend: str | None = None,
+     persistent: bool = False,
+     add_residual: bool = False,
++    sliced_k: bool = False,
+ ) -> torch.Tensor:
+     M, K = x.shape
+     N, _ = w.shape
+@@ -116,6 +117,7 @@
+     backend: str | None = None,
+     persistent: bool = False,
+     add_residual: bool = False,
++    sliced_k: bool = False,
+ ) -> torch.Tensor:
+     """
+     Computes 16 bit matrix multiplication Y = X @ W^T
+@@ -141,12 +143,14 @@
+         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
+         add_residual (bool): [gluon only] Y += X @ W^T in fp32 (one rounding); needs y
+             and no bias/activation.
++        sliced_k (bool): [gluon only] Take the kernel from the TDM_SLICED rows of the config
++            entry where it has them. The result has the same bits.
+ 
+     Returns:
+         torch.Tensor: Output with shape (M, N) or (NUM_KSPLIT, M, N) if skip_reduce=True.
+     """
+     # A call that sets backend gets that backend. Other calls go to the routed op.
+-    if backend is None and not add_residual:
++    if backend is None and not add_residual and not sliced_k:
+         result = _gemm_a16w16_routed(
+             x,
+             w,
+@@ -177,6 +181,7 @@
+         backend,
+         persistent,
+         add_residual,
++        sliced_k,
+     )
+ 
+ 
+@@ -318,6 +323,7 @@
+     backend: str | None,
+     persistent: bool,
+     add_residual: bool = False,
++    sliced_k: bool = False,
+ ) -> torch.Tensor:
+     """Runs the kernels of gemm_a16w16_. config is the serialized string."""
+     kda_group = os.getenv("AITER_KDA_GROUP_LDS") == "1"
+@@ -330,7 +336,7 @@
+         and not persistent
+         and not skip_reduce
+     ):
+-        key = _plan_key(x, w, y, dtype, kernel_type, backend, add_residual, kda_group)
++        key = _plan_key(x, w, y, dtype, kernel_type, backend, add_residual, kda_group, sliced_k)
+         plan = _PLANS.get(key)
+         if plan is not None:
+             out = plan(x, w, y)
+@@ -647,7 +653,10 @@
+         # More fields, split_k, phases and pairs, select its split-K plan for small M. Names at the
+         # end are options of the ring schedule. [largest M, rows, cols, share, "direct"] and
+         # [largest M, rows, split_k, "split"] are the kernels for few rows.
+-        ring = next((r[1:] for r in config.pop("TDM_RING", ()) if M <= r[0]), None)
++        # "TDM_SLICED" has the rows for sliced_k=True, also [largest M, .., "sliced"], see gemm_a16w16_tdm_row.
++        rings, sliced = config.pop("TDM_RING", ()), config.pop("TDM_SLICED", ())
++        rings = sliced if sliced_k and sliced else rings
++        ring = next((r[1:] for r in rings if M <= r[0]), None)
+         if ring and layout == "TN" and bias is None and activation is None:
+             from aiter.ops.flydsl.gemm_a16w16_tdm import (
+                 gemm_a16w16_tdm_row,
+@@ -1007,6 +1016,7 @@
+     backend: str | None = None,
+     persistent: bool = False,
+     add_residual: bool = False,
++    sliced_k: bool = False,
+ ):
+     """
+     Computes 16 bit matrix multiplication Y = X @ W^T
+@@ -1034,4 +1044,5 @@
+         backend,
+         persistent,
+         add_residual,
++        sliced_k,
+     )
+--- /dev/null
++++ b/aiter/ops/flydsl/kernels/gemm_a16w16_sliced_gfx1250.py
+@@ -0,0 +1,439 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""BF16 GEMM for few rows with K in slices: Y[M,N] = X[M,K] @ W[N,K]^T (Y += with a residual), contiguous along K.
++
++K is cut into stages of `stage` values and every stage into one slice per wave, which takes `parts` tensor loads. Wave i sums slice i of all stages in the
++order of K. Then the sums of the waves are added, then the old Y, then one rounding. With `pairwise` the sums of waves 0 and 1,
++2 and 3, .. are added first, as in the Gluon kernels with SLICED_K, without it one after the other, as in the direct kernel.
++The bits depend on waves, stage and pairwise, not on tile, cluster, parts and batch.
++
++A wave loads its slices into LDS that no other wave touches, so a slot needs no barrier before it is loaded again: the wave
++waits for its own LDS reads. The only workgroup barrier is the one in front of the final sum. Workgroups of a cluster can
++share the loads of X and W. They meet once, before the first shared load.
++
++LDS reads come in batches. Every change between WMMAs and LDS reads costs about 30 clocks.
++"""
++
++import functools
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import arith, llvm, vector
++from flydsl._mlir.dialects import rocdl as raw_rocdl
++from flydsl.expr import rocdl, tdm_ops
++from flydsl.expr.rocdl.cluster import cluster_wait
++from flydsl.expr.typing import T
++
++from .gemm_a16w16_tdm_gfx1250 import (
++    CLUSTER_BARRIER,
++    RING_CUS,
++    RING_DROP,
++    RING_LDS,
++    WAVE_SIZE,
++    WG_BARRIER,
++    _fence,
++    _if,
++    _likely,
++    _local,
++    _pin,
++    _udiv,
++    _vec,
++)
++
++
++OPEN_LOADS = 11  # tensor loads of a wave in flight, LLVM waits in front of the next one
++
++
++class SlicedPlan:
++    """Compile-time layout of one tile of `rows` x `cols` per workgroup, at most `most` rows per launch."""
++
++    def __init__(
++        self, n, k, most, rows, cols, waves, stage, parts, share_m, share_n, batch, pairwise, y_bytes, residual, ldy
++    ):  # fmt: skip
++        self.n, self.k, self.most, self.rows, self.cols = n, k, most, rows, cols
++        self.waves, self.stage, self.sm, self.sn = waves, stage, share_m, share_n
++        self.yb, self.residual, self.ldy, self.batch, self.pairwise = y_bytes, residual, ldy, batch, bool(pairwise)
++        self.cs = share_m * share_n  # workgroups of a cluster
++        ok = min(n, k, most, rows, cols, batch) > 0 and waves in (4, 8)
++        ok = ok and {share_m, share_n} <= {1, 2, 4} and self.cs <= 16
++        ok = ok and parts > 0 and stage % (32 * waves * parts) == 0 and k % stage == 0
++        ok = ok and rows % 8 == 0 and n % (cols * share_n) == 0
++        ok = ok and cols * y_bytes % 4 == 0 and y_bytes in (2, 4)
++        ok = ok and not (residual and y_bytes != 2)
++        if not ok:
++            raise ValueError(f"no sliced plan for N={n} K={k} {rows=} {cols=} {waves=} {stage=}")
++        self.col_clusters = n // (cols * share_n)
++        # blocks of 16 rows, of 16 columns
++        self.mr, self.nb = -(-rows // 16), -(-cols // 16)
++        self.slice, self.parts = stage // waves, parts  # K values of a slice, tensor loads for it
++        self.width = self.slice // parts  # K values of a tensor load
++        self.steps = self.width // 32  # WMMAs along K for them
++        self.units = k // stage * parts  # tensor loads of a wave, for X and for W
++        self.pitch = self.width * 2 + 16  # an odd multiple of 16 B: neighbour rows lie on different banks
++        self.x_tile, self.w_tile = rows * self.pitch, cols * self.pitch
++        self.slot = self.x_tile + self.w_tile
++        sums = waves * self.mr * self.nb * 1024
++        self.slots = min(self.units, (RING_LDS - sums) // (waves * self.slot))
++        self.sums = waves * self.slots * self.slot
++        self.lds = self.sums + sums
++        if self.slots < min(self.units, 2 * batch) or self.workgroups(most) > RING_CUS:
++            raise ValueError(f"no sliced plan for N={n} K={k} {most=} {rows=} {cols=}: {self.slots} slots")
++        # W is read by one cluster only if the rows of a cluster cover the launch
++        self.w_once = rows * share_m >= most
++
++    def workgroups(self, m):
++        """Workgroups of a launch: whole clusters, one workgroup per CU."""
++        return -(-m // (self.rows * self.sm)) * self.col_clusters * self.cs
++
++
++def _sliced_body(x, w, y, m, lds, p):
++    raw, i32, i64 = fx.as_ir_value, fx.Int32, fx.Int64
++    v4i, v8i = _vec(4, T.i32), _vec(8, T.i32)
++    v8b, v16b = _vec(8, T.bf16), _vec(16, T.bf16)
++    v4f, v8f = _vec(4, T.f32), _vec(8, T.f32)
++    ptr3 = llvm.PointerType.get(address_space=3)
++    nuw = arith.IntegerOverflowFlags.nuw
++
++    def order():
++        return rocdl.sched_barrier(0)
++
++    def flags(v):
++        return ir.IntegerAttr.get(T.i32, v)
++
++    def add(v, c):
++        return arith.addi(raw(v), raw(i32(c)), overflow_flags=nuw)
++
++    def lds_ptr(at):
++        return llvm.inttoptr(ptr3, raw(at))
++
++    wave = _local(i32(rocdl.wave_id()))
++    lane = i32(fx.thread_idx.x) & (WAVE_SIZE - 1)
++    if p.cs > 1:  # this workgroup is ready for the shared loads
++        _if(_likely(_local(wave) == 0), lambda: rocdl.s_barrier_signal(CLUSTER_BARRIER))
++
++    # ---- the tile: clusters go through the columns first, the rows of a cluster are its first members
++    wg = i32(fx.block_idx.x)
++    cluster = _udiv(wg, p.cs)
++    member = wg - cluster * p.cs
++    cy = _udiv(member, p.sm)
++    cx = member - cy * p.sm
++    row_cluster = _udiv(cluster, p.col_clusters)
++    col0 = ((cluster - row_cluster * p.col_clusters) * p.sn + cy) * p.cols
++    row0 = (row_cluster * p.sm + cx) * p.rows
++    # The tensor load fills the other rows with 0. As a constant the bound would turn the clamp into a VGPR operation.
++    valid = fx.max(i32(0), fx.min(_local(i32(p.rows)), m - row0))
++    first_row = (row0 < m).select(row0, i32(0))
++
++    # ---- tensor loads
++    z4, z8 = tdm_ops._zero_dgroup_v4i32(), tdm_ops._zero_dgroup_v8i32()
++    row_bytes, width = p.k * 2, p.width * 2
++
++    def group1(valid, rows, mask):
++        words = [raw(mask), i32(width << 16), valid << 16, i32(p.pitch << 16)]
++        words += [i32(rows), i32(row_bytes), i32(1 << 16), i32(0)]
++        return vector.from_elements(v8i, [raw(v) for v in words])
++
++    def tensor_load(dst, addr, g1, policy):
++        lo = i32(arith.trunci(T.i32, raw(addr)))
++        hi = i32(arith.trunci(T.i32, arith.shrui(raw(addr), raw(i64(32)))))
++        words = (i32(1), dst, lo, (hi & 0x01FFFFFF) | i32(-(1 << 31)))
++        g0 = vector.from_elements(v4i, [raw(v) for v in words])
++        order()
++        rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=policy)
++        # gfx1250 context-save workaround. The next issued instruction must be V_NOP: it takes the descriptors, so that no
++        # register gets free, and is loaded again, in front of it.
++        order()
++        llvm.inline_asm(None, [g0, g1], "v_nop", "s,s", has_side_effects=True)
++        order()
++
++    mask_x = sum(1 << (i * p.sm) for i in range(p.sn)) if p.sn > 1 else 0
++    mask_w = (1 << p.sm) - 1 if p.sm > 1 else 0
++    g_x = group1(valid, p.rows, i32(mask_x) << cx)
++    g_w = group1(i32(p.cols), p.cols, i32(mask_w) << (cy * p.sm))
++    at_slice = i64(wave * (p.slice * 2))
++    x_at = i64(fx.ptrtoint(x)) + i64(first_row) * row_bytes + at_slice
++    w_at = i64(fx.ptrtoint(w)) + i64(col0) * row_bytes + at_slice
++    x_lds = lds + wave * (p.slots * p.slot)
++    w_lds = x_lds + p.x_tile
++    w_policy = 1 if p.w_once else 0  # TH_LOAD_NT: nobody reads this part of W again
++
++    def k_bytes(u):
++        return (u // p.parts * p.stage + u % p.parts * p.width) * 2
++
++    def load_w(u):
++        tensor_load(w_lds + u % p.slots * p.slot, w_at + k_bytes(u), g_w, w_policy)
++
++    def load_x(u):
++        tensor_load(x_lds + u % p.slots * p.slot, x_at + k_bytes(u), g_x, 0)
++
++    def meet():
++        order()
++        cluster_wait()
++        order()
++
++    # The first units at once, W first: it comes from memory
++    if p.sm > 1:
++        meet()
++    issued = min(p.slots, max(p.batch, OPEN_LOADS // 2))
++    for u in range(issued):
++        load_w(u)
++        if u == 0 and p.sm == 1 and p.sn > 1:
++            meet()
++        load_x(u)
++    order()
++
++    # ---- output addresses. A block has 16 columns, a lane 8 of them; the last block of a workgroup can be narrower.
++    line = p.ldy * p.yb
++    size = i64(m) * line
++    y_rsrc = rocdl.get_buffer_rsrc(rocdl.make_buffer_ptr(y, num_records_bytes=size))
++    half = lane >> 4
++    to_y = (row0 + (lane & 15)) * line + half * (8 * p.yb)
++    zero_off = raw(col0 * p.yb)
++
++    def pieces(b):
++        """(lanes of this half or None for all, values of a lane) for the columns of block b."""
++        left = min(16, p.cols - 16 * b)
++        low, high = min(left, 8), max(left - 8, 0)
++        if low == high:
++            return [(None, low)]
++        return [(h, c) for h, c in ((0, low), (1, high)) if c]
++
++    def y_offset(a, h):
++        # the range check of a raw buffer ignores the scalar offset: a row past M needs a dropped vector offset
++        r = (lane & 15) + a * 16
++        ok = (r < p.rows) & (row0 + r < m)
++        if h is not None:
++            ok = ok & (half == h)
++        return _fence(ok.select(to_y + a * 16 * line, i32(RING_DROP)))
++
++    blocks = [(a, b) for a in range(p.mr) for b in range(p.nb)]
++    offsets = {(a, h): y_offset(a, h) for a, b in blocks for h, _ in pieces(b)}
++
++    def chunks(count):
++        """Dwords of the stores of `count` values."""
++        words = count * p.yb // 4
++        return [(i, min(4, words - i)) for i in range(0, words, 4)]
++
++    def word_type(c):
++        return T.i32 if c == 1 else _vec(c, T.i32)
++
++    def old_y(i, a, b):
++        """The old values of Y for a block as one <4 x i32> per lane. Only the wave that stores the block reads them:
++        a read of another wave could still be on its way when the block is stored."""
++        parts = []
++        owner = wave == i % p.waves
++        for h, count in pieces(b):
++            at = _fence(owner.select(i32(offsets[a, h]), i32(RING_DROP)))
++            for q, c in chunks(count):
++                v = raw_rocdl.raw_ptr_buffer_load(
++                    word_type(c), y_rsrc, add(at, b * 16 * p.yb + q * 4), zero_off, aux=flags(0)
++                )  # fmt: skip
++                parts.append((h, c, v))
++        return parts
++
++    before = {(a, b): old_y(i, a, b) for i, (a, b) in enumerate(blocks)} if p.residual else {}
++    order()
++
++    # ---- products
++    at_lane = half * 16
++    # rows past a narrow last block repeat its last row, their results are not stored
++    last_x, last_w = p.rows - 16 * (p.mr - 1), p.cols - 16 * (p.nb - 1)
++
++    def line_of(block, blocks, last):
++        r = lane & 15
++        if block == blocks - 1 and last < 16:
++            r = (r < last).select(r, i32(last - 1))
++        return (r + 16 * block) * p.pitch + at_lane
++
++    x_reg = [_fence(x_lds + line_of(a, p.mr, last_x)) for a in range(p.mr)]
++    w_reg = [_fence(w_lds + line_of(b, p.nb, last_w)) for b in range(p.nb)]
++
++    def fragment(base, at):
++        v = [llvm.load(v8b, lds_ptr(add(base, at + h * 32)), alignment=16) for h in range(2)]
++        return llvm.shufflevector(v16b, *v, list(range(16)))
++
++    # an instruction offset of ds_load_b128 has 16 bits
++    far = [s * p.slot + (p.steps - 1) * 64 + 32 > 65535 for s in range(p.slots)]
++    bases = {}
++
++    def base_of(regs, i, s):
++        if not far[s]:
++            return regs[i], s * p.slot
++        key = id(regs), i, s
++        if key not in bases:
++            bases[key] = _fence(regs[i] + s * p.slot)
++        return bases[key], 0
++
++    def load_batch(batch):
++        out = []
++        for u in batch:
++            for step in range(p.steps):
++                s = u % p.slots
++                ws = [base_of(w_reg, b, s) for b in range(p.nb)]
++                xs = [base_of(x_reg, a, s) for a in range(p.mr)]
++                out.append(
++                    ([fragment(v, at + step * 64) for v, at in ws], [fragment(v, at + step * 64) for v, at in xs])
++                )  # fmt: skip
++        return out
++
++    zero = raw(fx.full(8, 0.0, fx.Float32))
++    acc = {block: zero for block in blocks}
++    batches = [range(u, min(u + p.batch, p.units)) for u in range(0, p.units, p.batch)]
++    ready, done, read = None, None, 0  # read: the LDS reads of the first `read` units are done
++
++    def issue():
++        """Load the units that have a free slot, not more at a time than the hardware takes."""
++        nonlocal issued
++        while issued < min(p.units, read + p.slots, batch[-1] + 1 + OPEN_LOADS // 2):
++            load_w(issued)
++            load_x(issued)
++            issued += 1
++
++    for batch in [*batches, None]:
++        nxt = None
++        if batch is not None:
++            order()
++            rocdl.s_wait_tensorcnt(2 * (issued - batch[-1] - 1))
++            order()
++            issue()
++            nxt = load_batch(batch)
++            order()
++        for v in done or ():  # a load into an operand of a running product waits for the whole pipe
++            _pin(v)
++        if ready is not None:
++            for ws, xs in ready:
++                kept = list(acc.values())
++                for a, b in blocks:
++                    acc[a, b] = raw_rocdl.wmma_f32_16x16x32_bf16_(v8f, ws[b], xs[a], acc[a, b])
++                if len(blocks) == 1:
++                    # Two products in a row must not accumulate in one register (LLVM #250127): the old sum stays alive
++                    order()
++                    for v in kept:
++                        _pin(v)
++            done = [v for ws, xs in ready for v in ws + xs]
++            order()
++        ready = nxt
++        if batch is not None and issued < min(p.units, batch[-1] + 1 + OPEN_LOADS // 2):
++            rocdl.s_wait_dscnt(0)  # also of this batch: its slots are free
++            read = batch[-1] + 1
++            issue()
++            order()
++    for v in done:
++        _pin(v)
++
++    # ---- the slices of K meet in the LDS, wave (block % waves) adds them and stores the block
++    sums = lds + p.sums
++    put = _fence(sums + wave * (len(blocks) * 1024) + lane * 16)
++    get = _fence(sums + lane * 16)
++
++    def split(v, h):
++        return llvm.bitcast(v4i, llvm.shufflevector(v4f, v, v, list(range(4 * h, 4 * h + 4))))
++
++    for i, block in enumerate(blocks):
++        for h in range(2):
++            llvm.store(split(acc[block], h), lds_ptr(add(put, i * 1024 + h * 512)), alignment=16)
++    order()
++    rocdl.s_wait_dscnt(0)
++    rocdl.s_barrier_signal(WG_BARRIER)
++    rocdl.s_barrier_wait(WG_BARRIER)
++    order()
++
++    def finish(i, a, b):
++        got = []
++        for wv in range(p.waves):
++            if wv == i % p.waves:
++                got.append(acc[a, b])
++                continue
++            at = (wv * len(blocks) + i) * 1024
++            v = [llvm.load(v4f, lds_ptr(add(get, at + h * 512)), alignment=16) for h in range(2)]
++            got.append(llvm.shufflevector(v8f, *v, list(range(8))))
++        while p.pairwise and len(got) > 1:
++            got = [arith.addf(u, v) for u, v in zip(got[::2], got[1::2])]
++        total = functools.reduce(arith.addf, got)
++        if p.residual:
++            old = llvm.mlir_poison(v4i)
++            for h, c, v in before[a, b]:
++                wide = v
++                if c == 1:
++                    wide = vector.from_elements(v4i, [v] * 4)
++                elif c < 4:
++                    wide = llvm.shufflevector(v4i, v, v, [min(q, c - 1) for q in range(4)])
++                old = wide if h in (None, 0) else arith.select(raw(half == h), wide, old)
++            total = arith.addf(total, arith.extf(v8f, llvm.bitcast(v8b, old)))
++        if p.yb == 2:
++            words = llvm.bitcast(v4i, arith.truncf(v8b, total))
++        else:
++            words = llvm.bitcast(v8i, total)
++        for h, count in pieces(b):
++            for q, c in chunks(count):
++                if c == 1:
++                    v = vector.extract(words, [], [q])
++                else:
++                    v = llvm.shufflevector(word_type(c), words, words, list(range(q, q + c)))
++                at = add(offsets[a, h], b * 16 * p.yb + q * 4)
++                raw_rocdl.raw_ptr_buffer_store(v, y_rsrc, at, zero_off, aux=flags(0))
++
++    for owner in range(min(p.waves, len(blocks))):
++
++        def mine(owner=owner):
++            for i in range(owner, len(blocks), p.waves):
++                finish(i, *blocks[i])
++
++        _if(wave == owner, mine)
++
++
++@functools.lru_cache(maxsize=128)
++def build_gemm_tdm_sliced_gfx1250(
++    n: int,
++    k: int,
++    most: int,
++    rows: int,
++    cols: int,
++    waves: int,
++    stage: int,
++    parts: int,
++    share_m: int,
++    share_n: int,
++    batch: int,
++    pairwise: bool,
++    fp32_out: bool,
++    add_residual: bool,
++    ldy: int,
++    device_id: int = 0,
++):
++    p = SlicedPlan(
++        n, k, most, rows, cols, waves, stage, parts, share_m, share_n, batch, pairwise, 4 if fp32_out else 2, add_residual, ldy
++    )  # fmt: skip
++
++    @fx.struct
++    class SharedStorage:
++        data: fx.Array[fx.BFloat16, p.lds // 2, 256]
++
++    @flyc.kernel
++    def kernel(x: fx.Pointer, w: fx.Pointer, y: fx.Pointer, m: fx.Int32):
++        shared = fx.SharedAllocator(static=True).allocate(SharedStorage).peek()
++        _sliced_body(x, w, y, m, fx.Int32(fx.ptrtoint(shared.data.ptr)), p)
++
++    @flyc.jit
++    def launch(
++        x: fx.Pointer, w: fx.Pointer, y: fx.Pointer, m: fx.Int32, workgroups: fx.Int32, stream: fx.Stream
++    ):  # fmt: skip
++        block = (waves * WAVE_SIZE, 1, 1)
++        if p.cs == 1:
++            kernel(x, w, y, m).launch(grid=(workgroups, 1, 1), block=block, stream=stream)
++        else:
++            kernel(x, w, y, m, value_attrs={"rocdl.cluster_dims": f"{p.cs},1,1"}).launch(
++                grid=(workgroups, 1, 1), block=block, stream=stream, cluster=(p.cs, 1, 1)
++            )
++
++    kernel._func.__name__ = (
++        f"hgemm_sliced_bf16_n{n}_k{k}_t{rows}x{cols}_s{waves}x{stage // waves}x{parts}_c{share_m}x{share_n}_b{batch}{'_pairwise' * p.pairwise}"
++        f"{'_fp32' if fp32_out else ''}{'_residual' if add_residual else ''}{f'_ldy{ldy}' if ldy != n else ''}"
++    )
++    launch.compile_hints["waves_per_eu"] = waves // 4
++    launch.compile_hints["llvm_options"] = {
++        "amdgpu-kernarg-preload": True,
++        "amdgpu-kernarg-preload-count": 8,
++    }
++    return launch

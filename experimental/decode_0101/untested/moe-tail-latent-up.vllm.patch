@@ -1,0 +1,141 @@
+diff --git a/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py b/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
+--- a/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
+@@ -38,17 +38,19 @@
+ 
+ # Only the direct, same-thread NoDPEP path may leave a reduction to the caller.
+ # The custom op / fake path must always return actual reduced tensors.
+-_TAIL_ENABLED = os.environ.get("VLLM_K31_TAIL_NORM", "0") == "2"
++_TAIL_MODE = os.environ.get("VLLM_K31_TAIL_NORM", "0")
++_TAIL_ENABLED = _TAIL_MODE in ("2", "3")
+ _tail_call = ContextVar("k31_tail_call", default=None)
+ 
+ 
+ class _TailCall:
+-    def __init__(self, owner, comm, x):
++    def __init__(self, owner, comm, x, *, up_n: int = 0):
+         self.owner = owner
+         self.comm = comm
+         self.rows = x.shape[0]
+         self.device = x.device
+         self.stream = torch.cuda.current_stream(x.device).cuda_stream
++        self.up_n = up_n
+         self.data = None
+         self.view = None
+ 
+@@ -61,6 +63,10 @@
+             return False
+         if torch.cuda.current_stream(x.device).cuda_stream != self.stream:
+             return False
++        if self.up_n:
++            return self.comm.should_expert_reduce_norm_up(
++                self.rows, 3584, self.up_n
++            )
+         return self.comm.should_expert_reduce_norm_hip(self.rows, 3584)
+ 
+     def run(self, op, x, *args):
+diff --git a/vllm/models/kimi_k3/amd/latent_moe_runner.py b/vllm/models/kimi_k3/amd/latent_moe_runner.py
+--- a/vllm/models/kimi_k3/amd/latent_moe_runner.py
++++ b/vllm/models/kimi_k3/amd/latent_moe_runner.py
+@@ -45,9 +45,9 @@
+ 
+ logger = init_logger(__name__)
+ 
+-# 1: the all-reduce and the norm in one launch, 2: with the sum over the experts too.
++# 1: AR+norm, 2: expert_reduce+AR+norm, 3: opt-in fused expert_reduce+AR+norm+latent_up.
+ _mode = os.environ.get("VLLM_K31_TAIL_NORM", "0")
+-FUSE_TAIL = 2 if _mode == "2" else int(_mode == "1")
++FUSE_TAIL = 3 if _mode == "3" else (2 if _mode == "2" else int(_mode == "1"))
+ 
+ 
+ def _fused_tail_comm(norm: RMSNorm | None) -> Any:
+@@ -155,7 +155,7 @@
+     def _tail_front(self, op, x, *args):
+         """Return the ordinary outputs plus any expert rows held by this call."""
+         if (
+-            FUSE_TAIL == 2
++            FUSE_TAIL in (2, 3)
+             and is_plain_eager(x)
+             and (op is _moe_forward_shared or op is _kimi_k3_moe_front)
+             and self._tail_shardable
+@@ -169,9 +169,8 @@
+             experts = getattr(kernel, "fused_experts", None)
+             norm = getattr(self.routed_output_transform, "norm", None)
+             comm = _fused_tail_comm(norm)
+-            if (
+-                hasattr(comm, "should_expert_reduce_norm_hip")
+-                and type(experts) is AiterGluonMxfp4ExpertsMonolithic
++            common_ok = (
++                type(experts) is AiterGluonMxfp4ExpertsMonolithic
+                 and type(kernel.prepare_finalize)
+                 is MoEPrepareAndFinalizeNoDPEPMonolithic
+                 and experts.use_a4w4
+@@ -180,8 +179,23 @@
+                 and norm.weight.dtype == torch.bfloat16
+                 and norm.weight.device == x.device
+                 and norm.weight.is_contiguous()
+-            ):
++            )
++            if FUSE_TAIL == 2 and common_ok and hasattr(comm, "should_expert_reduce_norm_hip"):
+                 return _TailCall(experts, comm, x).run(op, x, *args)
++            if (
++                FUSE_TAIL == 3
++                and common_ok
++                and self._gluon_up_proj
++                and hasattr(comm, "should_expert_reduce_norm_up")
++                and self._up_proj_shard_size in (1792, 896)
++                and self._up_proj_shard_size * get_tensor_model_parallel_world_size() == 7168
++                and self.routed_output_transform is not None
++                and self.routed_output_transform.up_proj.weight.dtype == torch.bfloat16
++                and self.routed_output_transform.up_proj.weight.is_contiguous()
++            ):
++                return _TailCall(
++                    experts, comm, x, up_n=self._up_proj_shard_size
++                ).run(op, x, *args)
+         return op(x, *args), None
+ 
+     def _shard_up_proj_tail(
+@@ -203,14 +217,6 @@
+         transform = self.routed_output_transform
+         assert transform is not None
+ 
+-        if deferred is not None:
+-            comm, outputs = deferred
+-            latent = comm.expert_reduce_norm(
+-                *outputs, transform.norm.weight, transform.norm.variance_epsilon
+-            )
+-        else:
+-            latent = _reduce_and_norm(fused_output, transform.norm)
+-
+         shard_size = self._up_proj_shard_size
+         shard_start = get_tensor_model_parallel_rank() * shard_size
+         weight = transform.up_proj.weight
+@@ -219,6 +225,28 @@
+             if self._up_proj_preshard
+             else weight.narrow(0, shard_start, shard_size)
+         )
++        if deferred is not None and FUSE_TAIL == 3:
++            comm, outputs = deferred
++            comm.expert_reduce_norm_up(
++                *outputs,
++                transform.norm.weight,
++                transform.norm.variance_epsilon,
++                up_proj_shard,
++                shared_output,
++                shard_start,
++            )
++            return self._maybe_reduce_final_output(
++                shared_output, trunc_size, output_is_reduced=False
++            )
++
++        if deferred is not None:
++            comm, outputs = deferred
++            latent = comm.expert_reduce_norm(
++                *outputs, transform.norm.weight, transform.norm.variance_epsilon
++            )
++        else:
++            latent = _reduce_and_norm(fused_output, transform.norm)
++
+         hidden_shard = shared_output.narrow(-1, shard_start, shard_size)
+ 
+         # hidden_shard += latent @ up_proj_shard.T, accumulated in the GEMM's

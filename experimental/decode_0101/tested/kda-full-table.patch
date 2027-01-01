@@ -1,0 +1,39 @@
+--- a/aiter/ops/flydsl/kda_replay_decode_gfx1250.py
++++ b/aiter/ops/flydsl/kda_replay_decode_gfx1250.py
+@@ -53,6 +53,20 @@
+     # few columns the kernel is so short that it is faster without that.
+     most = 0 if cols < 3 else _UNITS * 3 // 2 if cols < 6 else 2 * _UNITS
+     return "lds" if _UNITS < blocks <= most else "direct"
++
++
++def _full_table_plan(plan, cols, requests, heads, tokens):
++    """Avoid a persistent tail where the direct LDS grid fits in two passes."""
++    blocks = requests * heads
++    if (
++        plan == "many"
++        and heads == 24
++        and cols == MATRIX_COLS
++        and tokens == requests * cols
++        and PLACES + _UNITS // 8 <= blocks <= PLACES + 3 * _UNITS // 4
++    ):
++        return "lds"
++    return plan
+ 
+ 
+ @functools.cache
+@@ -237,10 +251,13 @@
+     if any(t is None for t in tensors):
+         return False
+     heads, device = a_log.numel(), proj.device
+-    variant = variant or _variant(cols, num_seqs * heads)
+-    sizes = variant and _sizes(tensors, num_seqs, cols)
++    selected = variant or _variant(cols, num_seqs * heads)
++    sizes = selected and _sizes(tensors, num_seqs, cols)
+     if not sizes:
+         return False
++    if variant is None:
++        selected = _full_table_plan(selected, cols, num_seqs, heads, sizes[4])
++    variant = selected
+     launch_preloaded(
+         _launcher(cols, heads, variant, device.index),
+         *_args(*sizes, cols, num_seqs, heads, variant == "many"),

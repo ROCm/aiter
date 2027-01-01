@@ -1,0 +1,923 @@
+diff --git a/aiter/ops/flydsl/kernels/topk/topk_decode_gfx1250.py b/aiter/ops/flydsl/kernels/topk/topk_decode_gfx1250.py
+--- a/aiter/ops/flydsl/kernels/topk/topk_decode_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/topk/topk_decode_gfx1250.py
+@@ -94,7 +94,13 @@
+ THREADS = WAVES * WAVE
+ BLOCK = 4 * THREADS  # scores
+ HELD = 8  # blocks in registers
+-ENTRIES = 1024  # of a wave's list
++ENTRIES = 1024  # default of a wave's list (must be a multiple of 128 in [512, 1024])
++# Right-sized per-wave list capacity so pages=2 (32K..64K) and pages=4 (64K..128K)
++# fit <= 160 KiB LDS (2 WGs/CU on 320 KiB gfx1250 CU, fixing the M=257..288 cliff).
++# All values are multiples of 128 (required by _free_rest and prologue lds_fill4) and
++# >= 512 (guarantees >= 2 blocks progress after _keep_best's 128 + 256 = 384 <= 512,
++# and holds all 4 blocks = 512 items/wave of the no-sample ALL_CANDIDATES=6144 path).
++ENTRIES_BY_PAGES = {1: 1024, 2: 896, 4: 768, 8: 1024, 16: 1024}
+ BINS = 2048
+ DIRECT = 128  # entries of a bin that are ranked directly
+ ALL_CANDIDATES = 6144  # rows up to this length take no sample
+@@ -126,8 +132,13 @@
+ NEG_INF, QUIET_NAN = float("-inf"), float("nan")
+ 
+ 
+-def lds_bytes(pages: int) -> int:
+-    return BITMAP + pages * PAGE_BYTES
++def default_entries(pages: int) -> int:
++    return ENTRIES_BY_PAGES.get(pages, ENTRIES)
++
++
++def lds_bytes(pages: int, entries: int | None = None) -> int:
++    n = default_entries(pages) if entries is None else entries
++    return LISTS + WAVES * 8 * n + pages * PAGE_BYTES
+ 
+ 
+ class _Row:
+@@ -251,7 +262,7 @@
+ def _load_entries(q, at):
+     """(score bits, positions) of 4 entries of the wave's list, from word *at* on."""
+     addr = at * 4 + q.lane * 16
+-    pos = lds_loads(addr + 4 * ENTRIES, 4)
++    pos = lds_loads(addr + 4 * q.entries, 4)
+     return lds_loads(addr, 4), [fx.Uint32(p) for p in pos]
+ 
+ 
+@@ -262,12 +273,12 @@
+     of 128 bytes of the bitmap. So the pairs of words are mixed within each 128 bytes.
+     """
+     word = (pos >> fx.Uint32(2)) & fx.Uint32(0x3FFFFFF8)
+-    return q.lds + BITMAP + fx.Int32(word ^ ((pos >> fx.Uint32(7)) & fx.Uint32(0x70)))
++    return q.lds + q.bitmap + fx.Int32(word ^ ((pos >> fx.Uint32(7)) & fx.Uint32(0x70)))
+ 
+ 
+ def _pair_addr(q, pair):
+     """Address of the words 2 * *pair* and 2 * *pair* + 1 of the bitmap."""
+-    return q.lds + BITMAP + ((pair ^ ((pair >> 5) & 7)) << 4)
++    return q.lds + q.bitmap + ((pair ^ ((pair >> 5) & 7)) << 4)
+ 
+ 
+ def _set_bit(q, mask, pos):
+@@ -320,7 +331,7 @@
+             addrs[part],
+             [pair[j][c] for c in range(4)],
+             [start + c for c in range(4)],
+-            offset1=4 * ENTRIES // 256,
++            offset1=4 * r.entries // 256,
+         )
+ 
+ 
+@@ -351,7 +362,7 @@
+ @ASTRewriter.transform
+ def _clear_bitmap(q, first):
+     for page in range(fx.Int32(first), q.pages, fx.Int32(1)):
+-        lds_fill4(q.lds + BITMAP + page * PAGE_BYTES + q.thread * 16, 0)
++        lds_fill4(q.lds + q.bitmap + page * PAGE_BYTES + q.thread * 16, 0)
+ 
+ 
+ @ASTRewriter.transform
+@@ -513,7 +524,7 @@
+             ends = [end]
+             for m in masks:
+                 ends.append(ends[-1] + popcount(m))
+-            if unlikely(ends[8] > r.first + ENTRIES):
++            if unlikely(ends[8] > r.first + r.entries):
+                 taken = fx.Int32(b)
+             else:
+                 # Keeps two branches: one with both conditions needs more instructions.
+@@ -605,10 +616,10 @@
+ @ASTRewriter.transform
+ def _free_rest(q, end):
+     """Positions behind the end of the wave's list lie behind every row."""
+-    for at in range((end - q.first) & -128, fx.Int32(ENTRIES), fx.Int32(128)):
++    for at in range((end - q.first) & -128, fx.Int32(q.entries), fx.Int32(128)):
+         for c in range_constexpr(4):
+             i = q.first + at + c * WAVE + q.lane
+-            ds_store_b32_masked(ballot(i >= end), (i + ENTRIES) * 4, fx.Int32(-1))
++            ds_store_b32_masked(ballot(i >= end), (i + q.entries) * 4, fx.Int32(-1))
+ 
+ 
+ def _first_scores(r, held):
+@@ -643,15 +654,15 @@
+             _set_bits(q, [p < fx.Uint32(q.length) for p in pos], pos)
+         barrier()
+         if q.wave == 0:
+-            at = q.lds + BITMAP + q.lane * 16
++            at = q.lds + q.bitmap + q.lane * 16
+             x, y = lds_load(at), lds_load(at + 8)
+             more_x, more_y, missing = _first_bits(~x, ~y, TOPK - total, q.lane)
+             lds_store(at, x | more_x)
+             lds_store(at + 8, y | more_y)
+             if q.lane == 0:
+-                lds_store(q.lds + EDGE_COUNT, missing)
++                lds_store(q.lds + q.edge_count, missing)
+         barrier()
+-        missing = uniform(lds_load(q.lds + EDGE_COUNT))
++        missing = uniform(lds_load(q.lds + q.edge_count))
+         done = (missing == 0).select(fx.Int32(1), fx.Int32(0))
+     return done, dirty
+ 
+@@ -713,7 +724,7 @@
+ @ASTRewriter.transform
+ def _gather(q, mask, scores, pos):
+     """Append the lanes of *mask* to the few entries that are ranked directly."""
+-    old = ds_add_rtn_u32_masked(1, q.lds + EDGE_COUNT, popcount(mask))
++    old = ds_add_rtn_u32_masked(1, q.lds + q.edge_count, popcount(mask))
+     slot = (rank_in(mask, uniform(old)) & (DIRECT - 1)) * 4
+     ds_store_b32_masked(mask, q.lds + EDGE_KEYS + slot, fx.Int32(_order_key(scores)))
+     ds_store_b32_masked(mask, q.lds + EDGE_POS + slot, fx.Int32(pos))
+@@ -825,7 +836,7 @@
+     wave_first = half_scan(part) - part  # winners in front of the words of each wave
+     if unlikely(with_ties != 0):
+         # The winners all lie in the first 2,048 places here, 4 of them per lane.
+-        bits, rank = lds_loads(q.lds + BITMAP + (q.thread >> 3) * 8, 2)
++        bits, rank = lds_loads(q.lds + q.bitmap + (q.thread >> 3) * 8, 2)
+         shift = (q.thread & 7) * 4
+         rank = rank + popcount(bits & ((fx.Int32(1) << shift) - 1))
+         for c in range_constexpr(4):
+@@ -866,7 +877,7 @@
+     at = q.first * 4 + q.lane * 16
+     lds_store4(at, scores)
+     kept = [(q.thread * 4 + c < winners).select(ids[c], fx.Int32(-1)) for c in range(4)]
+-    lds_store4(at + 4 * ENTRIES, kept)
++    lds_store4(at + 4 * q.entries, kept)
+     _free_rest(q, end)
+     keys = [fx.Int32(_order_key(s)) for s in scores]
+     smallest = wave_reduce(reduce(_umin, keys), _umin)
+@@ -991,12 +1002,19 @@
+     _write_row(r, pos >> 2, ids, scores)
+ 
+ 
+-def make_topk_decode_kernel(*, pages: int):
++def make_topk_decode_kernel(*, pages: int, entries: int | None = None):
+     """Build the launcher for rows of up to *pages* * 32,768 - 1 scores."""
+     if pages not in (1, 2, 4, 8, MAX_PAGES):
+         raise ValueError(f"bad number of bitmap pages: {pages}")
+-    lds_words = lds_bytes(pages) // 4
+-    name = f"topk_decode_p{pages}"
++    entries = default_entries(pages) if entries is None else entries
++    if entries < 512 or entries % 128 != 0 or entries > 1024:
++        raise ValueError(
++            f"bad per-wave list entries (multiple of 128 in [512, 1024]): {entries}"
++        )
++    bitmap = LISTS + WAVES * 8 * entries
++    lds_words = lds_bytes(pages, entries) // 4
++    tag = "" if entries == ENTRIES else f"_e{entries}"
++    name = f"topk_decode_p{pages}{tag}"
+ 
+     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+     def topk_decode(
+@@ -1017,10 +1035,13 @@
+         tid = fx.Int32(gpu.thread_id("x"))
+         row = fx.Int32(gpu.block_id("x"))
+         r = _Row()
++        r.entries = entries
++        r.bitmap = bitmap
++        r.edge_count = bitmap + 4
+         r.lds = fx.Int32(fx.ptrtoint(lds.ptr))
+         r.lane, r.wave = tid & (WAVE - 1), uniform(tid >> 5)
+         r.thread = r.wave * WAVE + r.lane
+-        r.first = ((r.lds + LISTS) >> 2) + r.wave * (2 * ENTRIES)
++        r.first = ((r.lds + LISTS) >> 2) + r.wave * (2 * entries)
+         r.lane_byte = r.wave * 512 + r.lane * 16
+ 
+         request, draft = row, fx.Int32(0)
+@@ -1044,9 +1065,9 @@
+         length = fx.generic_load(length_ptr, dtype=fx.Int32)
+         rocdl.sched_barrier(0)
+         held = _load_held(early, early_at)
+-        for e in range_constexpr(ENTRIES // 128):
+-            lds_fill4((r.first + ENTRIES) * 4 + r.lane * 16 + e * 512, -1)
+-        for offset in (SAMPLE_BINS, LIST_BINS, BITMAP):
++        for e in range_constexpr(entries // 128):
++            lds_fill4((r.first + entries) * 4 + r.lane * 16 + e * 512, -1)
++        for offset in (SAMPLE_BINS, LIST_BINS, bitmap):
+             lds_fill4(r.lds + offset + r.thread * 16, 0)
+         rocdl.sched_barrier(0)
+         # No overflow for any length: a negative one gives 0.
+diff --git a/aiter/ops/flydsl/kernels/topk/topk_decode_split_gfx1250.py b/aiter/ops/flydsl/kernels/topk/topk_decode_split_gfx1250.py
+new file mode 100644
+--- /dev/null
++++ b/aiter/ops/flydsl/kernels/topk/topk_decode_split_gfx1250.py
+@@ -0,0 +1,723 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Opt-in gfx1250 XCD-colocated split-row Top-2048 prototype (Part 2B, dual-sync review).
++
++100% bit-exact contract matching ``topk_decode_gfx1250``:
++  - NaN is largest (all NaN payloads preserved bit-for-bit in ``values``),
++  - ``-0.0 < +0.0``,
++  - equal scores break ties by smaller column index ``pos``,
++  - output indices are strictly ascending in ``pos``,
++  - rows with ``L < 2048`` pad trailing entries with ``(-1, -inf)``.
++
++Architecture (Wave32, WAVES=8 / 256 threads, LDS = 44.0 KiB -> up to 7 WGs/CU, no bitmap):
++  1. XCD-colocated grid ``G = ceil(rows / 8) * 8 * P`` (``P in {4, 8}``):
++     ``xcd = bid & 7``, ``slot = bid >> 3``, ``row = xcd + ((slot // P) << 3)``,
++     ``part = slot % P``. All ``P`` CTAs of ``row`` execute on the same XCD ``row & 7``
++     and share its local 4 MiB L2 cache.
++  2. Phase 1: Each CTA scans its 128B-aligned contiguous slice ``[lo_p, hi_p)`` using
++     exact 3-level 11/11/10-bit ``order_key`` + position tie-break selection (zero
++     retries, zero bitmap) and writes ``K_p = min(2048, hi_p - lo_p)`` winning
++     ``(raw_bits, pos)`` pairs to XCD-local L2 scratch.
++  3. Zero-spin-wait last-CTA arrival (needs a review of the synchronization):
++     ``s_wait_storecnt 0; barrier();`` then wave 0 lane 0 executes
++     ``atomicrmw(add, &done_cnt[row * 32], 1, acq_rel, agent)``.
++     Non-last CTAs (``old != P - 1``) exit immediately (deadlock-free for any grid size).
++     The unique last CTA (``old == P - 1``) executes an agent-scope acquire fence,
++     self-resets ``done_cnt[row * 32] = 0`` (CUDA-graph safe), and enters Phase 2.
++  4. Phase 2 (last CTA only): Merges ``<= 2048 * P`` L2-resident candidates via the same
++     exact ``order_key`` + ``pos`` selection into LDS ``WIN_POS/WIN_VAL[2048]``, sorts
++     the 2,048 winners ascending by ``pos`` via an in-LDS 8-bit LSD radix sort (2 passes
++     for ``L <= 65,536``; 3 passes for ``L <= 16,777,216``), and stores coalesced output.
++"""
++
++from __future__ import annotations
++
++from functools import reduce
++from operator import add
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from flydsl._mlir.dialects import llvm as llvm_dialect
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
++from flydsl.expr.typing import T, as_ir_value
++
++from ..gfx1250_ops import (
++    ds_add_rtn_u32_masked,
++    ds_add_u32_masked,
++    ds_store_b32_masked,
++    prefetch_long_code,
++)
++from ..tensor_shim import (
++    AITER_FLYDSL_KERNARG_PRELOAD,
++    AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
++)
++from .wave_ops_gfx1250 import (
++    INF_BITS,
++    NEG_INF_BITS,
++    WAVE,
++    ballot,
++    barrier,
++    byte_addr,
++    global_ptr,
++    global_store,
++    half_scan,
++    hidden,
++    lds_fill4,
++    lds_load,
++    lds_loads,
++    lds_store,
++    lds_store4,
++    lowest_bit,
++    popcount,
++    rank_in,
++    readlane,
++    signed,
++    uniform,
++    wave_reduce,
++    wave_scan,
++)
++
++TOPK = 2048
++WAVES = 8
++THREADS = WAVES * WAVE  # 256
++BINS = 2048
++XCDS = 8
++# 128-byte cache-line stride (32 x i32) per row arrival counter to avoid false sharing.
++COUNTER_STRIDE = 32
++CODE_BYTES = 16384
++INT_MIN = -(1 << 31)
++
++# LDS byte layout: 45,056 B (44.0 KiB <= 160 KiB -> up to 7 WGs/CU on 320 KiB CU).
++HIST = 0  # 2048 * 4 = 8192 B (aliased with RADIX_HIST: 8 waves * 256 * 4 = 8192 B)
++WIN_POS_A = 8192  # 2048 * 4 = 8192 B
++WIN_VAL_A = 16384  # 2048 * 4 = 8192 B
++WIN_POS_B = 24576  # 2048 * 4 = 8192 B
++WIN_VAL_B = 32768  # 2048 * 4 = 8192 B
++WAVE_SUMS = 40960  # 16 * 4 = 64 B (8 waves used, zero-padded to 16 for half_scan)
++SCALAR_BASE = 41024  # per-CTA scalar state (IS_LAST, WRITE_CTR, PART_CNT[0..7], ...)
++LDS_IS_LAST = SCALAR_BASE + 0
++LDS_WRITE_CTR = SCALAR_BASE + 4
++LDS_PART_CNT = SCALAR_BASE + 16  # 8 * 4 = 32 B
++RADIX_TOTALS = 41088  # 256 * 4 = 1024 B (256-bin global prefix offsets)
++LDS_BYTES = 45056  # 44.0 KiB (256B aligned)
++
++
++def split_lds_bytes() -> int:
++    return LDS_BYTES
++
++
++def _order_key(bits: fx.Int32) -> fx.Uint32:
++    """Monotonic uint32 key: -inf .. -0 < +0 .. +inf < NaN (all NaNs map to 0xFFFFFFFF)."""
++    nan = (bits & 0x7FFFFFFF) > INF_BITS
++    return fx.Uint32(nan.select(fx.Int32(-1), bits ^ ((bits >> 31) | INT_MIN)))
++
++
++def _global_load_i32(addr: fx.Int64) -> fx.Int32:
++    return fx.generic_load(global_ptr(addr, T.i32, 4), dtype=fx.Int32)
++
++
++def _global_store_i32(addr: fx.Int64, val: fx.Int32) -> None:
++    fx.generic_store(global_ptr(addr, T.i32, 4), val)
++
++
++def _atomic_add_acq_rel_agent(addr_i64: fx.Int64, val: fx.Int32) -> fx.Int32:
++    """Agent-scope acq_rel global atomicrmw add (retires stores before, invalidates after)."""
++    ptr = llvm_dialect.IntToPtrOp(
++        llvm_dialect.PointerType.get(address_space=1),
++        as_ir_value(fx.Int64(addr_i64)),
++    ).result
++    op = llvm_dialect.AtomicRMWOp(
++        llvm_dialect.AtomicBinOp.add,
++        ptr,
++        as_ir_value(fx.Int32(val)),
++        llvm_dialect.AtomicOrdering.acq_rel,
++        syncscope=rocdl.SyncScope.Agent,
++        alignment=4,
++    )
++    return fx.Int32(op.res)
++
++
++def _row_buffer(addr: fx.Int64, num_bytes: fx.Int32):
++    ptr = global_ptr(addr, T.i32, 16)
++    return rocdl.get_buffer_rsrc(
++        rocdl.make_buffer_ptr(ptr, num_records_bytes=fx.Int64(num_bytes))
++    )
++
++
++def _buf_load4(buf, byte_off: fx.Int32):
++    ty = fx.Vector.make_type(4, fx.Int32)
++    vec = rocdl.raw_ptr_buffer_load(ty, buf, fx.Int32(byte_off), fx.Int32(0), aux=0)
++    return fx.Vector(vec, (4,), fx.Int32)
++
++
++@ASTRewriter.transform
++def _add_grouped(mask, addr, one):
++    """Aggregate equal-bin increments per wave to avoid LDS bank/atomic serialization."""
++    for _ in range_constexpr(2):
++        if mask != 0:
++            same = ballot(addr == readlane(addr, lowest_bit(mask))) & mask
++            ds_add_u32_masked(same & -same, addr, popcount(same))
++            mask = mask & ~same
++    if mask != 0:
++        ds_add_u32_masked(mask, addr, one)
++
++
++@ASTRewriter.transform
++def _zero_hist(lds, tid):
++    for i in range_constexpr(2):
++        lds_fill4(lds + HIST + (i * THREADS + tid) * 16, 0)
++    barrier()
++
++
++@ASTRewriter.transform
++def _pick_top_8w(lds, wave, lane, need):
++    """Find highest bin where cumulative count from top reaches *need* (8 waves, 2048 bins).
++
++    Returns ``(best_bin, above_count, inside_count)``.
++    """
++    # Each wave sums 256 consecutive bins (2048 / 8 = 256 = 32 lanes * 8 bins).
++    mine = fx.Int32(0)
++    for k in range_constexpr(2):
++        vals = lds_loads(lds + HIST + (wave * 256 + k * 128 + lane * 4) * 4, 4)
++        mine = mine + reduce(add, vals)
++    ds_store_b32_masked(1, lds + WAVE_SUMS + wave * 4, wave_reduce(mine, add))
++    if (wave == 0) & (lane < 8):
++        lds_store(lds + WAVE_SUMS + (8 + lane) * 4, fx.Int32(0))
++    barrier()
++    part = lds_load(lds + WAVE_SUMS + (lane & 15) * 4)
++    up_to = half_scan(part)
++    total = readlane(up_to, 7)
++    down = total - up_to + part  # sum of wave-slice `lane` and all higher slices
++    w_sel = lowest_bit(ballot((lane < 8) & (down - part < need) & (down >= need)))
++    w_above = readlane(down - part, w_sel)
++    rem = need - w_above
++    # Search 2 halves of 128 bins inside wave-slice `w_sel` (upper half first).
++    hi_vals = lds_loads(lds + HIST + (w_sel * 256 + 128 + lane * 4) * 4, 4)
++    hi_sum = reduce(add, hi_vals)
++    hi_tot = wave_reduce(hi_sum, add)
++    in_hi = hi_tot >= rem
++    vals = (
++        hi_vals
++        if in_hi
++        else lds_loads(lds + HIST + (w_sel * 256 + lane * 4) * 4, 4)
++    )
++    half_above = in_hi.select(fx.Int32(0), hi_tot)
++    rem2 = rem - half_above
++    l_sum = reduce(add, vals)
++    l_scan = wave_scan(l_sum, lane)
++    l_tot = readlane(l_scan, 31)
++    l_down = l_tot - l_scan + l_sum
++    l_sel = lowest_bit(ballot((l_down - l_sum < rem2) & (l_down >= rem2)))
++    c_above = readlane(l_down - l_sum, l_sel)
++    counts = [readlane(c, l_sel) for c in vals]
++    # Walk bins 3, 2, 1, 0 descending.
++    starts = [c_above]
++    for c in (3, 2, 1):
++        starts.append(starts[-1] + counts[c])
++    nth, inside = fx.Int32(0), counts[0]
++    above_local = starts[3]
++    for c in range_constexpr(3):
++        passed = starts[3 - c] >= rem2
++        nth = passed.select(fx.Int32(c + 1), nth)
++        above_local = passed.select(starts[2 - c], above_local)
++        inside = passed.select(counts[c + 1], inside)
++    best = w_sel * 256 + in_hi.select(fx.Int32(128), fx.Int32(0)) + l_sel * 4 + nth
++    return best, w_above + half_above + above_local, inside
++
++
++@ASTRewriter.transform
++def _pick_low_8w(lds, wave, lane, need):
++    """Find lowest bin where cumulative count from bottom reaches *need* (for pos ties)."""
++    mine = fx.Int32(0)
++    for k in range_constexpr(2):
++        vals = lds_loads(lds + HIST + (wave * 256 + k * 128 + lane * 4) * 4, 4)
++        mine = mine + reduce(add, vals)
++    ds_store_b32_masked(1, lds + WAVE_SUMS + wave * 4, wave_reduce(mine, add))
++    if (wave == 0) & (lane < 8):
++        lds_store(lds + WAVE_SUMS + (8 + lane) * 4, fx.Int32(0))
++    barrier()
++    part = lds_load(lds + WAVE_SUMS + (lane & 15) * 4)
++    up_to = half_scan(part)
++    w_sel = lowest_bit(ballot((lane < 8) & (up_to - part < need) & (up_to >= need)))
++    w_below = readlane(up_to - part, w_sel)
++    rem = need - w_below
++    lo_vals = lds_loads(lds + HIST + (w_sel * 256 + lane * 4) * 4, 4)
++    lo_tot = wave_reduce(reduce(add, lo_vals), add)
++    in_lo = lo_tot >= rem
++    vals = (
++        lo_vals
++        if in_lo
++        else lds_loads(lds + HIST + (w_sel * 256 + 128 + lane * 4) * 4, 4)
++    )
++    half_below = in_lo.select(fx.Int32(0), lo_tot)
++    rem2 = rem - half_below
++    l_sum = reduce(add, vals)
++    l_scan = wave_scan(l_sum, lane)
++    l_sel = lowest_bit(ballot((l_scan - l_sum < rem2) & (l_scan >= rem2)))
++    c_below = readlane(l_scan - l_sum, l_sel)
++    counts = [readlane(c, l_sel) for c in vals]
++    starts = [c_below]
++    for c in (0, 1, 2):
++        starts.append(starts[-1] + counts[c])
++    nth, inside, below_local = fx.Int32(3), counts[3], starts[3]
++    for idx in (2, 1, 0):
++        passed = starts[idx + 1] >= rem2
++        nth = passed.select(fx.Int32(idx), nth)
++        below_local = passed.select(starts[idx], below_local)
++        inside = passed.select(counts[idx], inside)
++    best = w_sel * 256 + in_lo.select(fx.Int32(0), fx.Int32(128)) + l_sel * 4 + nth
++    return best, w_below + half_below + below_local, inside
++
++
++@ASTRewriter.transform
++def _lds_radix_sort_2048(lds, wave, lane, tid, num_passes):
++    """Stable in-LDS 8-bit LSD radix sort of 2,048 ``(pos, val)`` pairs by ascending ``pos``.
++
++    Uses ``HIST`` (8 KiB) as 8 wave-private 256-bin histograms and ping-pongs between
++    ``(WIN_POS_A, WIN_VAL_A)`` and ``(WIN_POS_B, WIN_VAL_B)``.
++    Returns 1 if final data is in buffer B, 0 if in buffer A.
++    """
++    src_pos, src_val = fx.Int32(WIN_POS_A), fx.Int32(WIN_VAL_A)
++    dst_pos, dst_val = fx.Int32(WIN_POS_B), fx.Int32(WIN_VAL_B)
++    for p in range(fx.Int32(0), num_passes, fx.Int32(1)):
++        shift = p << 3
++        # Zero wave-private 256-bin histograms (8 * 256 * 4 = 8192 B).
++        for i in range_constexpr(2):
++            lds_fill4(lds + HIST + (i * THREADS + tid) * 16, 0)
++        barrier()
++        # Pass A: count this wave's 256 consecutive items [wave*256 .. wave*256+255].
++        one = hidden(1)
++        w_hist = lds + HIST + wave * 1024
++        for step in range_constexpr(8):
++            idx = wave * 256 + step * WAVE + lane
++            pos = lds_load(lds + src_pos + idx * 4)
++            digit = (pos >> shift) & 255
++            _add_grouped(fx.Int32(-1), w_hist + (digit << 2), one)
++        barrier()
++        # Pass B: thread `tid` (0..255) scans across all 8 waves for digit `tid`.
++        running = fx.Int32(0)
++        for w in range_constexpr(WAVES):
++            at = lds + HIST + (w * 256 + tid) * 4
++            c = lds_load(at)
++            lds_store(at, running)
++            running = running + c
++        # Prefix scan of 256 global bin totals across 8 waves.
++        w_scan = wave_scan(running, lane)
++        ds_store_b32_masked(1, lds + WAVE_SUMS + wave * 4, readlane(w_scan, 31))
++        if (wave == 0) & (lane < 8):
++            lds_store(lds + WAVE_SUMS + (8 + lane) * 4, fx.Int32(0))
++        barrier()
++        w_part = lds_load(lds + WAVE_SUMS + (lane & 15) * 4)
++        w_up = half_scan(w_part)
++        w_base = readlane(w_up - w_part, wave)
++        lds_store(lds + RADIX_TOTALS + tid * 4, w_base + w_scan - running)
++        barrier()
++        # Pass C: stable scatter of this wave's 256 items in ascending step & lane order.
++        for step in range_constexpr(8):
++            idx = wave * 256 + step * WAVE + lane
++            pos = lds_load(lds + src_pos + idx * 4)
++            val = lds_load(lds + src_val + idx * 4)
++            digit = (pos >> shift) & 255
++            # Exact intra-step stability rank (lanes < lane with same digit).
++            rank_in_step = fx.Int32(0)
++            total_in_step = fx.Int32(0)
++            for k in range_constexpr(WAVE):
++                same = readlane(digit, k) == digit
++                total_in_step = total_in_step + same.select(fx.Int32(1), fx.Int32(0))
++                rank_in_step = rank_in_step + (
++                    same & (fx.Int32(k) < lane)
++                ).select(fx.Int32(1), fx.Int32(0))
++            base = lds_load(lds + RADIX_TOTALS + (digit << 2)) + lds_load(
++                w_hist + (digit << 2)
++            )
++            out_i = base + rank_in_step
++            lds_store(lds + dst_pos + (out_i << 2), pos)
++            lds_store(lds + dst_val + (out_i << 2), val)
++            # First lane of each digit updates wave-local offset for next step.
++            ds_add_u32_masked(
++                ballot(rank_in_step == 0), w_hist + (digit << 2), total_in_step
++            )
++        barrier()
++        src_pos, dst_pos = dst_pos, src_pos
++        src_val, dst_val = dst_val, src_val
++    return src_pos
++
++
++def make_topk_decode_split_kernel(*, parts: int = 4):
++    """Build opt-in XCD-colocated split-row Top-2048 launcher for *parts* in ``(4, 8)``."""
++    if parts not in (4, 8):
++        raise ValueError(f"parts must be 4 or 8, got {parts}")
++    lds_words = LDS_BYTES // 4
++    name = f"topk_decode_split_p{parts}"
++
++    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
++    def topk_decode_split(
++        scores: fx.Int64,
++        lengths: fx.Int64,
++        out: fx.Int64,
++        values: fx.Int64,
++        scratch_vals: fx.Int64,
++        scratch_pos: fx.Int64,
++        scratch_cnt: fx.Int64,
++        done_cnt: fx.Int64,
++        stride: fx.Int32,
++        out_stride: fx.Int32,
++        values_stride: fx.Int32,
++        width: fx.Int32,
++        next_n: fx.Int32,
++        rows: fx.Int32,
++    ):
++        prefetch_long_code(CODE_BYTES)
++        lds_arr = fx.SharedAllocator().allocate(fx.Array[fx.Int32, lds_words, 256]).peek()
++        lds = fx.Int32(fx.ptrtoint(lds_arr.ptr))
++        tid = fx.Int32(gpu.thread_id("x"))
++        lane = tid & (WAVE - 1)
++        wave = uniform(tid >> 5)
++        bid = fx.Int32(gpu.block_id("x"))
++
++        # XCD-colocated mapping: all `parts` CTAs of `row` land on XCD `row & 7`.
++        xcd = bid & (XCDS - 1)
++        slot = bid >> 3
++        row_grp = fx.Int32(fx.Uint32(slot) // fx.Uint32(parts))
++        part = slot - row_grp * parts
++        row = xcd + (row_grp << 3)
++
++        if row < rows:
++            req, draft = row, fx.Int32(0)
++            if next_n > 1:
++                req = fx.Int32(fx.Uint32(row) // fx.Uint32(next_n))
++                draft = row - req * next_n
++            raw_len = uniform(_global_load_i32(byte_addr(lengths, req, 4)))
++            length = fx.max(raw_len, fx.Int32(0)) - next_n + draft + 1
++            length = fx.min(fx.max(length, fx.Int32(0)), width)
++
++            row_scores = scores + fx.Int64(row) * fx.Int64(stride) * fx.Int64(4)
++            row_out = out + fx.Int64(row) * fx.Int64(out_stride) * fx.Int64(4)
++            row_val = values + fx.Int64(row) * fx.Int64(values_stride) * fx.Int64(4)
++
++            if length <= TOPK:
++                # Short row: part 0 writes directly, other parts exit with 0 atomics.
++                if part == 0:
++                    for step in range_constexpr(8):
++                        p = step * THREADS + tid
++                        valid = p < length
++                        v = valid.select(
++                            _global_load_i32(byte_addr(row_scores, p, 4)),
++                            fx.Int32(signed(NEG_INF_BITS)),
++                        )
++                        _global_store_i32(
++                            byte_addr(row_out, p, 4),
++                            valid.select(p, fx.Int32(-1)),
++                        )
++                        if values != 0:
++                            _global_store_i32(byte_addr(row_val, p, 4), v)
++            else:
++                # Long row: contiguous 128B-aligned slice [lo_p, hi_p).
++                chunk = ((fx.Int32(fx.Uint32(length + parts - 1) // fx.Uint32(parts))) + 31) & -32
++                lo_p = fx.min(part * chunk, length)
++                hi_p = fx.min(lo_p + chunk, length)
++                len_p = hi_p - lo_p
++
++                # Base pointers for this (row, part) in XCD-local L2 scratch.
++                part_elem_off = fx.Int64(row * parts + part) * fx.Int64(TOPK)
++                s_val_ptr = scratch_vals + part_elem_off * fx.Int64(4)
++                s_pos_ptr = scratch_pos + part_elem_off * fx.Int64(4)
++                s_cnt_ptr = byte_addr(scratch_cnt, row * parts + part, 4)
++
++                # Phase 1: exact local top-K_p where K_p = min(2048, len_p).
++                kp = fx.min(len_p, fx.Int32(TOPK))
++                if len_p <= TOPK:
++                    for off in range(tid, len_p, fx.Int32(THREADS)):
++                        p = lo_p + off
++                        v = _global_load_i32(byte_addr(row_scores, p, 4))
++                        _global_store_i32(byte_addr(s_val_ptr, off, 4), v)
++                        _global_store_i32(byte_addr(s_pos_ptr, off, 4), p)
++                else:
++                    one = hidden(1)
++                    # Level 1: top 11 bits of order_key.
++                    _zero_hist(lds, tid)
++                    for off in range(tid, len_p, fx.Int32(THREADS)):
++                        p = lo_p + off
++                        k = _order_key(_global_load_i32(byte_addr(row_scores, p, 4)))
++                        b = fx.Int32(k >> fx.Uint32(21)) & 2047
++                        _add_grouped(fx.Int32(-1), lds + HIST + (b << 2), one)
++                    barrier()
++                    b1, above1, inside1 = _pick_top_8w(lds, wave, lane, fx.Int32(TOPK))
++                    prefix = fx.Uint32(b1) << fx.Uint32(21)
++                    need = fx.Int32(TOPK) - above1
++                    # Level 2: middle 11 bits (bits 20..10).
++                    if need < inside1:
++                        _zero_hist(lds, tid)
++                        for off in range(tid, len_p, fx.Int32(THREADS)):
++                            p = lo_p + off
++                            k = _order_key(_global_load_i32(byte_addr(row_scores, p, 4)))
++                            hit = (k >> fx.Uint32(21)) == fx.Uint32(b1)
++                            b = fx.Int32((k >> fx.Uint32(10)) & fx.Uint32(2047))
++                            _add_grouped(ballot(hit), lds + HIST + (b << 2), one)
++                        barrier()
++                        b2, above2, inside2 = _pick_top_8w(lds, wave, lane, need)
++                        prefix = prefix | (fx.Uint32(b2) << fx.Uint32(10))
++                        need = need - above2
++                        # Level 3: low 10 bits (bits 9..0).
++                        if need < inside2:
++                            _zero_hist(lds, tid)
++                            for off in range(tid, len_p, fx.Int32(THREADS)):
++                                p = lo_p + off
++                                k = _order_key(_global_load_i32(byte_addr(row_scores, p, 4)))
++                                hit = (k >> fx.Uint32(10)) == (prefix >> fx.Uint32(10))
++                                b = fx.Int32(k & fx.Uint32(1023))
++                                _add_grouped(ballot(hit), lds + HIST + (b << 2), one)
++                            barrier()
++                            b3, above3, inside3 = _pick_top_8w(lds, wave, lane, need)
++                            prefix = prefix | fx.Uint32(b3)
++                            need = need - above3
++                            inside1 = inside3
++                        else:
++                            inside1 = inside2
++                    # Exact position tie-break if multiple items share k == prefix (L <= 4,194,304).
++                    pos_cut = fx.Uint32(hi_p)
++                    if need < inside1:
++                        _zero_hist(lds, tid)
++                        for off in range(tid, len_p, fx.Int32(THREADS)):
++                            p = lo_p + off
++                            k = _order_key(_global_load_i32(byte_addr(row_scores, p, 4)))
++                            hit = k == prefix
++                            pb = (p >> 11) & 2047
++                            _add_grouped(ballot(hit), lds + HIST + (pb << 2), one)
++                        barrier()
++                        pb1, below1, p_in1 = _pick_low_8w(lds, wave, lane, need)
++                        p_need = need - below1
++                        if p_need < p_in1:
++                            _zero_hist(lds, tid)
++                            for off in range(tid, len_p, fx.Int32(THREADS)):
++                                p = lo_p + off
++                                k = _order_key(_global_load_i32(byte_addr(row_scores, p, 4)))
++                                hit = (k == prefix) & ((p >> 11) == pb1)
++                                pb = p & 2047
++                                _add_grouped(ballot(hit), lds + HIST + (pb << 2), one)
++                            barrier()
++                            pb2, _, _ = _pick_low_8w(lds, wave, lane, p_need)
++                            pos_cut = fx.Uint32(((pb1 << 11) | pb2) + 1)
++                        else:
++                            pos_cut = fx.Uint32((pb1 + 1) << 11)
++                    # Compact exact 2,048 slice winners to XCD-local L2 scratch.
++                    if tid == 0:
++                        lds_store(lds + LDS_WRITE_CTR, fx.Int32(0))
++                    barrier()
++                    for off in range(tid, len_p, fx.Int32(THREADS)):
++                        p = lo_p + off
++                        v = _global_load_i32(byte_addr(row_scores, p, 4))
++                        k = _order_key(v)
++                        win = (k > prefix) | ((k == prefix) & (fx.Uint32(p) < pos_cut))
++                        m = ballot(win)
++                        if m != 0:
++                            old = ds_add_rtn_u32_masked(1, lds + LDS_WRITE_CTR, popcount(m))
++                            idx_out = rank_in(m, uniform(old))
++                            if win & (idx_out < TOPK):
++                                _global_store_i32(byte_addr(s_val_ptr, idx_out, 4), v)
++                                _global_store_i32(byte_addr(s_pos_ptr, idx_out, 4), p)
++
++                if tid == 0:
++                    _global_store_i32(s_cnt_ptr, kp)
++
++                # === Zero-Spin-Wait Last-CTA Arrival (DUAL SYNC REVIEW SITE) ===
++                # 1. Drain all global vector stores from every wave in this CTA.
++                rocdl.s_wait_storecnt(0)
++                barrier()
++                # 2. Wave 0 lane 0 atomically arrives with agent-scope acq_rel ordering.
++                if tid == 0:
++                    ctr_addr = byte_addr(done_cnt, row * COUNTER_STRIDE, 4)
++                    old_arr = _atomic_add_acq_rel_agent(ctr_addr, fx.Int32(1))
++                    is_last = (old_arr == fx.Int32(parts - 1)).select(
++                        fx.Int32(1), fx.Int32(0)
++                    )
++                    if is_last != 0:
++                        # All `parts` CTAs have arrived; self-reset counter at device scope.
++                        fx.generic_store(
++                            global_ptr(ctr_addr, T.i32, 4),
++                            fx.Int32(0),
++                            memory_order=fx.AtomicOrdering.Monotonic,
++                            syncscope=rocdl.SyncScope.Agent,
++                        )
++                    lds_store(lds + LDS_IS_LAST, is_last)
++                barrier()
++                is_last = uniform(lds_load(lds + LDS_IS_LAST))
++
++                # Non-last CTAs exit immediately (zero spin-wait, deadlock-free).
++                if is_last != 0:
++                    # Agent-scope acquire ensures fresh L2 visibility across all 8 waves.
++                    fx.memory_fence(
++                        syncscope=rocdl.SyncScope.Agent,
++                        ordering=fx.AtomicOrdering.Acquire,
++                    )
++                    # Load all `parts` candidate counts into LDS.
++                    if tid < parts:
++                        c = _global_load_i32(byte_addr(scratch_cnt, row * parts + tid, 4))
++                        lds_store(lds + LDS_PART_CNT + tid * 4, c)
++                    barrier()
++                    row_s_base = fx.Int64(row * parts) * fx.Int64(TOPK)
++                    row_sv = scratch_vals + row_s_base * fx.Int64(4)
++                    row_sp = scratch_pos + row_s_base * fx.Int64(4)
++                    one = hidden(1)
++
++                    # Phase 2: exact global Top-2048 over all `parts` L2-resident lists.
++                    _zero_hist(lds, tid)
++                    for pp in range_constexpr(parts):
++                        cnt_p = uniform(lds_load(lds + LDS_PART_CNT + pp * 4))
++                        base_p = pp * TOPK
++                        for off in range(tid, cnt_p, fx.Int32(THREADS)):
++                            v = _global_load_i32(byte_addr(row_sv, base_p + off, 4))
++                            b = fx.Int32(_order_key(v) >> fx.Uint32(21)) & 2047
++                            _add_grouped(fx.Int32(-1), lds + HIST + (b << 2), one)
++                    barrier()
++                    b1, above1, inside1 = _pick_top_8w(lds, wave, lane, fx.Int32(TOPK))
++                    prefix = fx.Uint32(b1) << fx.Uint32(21)
++                    need = fx.Int32(TOPK) - above1
++                    if need < inside1:
++                        _zero_hist(lds, tid)
++                        for pp in range_constexpr(parts):
++                            cnt_p = uniform(lds_load(lds + LDS_PART_CNT + pp * 4))
++                            base_p = pp * TOPK
++                            for off in range(tid, cnt_p, fx.Int32(THREADS)):
++                                v = _global_load_i32(byte_addr(row_sv, base_p + off, 4))
++                                k = _order_key(v)
++                                hit = (k >> fx.Uint32(21)) == fx.Uint32(b1)
++                                b = fx.Int32((k >> fx.Uint32(10)) & fx.Uint32(2047))
++                                _add_grouped(ballot(hit), lds + HIST + (b << 2), one)
++                        barrier()
++                        b2, above2, inside2 = _pick_top_8w(lds, wave, lane, need)
++                        prefix = prefix | (fx.Uint32(b2) << fx.Uint32(10))
++                        need = need - above2
++                        if need < inside2:
++                            _zero_hist(lds, tid)
++                            for pp in range_constexpr(parts):
++                                cnt_p = uniform(lds_load(lds + LDS_PART_CNT + pp * 4))
++                                base_p = pp * TOPK
++                                for off in range(tid, cnt_p, fx.Int32(THREADS)):
++                                    v = _global_load_i32(byte_addr(row_sv, base_p + off, 4))
++                                    k = _order_key(v)
++                                    hit = (k >> fx.Uint32(10)) == (prefix >> fx.Uint32(10))
++                                    b = fx.Int32(k & fx.Uint32(1023))
++                                    _add_grouped(ballot(hit), lds + HIST + (b << 2), one)
++                            barrier()
++                            b3, above3, inside3 = _pick_top_8w(lds, wave, lane, need)
++                            prefix = prefix | fx.Uint32(b3)
++                            need = need - above3
++                            inside1 = inside3
++                        else:
++                            inside1 = inside2
++
++                    pos_cut = fx.Uint32(length)
++                    if need < inside1:
++                        _zero_hist(lds, tid)
++                        for pp in range_constexpr(parts):
++                            cnt_p = uniform(lds_load(lds + LDS_PART_CNT + pp * 4))
++                            base_p = pp * TOPK
++                            for off in range(tid, cnt_p, fx.Int32(THREADS)):
++                                v = _global_load_i32(byte_addr(row_sv, base_p + off, 4))
++                                p = _global_load_i32(byte_addr(row_sp, base_p + off, 4))
++                                hit = _order_key(v) == prefix
++                                pb = (p >> 11) & 2047
++                                _add_grouped(ballot(hit), lds + HIST + (pb << 2), one)
++                        barrier()
++                        pb1, below1, p_in1 = _pick_low_8w(lds, wave, lane, need)
++                        p_need = need - below1
++                        if p_need < p_in1:
++                            _zero_hist(lds, tid)
++                            for pp in range_constexpr(parts):
++                                cnt_p = uniform(lds_load(lds + LDS_PART_CNT + pp * 4))
++                                base_p = pp * TOPK
++                                for off in range(tid, cnt_p, fx.Int32(THREADS)):
++                                    v = _global_load_i32(byte_addr(row_sv, base_p + off, 4))
++                                    p = _global_load_i32(byte_addr(row_sp, base_p + off, 4))
++                                    hit = (_order_key(v) == prefix) & ((p >> 11) == pb1)
++                                    pb = p & 2047
++                                    _add_grouped(ballot(hit), lds + HIST + (pb << 2), one)
++                            barrier()
++                            pb2, _, _ = _pick_low_8w(lds, wave, lane, p_need)
++                            pos_cut = fx.Uint32(((pb1 << 11) | pb2) + 1)
++                        else:
++                            pos_cut = fx.Uint32((pb1 + 1) << 11)
++
++                    # Compact exact 2,048 global winners into LDS WIN_POS_A / WIN_VAL_A.
++                    if tid == 0:
++                        lds_store(lds + LDS_WRITE_CTR, fx.Int32(0))
++                    barrier()
++                    for pp in range_constexpr(parts):
++                        cnt_p = uniform(lds_load(lds + LDS_PART_CNT + pp * 4))
++                        base_p = pp * TOPK
++                        for off in range(tid, cnt_p, fx.Int32(THREADS)):
++                            v = _global_load_i32(byte_addr(row_sv, base_p + off, 4))
++                            p = _global_load_i32(byte_addr(row_sp, base_p + off, 4))
++                            k = _order_key(v)
++                            win = (k > prefix) | ((k == prefix) & (fx.Uint32(p) < pos_cut))
++                            m = ballot(win)
++                            if m != 0:
++                                old = ds_add_rtn_u32_masked(
++                                    1, lds + LDS_WRITE_CTR, popcount(m)
++                                )
++                                idx_out = rank_in(m, uniform(old))
++                                if win & (idx_out < TOPK):
++                                    lds_store(lds + WIN_POS_A + (idx_out << 2), p)
++                                    lds_store(lds + WIN_VAL_A + (idx_out << 2), v)
++                    barrier()
++
++                    # In-LDS 8-bit LSD radix sort ascending by `pos` (no bitmap, L up to 16M!).
++                    num_passes = (length <= 65536).select(fx.Int32(2), fx.Int32(3))
++                    final_pos_off = _lds_radix_sort_2048(lds, wave, lane, tid, num_passes)
++                    final_val_off = final_pos_off + 8192
++
++                    # Coalesced 16B output stores (2048 / 256 = 8 i32s = 2 x int4 per thread).
++                    for step in range_constexpr(2):
++                        q = step * THREADS + tid
++                        ids4 = lds_loads(lds + final_pos_off + q * 16, 4)
++                        global_store(byte_addr(row_out, q, 16), ids4, alignment=16)
++                        if values != 0:
++                            vals4 = lds_loads(lds + final_val_off + q * 16, 4)
++                            global_store(byte_addr(row_val, q, 16), vals4, alignment=16)
++
++    @flyc.jit
++    def launch(
++        scores: fx.Int64,
++        lengths: fx.Int64,
++        out: fx.Int64,
++        values: fx.Int64,
++        scratch_vals: fx.Int64,
++        scratch_pos: fx.Int64,
++        scratch_cnt: fx.Int64,
++        done_cnt: fx.Int64,
++        stride: fx.Int32,
++        out_stride: fx.Int32,
++        values_stride: fx.Int32,
++        width: fx.Int32,
++        next_n: fx.Int32,
++        rows: fx.Int32,
++        grid_x: fx.Int32,
++        stream: fx.Stream = fx.Stream(None),  # noqa: B008
++    ):
++        topk_decode_split(
++            scores,
++            lengths,
++            out,
++            values,
++            scratch_vals,
++            scratch_pos,
++            scratch_cnt,
++            done_cnt,
++            stride,
++            out_stride,
++            values_stride,
++            width,
++            next_n,
++            rows,
++        ).launch(grid=(grid_x, 1, 1), block=(THREADS, 1, 1), stream=stream)
++
++    launch.func.__name__ = f"launch_{name}"
++    launch.compile_hints["llvm_options"] = {
++        "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
++        "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
++        "structurizecfg-skip-uniform-regions": True,
++    }
++    return launch

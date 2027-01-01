@@ -1,0 +1,615 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels.py b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels.py
+index 75334aa..98bbb5a 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels.py
+@@ -395,7 +395,9 @@ def get_moe_a4w4_layouts_decode(
+         SHUFFLED_BLOCK_N_WS = PACKED_BLOCK_N_W
+ 
+     # wmma layouts
+-    if num_warps == 4:
++    if num_warps == 2:
++        warp_bases = [[0, 1]]
++    elif num_warps == 4:
+         warp_bases = [[0, 1], [0, 2]]
+     else:
+         warp_bases = [[0, 1], [0, 2], [0, 4]]
+@@ -1516,6 +1518,84 @@ def _moe_gemm_a4w4_prefill(
+         gl.amd.gfx1250.tdm.async_wait(0)
+ 
+ 
++@gluon.jit
++def _iod_pid(pid, total, mode: gl.constexpr):
++    # In each complete group of eight, map a workgroup to an N tile of the
++    # matching parity. The hardware queue/pipe rotation is launch-uniform.
++    # The last partial group keeps its original IDs.
++    hw = gl.inline_asm_elementwise(
++        "s_getreg_b32 $0, hwreg(HW_REG_WAVE_HW_ID2, 0, 6)",
++        constraints="=s", args=[], dtype=gl.int32, is_pure=False, pack=1,
++    )
++    lane = (pid + 4 - (hw >> 4) - (hw << 2)) & 7
++    gl.static_assert(1 <= mode and mode <= 4)
++    domain = (lane >> 2) ^ ((mode - 1) & 1)
++    if mode >= 3:
++        # Distribute consecutive tile pairs in contiguous runs per XCD,
++        # so successive M blocks of the same expert can hit the same cache.
++        pair = (lane & 3) * (total >> 3) + (pid >> 3)
++    else:
++        pair = (pid & -8) // 2 + (lane & 3)
++    return gl.where((pid | 7) < total, 2 * pair + domain, pid)
++
++
++@gluon.jit
++def _expert_weight_load(
++    desc, off_n, dst, weight, expert, col, stage,
++    N: gl.constexpr, K: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr,
++    layout: gl.constexpr, cache: gl.constexpr, iod: gl.constexpr,
++):
++    if iod:
++        gl.static_assert(1 <= iod and iod <= 4)
++        gl.static_assert(BN == 128 and N % 256 == 0 and K % BK == 0)
++        gl.static_assert(BK == 256 or BK == 512)
++        # Each pair holds one 16 KiB grain of each parity. A 512-wide
++        # stage spans two pairs. Their home bits agree since q is even.
++        local = (col >> 1) * (K // 256) + stage * (BK // 256)
++        q = expert * ((N // 256) * (K // 256)) + local
++        half = (1 ^ col ^ (q >> 2) ^ (q >> 5) ^ (q >> 8) ^ (q >> 11)) & 1
++        base = weight + (2 * local + half) * 16384
++        if BK == 256:
++            placed = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++                base=base, shape=(8, 2048), strides=(2048, 1),
++                block_shape=(8, 2048), layout=layout,
++            )
++            _decode_load(placed, [0, 0], dst, cache_modifier=cache)
++        else:
++            placed = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++                base=base, shape=(2, 16384), strides=(32768, 1),
++                block_shape=(2, 16384), layout=layout,
++            )
++            _decode_load(placed, [0, 0], dst.reinterpret(shape=[2, 16384], layout=layout), cache_modifier=cache)
++    else:
++        _decode_load(desc, [off_n, 0], dst, cache_modifier=cache)
++
++
++@gluon.jit
++def _tdm_nop():
++    # gfx1250 context-save workaround. These are compiler scheduling hints,
++    # not hardware waits. Keep the VALU instruction next to the tensor load.
++    gl.amd.hint.sched_barrier()
++    gl.inline_asm_elementwise(
++        "v_nop", constraints="=s", args=[], dtype=gl.int32, is_pure=False, pack=1
++    )
++    gl.amd.hint.sched_barrier()
++
++
++@gluon.jit
++def _decode_load(desc, offsets, dst, cache_modifier: gl.constexpr = ""):
++    gl.amd.hint.sched_barrier()
++    gl.amd.gfx1250.tdm.async_load(desc, offsets, dst, cache_modifier=cache_modifier)
++    _tdm_nop()
++
++
++@gluon.jit
++def _decode_gather(desc, offsets, dst):
++    gl.amd.hint.sched_barrier()
++    gl.amd.gfx1250.tdm.async_gather(desc, offsets, dst)
++    _tdm_nop()
++
++
+ @gluon.jit(
+     launch_metadata=matmul_launch_metadata,
+     do_not_specialize=["num_tokens"],
+@@ -1608,6 +1688,7 @@ def _moe_gemm_a4w4_decode(
+     SWIZZLE_ORDER: gl.constexpr = 0,
+     # cache hint of the weight loads: ".cs" = read once, do not keep them in the L2
+     W_CACHE: gl.constexpr = "",
++    IOD: gl.constexpr = 0,
+ ):
+     MX_PACK_DIVISOR: gl.constexpr = 32
+     gl.static_assert(
+@@ -1645,7 +1726,10 @@ def _moe_gemm_a4w4_decode(
+         total_actual_tiles = unpadded_m * grid_n
+         if padding_m > 0 and pid >= total_actual_tiles:
+             return
+-        pid = remap_xcd(pid, total_actual_tiles, XCD_SWIZZLE)
++        if IOD:
++            pid = _iod_pid(pid, total_actual_tiles, IOD)
++        else:
++            pid = remap_xcd(pid, total_actual_tiles, XCD_SWIZZLE)
+     else:
+         unpadded_m = grid_m
+     if SWIZZLE_ORDER == 1:
+@@ -1827,25 +1911,24 @@ def _moe_gemm_a4w4_decode(
+     # main loop's own issue. w goes first so the split wait below can pick it up
+     # before the rest of the tile has landed.
+     for _ in gl.static_range(NUM_BUFFERS - 1):
+-        gl.amd.gfx1250.tdm.async_load(
+-            w_desc,
+-            [offs_w_n, 0],
+-            w_buffer.index(load_idx % NUM_BUFFERS),
+-            cache_modifier=W_CACHE,
++        _expert_weight_load(
++            w_desc, offs_w_n, w_buffer.index(load_idx % NUM_BUFFERS),
++            W, expt_id, pid_n, load_idx, N, K, BLOCK_N, BLOCK_K,
++            SHARED_LAYOUT_W, W_CACHE, IOD,
+         )
+         if GatherIndx is None:
+-            gl.amd.gfx1250.tdm.async_load(
++            _decode_load(
+                 x_desc,
+                 [offs_x_m, 0],
+                 x_buffer.index(load_idx % NUM_BUFFERS),
+             )
+         else:
+-            gl.amd.gfx1250.tdm.async_gather(
++            _decode_gather(
+                 x_desc,
+                 offs_x_m,
+                 x_buffer.index(load_idx % NUM_BUFFERS),
+             )
+-        gl.amd.gfx1250.tdm.async_load(
++        _decode_load(
+             w_scales_desc,
+             [offs_w_n_scale, 0],
+             w_scales_buffer.index(load_idx % NUM_BUFFERS),
+@@ -1853,13 +1936,13 @@ def _moe_gemm_a4w4_decode(
+         )
+         if X_SCALES_TDM:
+             if GatherIndx is None:
+-                gl.amd.gfx1250.tdm.async_load(
++                _decode_load(
+                     x_scales_desc,
+                     [offs_x_m, 0],
+                     x_scales_buffer.index(load_idx % NUM_BUFFERS),
+                 )
+             else:
+-                gl.amd.gfx1250.tdm.async_gather(
++                _decode_gather(
+                     x_scales_desc,
+                     offs_x_m,
+                     x_scales_buffer.index(load_idx % NUM_BUFFERS),
+@@ -1901,25 +1984,24 @@ def _moe_gemm_a4w4_decode(
+ 
+     if NUM_BUFFERS == 1:
+         num_k_iter -= 1
+-        gl.amd.gfx1250.tdm.async_load(
+-            w_desc,
+-            [offs_w_n, 0],
+-            w_buffer.index(load_idx % NUM_BUFFERS),
+-            cache_modifier=W_CACHE,
++        _expert_weight_load(
++            w_desc, offs_w_n, w_buffer.index(load_idx % NUM_BUFFERS),
++            W, expt_id, pid_n, load_idx, N, K, BLOCK_N, BLOCK_K,
++            SHARED_LAYOUT_W, W_CACHE, IOD,
+         )
+         if GatherIndx is None:
+-            gl.amd.gfx1250.tdm.async_load(
++            _decode_load(
+                 x_desc,
+                 [offs_x_m, 0],
+                 x_buffer.index(load_idx % NUM_BUFFERS),
+             )
+         else:
+-            gl.amd.gfx1250.tdm.async_gather(
++            _decode_gather(
+                 x_desc,
+                 offs_x_m,
+                 x_buffer.index(load_idx % NUM_BUFFERS),
+             )
+-        gl.amd.gfx1250.tdm.async_load(
++        _decode_load(
+             w_scales_desc,
+             [offs_w_n_scale, 0],
+             w_scales_buffer.index(load_idx % NUM_BUFFERS),
+@@ -1927,13 +2009,13 @@ def _moe_gemm_a4w4_decode(
+         )
+         if X_SCALES_TDM:
+             if GatherIndx is None:
+-                gl.amd.gfx1250.tdm.async_load(
++                _decode_load(
+                     x_scales_desc,
+                     [offs_x_m, 0],
+                     x_scales_buffer.index(load_idx % NUM_BUFFERS),
+                 )
+             else:
+-                gl.amd.gfx1250.tdm.async_gather(
++                _decode_gather(
+                     x_scales_desc,
+                     offs_x_m,
+                     x_scales_buffer.index(load_idx % NUM_BUFFERS),
+@@ -2008,27 +2090,29 @@ def _moe_gemm_a4w4_decode(
+             cur_x, cur_x_scales, "e2m1", cur_w, cur_w_scales, "e2m1", acc
+         )
+ 
++    if IOD and NUM_BUFFERS == 1:
++        # The single-slot path consumed stage zero before entering the loop.
++        load_idx += 1
+     # main loop: fill LDS with the next tile, then consume the oldest one
+     for _ in range(num_k_iter - (NUM_BUFFERS - 1)):
+-        gl.amd.gfx1250.tdm.async_load(
+-            w_desc,
+-            [offs_w_n, 0],
+-            w_buffer.index(load_idx % NUM_BUFFERS),
+-            cache_modifier=W_CACHE,
++        _expert_weight_load(
++            w_desc, offs_w_n, w_buffer.index(load_idx % NUM_BUFFERS),
++            W, expt_id, pid_n, load_idx, N, K, BLOCK_N, BLOCK_K,
++            SHARED_LAYOUT_W, W_CACHE, IOD,
+         )
+         if GatherIndx is None:
+-            gl.amd.gfx1250.tdm.async_load(
++            _decode_load(
+                 x_desc,
+                 [offs_x_m, 0],
+                 x_buffer.index(load_idx % NUM_BUFFERS),
+             )
+         else:
+-            gl.amd.gfx1250.tdm.async_gather(
++            _decode_gather(
+                 x_desc,
+                 offs_x_m,
+                 x_buffer.index(load_idx % NUM_BUFFERS),
+             )
+-        gl.amd.gfx1250.tdm.async_load(
++        _decode_load(
+             w_scales_desc,
+             [offs_w_n_scale, 0],
+             w_scales_buffer.index(load_idx % NUM_BUFFERS),
+@@ -2036,13 +2120,13 @@ def _moe_gemm_a4w4_decode(
+         )
+         if X_SCALES_TDM:
+             if GatherIndx is None:
+-                gl.amd.gfx1250.tdm.async_load(
++                _decode_load(
+                     x_scales_desc,
+                     [offs_x_m, 0],
+                     x_scales_buffer.index(load_idx % NUM_BUFFERS),
+                 )
+             else:
+-                gl.amd.gfx1250.tdm.async_gather(
++                _decode_gather(
+                     x_scales_desc,
+                     offs_x_m,
+                     x_scales_buffer.index(load_idx % NUM_BUFFERS),
+@@ -2147,7 +2231,7 @@ def _moe_gemm_a4w4_decode(
+         bias_buffer = gl.allocate_shared_memory(
+             bias_desc.dtype, shape=[1, BLOCK_N], layout=bias_desc.layout
+         )
+-        gl.amd.gfx1250.tdm.async_load(
++        _decode_load(
+             bias_desc,
+             [0, pid_n * BLOCK_N],
+             bias_buffer,
+@@ -2205,9 +2289,14 @@ def _moe_gemm_a4w4_decode(
+             )
+         wmma_idx += 1
+ 
++        if KIMI_EPILOGUE == 5 and num_warps == 2:
++            gl.amd.hint.sched_barrier()
+         acc = gl.amd.gfx1250.wmma_scaled(
+             cur_x, cur_x_scales, "e2m1", cur_w, cur_w_scales, "e2m1", acc
+         )
++        if KIMI_EPILOGUE == 5 and num_warps == 2:
++            gl.amd.hint.sched_barrier()
++
+ 
+     # bias
+     if B is not None:
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels_v2.py b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels_v2.py
+index 81f443f..1611032 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels_v2.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels_v2.py
+@@ -42,6 +42,10 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+ from aiter.ops.triton.moe.reduce import reduce_grouped, validate_reduce_out
+ 
+ from .kernels import (
++    _expert_weight_load,
++    _iod_pid,
++    _decode_load,
++    _decode_gather,
+     _fp4_wmma_m,
+     _kimi_roundup_fp4,
+     unshuffle_weights_gfx1250,
+@@ -976,6 +980,7 @@ def _moe_gemm_a4w4_decode_v2(
+     KIMI_EPILOGUE: gl.constexpr = 0,
+     # cache hint of the weight loads: ".cs" = read once, do not keep them in the L2
+     W_CACHE: gl.constexpr = "",
++    IOD: gl.constexpr = 0,
+ ):
+     """Persistent N-loop A4W4 decode kernel: supports num_warps=2/4, N_ITERS, X_RESIDENT, direct buffer_store."""
+     gl.static_assert(K % BLOCK_K == 0, "K must be multiple of BLOCK_K")
+@@ -1004,7 +1009,10 @@ def _moe_gemm_a4w4_decode_v2(
+         total_actual = unpadded_m * grid_n_groups
+         if padding_m > 0 and pid >= total_actual:
+             return
+-        pid = remap_xcd(pid, total_actual, XCD_SWIZZLE)
++        if IOD:
++            pid = _iod_pid(pid, total_actual, IOD)
++        else:
++            pid = remap_xcd(pid, total_actual, XCD_SWIZZLE)
+     else:
+         unpadded_m = grid_m
+     pid_m, n_grp = pid_grid(pid, unpadded_m, grid_n_groups, 1)
+@@ -1121,11 +1129,11 @@ def _moe_gemm_a4w4_decode_v2(
+         xsd = xs_desc_init
+         for ks in gl.static_range(NUM_K_ITER):
+             if GATHER:
+-                gl.amd.gfx1250.tdm.async_gather(xd, offs_x_m, x_buffer.index(ks))
+-                gl.amd.gfx1250.tdm.async_gather(xsd, offs_x_m, xs_buffer.index(ks))
++                _decode_gather(xd, offs_x_m, x_buffer.index(ks))
++                _decode_gather(xsd, offs_x_m, xs_buffer.index(ks))
+             else:
+-                gl.amd.gfx1250.tdm.async_load(xd, [off_x_m, 0], x_buffer.index(ks))
+-                gl.amd.gfx1250.tdm.async_load(xsd, [off_x_m, 0], xs_buffer.index(ks))
++                _decode_load(xd, [off_x_m, 0], x_buffer.index(ks))
++                _decode_load(xsd, [off_x_m, 0], xs_buffer.index(ks))
+             xd = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                 xd, add_offsets=[0, PACKED_BLOCK_K_X], clamp_bounds=CLAMP_BOUNDS
+             )
+@@ -1156,13 +1164,12 @@ def _moe_gemm_a4w4_decode_v2(
+ 
+         # Prologue: fill NUM_BUFFERS - 1 slots
+         for _ in gl.static_range(NUM_BUFFERS - 1):
+-            gl.amd.gfx1250.tdm.async_load(
+-                w_desc,
+-                [off_w_n, 0],
+-                w_buffer.index(load_idx % NUM_BUFFERS),
+-                cache_modifier=W_CACHE,
++            _expert_weight_load(
++                w_desc, off_w_n, w_buffer.index(load_idx % NUM_BUFFERS),
++                w_base, expt_id, pid_n, load_idx, N, K, BLOCK_N, BLOCK_K,
++                SHARED_LAYOUT_W, W_CACHE, IOD,
+             )
+-            gl.amd.gfx1250.tdm.async_load(
++            _decode_load(
+                 ws_desc,
+                 [off_w_n_scale, 0],
+                 ws_buffer.index(load_idx % NUM_BUFFERS),
+@@ -1170,17 +1177,17 @@ def _moe_gemm_a4w4_decode_v2(
+             )
+             if not X_RESIDENT:
+                 if GATHER:
+-                    gl.amd.gfx1250.tdm.async_gather(
++                    _decode_gather(
+                         x_desc, offs_x_m, x_buffer.index(load_idx % NUM_BUFFERS)
+                     )
+-                    gl.amd.gfx1250.tdm.async_gather(
++                    _decode_gather(
+                         xs_desc, offs_x_m, xs_buffer.index(load_idx % NUM_BUFFERS)
+                     )
+                 else:
+-                    gl.amd.gfx1250.tdm.async_load(
++                    _decode_load(
+                         x_desc, [off_x_m, 0], x_buffer.index(load_idx % NUM_BUFFERS)
+                     )
+-                    gl.amd.gfx1250.tdm.async_load(
++                    _decode_load(
+                         xs_desc, [off_x_m, 0], xs_buffer.index(load_idx % NUM_BUFFERS)
+                     )
+                 x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+@@ -1202,13 +1209,12 @@ def _moe_gemm_a4w4_decode_v2(
+         acc = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT)
+ 
+         for _ in range(NUM_K_ITER - (NUM_BUFFERS - 1)):
+-            gl.amd.gfx1250.tdm.async_load(
+-                w_desc,
+-                [off_w_n, 0],
+-                w_buffer.index(load_idx % NUM_BUFFERS),
+-                cache_modifier=W_CACHE,
++            _expert_weight_load(
++                w_desc, off_w_n, w_buffer.index(load_idx % NUM_BUFFERS),
++                w_base, expt_id, pid_n, load_idx, N, K, BLOCK_N, BLOCK_K,
++                SHARED_LAYOUT_W, W_CACHE, IOD,
+             )
+-            gl.amd.gfx1250.tdm.async_load(
++            _decode_load(
+                 ws_desc,
+                 [off_w_n_scale, 0],
+                 ws_buffer.index(load_idx % NUM_BUFFERS),
+@@ -1216,17 +1222,17 @@ def _moe_gemm_a4w4_decode_v2(
+             )
+             if not X_RESIDENT:
+                 if GATHER:
+-                    gl.amd.gfx1250.tdm.async_gather(
++                    _decode_gather(
+                         x_desc, offs_x_m, x_buffer.index(load_idx % NUM_BUFFERS)
+                     )
+-                    gl.amd.gfx1250.tdm.async_gather(
++                    _decode_gather(
+                         xs_desc, offs_x_m, xs_buffer.index(load_idx % NUM_BUFFERS)
+                     )
+                 else:
+-                    gl.amd.gfx1250.tdm.async_load(
++                    _decode_load(
+                         x_desc, [off_x_m, 0], x_buffer.index(load_idx % NUM_BUFFERS)
+                     )
+-                    gl.amd.gfx1250.tdm.async_load(
++                    _decode_load(
+                         xs_desc, [off_x_m, 0], xs_buffer.index(load_idx % NUM_BUFFERS)
+                     )
+                 x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+@@ -1506,7 +1512,17 @@ def launch_w2_v2(
+     do_reduce: bool = True,
+     y_out=None,
+     w_cache: str = "",
++    iod: int = 0,
+ ):
++    from aiter.ops.triton.moe.iod_weights import decode_weight
++
++    w2 = decode_weight(w2, iod, block_k)
++    if iod and not (use_decode and route[0].block_m == 16
++                    and block_n == 128 and block_k == 256 and n_iters == 1
++                    and xcd_swizzle == 8 and num_warps == 2
++                    and w2.shape[1:] == (768 * 8, 3584 // 16)
++                    and x.shape[1] == 768 // 2):
++        raise ValueError("Unsupported experimental W2 decode plan")
+     rd, _, si = route
+     bm = rd.block_m
+     M = x.shape[0]
+@@ -1581,6 +1597,7 @@ def launch_w2_v2(
+             KIMI_EPILOGUE=0,
+             num_warps=num_warps,
+             W_CACHE=w_cache,
++            IOD=iod,
+         )
+     else:
+         _moe_gemm_a4w4_prefill_v2[grid](
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/variant_model.py b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/variant_model.py
+index 354388d..009fdf3 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/variant_model.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/variant_model.py
+@@ -37,6 +37,8 @@ def w13(
+     xcd_swizzle=None,
+     allow_unsafe_pad=False,
+     w_cache="",
++    iod: int = 0,
++    protected_decode: bool = False,
+ ):
+     rd, gi, _ = route
+     return gemm(
+@@ -59,6 +61,8 @@ def w13(
+         xcd_swizzle_override=xcd_swizzle,
+         allow_unsafe_kimi_pad=allow_unsafe_pad,
+         w_cache=w_cache,
++        iod=iod,
++        protected_decode=protected_decode,
+     )
+ 
+ 
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/variant_ops.py b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/variant_ops.py
+index 786ff74..20074a1 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/variant_ops.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/variant_ops.py
+@@ -326,6 +326,8 @@ def moe_gemm_a4w4(
+     allow_unsafe_kimi_pad: bool = False,
+     # cache hint of the weight loads in the decode kernel, ".cs" = read once
+     w_cache: str = "",
++    iod: int = 0,
++    protected_decode: bool = False,
+ ):
+     """
+     Y[:, :] = 0.
+@@ -346,6 +348,16 @@ def moe_gemm_a4w4(
+             use_gluon
+         ), "preshuffled weights are only supported by the gluon (gfx1250) kernel"
+ 
++    from aiter.ops.triton.moe.iod_weights import decode_weight
++
++    bk = 512 if kimi_tile_mode in (4, 5) else 256
++    w = decode_weight(w, iod, bk)
++    if iod or protected_decode:
++        if not (use_gluon and kimi_compact and kimi_epilogue == 5
++                and routing_data.block_m == 16 and xcd_swizzle_override == 8
++                and not narrow_lane and kimi_tile_mode in (0, 4, 5)):
++            raise ValueError("Unsupported experimental W13 decode plan")
++
+     assert w.stride(-2) == 1, "`w` must be column-major when it has data-type mxfp"
+     assert x.stride(-1) == 1, "'x' must be row-major when it has data-type mxfp"
+ 
+@@ -466,6 +478,10 @@ def moe_gemm_a4w4(
+                 num_buffers=2,
+                 num_warps=4 if block_m <= 64 else 8,
+             )
++        if iod or protected_decode:
++            # Give each wave two independent accumulator tiles so a tied
++            # WMMA never follows a write to the same accumulator (LLVM #250127).
++            config = dict(config, num_warps=2)
+     if narrow_lane:
+         assert kimi_compact and kimi_epilogue and block_m in (32, 64)
+         config = dict(config, block_n=128 if block_m == 64 else 256)
+@@ -662,6 +678,7 @@ def moe_gemm_a4w4(
+             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+             num_warps=config["num_warps"],
+             W_CACHE=w_cache,
++            IOD=iod,
+         )
+     elif use_gluon:
+         # layouts
+diff --git a/aiter/ops/triton/moe/iod_weights.py b/aiter/ops/triton/moe/iod_weights.py
+new file mode 100644
+index 0000000..aae573e
+--- /dev/null
++++ b/aiter/ops/triton/moe/iod_weights.py
+@@ -0,0 +1,83 @@
++"""Pack shuffled MXFP4 expert tiles for the experimental gfx1250 decode readers."""
++
++from dataclasses import dataclass
++
++import torch
++
++
++@dataclass(frozen=True)
++class IodWeight:
++    """Pair a tiled buffer with its K stage size. Keep scales in their original layout."""
++
++    data: torch.Tensor
++    block_k: int
++
++
++def decode_weight(weight, mode, block_k):
++    """Check the decode reader and the packing before returning its input tensor."""
++    if mode not in (0, 1, 2, 3, 4) or bool(mode) != isinstance(weight, IodWeight):
++        raise ValueError("Placement mode and expert weight layout do not match")
++    if mode and block_k != weight.block_k:
++        raise ValueError("The K stage size must match the packed weight")
++    return weight.data if mode else weight
++
++
++GRAIN = 16384
++
++
++def _slots(e, n, k, bk):
++    if n % 256 or bk not in (256, 512) or k % bk:
++        raise ValueError("Need complete pairs of 128 columns and full K tiles")
++    col = torch.arange(n // 128, dtype=torch.int64)[None, :, None]
++    q = torch.arange(e * (n // 256) * (k // 256)).reshape(e, n // 256, k // 256)
++    q = q.repeat_interleave(2, dim=1)
++    slot = (q << 1) + ((1 ^ col ^ (q >> 2) ^ (q >> 5) ^ (q >> 8) ^ (q >> 11)) & 1)
++    assert torch.equal(slot.flatten().sort().values, torch.arange(slot.numel()))
++    assert torch.equal(
++        (slot ^ (slot >> 3) ^ (slot >> 6) ^ (slot >> 9) ^ (slot >> 12)) & 1,
++        ((col ^ 1) & 1).expand_as(slot),
++    )
++    if bk == 512:
++        assert (slot[:, :, 1::2] - slot[:, :, ::2] == 2).all()
++    return slot
++
++
++def pack_decode_weight(t, bk, out=None):
++    """Pack a shuffled [E, K*8, N/16] uint8 view into one IodWeight before capture.
++
++    Use full pairs of 128 columns and K stages of 256 or 512. An optional
++    contiguous uint8 tensor supplies the destination storage. Physical page
++    placement affects speed only. Keep the result alive during graph replay.
++    """
++    if t.ndim != 3 or t.dtype != torch.uint8 or not t.transpose(1, 2).is_contiguous():
++        raise ValueError("Expected a shuffled column-major byte tensor")
++    e, k16, n16 = t.shape
++    if not all(t.shape) or k16 % 8:
++        raise ValueError("Invalid shuffled shape")
++    n, k = n16 * 16, k16 // 8
++    indices = _slots(e, n, k, bk).flatten().to(t.device)
++    if out is None:
++        buf = torch.empty(t.numel(), device=t.device, dtype=t.dtype)
++    else:
++        buf = out
++        if (
++            buf.dtype != t.dtype
++            or buf.device != t.device
++            or buf.numel() != t.numel()
++            or not buf.is_contiguous()
++            or buf.data_ptr() % 16
++            or abs(buf.data_ptr() - t.data_ptr()) < t.numel()
++        ):
++            raise ValueError("Need a separate aligned buffer of the same byte size")
++    dst = buf.view(-1, GRAIN)
++    # Iterate bounded chunks, including an incomplete final chunk.
++    count = (n // 128) * (k // 256)
++    for start in range(0, e, 32):
++        block = t[start : start + 32].transpose(1, 2)
++        stage = (
++            block.view(len(block), n // 128, 8, k // bk, bk * 8)
++            .transpose(2, 3)
++            .reshape(-1, GRAIN)
++        )
++        dst.index_copy_(0, indices[start * count : (start + len(block)) * count], stage)
++    return IodWeight(buf.view(e, n16, k16).transpose(1, 2), bk)

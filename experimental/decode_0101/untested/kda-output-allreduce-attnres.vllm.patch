@@ -1,0 +1,129 @@
+--- a/vllm/models/kimi_k3/amd/linear.py
++++ b/vllm/models/kimi_k3/amd/linear.py
+@@ -344,6 +344,58 @@
+     return result
+ 
+ 
++def _oproj_all_reduce_attn_res(
++    core: torch.Tensor,
++    weight: torch.Tensor,
++    prefix_sum: torch.Tensor | None,
++    block_residual: torch.Tensor,
++    proj: ReplicatedLinear,
++    norm: RMSNorm,
++    num_valid_blocks: int,
++    *,
++    output_norm: RMSNorm | None = None,
++    block_write_idx: int = -1,
++    quant_key: QuantKey | None = None,
++) -> tuple[torch.Tensor | QuantizedActivation, torch.Tensor] | None:
++    """Opt-in 1-launch fused o_proj + Lamport Push AR + AttnRes + Post-LN.
++    Returns None if ineligible so caller cleanly falls back to the default path."""
++    comm = get_tp_group().device_communicator
++    aiter_ar = getattr(comm, "aiter_ar_comm", None)
++    if (
++        aiter_ar is not None
++        and getattr(comm, "use_aiter_allreduce", False)
++        and not aiter_ar.disabled
++        and (prefix_sum is None or prefix_sum.is_contiguous())
++        and hasattr(aiter_ar.aiter_ca, "should_oproj_ar_attn_res")
++        and aiter_ar.aiter_ca.should_oproj_ar_attn_res(core, weight, num_valid_blocks)
++    ):
++        fuse_quant = quant_key == kFp8DynamicTokenSym
++        result, ar_out = aiter_ar.aiter_ca.oproj_fused_ar_attn_res(
++            core,
++            weight,
++            prefix_sum,
++            block_residual,
++            norm.weight,
++            proj.weight.squeeze(0),
++            None if output_norm is None else output_norm.weight,
++            num_valid_blocks,
++            block_write_idx,
++            norm.variance_epsilon,
++            0.0 if output_norm is None else output_norm.variance_epsilon,
++            quant_dtype=cast(torch.dtype, kFp8DynamicTokenSym.dtype)
++            if fuse_quant
++            else None,
++        )
++        new_prefix = ar_out if prefix_sum is None else prefix_sum
++        if fuse_quant:
++            data, scale = result
++            result = QuantizedActivation(
++                data, scale, new_prefix.dtype, new_prefix.shape, kFp8DynamicTokenSym
++            )
++        return result, new_prefix
++    return None
++
++
+ def _all_reduce_attn_res(
+     partial: torch.Tensor,
+     prefix_sum: torch.Tensor | None,
+@@ -1368,6 +1420,28 @@
+         self._last_stageb_k2_ran = False
+         self._last_next_core: torch.Tensor | None = None
+ 
++    def _oproj_ar_ready(self) -> bool:
++        """Whether this attention layer can run the opt-in 1-launch fused o_proj + AR."""
++        if (
++            os.environ.get("VLLM_K31_FUSED_OPROJ_AR", "0") != "1"
++            or not self.fused_ar_attn_res
++        ):
++            return False
++        o_proj = getattr(self.self_attn, "o_proj", None)
++        return (
++            o_proj is not None
++            and o_proj.bias is None
++            and isinstance(o_proj.quant_method, UnquantizedLinearMethod)
++            and o_proj.weight.dtype == torch.bfloat16
++            and o_proj.weight.is_contiguous()
++            and o_proj.weight.dim() == 2
++            and o_proj.weight.shape[0] == 7168
++            and o_proj.weight.shape[1] % 128 == 0
++            and self.mlp_res_norm.weight.dtype == torch.bfloat16
++            and self.mlp_res_proj.weight.dtype == torch.bfloat16
++            and self.post_attention_layernorm.weight.dtype == torch.bfloat16
++        )
++
+     def _stageb_k2_ready(self) -> bool:
+         if (
+             not self.fused_ar_attn_res
+@@ -1601,7 +1675,37 @@
+         else:
+             if self.is_block_write_layer:
+                 prefix_sum = None
+-            hidden_states = self._run_self_attn(positions, hidden_states)
++            mlp_quant_key = (
++                self.mlp.get_input_quant_key()
++                if isinstance(self.mlp, KimiMLP)
++                else None
++            )
++            if (
++                1 <= m_tokens <= 288
++                and self._oproj_ar_ready()
++                and isinstance(self.self_attn, (KimiK3DeltaAttention, KimiMLAAttention))
++            ):
++                core = self._run_self_attn(positions, hidden_states, skip_o_proj=True)
++                if not core.is_contiguous():
++                    core = core.contiguous()
++                fused = _oproj_all_reduce_attn_res(
++                    core,
++                    self.self_attn.o_proj.weight,
++                    prefix_sum,
++                    block_residual,
++                    self.mlp_res_proj,
++                    self.mlp_res_norm,
++                    mlp_valid_blocks,
++                    output_norm=self.post_attention_layernorm,
++                    quant_key=mlp_quant_key,
++                )
++                if fused is not None:
++                    hidden_states, prefix_sum = fused
++                    hidden_states = self.mlp(hidden_states)
++                    return prefix_sum, block_residual, hidden_states
++                hidden_states = self.self_attn.o_proj(core)[0]
++            else:
++                hidden_states = self._run_self_attn(positions, hidden_states)
+ 
+         mlp_quant_key = (
+             self.mlp.get_input_quant_key() if isinstance(self.mlp, KimiMLP) else None

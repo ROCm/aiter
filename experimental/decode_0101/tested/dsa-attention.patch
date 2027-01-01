@@ -1,0 +1,446 @@
+--- a/aiter/ops/flydsl/kernels/mla_gfx1250/sparse_mla_decode.py
++++ b/aiter/ops/flydsl/kernels/mla_gfx1250/sparse_mla_decode.py
+@@ -203,7 +203,7 @@
+         when(unlikely(ballot(most >= U32(_ODD)) != U32(0)), again)
+ 
+ 
+-def _decode(a, ranks, packed, blocks):
++def _decode(a, ranks, packed, blocks, split_v=False):
+     """*a*: the arguments of the kernel by name. *blocks* x 32 heads in a block."""
+     shared = fx.SharedAllocator(static=True).allocate(LDS_BYTES, alignment=256)
+     lds = U32(fx.ptrtoint(shared._ptr))
+@@ -216,6 +216,13 @@
+     tid = I32(gpu.thread_id("x"))
+     w, lane = uniform(tid >> 5), tid & 31
+     group = U32(gpu.block_id("x"))
++    # Adjacent groups handle disjoint halves of each wave's 128 columns.
++    # Repeat selection and QK in both groups so the reduction order, first
++    # tile anchor and second-pass condition see the same set of 32 heads.
++    if split_v:
++        half = I32(group & U32(1))
++        group = group >> U32(1)
++    fragments = 4 if split_v else 8  # groups of 16 V columns per wave
+     row, part = (group // U32(3), group % U32(3)) if small else (group, U32(0))
+     row, first_head = I32(row), I32(part) * 32
+     low, high = lane & 15, lane >> 4
+@@ -263,14 +270,20 @@
+     of_row = (U32(row) * U32(NUM_HEADS) + U32(first_head)) * U32(V_DIM * 2)
+     lse_at = I64(row) * I64(NUM_HEADS) + I64(first_head + w * 32 + lane)
+ 
+-    def no_keys():
++    def write_empty():
+         """No key of this rank: zeros and -inf."""
+-        wait_records(0)
+         zeros = fx.Vector.filled(4, 0, I32)
+         first = of_row + U32(w * (heads // 4)) * U32(1024)
+         for i in range(heads // 2):
+             buffer_store(out, zeros, U32(lane * 16) + U32(i * 512), first)
+         when(w < blocks, lambda: mem_store(a.lse_ptr, lse_at, F32(-INF)))
++
++    def no_keys():
++        wait_records(0)
++        if split_v:
++            when(half == 0, write_empty)
++        else:
++            write_empty()
+ 
+     def attention():
+         tiles = (n + 31) >> 5
+@@ -278,6 +291,10 @@
+         tile = Tile(
+             frame, lds, w, lane, blocks, 8 if small else 2, AT_P, AT_SUMS, AT_SCALES
+         )
++        if split_v:
++            # Each half has 64 FP8 columns and one 64-byte table of scales.
++            tile.v_at = tile.v_at + U32(half * 64)
++            tile.scale_from = tile.scale_from + U32(half * 64)
+         source = record_source(U64(a.kv_ptr), a.num_slots)
+         last_slot = U32(a.num_slots) - U32(1)
+         # Register pairs of lanes hold the 8 record numbers of this wave for a tile, for
+@@ -346,7 +363,7 @@
+ 
+         def clear():
+             for x in tile.acc:
+-                for y in x:
++                for y in x[:fragments]:
+                     y.v = settle(fx.Vector.filled(8, 0.0, F32))
+ 
+         # ---- the first records, and the pack of the queries behind them ----
+@@ -487,6 +504,17 @@
+         last_sums, sum_steps = (sums_32, 3) if small else (sums_96, 12)
+         products, pieces = 5 * blocks, range(4 * blocks)
+ 
++        def qk(i):
++            # Keep consecutive score products in different accumulators
++            # on gfx1250 (LLVM #250127). Verify in each generated ISA.
++            if small and i:
++                previous = settle(tile.s[0].v)
++                tile.s[0].v = previous
++                tile.qk(i)
++                hold_vgprs([previous, tile.s[0].v])
++            else:
++                tile.qk(i)
++
+         def load_tile_k(at):
+             for i in range(18):
+                 tile.load_k(tile.k_at + at, i)
+@@ -496,7 +524,7 @@
+                 tile.load_k_scale(tile.k_scale_at + at, j)
+ 
+         def load_tile_v(at):
+-            for i in range(16):
++            for i in range(2 * fragments):
+                 tile.load_v(tile.v_at + at, i)
+ 
+         def mask_behind():
+@@ -521,7 +549,7 @@
+         load_tile_k_scales(first_slot)
+         fence()
+         for i in range(products):
+-            tile.qk(i)
++            qk(i)
+             if i == 0:
+                 tile.store_loaded_v_scale(tile.scale_to)
+             fence()
+@@ -532,7 +560,7 @@
+         wait()
+         maxima = load_max()
+         load_tile_v(first_slot)
+-        for i in range(4):
++        for i in range(fragments // 2):
+             tile.load_v_scale(tile.scale_from, i)
+ 
+         def second_k():
+@@ -544,7 +572,7 @@
+ 
+         def most_v():
+             fence()
+-            for j in range(7):
++            for j in range(fragments - 1):
+                 for x in range(3):
+                     tile.convert_v(j, x, hold=True)
+                 fence()
+@@ -601,7 +629,7 @@
+             p_in = tile.p_from + p_buffer.v
+             if now:
+                 for i in range(15):
+-                    tile.qk(i)
++                    qk(i)
+                     if i == 0:
+                         p_in = pin(p_in)
+                         p_out = pin(tile.p_to + (p_buffer.v ^ U32(P_BYTES)))
+@@ -650,25 +678,32 @@
+                 check()
+ 
+             def pv_part():
+-                for m in range(48):
++                # In half-V mode the 23 softmax steps fit in 24 products.
++                # m=15 finishes converting V. At m=17 all P bits are ready.
++                scale_at = 16 if split_v else _SCALE_AT
++                v_at = 19 if split_v else _V_AT
++                for m in range(6 * fragments):
+                     j, i = divmod(m, 6)
+                     tile.pv(m)
+-                    if j < 7 and 1 <= i < 4:
++                    if j < fragments - 1 and 1 <= i < 4:
+                         tile.convert_v(j + 1, i - 1)
+                     if now:
+-                        if i == 0:
+-                            softmax_96(3 * j)
+-                        if i > 3:
+-                            softmax_96(3 * j + i - 3)
++                        if split_v:
++                            softmax_96(m)
++                        else:
++                            if i == 0:
++                                softmax_96(3 * j)
++                            if i > 3:
++                                softmax_96(3 * j + i - 3)
+                         if later and m == _K_AT:
+                             fence()
+                             mine = (w & 1 != 0).select(U32(8), U32(0))
+                             scale_pair.v = lds_load(k_scale_in + mine, U32)
+                             for x in range(18):
+                                 tile.load_k(k_in, x)
+-                        if later and m == _SCALE_AT:
++                        if later and m == scale_at:
+                             scale_pair.v = pin(tile.v_scale_of(scale_pair.v))
+-                        if m == _V_AT:
++                        if m == v_at:
+                             fence()
+                             if later:
+                                 for x in range(3):
+@@ -677,9 +712,9 @@
+                                 tile.store_p(p_out, b)
+                             if later:
+                                 tile.store_v_scale(scale_out, scale_pair.v)
+-                            for x in range(4):
++                            for x in range(fragments // 2):
+                                 tile.load_v_scale(scale_in, x)
+-                            for x in range(16):
++                            for x in range(2 * fragments):
+                                 tile.load_v(v_in, x)
+                     fence()
+ 
+@@ -692,16 +727,16 @@
+ 
+         def tile_32(now, later):
+             """The same for 32 heads. There is one group of loads, behind QK, and the 21
+-            products of a pass follow each other."""
++            products of a pass follow each other (13 for half the V columns)."""
+             p_in = tile.p_from + p_buffer.v
+             if now:
+                 for i in range(5):
+-                    tile.qk(i)
++                    qk(i)
+                     if i == 0:  # the last block of V(t - 1)
+-                        tile.convert_v(7, 0, hold=True)
++                        tile.convert_v(fragments - 1, 0, hold=True)
+                     if i == 1:
+-                        tile.convert_v(7, 1)
+-                        tile.convert_v(7, 2)
++                        tile.convert_v(fragments - 1, 1)
++                        tile.convert_v(fragments - 1, 2)
+                     if i == 1 and later:
+                         wait_next()
+                     if i == 2:
+@@ -734,9 +769,9 @@
+                         tile.load_k_scale(k_scale_in, x)
+                     for x in range(18):
+                         tile.load_k(k_in, x)
+-                for x in range(4):
++                for x in range(fragments // 2):
+                     tile.load_v_scale(scale_in, x)
+-                for x in range(16):
++                for x in range(2 * fragments):
+                     tile.load_v(v_in, x)
+                 fence()
+                 for _ in range(4):  # scales of a product must be in v0 to v255
+@@ -744,7 +779,7 @@
+             else:
+                 p_in = pin(p_in)
+                 for x in range(3):
+-                    tile.convert_v(7, x, hold=True)
++                    tile.convert_v(fragments - 1, x, hold=True)
+                 finish_sums()
+                 for x in pieces:
+                     tile.load_p(p_in, x)
+@@ -754,13 +789,15 @@
+                 check()
+ 
+             def pv_part():
+-                for m in range(16):
++                steps = 3 if split_v else 2
++                store_at = 5 if split_v else _STORE_AT_32
++                for m in range(2 * fragments):
+                     j, i = divmod(m, 2)
+                     tile.pv(m)
+                     if now:
+-                        softmax_32(2 * m)
+-                        softmax_32(2 * m + 1)
+-                        if m == _STORE_AT_32:
++                        for s in range(steps):
++                            softmax_32(steps * m + s)
++                        if m == store_at:
+                             fence()
+                             tile.store_p(p_out, 0)
+                             if later:
+@@ -832,7 +869,9 @@
+                 load_tile_k_scales(slot_of(t.v))
+                 fence()
+                 for i in range(products):
+-                    tile.qk(i)
++                    qk(i)
++                    if not small:
++                        fence()
+                 when(t.v == tiles - 1, lambda: tile.mask(behind))
+ 
+             def one_max():
+@@ -856,11 +895,11 @@
+                 wait()
+                 for x in pieces:
+                     tile.load_p(tile.p_from, x)
+-                for i in range(4):
++                for i in range(fragments // 2):
+                     tile.load_v_scale(tile.scale_from, i)
+                 load_tile_v(slot_of(t.v))
+                 fence()
+-                for j in range(8):
++                for j in range(fragments):
+                     for x in range(3):
+                         tile.convert_v(j, x)
+                     for i in range(2 * blocks):
+@@ -906,26 +945,38 @@
+         factor = spread(inverse)
+         fence()
+         out_to = scratch + U32(low * OUT_PITCH + high * 16)
+-        out_from = scratch + U32(high * OUT_PITCH + low * 16)
+-        # Eleven bits: the rest of the address goes into the offsets of the stores.
+-        out_at = pin(U32(high * 1024 + low * 16 + w * 256)) & U32(2047)
++        # Each lane writes 16 bytes. A split wave writes four heads at a
++        # time, with eight lanes per head. Its peer writes the other half.
++        heads_per_store = 4 if split_v else 2
++        if split_v:
++            row_in_step = lane >> 3
++            byte = (lane & 7) * 16
++            out_from = scratch + U32(row_in_step * OUT_PITCH + byte)
++            off = row_in_step * 1024 + byte + w * 256 + half * 128
++            out_at = pin(U32(off)) & U32(4095)
++        else:
++            out_from = scratch + U32(high * OUT_PITCH + low * 16)
++            out_at = pin(U32(high * 1024 + low * 16 + w * 256)) & U32(2047)
+         lines = []
+ 
+         def transpose(i):
+             by = fx.Vector.filled(8, factor[i], F32)
+-            for j in range(8):
++            for j in range(fragments):
+                 x = tile.acc[i][j].v * by
+                 x = fx.Vector.from_elements([BF16(x[e]) for e in range(8)], BF16)
+                 lds_store(out_to + U32(j * 32), x.bitcast(I32))
+             fence()
+             lines.append(
+-                [lds_load(out_from + U32(e * 2 * OUT_PITCH), I32, 4) for e in range(8)]
++                [
++                    lds_load(out_from + U32(e * heads_per_store * OUT_PITCH), I32, 4)
++                    for e in range(fragments)
++                ]
+             )
+             fence()
+ 
+         def write(i):
+-            for e in range(8):
+-                at = out_at | U32((i * 16 + e * 2) * 1024)
++            for e in range(fragments):
++                at = out_at | U32((i * 16 + e * heads_per_store) * 1024)
+                 buffer_store(out, lines[i][e], at, of_row)
+             fence()
+ 
+@@ -943,12 +994,17 @@
+             value = (m + F32(rocdl.log(T.f32, x.ir_value()))) * F32(LN2)
+             mem_store(a.lse_ptr, lse_at, value)
+ 
+-        when(w < blocks, store_lse)
++        if split_v:
++            when((w < blocks) & (half == 0), store_lse)
++        else:
++            when(w < blocks, store_lse)
+ 
+     when(unlikely(n == 0), no_keys, attention)
+ 
+ 
+-def make_sparse_mla_decode_kernel(ranks: int, packed: bool, heads: int):
++def make_sparse_mla_decode_kernel(
++    ranks: int, packed: bool, heads: int, *, split_v: bool = False
++):
+     """Launcher for *ranks* ranks and *heads* heads a block, 96 or 32.
+ 
+     *packed*: the queries are records [rows, 96, 640] and the scores [rows, ranks x 2048],
+@@ -958,6 +1014,8 @@
+     if ranks not in (4, 8) or heads not in (32, 96):
+         raise ValueError(f"no kernel for {ranks} ranks, {heads} heads a block")
+     name = f"sparse_mla_decode_h{heads}_r{ranks}_{'packed' if packed else 'bf16'}"
++
++    name += "_split_v" if split_v else "_separate_qk"
+ 
+     @flyc.kernel(name=name, known_block_size=[BLOCK, 1, 1])
+     def sparse_mla_decode(
+@@ -1004,7 +1062,7 @@
+             scale=scale,
+             limit=limit,
+         )
+-        _decode(arguments, ranks, packed, heads // 32)
++        _decode(arguments, ranks, packed, heads // 32, split_v)
+ 
+     @flyc.jit
+     def launch_sparse_mla_decode(
+--- a/aiter/ops/flydsl/sparse_mla_decode_gfx1250.py
++++ b/aiter/ops/flydsl/sparse_mla_decode_gfx1250.py
+@@ -11,7 +11,7 @@
+ 
+ import torch
+ 
+-from aiter.jit.utils.chip_info import get_gfx_runtime
++from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
+ 
+ from .comm_collectives_host_shared import launch_preloaded, preload_launcher
+ from .kernels.mla_gfx1250.sparse_mla_common import RECORD
+@@ -34,9 +34,11 @@
+ 
+ 
+ @functools.cache
+-def _launcher(ranks: int, packed: bool, heads: int, device: int):
++def _launcher(
++    ranks: int, packed: bool, heads: int, device: int, split_v: bool = False
++):
+     """One for each *device*: a compiled kernel is loaded on one."""
+-    return make_sparse_mla_decode_kernel(ranks, packed, heads)
++    return make_sparse_mla_decode_kernel(ranks, packed, heads, split_v=split_v)
+ 
+ 
+ def _heads_per_block(rows: int) -> int:
+@@ -126,6 +128,7 @@
+     drop: bool = False,
+     sum_limit: float = _SUM_LIMIT,
+     checked: bool = False,
++    split_v: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Attention of every query over those keys of *rank* that are among the best 2,048
+     of all ranks.
+@@ -136,7 +139,10 @@
+     row of *pages* [requests, blocks], the place of a block of ``page`` tokens in *kv*
+     [slots, 640] in units of ``page_pitch`` records. A token without a page reads the
+     first record, or is left out with *drop*. *checked*: the caller has asked
+-    :func:`takes_sparse_mla_decode`.
++    :func:`takes_sparse_mla_decode`. With *split_v*, two independent groups
++    divide output columns if the whole batch fits in one round and the
++    resulting grid leaves enough capacity for repeated loads.
++    Preload with the same flag for graph capture.
+ 
+     Returns the output, bf16 [rows, 96, 512], and its logsumexp in natural logs.
+     """
+@@ -150,10 +156,15 @@
+     ):
+         raise ValueError("sparse_mla_decode cannot take this call")
+     heads = _heads_per_block(rows)
++    groups = rows * (NUM_HEADS // heads)
++    if split_v:
++        capacity = get_cu_num_device(q.device.index)
++        split_v = (3 * groups <= capacity if heads == 32
++                   else 2 * groups <= capacity)
+     inverse = ((1 << 32) + page - 1) // page
+     tensors = (q, kv, scores, own_ids, requests, pages, out, lse)
+     launch_preloaded(
+-        _launcher(ranks, packed, heads, q.device.index),
++        _launcher(ranks, packed, heads, q.device.index, split_v),
+         *[x.data_ptr() for x in tensors],
+         rows,
+         kv.shape[0],
+@@ -166,17 +177,24 @@
+         int(drop),
+         scale * math.log2(math.e),
+         sum_limit,
+-        rows * (NUM_HEADS // heads),
++        groups * (2 if split_v else 1),
+         current_stream_arg(q.device),
+         owner="sparse_mla_decode",
+     )
+     return out, lse
+ 
+ 
+-def preload_sparse_mla_decode(ranks: int, *, packed: bool = False) -> None:
++def preload_sparse_mla_decode(
++    ranks: int, *, packed: bool = False, split_v: bool = False
++) -> None:
+     """Compile and load the kernels for *ranks* ranks on the current device, so that a
+     graph capture can launch them."""
+     args = *[0] * 8, *[1] * 10, *[1.0] * 2, 1, current_stream_arg()
+     for heads in (32, NUM_HEADS):
+-        launch = _launcher(ranks, packed, heads, torch.cuda.current_device())
++        launch = _launcher(ranks, packed, heads, torch.cuda.current_device(), False)
+         preload_launcher(launch, *args)
++    if split_v:
++        device = torch.cuda.current_device()
++        get_cu_num_device(device)
++        for heads in (32, NUM_HEADS):
++            preload_launcher(_launcher(ranks, packed, heads, device, True), *args)

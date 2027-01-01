@@ -1,0 +1,276 @@
+--- a/aiter/ops/flydsl/moe_a4w4_gfx1250.py
++++ b/aiter/ops/flydsl/moe_a4w4_gfx1250.py
+@@ -75,7 +75,14 @@
+     return 4 if 4 < M <= 16 else 5, ".cs" if M <= ONCE_MAX_M else ""
+ 
+ 
+-ROUTE_GRIDS = ((40, 16, 8), (208, 16, 16))
++ROUTE_GRIDS = (
++    (16, 16, 1),
++    (32, 8, 4),
++    (64, 8, 8),
++    (128, 8, 16),
++    (256, 16, 16),
++    (512, 32, 16),
++)
+ # Values the kernels implement
+ SITU_BETA, SITU_LINEAR_BETA = 4.0, 25.0
+ # GEMM1 rounds whose jobs come from a counter with dyn_tail=True
+@@ -169,13 +176,16 @@
+ 
+ 
+ def _route_grid(M):
+-    """(waves of a workgroup, workgroups, workgroups of a cluster, tagged counts) of the router."""
++    """(waves of a workgroup, workgroups, workgroups of a cluster, tag mode) of the router.
++    tag mode: 0 = atomic multi-WG, 1 = single-WG zero-sync, 4/8/16 = tagged counts."""
+     if ROUTE_TAGS:
+         for most, waves, n_wg in ROUTE_GRIDS:
+             if M <= most:
+-                return waves, n_wg, n_wg, True
++                return waves, n_wg, 1, n_wg
++    if M <= 16:
++        return 16, 1, 1, 1
+     n_wg = 16 if M <= 128 else N_WG
+-    return 8 if M <= 8 * n_wg else 16 if M <= 16 * n_wg else 32, n_wg, 16, False
++    return 8 if M <= 8 * n_wg else 16 if M <= 16 * n_wg else 32, n_wg, 1, 0
+ 
+ 
+ def _ptr(t):
+@@ -341,26 +351,18 @@
+     ids = e((M, TOPK), torch.int16)
+     gate = e((n + 31) // 32 * 32, torch.float32)[:n]
+     bm_log2, c13, c2, nt, no, ntp, ep, sw, m0, p0, g0, ng, size = _sizes(M, bm, fly)
+-    # one zeroed block per call: router state, zero bias, debug words and everything later kernels index with
++    # one zeroed block per stream for M <= 768 (decoupled from decode_tree = M <= 256):
++    # router state, zero bias, debug words and everything later kernels index with
+     # (a router watchdog stop leaves no undefined entry; calls on different streams share nothing)
+-    pz = tree
++    pz = not fly
+     zk = current_raw_stream(dev)
+     capturing = torch.cuda.is_current_stream_capturing()
+     meta = st["zo"].get(zk) if pz else None
+     if meta is None or meta.numel() < size:
+         if pz and zk not in st["zo"] and not capturing:
+-            # sized for the largest M of this path (256 rows: bm 16, n 4096)
+-            _, _, pmx, _, bmx, _ = _compute_expt_data_internal(
+-                E, 256 * TOPK, 16, "meta"
+-            )
+-            big = (
+-                m0
+-                + 2 * (-(-(E + 1) // bmx) * bmx)
+-                + (-(-pmx.shape[0] // 64) * 64)
+-                + ep
+-                + 2 * 256 * TOPK
+-            )
+-            st["zo"][zk] = torch.zeros(max(big, size), dtype=torch.int32, device=dev)
++            # sized for the largest M of this path (both bm=16 at 256 rows and bm=32 at 768 rows)
++            big = max(_sizes(256, 16, False)[-1], _sizes(768, 32, False)[-1], size)
++            st["zo"][zk] = torch.zeros(big, dtype=torch.int32, device=dev)
+             meta = st["zo"][zk]
+         else:
+             meta = torch.zeros(size, dtype=torch.int32, device=dev)
+@@ -389,7 +391,7 @@
+                 jobs=False,
+                 decode_tree=tree,
+                 persist=pz,
+-                tags=n_wg if tags else 0,
++                tags=tags,
+             ),
+             (*args, _ptr(st["err"]), s),
+             capturing,
+@@ -456,8 +458,8 @@
+     nw = max(nw, 16)
+     _run(
+         di,
+-        ("router", nw, True, False, d13 > 0),
+-        lambda: router.build(nw, jobs=True, count13=d13 > 0),
++        ("router", nw, cs, True, False, d13 > 0),
++        lambda: router.build(nw, cs=cs, jobs=True, count13=d13 > 0),
+         (*args, j13, j2, c13, c2, _ptr(st["err"]), s),
+         capturing,
+     )
+--- a/aiter/ops/flydsl/kernels/moe_a4w4_router_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/moe_a4w4_router_gfx1250.py
+@@ -105,10 +105,11 @@
+     persist=False,
+     tags=0,
+ ):
+-    """*tags*: the number of workgroups, 4, 8 or 16, known here. Then a workgroup publishes its counts per expert as bytes,
+-    6 bits count and 2 bits the number of the launch, and reads those of all others. So one trip instead of an atomic
+-    that returns, a counter of who is done, a look at it and a load of the sums, and the routes of an expert stand in
+-    the order of the rows. Nothing has to be cleared."""
++    """*tags*: 0 = atomic multi-WG, 1 = single-WG zero-sync (n_wg == 1), or 4/8/16 = tagged counts.
++    With tagged counts a workgroup publishes its counts per expert as bytes, 6 bits count and 2 bits
++    the number of the launch, and reads those of all others. So one trip instead of an atomic that
++    returns, a counter of who is done, a look at it and a load of the sums, and the routes of an
++    expert stand in the order of the rows. Nothing has to be cleared."""
+     i1, i16, i32, i64, f32 = ir.IntegerType.get_signless(1), T.i16, T.i32, T.i64, T.f32
+     v2i16, v4i, v4f, v8bf = V(2, i16), V(4, i32), V(4, f32), V(8, ir.BF16Type.get())
+     p1, p3 = llvm.PointerType.get(address_space=1), llvm.PointerType.get(
+@@ -127,7 +128,11 @@
+     O_STOP = O_U + NW * 192
+     O_LAST = O_STOP + 4
+     O_GC = -(-(O_LAST + 4) // 128) * 128  # tags: counts of all workgroups
+-    if tags:
++    single = tags == 1
++    tagged = tags > 1
++    if single:
++        assert J is None and NE % 4 == 0
++    elif tagged:
+         assert J is None and persist and NE % 4 == 0 and NE // 4 <= NT and NW < 64
+         assert tags in (4, 8, 16) and NW * tags < 1 << 16
+     O_T3 = O_LAST + 4  # jobs: wave totals of the tile scan (TR = 192)
+@@ -635,10 +640,8 @@
+ 
+     IF(on, LX, ldl)
+     # the whole code into the instruction cache, after the kernarg and logits loads
++    # (no barrier needed here: neither ldl nor prefetch_kernel_code touches LDS, and bar_ds below syncs O_CNT zeroing)
+     prefetch_kernel_code(NW)
+-    cb()
+-    rocdl.s_barrier_signal(-1)
+-    rocdl.s_barrier_wait(-1)
+     cb()
+     hr = llvm.getelementptr(
+         p1, HID, [arith.extsi(i64, mul(row, sh))], [-2147483648], T.i8, 0
+@@ -666,10 +669,10 @@
+     for k in range((NE + NT - 1) // NT):
+         e_ = add(tid, k * NT)
+         IF(cmp("slt", e_, NE), {}, lambda _, e_=e_: lset(O_CNT, e_, c32(0)))
+-    if tags:
++    if tagged:
+         IF(cmp("eq", tid, 0), {}, lambda _: lset(O_STOP, None, c32(0)))
+     bar_ds()
+-    if tags:
++    if tagged:
+         mine = cmp("slt", tid, NE // 4)  # four experts each
+         GN = {"g": c32(0)}
+ 
+@@ -721,7 +724,7 @@
+     def stp(i):
+         return llvm.getelementptr(p1, ST, [i], [-2147483648], i32, 0)
+ 
+-    if tags:
++    if tagged:
+ 
+         def publish(_):
+             w = c32(0)
+@@ -738,7 +741,7 @@
+ 
+         IF(mine, {}, publish)
+         cb()
+-    else:
++    elif not single:
+         # Two-pass pipelined global atomicAdds: overlap all CH chunks in flight before one s_wait_loadcnt(0) + L.base stores
+         cnts = []
+         for k in range(CH):
+@@ -928,20 +931,26 @@
+             for off, v in ((O_GC, every[j % 2]), (O_BASE, before[j % 2])):
+                 lset(off, at, lshr(v, 16) if j >= 2 else band(v, 0xFFFF))
+ 
+-    if tags:
++    if tagged:
+         IF(mine, {}, look)
+-    else:
++        bar_ds()
++    elif not single:
+         IF(cmp("eq", tid, 0), {}, waiter)
+-    bar_ds()
+-    stop_ = lget(O_STOP)
+-    good = cmp("eq", stop_, 0)
++        bar_ds()
++    stop_ = c32(0) if single else lget(O_STOP)
++    good = arith.constant(i1, 1) if single else cmp("eq", stop_, 0)
+     gc, gown, lown = [], [], []
+     for k in range(CH):
+         ex = add(tid, k * NT)
+         C = {"c": c32(0), "lc": c32(0)}
+ 
+         def ldc(C, ex=ex):
+-            if tags:
++            if single:
++                lc = lget(O_CNT, ex)
++                C["c"] = lc
++                C["lc"] = lc
++                return
++            if tagged:
+                 C["c"] = sel(cmp("ne", stop_, 0), 0, lget(O_GC, ex))
+                 C["lc"] = lget(O_CNT, ex)
+                 return
+@@ -961,7 +970,7 @@
+         gown.append(bor(C["c"], shl(tiles, 18)))
+         lown.append(C["lc"])
+     # every wave's counter loads must have returned before tid 0 counts this workgroup as a reader (the last reader zeroes them)
+-    if tags:
++    if tagged:
+         # every workgroup has read the number of this launch: workgroup 0 has seen it in all counts
+         nxt = sel(cmp("eq", gen, 2), c32(0), add(gen, 1))
+         IF(
+@@ -975,7 +984,7 @@
+                 syncscope="agent",
+             ),
+         )
+-    else:
++    elif not single:
+         cb()
+         rocdl.s_wait_loadcnt(0)
+         bar_ds()
+@@ -1020,14 +1029,17 @@
+     )
+     old_bases = []
+     for k in range(CH):
+-        ex = add(tid, k * NT)
+-        OB = {"b": c32(0)}
+-        IF(
+-            cmp("slt", ex, NE),
+-            OB,
+-            lambda OB, ex=ex: OB.__setitem__("b", lget(O_BASE, ex)),
+-        )
+-        old_bases.append(OB["b"])
++        if single:
++            old_bases.append(c32(0))
++        else:
++            ex = add(tid, k * NT)
++            OB = {"b": c32(0)}
++            IF(
++                cmp("slt", ex, NE),
++                OB,
++                lambda OB, ex=ex: OB.__setitem__("b", lget(O_BASE, ex)),
++            )
++            old_bases.append(OB["b"])
+     ginc = wave_scan_inc(gpre)
+     gall = rocdl.readlane(i32, ginc, c32(31))
+     gscan = sub(ginc, gpre)
+@@ -1426,27 +1438,27 @@
+ 
+ 
+ def lds_bytes(NE, NW, tags=0):
+-    return 12 * NE + 256 + NW * 192 + 8 + 128 + (4 * NE + 128 if tags else 0)
++    return 12 * NE + 256 + NW * 192 + 8 + 128 + (4 * NE + 128 if tags > 1 else 0)
+ 
+ 
+ def build(
+     NW=32,
+     NE=896,
+-    cs=16,
++    cs=1,
+     jobs=False,
+     decode_tree=False,
+     count13=False,
+     persist=False,
+     tags=0,
+ ):
+-    """*tags*: see body(), 0 or the number of workgroups of every launch."""
+-    # a cluster only groups the workgroups for the grid-wide wait: the router has no multicast load
+-    assert cs in (1, 2, 4, 8, 16), cs
++    """*tags*: see body(), 0 = atomic multi-WG, 1 = single-WG zero-sync, 4/8/16 = tagged counts."""
++    # cs <= 4 obeys gfx1250 cluster/multicast rule; router uses no multicast so cs=1 everywhere
++    assert cs in (1, 2, 4), cs
+     name = (
+         f"k_route_fly_nw{NW}_i32"
+         + ("_jobs" if jobs else "")
+         + ("_tree0" if decode_tree else "")
+-        + (f"_tags{tags}" if tags else "")
++        + ("_1wg" if tags == 1 else f"_tags{tags}" if tags else "")
+     )
+ 
+     if jobs:

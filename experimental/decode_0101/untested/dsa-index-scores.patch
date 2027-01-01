@@ -1,0 +1,250 @@
+diff --git a/aiter/ops/flydsl/kernels/gfx1250_ops.py b/aiter/ops/flydsl/kernels/gfx1250_ops.py
+--- a/aiter/ops/flydsl/kernels/gfx1250_ops.py
++++ b/aiter/ops/flydsl/kernels/gfx1250_ops.py
+@@ -600,32 +600,33 @@
+     )
+ 
+ 
+-def _tensor_op(name: str, groups) -> None:
++def _tensor_op(name: str, groups, *, th: str = "") -> None:
+     """One piece of code, so that nothing gets between the instructions: without a v_nop
+     directly behind it, a context save in the middle of the kernel can drop a tensor
+     operation that is already issued. LLVM puts the wait in front of every tensor
+     operation that it knows, at most 11 may be under way."""
+     groups = [as_ir_value(g) for g in groups]
+     registers = ", ".join(f"${i}" for i in range(len(groups)))
++    suffix = f" th:{th}" if th else ""
+     llvm_dialect.InlineAsmOp(
+         res=None,
+         operands_=groups,
+-        asm_string=f"s_wait_tensorcnt 10\n\t{name} {registers}\n\tv_nop",
++        asm_string=f"s_wait_tensorcnt 10\n\t{name} {registers}{suffix}\n\tv_nop",
+         constraints=",".join(["s"] * len(groups) + ["~{memory}"]),
+         has_side_effects=True,
+         is_align_stack=False,
+     )
+ 
+ 
+-def tensor_load(*groups) -> None:
++def tensor_load(*groups, nt: bool = False) -> None:
+     """Start a load to LDS. *groups*: two or four words of the descriptor, uniform. Its
+-    end is seen with ``s_wait_tensorcnt``."""
+-    _tensor_op("tensor_load_to_lds", groups)
++    end is seen with ``s_wait_tensorcnt``. *nt*: emit ``th:TH_LOAD_NT``."""
++    _tensor_op("tensor_load_to_lds", groups, th="TH_LOAD_NT" if nt else "")
+ 
+ 
+-def tensor_store(*groups) -> None:
+-    """Start a store from LDS, as :func:`tensor_load`."""
+-    _tensor_op("tensor_store_from_lds", groups)
++def tensor_store(*groups, nt: bool = False) -> None:
++    """Start a store from LDS, as :func:`tensor_load`. *nt*: emit ``th:TH_STORE_NT``."""
++    _tensor_op("tensor_store_from_lds", groups, th="TH_STORE_NT" if nt else "")
+ 
+ 
+ def memory_order() -> None:
+diff --git a/aiter/ops/flydsl/kernels/mqa_logits/mxfp4_paged_mqa_logits_gfx1250.py b/aiter/ops/flydsl/kernels/mqa_logits/mxfp4_paged_mqa_logits_gfx1250.py
+--- a/aiter/ops/flydsl/kernels/mqa_logits/mxfp4_paged_mqa_logits_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/mqa_logits/mxfp4_paged_mqa_logits_gfx1250.py
+@@ -208,13 +208,13 @@
+     return op.res
+ 
+ 
+-def _page_to_lds(at, addr, shape):
++def _page_to_lds(at, addr, shape, *, nt: bool = False):
+     """Load the page at *addr* to the LDS address *at*, a gap behind every row."""
+     low = fx.Int32(addr)
+     high = fx.Int32(addr >> fx.Int64(32)) & fx.Int32(0x01FFFFFF)
+     high = high | fx.Int32(2 << 30)
+     where = _ints([fx.Int32(1), at, low, high]).ir_value()
+-    tensor_load(where, shape)
++    tensor_load(where, shape, nt=nt)
+ 
+ 
+ def _largest(values):
+@@ -280,7 +280,9 @@
+     return fx.Int32(fx.Uint32(count + fx.Int32(waves - 1)) // fx.Uint32(waves))
+ 
+ 
+-def make_mxfp4_paged_mqa_logits_kernel(rows: int, split: int, passes: int = 1):
++def make_mxfp4_paged_mqa_logits_kernel(
++    rows: int, split: int, passes: int = 1, *, xcds: int = 1, nt: bool = False
++):
+     """Launcher for requests of *rows* query rows, at most *rows* if *split* is
+     ``UNEVEN``. ``BY_PAGES`` and ``UNEVEN``: up to ``passes * PASS_REQUESTS`` requests.
+ 
+@@ -295,6 +297,8 @@
+         raise ValueError(f"no kernel for {rows} rows a request, {passes} passes")
+     if (split == BY_REQUEST and passes > 1) or (split == UNEVEN and rows % 2):
+         raise ValueError(f"no kernel for {split=}, {rows=}, {passes=}")
++    if xcds < 1:
++        raise ValueError(f"bad xcds: {xcds}")
+     waves = (rows + 1) // 2
+     # Rows that a wave can have. Each number has its own copy of the code.
+     row_counts = {0, 1, 2} if split == UNEVEN else {2 - rows % 2, min(rows, 2)}
+@@ -302,7 +306,8 @@
+     # `at_once` when the first is there, and is `ahead` pages ahead later. More at once
+     # would fill the memory with pages that nobody waits for.
+     ahead, early, at_once = (3, 4, 2) if waves == 1 else (2, 2, 1)
+-    name = f"mxfp4_paged_mqa_logits_n{rows}_s{split}_p{passes}"
++    tag = (f"_x{xcds}" if xcds > 1 else "") + ("_nt" if nt else "")
++    name = f"mxfp4_paged_mqa_logits_n{rows}_s{split}_p{passes}{tag}"
+ 
+     @flyc.kernel(name=name, known_block_size=[_WAVE * waves, 1, 1])
+     def paged_mqa_logits(
+@@ -466,9 +471,28 @@
+             table = tables + row * fx.Int64(table_stride) * fx.Int64(4)
+             return table, *read_entries(table, first, range(at_once))
+ 
++        def _xcd_place(b, total):
++            """Bijectively map physical CTA *b* (on XCD ``b % xcds``) to a contiguous
++            per-XCD run in ``[0, total)``, or ``1 << 30`` if ``b >= total``."""
++            ub, ut = fx.Uint32(b), fx.Uint32(total)
++            ux = fx.Uint32(xcds)
++            x, r = ub % ux, ub // ux
++            q, rem = ut // ux, ut % ux
++            logical = fx.Int32(x * q + fx.min(x, rem) + r)
++            return (ub < ut).select(logical, fx.Int32(1 << 30))
++
+         def equal_piece():
+             """The piece of this block with BY_REQUEST."""
+             part, request = fx.block_idx.x, fx.block_idx.y
++            if const_expr(xcds > 1):
++                gx = fx.Int32(fx.grid_dim.x)
++                gy = fx.Int32(fx.grid_dim.y)
++                flat = _xcd_place(part + request * gx, gx * gy)
++                request = _mul_shift(flat, inverse)
++                part = flat - request * gx
++                over = part < zero
++                request = over.select(request - one, request)
++                part = over.select(part + gx, part)
+             first_row = fx.Int64(request) * fx.Int64(rows)
+ 
+             at = fx.Int64(request) * fx.Int64(4)
+@@ -601,14 +625,19 @@
+                 return estimate - (rest < zero).select(one, zero)
+ 
+             # The lane whose request holds the piece, in one of the turns at most.
+-            source, found = zero, fx.Int32(-1)
+-            before, firsts = zero, []
++            before, firsts, heres = zero, [], []
+             for turn in range_constexpr(passes):
+                 here = pieces(looks[turn][1])
+                 first, every = _prefix_sum(lane, here)
+                 firsts.append(first + before)
++                heres.append(here)
+                 before = before + every
+-                holds = fx.Uint32(index - firsts[turn]) < fx.Uint32(here)
++            if const_expr(xcds > 1):
++                n_split = fx.Int32(rocdl.readfirstlane(T.i32, before))
++                index = _xcd_place(index, n_split)
++            source, found = zero, fx.Int32(-1)
++            for turn in range_constexpr(passes):
++                holds = fx.Uint32(index - firsts[turn]) < fx.Uint32(heres[turn])
+                 # FlyDSL has no typed ballot.
+                 holds = fx.Int32(rocdl.ballot(T.i32, holds))
+                 source = (holds != zero).select(fmath.cttz(holds), source)
+@@ -692,7 +721,7 @@
+                 slot = wave + (chunk & fx.Int32(_CHUNKS - 1)) * fx.Int32(waves)
+                 block = fx.Int64(_clamp(block, zero, last_block))
+                 source = keys + block * fx.Int64(page_stride)
+-                _page_to_lds(lds + slot * fx.Int32(_SLOT), source, shape)
++                _page_to_lds(lds + slot * fx.Int32(_SLOT), source, shape, nt=nt)
+ 
+             def wait_pages(left, most):
+                 """Until *left* page loads are open. There are never more than *most*."""
+diff --git a/aiter/ops/flydsl/mxfp4_paged_mqa_logits_gfx1250.py b/aiter/ops/flydsl/mxfp4_paged_mqa_logits_gfx1250.py
+--- a/aiter/ops/flydsl/mxfp4_paged_mqa_logits_gfx1250.py
++++ b/aiter/ops/flydsl/mxfp4_paged_mqa_logits_gfx1250.py
+@@ -6,12 +6,13 @@
+ from __future__ import annotations
+ 
+ import functools
++import os
+ from collections.abc import Iterable
+ from typing import NamedTuple
+ 
+ import torch
+ 
+-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
++from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, get_num_xcds
+ from aiter.ops.triton.attention import mqa_logits_mxfp4 as triton_op
+ 
+ from .comm_collectives_host_shared import launch_preloaded, preload_launcher
+@@ -32,16 +33,29 @@
+ 
+ # Of a launch that finds its pages with a prefix sum.
+ MAX_REQUESTS = PASSES[-1] * PASS_REQUESTS
++# XCD contiguous run placement, non-temporal key page loads, and min_pages_per_cta cap.
++_TUNED = os.environ.get("AITER_MQA_LOGITS_XCD_NT", "1") != "0"
++
++
++def _xcds() -> int:
++    if not _TUNED:
++        return 1
++    x = get_num_xcds(default=8)
++    return x if x > 1 else 1
+ 
+ 
+ @functools.cache
+-def _launchers(rows: int, split: int, device: int) -> dict:
++def _launchers(
++    rows: int, split: int, device: int, xcds: int = 1, nt: bool = False
++) -> dict:
+     """The kernels for all numbers of requests, by their passes, one set for each
+     *device*. They are built together: a later call can have more requests, and a graph
+     capture must not compile."""
+     launchers = {}
+     for passes in PASSES if split != BY_REQUEST else PASSES[:1]:
+-        launch = make_mxfp4_paged_mqa_logits_kernel(rows, split, passes)
++        launch = make_mxfp4_paged_mqa_logits_kernel(
++            rows, split, passes, xcds=xcds, nt=nt
++        )
+         # 5 addresses and the inverse, 5 sizes, 4 addresses, 3 strides, the grid.
+         args = [*[0] * 5, *[1] * 5, *[0] * 4, *[1] * 5]
+         preload_launcher(launch, *args, current_stream_arg())
+@@ -56,11 +70,12 @@
+     the current device, else the first call with a number does it. *uneven*: also for
+     ``starts``."""
+     device = torch.cuda.current_device()
++    xcds, nt = _xcds(), _TUNED
+     for n in rows:
+-        _launchers(n, BY_REQUEST, device)
+-        _launchers(n, BY_PAGES, device)
++        _launchers(n, BY_REQUEST, device, xcds, nt)
++        _launchers(n, BY_PAGES, device, xcds, nt)
+         if uneven and n > 1:
+-            _launchers(n + n % 2, UNEVEN, device)
++            _launchers(n + n % 2, UNEVEN, device, xcds, nt)
+ 
+ 
+ def _parts(requests: int) -> list[tuple[int, int]]:
+@@ -82,6 +97,9 @@
+     pages = -(-length // PAGE_KEYS)
+     pieces = max(4, 12 // waves) * units  # 12 to 16 waves a compute unit
+     if split != BY_REQUEST:
++        if _TUNED:
++            # Cap over-splitting so each piece averages at least `waves` pages (1 chunk).
++            pieces = min(pieces, max(1, (requests * pages) // waves))
+         # The last piece of a request is half empty on average. All pieces are fewer than
+         # `pieces` and the requests together, and never more than the pages.
+         pieces = max(1, pieces - (requests + 1) // 2)
+@@ -91,7 +109,8 @@
+         # blocks work on the same rows, and fewer are faster.
+         if requests <= 2 and waves <= 2:
+             pieces = 8 // waves * units
+-        x = pieces = min(pages, max(1, pieces // requests))
++        max_per_req = max(1, pages // waves) if _TUNED else pages
++        x = pieces = min(max_per_req, max(1, pieces // requests))
+         y = requests
+     return x, y, -(-(1 << 32) // pieces)
+ 
+@@ -247,7 +266,7 @@
+ 
+     row_lengths = starts is not None or context_lens.numel() != batch
+     kernel_rows = rows + rows % 2 if split == UNEVEN else rows
+-    launchers = _launchers(kernel_rows, split, q.device.index)
++    launchers = _launchers(kernel_rows, split, q.device.index, _xcds(), _TUNED)
+     # Bytes from one request to the next. All rows are passed with *starts*.
+     addresses = [t.data_ptr() for t in (*heads, out)]
+     steps = [0] * len(addresses)

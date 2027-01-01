@@ -1,0 +1,20 @@
+--- a/aiter/ops/flydsl/kernels/topk/topk_decode_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/topk/topk_decode_gfx1250.py
+@@ -94,7 +94,7 @@
+ THREADS = WAVES * WAVE
+ BLOCK = 4 * THREADS  # scores
+ HELD = 8  # blocks in registers
+-ENTRIES = 1024  # of a wave's list
++ENTRIES = 768  # of a wave's list
+ BINS = 2048
+ DIRECT = 128  # entries of a bin that are ranked directly
+ ALL_CANDIDATES = 6144  # rows up to this length take no sample
+@@ -996,7 +996,7 @@
+     if pages not in (1, 2, 4, 8, MAX_PAGES):
+         raise ValueError(f"bad number of bitmap pages: {pages}")
+     lds_words = lds_bytes(pages) // 4
+-    name = f"topk_decode_p{pages}"
++    name = f"topk_decode_p{pages}_list{ENTRIES}"
+ 
+     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+     def topk_decode(

@@ -1,0 +1,558 @@
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels_halfk_lowreg.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels_halfk_lowreg.py
+@@ -25,6 +25,7 @@
+ 
+ from .kernels import (
+     _kimi_roundup_fp4,
++    _tdm_nop,
+     unshuffle_weights_gfx1250,
+     unswizzle_scales_gfx1250,
+ )
+@@ -38,9 +39,32 @@
+         "L2_PF", "HAS_MX_OUT", "PREFETCH_GAMMA", "SCHED_BAR",
+         "REG_PREFETCH_H1", "CAST_U16_GATHER", "FUSE_W_TDM", "EARLY_REFILL",
+         "TAIL_FIRST_EPI", "X_SCALE_RES", "IN_LOOP_PF", "SPLIT_M128",
+-        "CONTIG_GATHER", "B2B_WMMA", "num_warps",
++        "CONTIG_GATHER", "B2B_WMMA", "PROTECT", "num_warps",
+     ],
+ )
++
++@gluon.jit
++def _tdm_fence(PROTECT: gl.constexpr):
++    # Compiler scheduling fence, no instruction. It keeps the v_nop directly behind its
++    # tensor load and the accumulators of a tile in their fixed order.
++    if PROTECT:
++        gl.amd.hint.sched_barrier()
++
++
++@gluon.jit
++def _tdm_guard(PROTECT: gl.constexpr):
++    if PROTECT:
++        _tdm_nop()
++
++
++@gluon.jit
++def _here(v, PROTECT: gl.constexpr):
++    # The same value, known only from this point of the program on. Without it the compiler
++    # may place what is computed from v (store offsets) between a tensor load and its v_nop.
++    if PROTECT:
++        v = gl.inline_asm_elementwise("s_mov_b32 $0, $1", constraints="=s,s", args=[v], dtype=gl.int32, is_pure=False, pack=1)
++    return v
++
+ 
+ 
+ @gluon.jit(repr=_lowreg_repr)
+@@ -105,6 +129,7 @@
+     stride_y_mx_n=0,
+     HAS_MX_OUT: gl.constexpr = False,
+     B2B_WMMA: gl.constexpr = 0,
++    PROTECT: gl.constexpr = False,
+ ):
+     if B2B_WMMA:
+         gl.inline_asm_elementwise(
+@@ -297,37 +322,63 @@
+     # Prologue: fill slots 0 & 1 (2 full 256-K tiles in flight!)
+     for s_p in gl.static_range(2):
+         if GATHER:
++            _tdm_fence(PROTECT)
+             gl.amd.gfx1250.tdm.async_gather(x_desc, offs_x_m, x_buf.index(s_p))
++            _tdm_guard(PROTECT)
+             if not X_SCALE_RES:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_gather(xs_desc, offs_x_m, xs_buf.index(s_p))
++                _tdm_guard(PROTECT)
+             if FOLD_TAIL > 0:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_gather(gl.amd.gfx1250.tdm.update_tensor_descriptor(xt_desc, pred=has_tail), offs_xt_m, xt_buf.index(s_p))
++                _tdm_guard(PROTECT)
+                 if not X_SCALE_RES:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_gather(gl.amd.gfx1250.tdm.update_tensor_descriptor(xst_desc, pred=has_tail), offs_xt_m, xst_buf.index(s_p))
++                    _tdm_guard(PROTECT)
+         else:
++            _tdm_fence(PROTECT)
+             gl.amd.gfx1250.tdm.async_load(x_desc, [offs_x_m, 0], x_buf.index(s_p))
++            _tdm_guard(PROTECT)
+             if not X_SCALE_RES:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(xs_desc, [offs_x_m, 0], xs_buf.index(s_p))
++                _tdm_guard(PROTECT)
+             if FOLD_TAIL > 0:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(xt_desc, [offs_xt_m, 0], xt_buf.index(s_p), pred=has_tail)
++                _tdm_guard(PROTECT)
+                 if not X_SCALE_RES:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_load(xst_desc, [offs_xt_m, 0], xst_buf.index(s_p), pred=has_tail)
++                    _tdm_guard(PROTECT)
+         if FUSE_W_TDM:
++            _tdm_fence(PROTECT)
+             gl.amd.gfx1250.tdm.async_load_fused([
+                 (gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[offs_w_n, 0], clamp_bounds=True), w_buf.index(s_p * 2), 1),
+                 (gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[offs_w_n_scale, 0], clamp_bounds=True), ws_buf.index(s_p * 2), 2),
+                 (gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[offs_w_n, SHUFFLED_HALF_K_W], clamp_bounds=True), w_buf.index(s_p * 2 + 1), 4),
+                 (gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[offs_w_n_scale, SHUFFLED_HALF_K_WS], clamp_bounds=True), ws_buf.index(s_p * 2 + 1), 8),
+             ])
++            _tdm_guard(PROTECT)
+             w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, 2 * SHUFFLED_HALF_K_W], clamp_bounds=False)
+             ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, 2 * SHUFFLED_HALF_K_WS], clamp_bounds=False)
+         else:
++            _tdm_fence(PROTECT)
+             gl.amd.gfx1250.tdm.async_load(w_desc, [offs_w_n, 0], w_buf.index(s_p * 2))
++            _tdm_guard(PROTECT)
++            _tdm_fence(PROTECT)
+             gl.amd.gfx1250.tdm.async_load(ws_desc, [offs_w_n_scale, 0], ws_buf.index(s_p * 2))
++            _tdm_guard(PROTECT)
+             w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, SHUFFLED_HALF_K_W], clamp_bounds=False)
+             ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, SHUFFLED_HALF_K_WS], clamp_bounds=False)
++            _tdm_fence(PROTECT)
+             gl.amd.gfx1250.tdm.async_load(w_desc, [offs_w_n, 0], w_buf.index(s_p * 2 + 1))
++            _tdm_guard(PROTECT)
++            _tdm_fence(PROTECT)
+             gl.amd.gfx1250.tdm.async_load(ws_desc, [offs_w_n_scale, 0], ws_buf.index(s_p * 2 + 1))
++            _tdm_guard(PROTECT)
+             w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, SHUFFLED_HALF_K_W], clamp_bounds=False)
+             ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, SHUFFLED_HALF_K_WS], clamp_bounds=False)
+ 
+@@ -397,37 +448,63 @@
+                 xst1 = xst_buf.index(xs_idx).slice(HALF_K_XS, HALF_K_XS, 1).load(layout=DOT_LAYOUT_XT_SCALES_HALF)
+             gl.barrier()
+             if GATHER:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_gather(x_desc, offs_x_m, x_buf.index(rs))
++                _tdm_guard(PROTECT)
+                 if not X_SCALE_RES:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_gather(xs_desc, offs_x_m, xs_buf.index(rs))
++                    _tdm_guard(PROTECT)
+                 if FOLD_TAIL > 0:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_gather(gl.amd.gfx1250.tdm.update_tensor_descriptor(xt_desc, pred=has_tail), offs_xt_m, xt_buf.index(rs))
++                    _tdm_guard(PROTECT)
+                     if not X_SCALE_RES:
++                        _tdm_fence(PROTECT)
+                         gl.amd.gfx1250.tdm.async_gather(gl.amd.gfx1250.tdm.update_tensor_descriptor(xst_desc, pred=has_tail), offs_xt_m, xst_buf.index(rs))
++                        _tdm_guard(PROTECT)
+             else:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(x_desc, [offs_x_m, 0], x_buf.index(rs))
++                _tdm_guard(PROTECT)
+                 if not X_SCALE_RES:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_load(xs_desc, [offs_x_m, 0], xs_buf.index(rs))
++                    _tdm_guard(PROTECT)
+                 if FOLD_TAIL > 0:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_load(xt_desc, [offs_xt_m, 0], xt_buf.index(rs), pred=has_tail)
++                    _tdm_guard(PROTECT)
+                     if not X_SCALE_RES:
++                        _tdm_fence(PROTECT)
+                         gl.amd.gfx1250.tdm.async_load(xst_desc, [offs_xt_m, 0], xst_buf.index(rs), pred=has_tail)
++                        _tdm_guard(PROTECT)
+             if FUSE_W_TDM:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load_fused([
+                     (gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[offs_w_n, 0], clamp_bounds=True), w_buf.index(rs * 2), 1),
+                     (gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[offs_w_n_scale, 0], clamp_bounds=True), ws_buf.index(rs * 2), 2),
+                     (gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[offs_w_n, SHUFFLED_HALF_K_W], clamp_bounds=True), w_buf.index(rs * 2 + 1), 4),
+                     (gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[offs_w_n_scale, SHUFFLED_HALF_K_WS], clamp_bounds=True), ws_buf.index(rs * 2 + 1), 8),
+                 ])
++                _tdm_guard(PROTECT)
+                 w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, 2 * SHUFFLED_HALF_K_W], clamp_bounds=False)
+                 ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, 2 * SHUFFLED_HALF_K_WS], clamp_bounds=False)
+             else:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(w_desc, [offs_w_n, 0], w_buf.index(rs * 2))
++                _tdm_guard(PROTECT)
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(ws_desc, [offs_w_n_scale, 0], ws_buf.index(rs * 2))
++                _tdm_guard(PROTECT)
+                 w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, SHUFFLED_HALF_K_W], clamp_bounds=False)
+                 ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, SHUFFLED_HALF_K_WS], clamp_bounds=False)
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(w_desc, [offs_w_n, 0], w_buf.index(rs * 2 + 1))
++                _tdm_guard(PROTECT)
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(ws_desc, [offs_w_n_scale, 0], ws_buf.index(rs * 2 + 1))
++                _tdm_guard(PROTECT)
+                 w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, SHUFFLED_HALF_K_W], clamp_bounds=False)
+                 ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, SHUFFLED_HALF_K_WS], clamp_bounds=False)
+             acc = gl.amd.gfx1250.wmma_scaled(x1, xs1, "e2m1", w1, ws1, "e2m1", acc)
+@@ -444,37 +521,63 @@
+             if FUSE_W_TDM or FOLD_TAIL > 0:
+                 gl.barrier()
+             if GATHER:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_gather(x_desc, offs_x_m, x_buf.index(rs))
++                _tdm_guard(PROTECT)
+                 if not X_SCALE_RES:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_gather(xs_desc, offs_x_m, xs_buf.index(rs))
++                    _tdm_guard(PROTECT)
+                 if FOLD_TAIL > 0:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_gather(gl.amd.gfx1250.tdm.update_tensor_descriptor(xt_desc, pred=has_tail), offs_xt_m, xt_buf.index(rs))
++                    _tdm_guard(PROTECT)
+                     if not X_SCALE_RES:
++                        _tdm_fence(PROTECT)
+                         gl.amd.gfx1250.tdm.async_gather(gl.amd.gfx1250.tdm.update_tensor_descriptor(xst_desc, pred=has_tail), offs_xt_m, xst_buf.index(rs))
++                        _tdm_guard(PROTECT)
+             else:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(x_desc, [offs_x_m, 0], x_buf.index(rs))
++                _tdm_guard(PROTECT)
+                 if not X_SCALE_RES:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_load(xs_desc, [offs_x_m, 0], xs_buf.index(rs))
++                    _tdm_guard(PROTECT)
+                 if FOLD_TAIL > 0:
++                    _tdm_fence(PROTECT)
+                     gl.amd.gfx1250.tdm.async_load(xt_desc, [offs_xt_m, 0], xt_buf.index(rs), pred=has_tail)
++                    _tdm_guard(PROTECT)
+                     if not X_SCALE_RES:
++                        _tdm_fence(PROTECT)
+                         gl.amd.gfx1250.tdm.async_load(xst_desc, [offs_xt_m, 0], xst_buf.index(rs), pred=has_tail)
++                        _tdm_guard(PROTECT)
+             if FUSE_W_TDM:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load_fused([
+                     (gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[offs_w_n, 0], clamp_bounds=True), w_buf.index(rs * 2), 1),
+                     (gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[offs_w_n_scale, 0], clamp_bounds=True), ws_buf.index(rs * 2), 2),
+                     (gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[offs_w_n, SHUFFLED_HALF_K_W], clamp_bounds=True), w_buf.index(rs * 2 + 1), 4),
+                     (gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[offs_w_n_scale, SHUFFLED_HALF_K_WS], clamp_bounds=True), ws_buf.index(rs * 2 + 1), 8),
+                 ])
++                _tdm_guard(PROTECT)
+                 w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, 2 * SHUFFLED_HALF_K_W], clamp_bounds=False)
+                 ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, 2 * SHUFFLED_HALF_K_WS], clamp_bounds=False)
+             else:
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(w_desc, [offs_w_n, 0], w_buf.index(rs * 2))
++                _tdm_guard(PROTECT)
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(ws_desc, [offs_w_n_scale, 0], ws_buf.index(rs * 2))
++                _tdm_guard(PROTECT)
+                 w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, SHUFFLED_HALF_K_W], clamp_bounds=False)
+                 ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, SHUFFLED_HALF_K_WS], clamp_bounds=False)
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(w_desc, [offs_w_n, 0], w_buf.index(rs * 2 + 1))
++                _tdm_guard(PROTECT)
++                _tdm_fence(PROTECT)
+                 gl.amd.gfx1250.tdm.async_load(ws_desc, [offs_w_n_scale, 0], ws_buf.index(rs * 2 + 1))
++                _tdm_guard(PROTECT)
+                 w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[0, SHUFFLED_HALF_K_W], clamp_bounds=False)
+                 ws_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[0, SHUFFLED_HALF_K_WS], clamp_bounds=False)
+ 
+@@ -503,24 +606,32 @@
+     w0 = unshuffle_weights_gfx1250(w_buf.index(PREV_S * 2), BLOCK_N, HALF_K_X).permute((1, 0)).load(layout=DOT_LAYOUT_W)
+     xs0 = xs_buf.index(PREV_XS).slice(0, HALF_K_XS, 1).load(layout=DOT_LAYOUT_X_SCALES_HALF)
+     ws0 = unswizzle_scales_gfx1250(ws_buf.index(PREV_S * 2), BLOCK_N, HALF_K_XS, 32, 4).load(layout=DOT_LAYOUT_W_SCALES_HALF)
++    _tdm_fence(PROTECT)
+     acc = gl.amd.gfx1250.wmma_scaled(x0, xs0, "e2m1", w0, ws0, "e2m1", acc)
++    _tdm_fence(PROTECT)
+     if FOLD_TAIL > 0:
+         if has_tail:
+             xt0 = xt_buf.index(PREV_S).slice(0, HALF_K_X, 1).load(layout=DOT_LAYOUT_X)
+             xst0 = xst_buf.index(PREV_XS).slice(0, HALF_K_XS, 1).load(layout=DOT_LAYOUT_XT_SCALES_HALF)
++            _tdm_fence(PROTECT)
+             acc_t = gl.amd.gfx1250.wmma_scaled(xt0, xst0, "e2m1", w0, ws0, "e2m1", acc_t)
++            _tdm_fence(PROTECT)
+     if SCHED_BAR == 2:
+         gl.amd.hint.sched_barrier()
+     x1 = x_buf.index(PREV_S).slice(HALF_K_X, HALF_K_X, 1).load(layout=DOT_LAYOUT_X)
+     w1 = unshuffle_weights_gfx1250(w_buf.index(PREV_S * 2 + 1), BLOCK_N, HALF_K_X).permute((1, 0)).load(layout=DOT_LAYOUT_W)
+     xs1 = xs_buf.index(PREV_XS).slice(HALF_K_XS, HALF_K_XS, 1).load(layout=DOT_LAYOUT_X_SCALES_HALF)
+     ws1 = unswizzle_scales_gfx1250(ws_buf.index(PREV_S * 2 + 1), BLOCK_N, HALF_K_XS, 32, 4).load(layout=DOT_LAYOUT_W_SCALES_HALF)
++    _tdm_fence(PROTECT)
+     acc = gl.amd.gfx1250.wmma_scaled(x1, xs1, "e2m1", w1, ws1, "e2m1", acc)
++    _tdm_fence(PROTECT)
+     if FOLD_TAIL > 0:
+         if has_tail:
+             xt1 = xt_buf.index(PREV_S).slice(HALF_K_X, HALF_K_X, 1).load(layout=DOT_LAYOUT_X)
+             xst1 = xst_buf.index(PREV_XS).slice(HALF_K_XS, HALF_K_XS, 1).load(layout=DOT_LAYOUT_XT_SCALES_HALF)
++            _tdm_fence(PROTECT)
+             acc_t = gl.amd.gfx1250.wmma_scaled(xt1, xst1, "e2m1", w1, ws1, "e2m1", acc_t)
++            _tdm_fence(PROTECT)
+ 
+     # Drain final tile (LAST_S)
+     gl.amd.gfx1250.tdm.async_wait(0)
+@@ -530,12 +641,16 @@
+     w0 = unshuffle_weights_gfx1250(w_buf.index(LAST_S * 2), BLOCK_N, HALF_K_X).permute((1, 0)).load(layout=DOT_LAYOUT_W)
+     xs0 = xs_buf.index(LAST_XS).slice(0, HALF_K_XS, 1).load(layout=DOT_LAYOUT_X_SCALES_HALF)
+     ws0 = unswizzle_scales_gfx1250(ws_buf.index(LAST_S * 2), BLOCK_N, HALF_K_XS, 32, 4).load(layout=DOT_LAYOUT_W_SCALES_HALF)
++    _tdm_fence(PROTECT)
+     acc = gl.amd.gfx1250.wmma_scaled(x0, xs0, "e2m1", w0, ws0, "e2m1", acc)
++    _tdm_fence(PROTECT)
+     if FOLD_TAIL > 0:
+         if has_tail:
+             xt0 = xt_buf.index(LAST_S).slice(0, HALF_K_X, 1).load(layout=DOT_LAYOUT_X)
+             xst0 = xst_buf.index(LAST_XS).slice(0, HALF_K_XS, 1).load(layout=DOT_LAYOUT_XT_SCALES_HALF)
++            _tdm_fence(PROTECT)
+             acc_t = gl.amd.gfx1250.wmma_scaled(xt0, xst0, "e2m1", w0, ws0, "e2m1", acc_t)
++            _tdm_fence(PROTECT)
+     if (not HAS_MX_OUT) and (Gammas is not None) and PREFETCH_GAMMA:
+         offs_gm = off_m0 + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT))
+         g_main = gl.amd.gfx1250.buffer_load(Gammas + start_m, offs_gm, mask=offs_gm < M, other=0.0)
+@@ -545,12 +660,16 @@
+     w1 = unshuffle_weights_gfx1250(w_buf.index(LAST_S * 2 + 1), BLOCK_N, HALF_K_X).permute((1, 0)).load(layout=DOT_LAYOUT_W)
+     xs1 = xs_buf.index(LAST_XS).slice(HALF_K_XS, HALF_K_XS, 1).load(layout=DOT_LAYOUT_X_SCALES_HALF)
+     ws1 = unswizzle_scales_gfx1250(ws_buf.index(LAST_S * 2 + 1), BLOCK_N, HALF_K_XS, 32, 4).load(layout=DOT_LAYOUT_W_SCALES_HALF)
++    _tdm_fence(PROTECT)
+     acc = gl.amd.gfx1250.wmma_scaled(x1, xs1, "e2m1", w1, ws1, "e2m1", acc)
++    _tdm_fence(PROTECT)
+     if FOLD_TAIL > 0:
+         if has_tail:
+             xt1 = xt_buf.index(LAST_S).slice(HALF_K_X, HALF_K_X, 1).load(layout=DOT_LAYOUT_X)
+             xst1 = xst_buf.index(LAST_XS).slice(HALF_K_XS, HALF_K_XS, 1).load(layout=DOT_LAYOUT_XT_SCALES_HALF)
++            _tdm_fence(PROTECT)
+             acc_t = gl.amd.gfx1250.wmma_scaled(xt1, xst1, "e2m1", w1, ws1, "e2m1", acc_t)
++            _tdm_fence(PROTECT)
+ 
+     # --- Epilogue ---
+     if HAS_MX_OUT:
+@@ -657,7 +776,7 @@
+     cast_u16_gather: bool = False, fuse_w_tdm: bool = False, early_refill: bool = False,
+     tail_first_epi: bool = False, skip_fw_bar: bool = False, x_scale_res: bool = False,
+     in_loop_pf: int = 0, split_m128: bool = False, contig_gather: bool = True,
+-    b2b_wmma: int = 0, waves_per_eu: int = 0, do_reduce: bool = True, return_ck: bool = False,
++    b2b_wmma: int = 0, protect: bool = False, waves_per_eu: int = 0, do_reduce: bool = True, return_ck: bool = False,
+ ):
+     rd, gi, si, n_tiles = route_fold
+     if split_m128:
+@@ -749,6 +868,7 @@
+         stride_y_mx_n=(ys.stride(1) if ys is not None else 0),
+         HAS_MX_OUT=is_w13,
+         B2B_WMMA=int(b2b_wmma),
++        PROTECT=bool(protect),
+         num_warps=nw,
+         **extra,
+     )
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels_persist_w2_v2.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/a4w4_prefill/kernels_persist_w2_v2.py
+@@ -12,6 +12,7 @@
+ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+ 
+ from .kernels import unshuffle_weights_gfx1250, unswizzle_scales_gfx1250
++from .kernels_halfk_lowreg import _here, _tdm_fence, _tdm_guard
+ from .kernels_splitk2 import get_splitk2_layouts
+ 
+ 
+@@ -19,17 +20,19 @@
+     "_moe_gemm_a4w4_w2_persist_v2",
+     [
+         "BLOCK_M", "BLOCK_N", "N_TILES_PER_WG",
+-        "XCD_SWIZZLE", "NO_STORE_WAIT", "STORE_CACHE", "W_L2_PF", "PRELOAD_X", "B2B_WMMA", "num_warps",
++        "XCD_SWIZZLE", "NO_STORE_WAIT", "STORE_CACHE", "W_L2_PF", "PRELOAD_X", "B2B_WMMA", "PROTECT", "num_warps",
+     ],
+ )
+ 
+ 
+ @gluon.jit
+-def _issue_w2_fused(w_desc, ws_desc, off_wn, off_wns, off_wk, off_wsk, w_slot, ws_slot):
++def _issue_w2_fused(w_desc, ws_desc, off_wn, off_wns, off_wk, off_wsk, w_slot, ws_slot, PROTECT: gl.constexpr):
++    _tdm_fence(PROTECT)
+     gl.amd.gfx1250.tdm.async_load_fused([
+         (gl.amd.gfx1250.tdm.update_tensor_descriptor(w_desc, add_offsets=[off_wn, off_wk], clamp_bounds=True), w_slot, 3),
+         (gl.amd.gfx1250.tdm.update_tensor_descriptor(ws_desc, add_offsets=[off_wns, off_wsk], clamp_bounds=True), ws_slot, 12),
+     ])
++    _tdm_guard(PROTECT)
+ 
+ 
+ @gluon.jit(repr=_pw2v2_repr)
+@@ -66,6 +69,7 @@
+     SHARED_LAYOUT_W_SCALES: gl.constexpr,
+     num_warps: gl.constexpr,
+     B2B_WMMA: gl.constexpr = 0,
++    PROTECT: gl.constexpr = False,
+ ):
+     if B2B_WMMA:
+         gl.inline_asm_elementwise(
+@@ -131,12 +135,16 @@
+     ws_buf = gl.allocate_shared_memory(ws_desc.dtype, shape=[2, SHUF_N_WS, SHUF_K_WS], layout=SHARED_LAYOUT_W_SCALES)
+ 
+     for ks in gl.static_range(3):
++        _tdm_fence(PROTECT)
+         gl.amd.gfx1250.tdm.async_load(x_desc, [off_m0, ks * PACKED_K], x_res.index(ks))
++        _tdm_guard(PROTECT)
++        _tdm_fence(PROTECT)
+         gl.amd.gfx1250.tdm.async_load(xs_desc, [off_m0, ks * MX_K], xs_res.index(ks))
++        _tdm_guard(PROTECT)
+ 
+     n0 = pid_nc * N_TILES_PER_WG
+-    _issue_w2_fused(w_desc, ws_desc, n0 * SHUF_N_W, n0 * SHUF_N_WS, 0, 0, w_buf.index(0), ws_buf.index(0))
+-    _issue_w2_fused(w_desc, ws_desc, n0 * SHUF_N_W, n0 * SHUF_N_WS, SHUF_K_W, SHUF_K_WS, w_buf.index(1), ws_buf.index(1))
++    _issue_w2_fused(w_desc, ws_desc, n0 * SHUF_N_W, n0 * SHUF_N_WS, 0, 0, w_buf.index(0), ws_buf.index(0), PROTECT)
++    _issue_w2_fused(w_desc, ws_desc, n0 * SHUF_N_W, n0 * SHUF_N_WS, SHUF_K_W, SHUF_K_WS, w_buf.index(1), ws_buf.index(1), PROTECT)
+     if W_L2_PF >= 1:
+         gl.amd.gfx1250.tdm.prefetch(w_desc, [n0 * SHUF_N_W, 2 * SHUF_K_W])
+ 
+@@ -172,7 +180,7 @@
+         acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
+         gl.amd.hint.sched_barrier()
+         gl.amd.gfx1250.tdm.async_wait(W_OPS)
+-        _issue_w2_fused(w_desc, ws_desc, ne_wn, ne_wns, 2 * SHUF_K_W, 2 * SHUF_K_WS, w_buf.index(0), ws_buf.index(0))
++        _issue_w2_fused(w_desc, ws_desc, ne_wn, ne_wns, 2 * SHUF_K_W, 2 * SHUF_K_WS, w_buf.index(0), ws_buf.index(0), PROTECT)
+         if W_L2_PF >= 1:
+             gl.amd.gfx1250.tdm.prefetch(w_desc, [no_wn, 2 * SHUF_K_W])
+ 
+@@ -190,7 +198,7 @@
+         acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
+         gl.amd.hint.sched_barrier()
+         gl.amd.gfx1250.tdm.async_wait(W_OPS)
+-        _issue_w2_fused(w_desc, ws_desc, no_wn, no_wns, 0, 0, w_buf.index(1), ws_buf.index(1))
++        _issue_w2_fused(w_desc, ws_desc, no_wn, no_wns, 0, 0, w_buf.index(1), ws_buf.index(1), PROTECT)
+ 
+         # k=2 (slot 0) -> refill slot 0 with (no, k=1)
+         gl.amd.gfx1250.tdm.async_wait(W_OPS)
+@@ -203,22 +211,27 @@
+         cws = unswizzle_scales_gfx1250(ws_buf.index(0), BLOCK_N, MX_K, 32, 4).load(layout=DOT_LAYOUT_W_SCALES)
+         if NO_STORE_WAIT < 3:
+             gl.barrier()
+-            _issue_w2_fused(w_desc, ws_desc, no_wn, no_wns, SHUF_K_W, SHUF_K_WS, w_buf.index(0), ws_buf.index(0))
++            _issue_w2_fused(w_desc, ws_desc, no_wn, no_wns, SHUF_K_W, SHUF_K_WS, w_buf.index(0), ws_buf.index(0), PROTECT)
+         acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
+         if NO_STORE_WAIT >= 3:
+             gl.amd.hint.sched_barrier()
+             gl.amd.gfx1250.tdm.async_wait(W_OPS)
+-            _issue_w2_fused(w_desc, ws_desc, no_wn, no_wns, SHUF_K_W, SHUF_K_WS, w_buf.index(0), ws_buf.index(0))
++            _issue_w2_fused(w_desc, ws_desc, no_wn, no_wns, SHUF_K_W, SHUF_K_WS, w_buf.index(0), ws_buf.index(0), PROTECT)
+ 
+         # Epilogue n_even
+-        offs_on_e = BLOCK_N * ne + offs_on_base
++        if PROTECT:
++            rows = _here(off_m0, PROTECT) + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, ST_LAYOUT))
++            mask_rows = rows < M
++        else:
++            rows, mask_rows = offs_om, mask_om
++        offs_on_e = BLOCK_N * _here(ne, PROTECT) + offs_on_base
+         if Gammas is not None:
+             acc = acc * g_main[:, None]
+         out_st_e = gl.convert_layout(acc.to(gl.bfloat16), ST_LAYOUT)
+         gl.amd.gfx1250.buffer_store(
+             out_st_e, y_base,
+-            offs_om[:, None] * stride_y_m + offs_on_e[None, :] * stride_y_n,
+-            mask=mask_om[:, None] & (offs_on_e < N)[None, :],
++            rows[:, None] * stride_y_m + offs_on_e[None, :] * stride_y_n,
++            mask=mask_rows[:, None] & (offs_on_e < N)[None, :],
+             cache=STORE_CACHE,
+         )
+ 
+@@ -239,7 +252,7 @@
+         acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
+         gl.amd.hint.sched_barrier()
+         gl.amd.gfx1250.tdm.async_wait(W_OPS)
+-        _issue_w2_fused(w_desc, ws_desc, no_wn, no_wns, 2 * SHUF_K_W, 2 * SHUF_K_WS, w_buf.index(1), ws_buf.index(1))
++        _issue_w2_fused(w_desc, ws_desc, no_wn, no_wns, 2 * SHUF_K_W, 2 * SHUF_K_WS, w_buf.index(1), ws_buf.index(1), PROTECT)
+         if W_L2_PF >= 1:
+             if has_more:
+                 gl.amd.gfx1250.tdm.prefetch(w_desc, [nn_wn, 2 * SHUF_K_W])
+@@ -259,7 +272,7 @@
+         if has_more:
+             gl.amd.hint.sched_barrier()
+             gl.amd.gfx1250.tdm.async_wait(W_OPS)
+-            _issue_w2_fused(w_desc, ws_desc, nn_wn, nn_wns, 0, 0, w_buf.index(0), ws_buf.index(0))
++            _issue_w2_fused(w_desc, ws_desc, nn_wn, nn_wns, 0, 0, w_buf.index(0), ws_buf.index(0), PROTECT)
+ 
+         # k=2 (slot 1) -> refill slot 1 with (ne+2, k=1) if has_more
+         if has_more:
+@@ -276,23 +289,25 @@
+         if NO_STORE_WAIT < 3:
+             if has_more:
+                 gl.barrier()
+-                _issue_w2_fused(w_desc, ws_desc, nn_wn, nn_wns, SHUF_K_W, SHUF_K_WS, w_buf.index(1), ws_buf.index(1))
+-        acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
++                _issue_w2_fused(w_desc, ws_desc, nn_wn, nn_wns, SHUF_K_W, SHUF_K_WS, w_buf.index(1), ws_buf.index(1), PROTECT)
++        _tdm_fence(PROTECT)
++        acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
++        _tdm_fence(PROTECT)
+         if NO_STORE_WAIT >= 3:
+             if has_more:
+                 gl.amd.hint.sched_barrier()
+                 gl.amd.gfx1250.tdm.async_wait(W_OPS)
+-                _issue_w2_fused(w_desc, ws_desc, nn_wn, nn_wns, SHUF_K_W, SHUF_K_WS, w_buf.index(1), ws_buf.index(1))
++                _issue_w2_fused(w_desc, ws_desc, nn_wn, nn_wns, SHUF_K_W, SHUF_K_WS, w_buf.index(1), ws_buf.index(1), PROTECT)
+ 
+         # Epilogue n_odd
+-        offs_on = BLOCK_N * no + offs_on_base
++        offs_on = BLOCK_N * _here(no, PROTECT) + offs_on_base
+         if Gammas is not None:
+             acc = acc * g_main[:, None]
+         out_st = gl.convert_layout(acc.to(gl.bfloat16), ST_LAYOUT)
+         gl.amd.gfx1250.buffer_store(
+             out_st, y_base,
+-            offs_om[:, None] * stride_y_m + offs_on[None, :] * stride_y_n,
+-            mask=mask_om[:, None] & (offs_on < N)[None, :],
++            rows[:, None] * stride_y_m + offs_on[None, :] * stride_y_n,
++            mask=mask_rows[:, None] & (offs_on < N)[None, :],
+             cache=STORE_CACHE,
+         )
+ 
+@@ -308,33 +323,44 @@
+         cw = unshuffle_weights_gfx1250(w_buf.index(0), BLOCK_N, PACKED_K).permute((1, 0)).load(layout=DOT_LAYOUT_W)
+         cws = unswizzle_scales_gfx1250(ws_buf.index(0), BLOCK_N, MX_K, 32, 4).load(layout=DOT_LAYOUT_W_SCALES)
+         acc = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT)
+-        acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
++        _tdm_fence(PROTECT)
++        acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
++        _tdm_fence(PROTECT)
+         gl.amd.hint.sched_barrier()
+         gl.amd.gfx1250.tdm.async_wait(W_OPS)
+-        _issue_w2_fused(w_desc, ws_desc, nl_wn, nl_wns, 2 * SHUF_K_W, 2 * SHUF_K_WS, w_buf.index(0), ws_buf.index(0))
++        _issue_w2_fused(w_desc, ws_desc, nl_wn, nl_wns, 2 * SHUF_K_W, 2 * SHUF_K_WS, w_buf.index(0), ws_buf.index(0), PROTECT)
+ 
+         gl.amd.gfx1250.tdm.async_wait(W_OPS)
+         cx = x_res.index(1).load(layout=DOT_LAYOUT_X)
+         cxs = xs_res.index(1).load(layout=DOT_LAYOUT_X_SCALES)
+         cw = unshuffle_weights_gfx1250(w_buf.index(1), BLOCK_N, PACKED_K).permute((1, 0)).load(layout=DOT_LAYOUT_W)
+         cws = unswizzle_scales_gfx1250(ws_buf.index(1), BLOCK_N, MX_K, 32, 4).load(layout=DOT_LAYOUT_W_SCALES)
+-        acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
++        _tdm_fence(PROTECT)
++        acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
++        _tdm_fence(PROTECT)
+ 
+         gl.amd.gfx1250.tdm.async_wait(0)
+         cx = x_res.index(2).load(layout=DOT_LAYOUT_X)
+         cxs = xs_res.index(2).load(layout=DOT_LAYOUT_X_SCALES)
+         cw = unshuffle_weights_gfx1250(w_buf.index(0), BLOCK_N, PACKED_K).permute((1, 0)).load(layout=DOT_LAYOUT_W)
+         cws = unswizzle_scales_gfx1250(ws_buf.index(0), BLOCK_N, MX_K, 32, 4).load(layout=DOT_LAYOUT_W_SCALES)
+-        acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
+-
+-        offs_on_l = BLOCK_N * nl + offs_on_base
++        _tdm_fence(PROTECT)
++        acc = gl.amd.gfx1250.wmma_scaled(cx, cxs, "e2m1", cw, cws, "e2m1", acc)
++        _tdm_fence(PROTECT)
++
++        if PROTECT:
++            rows = _here(off_m0, PROTECT) + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, ST_LAYOUT))
++            mask_rows = rows < M
++        else:
++            rows, mask_rows = offs_om, mask_om
++        offs_on_l = BLOCK_N * _here(nl, PROTECT) + offs_on_base
+         if Gammas is not None:
+             acc = acc * g_main[:, None]
+         out_st_l = gl.convert_layout(acc.to(gl.bfloat16), ST_LAYOUT)
+         gl.amd.gfx1250.buffer_store(
+             out_st_l, y_base,
+-            offs_om[:, None] * stride_y_m + offs_on_l[None, :] * stride_y_n,
+-            mask=mask_om[:, None] & (offs_on_l < N)[None, :],
++            rows[:, None] * stride_y_m + offs_on_l[None, :] * stride_y_n,
++            mask=mask_rows[:, None] & (offs_on_l < N)[None, :],
+             cache=STORE_CACHE,
+         )
+ 
+@@ -343,7 +369,7 @@
+     x, xs, w, ws, route_fold, *,
+     bn: int = 256, nw: int = 4, n_tiles_per_wg: int = 14,
+     xcd: int = 8, no_store_wait: int = 3, store_cache: str = "",
+-    w_l2_pf: int = 0, preload_x: int = 0, b2b_wmma: int = 0,
++    w_l2_pf: int = 0, preload_x: int = 0, b2b_wmma: int = 0, protect: bool = False,
+     do_reduce: bool = True, return_ck: bool = False, y_out=None,
+ ):
+     rd, _, si, n_tiles = route_fold
+@@ -383,6 +409,7 @@
+         SHARED_LAYOUT_X_SCALES=lays["SHARED_LAYOUT_X_SCALES"],
+         SHARED_LAYOUT_W_SCALES=lays["SHARED_LAYOUT_W_SCALES"],
+         B2B_WMMA=int(b2b_wmma),
++        PROTECT=bool(protect),
+         num_warps=nw,
+     )
+     if return_ck:

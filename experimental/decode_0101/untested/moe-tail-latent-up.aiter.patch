@@ -1,0 +1,1259 @@
+diff --git a/aiter/ops/flydsl/kernels/comm/expert_reduce_norm_up.py b/aiter/ops/flydsl/kernels/comm/expert_reduce_norm_up.py
+new file mode 100644
+--- /dev/null
++++ b/aiter/ops/flydsl/kernels/comm/expert_reduce_norm_up.py
+@@ -0,0 +1,931 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""gfx1250: fused MoE tail — expert output sum + 1-hop Lamport AllReduce + exact HIP
++RMSNorm (Phase A) + device-scope monotonic grid barrier + latent_up GEMM + residual add
++into shared_output shard (Phase B), in a single persistent 256-CTA launch.
++
++Opt-in via ``VLLM_K31_TAIL_NORM=3``. Leaves ``VLLM_K31_TAIL_NORM=0/1/2`` untouched.
++
++Architecture (fixed grid = 256 CTAs <= 256 CUs, block = 224 threads = 7 waves,
++cluster = (1, 1, 1)):
++
++* **Phase A (M = 1..288 strided 128-sender / 128-reader):**
++  - CTAs 0..127 (Senders): strided loop ``row = bid, bid+128, bid+256`` while ``row < n_rows``.
++    Sums ``topk = 16`` expert rows in exact FP32 index order, single BF16 round +
++    ``_mark_sent``, pushes to all ``world_size`` ranks' inboxes with ``_SCOPE_SYS``
++    (no ``.wt``/``.cg``). Senders never wait on readers.
++  - CTAs 128..255 (Readers): strided loop ``row = (bid-128), +128, +256`` while
++    ``row < n_rows``. Rearms bank ``(call-1)%3``, awaits all ``world_size`` ranks in
++    bank ``call%3`` (bounded ``wait_trips``), sums in deterministic FP32 rank order
++    ``0..world_size-1``, runs exact 0-ULP HIP RMSNorm (``_serial_squares``,
++    ``_hip_squares``, ``_hip_inv``, no norm-weight folding), and stores exact BF16
++    ``X_norm[row, :]`` (<= 1.97 MiB, 100% L2-resident) with ``_SCOPE_DEV`` (``CPOL_DEV``).
++* **Phase A -> Phase B Barrier (HIP-graph safe, zero reset):**
++  - All 7 waves: ``s_wait_storecnt 0``, ``global_wb scope:SCOPE_DEV``, ``lds_barrier()``.
++  - Wave 0 / lane 0: monotonic ``global_atomic_add_u32 ... scope:SCOPE_DEV`` on
++    ``state[bar_at]``, increments per-CTA ``state[cta_gen_at + bid]``.
++  - Wave 0: scalar ``s_load_b32 ... scope:SCOPE_DEV`` + ``s_wait_kmcnt 0`` poll with
++    ``s_sleep(1)`` and bounded ``wait_trips`` until ``(obs - (gen+1)*256) >= 0``
++    (wrap-safe signed modular difference).
++  - All 7 waves: ``lds_barrier()``, ``global_inv scope:SCOPE_DEV``, check ``error_word``.
++    If any CTA timed out in Phase A or the barrier, Phase B is skipped completely.
++* **Phase B (latent_up ``3584 -> up_n``, TP4 ``up_n=1792`` / TP8 ``up_n=896``):**
++  - ``direct32`` (M = 1..32): 4-wave K-split DirectPlan (``rows=32``, ``cols=8`` TP4 /
++    ``4`` TP8, 224 CTAs, ``mr=2, nb=1`` -> 2 alternating accumulators, 0 ``#250127``).
++  - ``ring64`` (M = 33..128): unclustered 5-slot TDM ring (``tm=64, tn=16, m_waves=2``,
++    ``mr=2, nr=1`` -> 2 alternating accumulators, 224 CTAs TP4 / 112 TP8, same-XCD
++    ``W_up`` L2 sharing).
++  - ``ring192`` (M = 129..288): unclustered 5-slot TDM ring (``tm=192, tn=16, m_waves=4``,
++    ``mr=3, nr=1`` -> 3 cycling accumulators, 224 CTAs TP4 / 112 TP8, same-XCD
++    ``W_up`` L2 sharing).
++  - Every ``tensor_load_to_lds`` is immediately followed by ``v_nop``; ``X_norm`` TDM
++    loads use ``cache_policy=CPOL_DEV`` (``scope:SCOPE_DEV``).
++"""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import arith, llvm, vector
++from flydsl._mlir.dialects import rocdl as raw_rocdl
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import gpu, rocdl, tdm_ops
++from flydsl.expr.typing import T
++
++from ..communication_ops_utils import atomic_add_agent, wave_uniform_i32
++from ..gemm_a16w16_kernel_gfx1250 import CPOL_DEV
++from ..gemm_a16w16_tdm_gfx1250 import (
++    RING_CUS,
++    RING_DROP,
++    RING_K,
++    RING_LDS,
++    RING_PITCH,
++    RING_STEPS,
++    WAVE_SIZE,
++    _fence,
++    _if,
++    _pin,
++    _vec,
++)
++from ..gemm_common_gfx1250 import prefetch_kernel_code
++from ..tensor_shim import (
++    AITER_FLYDSL_KERNARG_PRELOAD,
++    AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
++)
++from .allreduce_attn_res import _anew, _f32, _fill
++from .expert_reduce_norm import (
++    _ExpertExchange,
++    _hip_inv,
++    _hip_squares,
++    _serial_squares,
++    expert_inbox_bytes,
++)
++from .row_exchange import RowLayout, lds_barrier, report_timeout
++from .transport import _buffer_ptr, _buffer_store, atom_f32_to_bf16
++from .two_shot_allreduce import _SCOPE_DEV, _SCOPE_SYS, _mark_sent
++
++GRID_CTAS = RING_CUS  # 256 persistent CTAs (1 WG/CU on gfx1250)
++HALF_GRID = GRID_CTAS // 2  # 128 senders + 128 readers in Phase A
++PHASE_B_MODES = ("direct32", "ring64", "ring192")
++DIRECT_WAVES = 4
++DIRECT_AHEAD = 10
++RING_SLOTS = 5
++
++
++def expert_up_state_i32(max_rows: int) -> int:
++    """Zero-initialized state buffer size in i32 for ``expert_reduce_norm_up``.
++
++    Layout (all sections 128B / 32-i32 aligned when ``max_rows % 32 == 0``):
++    - ``[0, max_rows)``: reader call numbers (``calls_at``)
++    - ``[max_rows, 2*max_rows)``: sender call numbers (``send_calls_at``)
++    - ``[2*max_rows, 2*max_rows + 256)``: per-CTA barrier generation ``cta_gen[bid]``
++    - ``[2*max_rows + 256, 2*max_rows + 288)``: monotonic grid barrier counter (128B line)
++    - ``[2*max_rows + 288, 2*max_rows + 320)``: error word + 64-bit host error ptr (128B line)
++    """
++    if max_rows % 32:
++        raise ValueError(f"max_rows must be a multiple of 32, got {max_rows}")
++    return 2 * max_rows + GRID_CTAS + 64
++
++
++def expert_up_host_error_at(max_rows: int) -> int:
++    """Offset (in i32) where the host stores the 64-bit address of its error copy."""
++    return 2 * max_rows + GRID_CTAS + 34
++
++
++def _s_load_dev_i32(addr_i64) -> fx.Int32:
++    """Scalar device-scope coherent i32 load (``s_load_b32 ... scope:SCOPE_DEV``)."""
++    op = llvm.InlineAsmOp(
++        T.i32,
++        [fx.as_ir_value(fx.Int64(addr_i64))],
++        "s_load_b32 $0, $1, 0x0 scope:SCOPE_DEV\ns_wait_kmcnt 0x0",
++        "=&s,s,~{memory}",
++        has_side_effects=True,
++        is_align_stack=False,
++    )
++    return fx.Int32(op.result)
++
++
++def _store_dev_i32(state_buf, idx_i32, val_i32) -> None:
++    """Store one i32 to ``state_buf[idx_i32]`` with ``_SCOPE_DEV``."""
++    word = fx.Vector.from_elements([fx.Int32(val_i32)], fx.Int32)
++    _buffer_store(state_buf, fx.Int32(idx_i32), word, _SCOPE_DEV)
++
++
++class _ExpertUpExchange(_ExpertExchange):
++    """Strided 128-sender / 128-reader ``_ExpertExchange`` for M = 1..288."""
++
++    def __init__(self, layout, *, index_ptr, topk, **kwargs):
++        super().__init__(layout, index_ptr=index_ptr, topk=topk, **kwargs)
++        self.calls_at = fx.Int32(0)
++        self.send_calls_at = fx.Int32(layout.max_rows)
++        self.cta_gen_at = fx.Int32(2 * layout.max_rows)
++        self.bar_at = fx.Int32(2 * layout.max_rows + GRID_CTAS)
++        self.error_at = fx.Int32(2 * layout.max_rows + GRID_CTAS + 32)
++
++    @ASTRewriter.transform
++    def send_strided(self):
++        """Senders (``bid < 128``): process ``bid, bid+128, bid+256, ... < n_rows``."""
++        lay = self.layout
++        row = self.block
++        while row < self.n_rows:
++            begun = self._begin(self.send_calls_at + row, 1)
++            sent = [_mark_sent(v) for v in self._sum_experts(row)]
++            (call,), _, patience = self._begun(begun)
++            slot = self._addends_at(self._addend_bank(call)[0], row) + fx.Int32(
++                lay.rank
++            )
++            if patience > fx.Int32(0):
++                bufs = [self._slot(r, slot, self.send_piece) for r in self.ranks]
++                self._push(bufs, [sent] * len(bufs))
++            lds_barrier()  # every wave has read send_calls_at[row]
++            self._next_call(self.send_calls_at + row, call)
++            row = row + fx.Int32(HALF_GRID)
++
++    @ASTRewriter.transform
++    def read_strided(self, norm_ptr, x_norm_ptr, eps, sums_addr):
++        """Readers (``bid >= 128``): process ``(bid-128), +128, +256, ... < n_rows``."""
++        row = self.block - fx.Int32(HALF_GRID)
++        if row < self.n_rows:
++            norm = _f32(self.load(self.row_buf(norm_ptr)))
++            while row < self.n_rows:
++                begun = self.begin([row])
++                armed = self.arm(begun, [row], [True])
++                latents, received = self.receive(armed, [None])
++                _, _, patience = received
++                x = _f32(latents[0])
++                sq = _serial_squares(x)
++                (sq,) = _hip_squares(sums_addr, self.wave, self.lane, [sq])
++                rstd = _hip_inv(sq, eps, self.layout.hidden)
++                x = _f32(_anew(latents[0]))
++                out = [
++                    atom_f32_to_bf16((v * (w + _fill(0.0))) * rstd)
++                    for v, w in zip(x, norm)
++                ]
++                if patience > fx.Int32(0):
++                    self.store(
++                        self.row_buf(x_norm_ptr, row, True), out, policy=_SCOPE_DEV
++                    )
++                lds_barrier()  # all waves done with _hip_squares LDS & calls_at[row]
++                self.end(received, [row], [True])
++                row = row + fx.Int32(HALF_GRID)
++
++    @ASTRewriter.transform
++    def barrier_arrive_and_poll(self, bar_addr, gen_addr, err_addr):
++        """Wave 0: monotonic atomic_add_dev arrive + bounded scalar s_load_dev poll."""
++        gen = _s_load_dev_i32(gen_addr)
++        next_gen = gen + fx.Int32(1)
++        target = next_gen * fx.Int32(GRID_CTAS)
++        if self.lane == fx.Int32(0):
++            atomic_add_agent(bar_addr, 1)
++            _store_dev_i32(self.state, self.cta_gen_at + self.block, next_gen)
++        obs = _s_load_dev_i32(bar_addr)
++        left = self.limit
++        while ((obs - target) < fx.Int32(0)) & (left > fx.Int32(0)):
++            rocdl.s_sleep(1)
++            obs = _s_load_dev_i32(bar_addr)
++            left = left - fx.Int32(1)
++        if (obs - target) < fx.Int32(0):
++            prev_err = _s_load_dev_i32(err_addr)
++            if self.lane == fx.Int32(0):
++                report_timeout(
++                    self.state,
++                    self.error_at,
++                    self.block + fx.Int32(GRID_CTAS + 1),
++                    prev_err,
++                    fx.Int32(0),
++                )
++
++
++def _direct32_lds_bytes(k: int, rows: int, cols: int) -> tuple[int, int, int, int, int]:
++    """Return ``(parts, ks, part_bytes, pitch, total_lds_bytes)`` for DirectPlan Phase B."""
++    steps = k // (32 * DIRECT_WAVES)
++    parts = next(
++        c for c in (4, 3, 2, 1) if steps % c == 0 and steps // c >= min(4, steps)
++    )
++    ks = steps // parts
++    part_bytes = ks * 64
++    pitch = part_bytes + 16
++    x_tile = rows * pitch
++    w_tile = cols * pitch
++    wave_bytes = parts * (x_tile + w_tile)
++    sums = DIRECT_WAVES * wave_bytes
++    mr = -(-rows // 16)
++    nb = -(-cols // 16)
++    total = sums + DIRECT_WAVES * mr * nb * 1024
++    if total > RING_LDS:
++        raise ValueError(f"direct32 LDS {total} B exceeds {RING_LDS} B")
++    return parts, ks, part_bytes, pitch, total
++
++
++def _ring_lds_bytes(tm: int, tn: int, slots: int) -> tuple[int, int]:
++    """Return ``(slot_bytes, total_lds_bytes)`` for unclustered TDM Ring Phase B."""
++    slot_bytes = (tm + tn) * RING_PITCH
++    total = slots * slot_bytes
++    if total > RING_LDS:
++        raise ValueError(f"ring LDS {total} B exceeds {RING_LDS} B")
++    return slot_bytes, total
++
++
++def _emit_tensor_load(dst, addr, g1, policy, v4i, z4, z8):
++    """Emit ``tensor_load_to_lds`` followed immediately by mandatory ``v_nop``."""
++    raw, i32, i64 = fx.as_ir_value, fx.Int32, fx.Int64
++    lo = i32(arith.trunci(T.i32, raw(addr)))
++    hi = i32(arith.trunci(T.i32, arith.shrui(raw(addr), raw(i64(32)))))
++    words = (i32(1), dst, lo, (hi & 0x01FFFFFF) | i32(-(1 << 31)))
++    g0 = vector.from_elements(v4i, [raw(v) for v in words])
++    rocdl.sched_barrier(0)
++    rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=policy)
++    # Mandatory gfx1250 context-save workaround: next issued instruction must be v_nop.
++    # Bind descriptors as inputs so no register is freed/reloaded before v_nop.
++    rocdl.sched_barrier(0)
++    llvm.inline_asm(None, [g0, g1], "v_nop", "s,s", has_side_effects=True)
++    rocdl.sched_barrier(0)
++
++
++def _phase_b_direct32(
++    x_norm_ptr: fx.Int64,
++    w_up_ptr: fx.Int64,
++    y_ptr: fx.Int64,
++    shard_start: fx.Int32,
++    n_rows: fx.Int32,
++    bid: fx.Int32,
++    wave: fx.Int32,
++    lane: fx.Int32,
++    lds_base: fx.Int32,
++    *,
++    k: int,
++    up_n: int,
++    ldy: int,
++):
++    """Phase B ``direct32`` (M = 1..32): 4-wave K-split DirectPlan, 0-ULP vs DirectPlan.
++
++    TP4 (``up_n=1792``): ``cols=8``, 224 CTAs, ``mr=2, nb=1`` (2 alternating accs).
++    TP8 (``up_n=896``):  ``cols=4``, 224 CTAs, ``mr=2, nb=1`` (2 alternating accs).
++    All 7 waves of active CTAs converge on the single ``lds_barrier()``.
++    """
++    rows = 32
++    cols = up_n // 224  # 8 for TP4 (1792), 4 for TP8 (896)
++    assert up_n % 224 == 0 and cols in (4, 8), f"unsupported up_n={up_n}"
++    parts, ks, part_bytes, pitch, _ = _direct32_lds_bytes(k, rows, cols)
++    x_tile = rows * pitch
++    w_tile = cols * pitch
++    wave_bytes = parts * (x_tile + w_tile)
++    sums_off = DIRECT_WAVES * wave_bytes
++    mr, nb = 2, 1  # rows=32 -> mr=2, cols<=8 -> nb=1 => 2 alternating accs (0 #250127)
++    row_bytes = k * 2
++    yb = 2
++
++    raw, i32, i64 = fx.as_ir_value, fx.Int32, fx.Int64
++    v4i, v8i = _vec(4, T.i32), _vec(8, T.i32)
++    v8b, v16b = _vec(8, T.bf16), _vec(16, T.bf16)
++    v4f, v8f = _vec(4, T.f32), _vec(8, T.f32)
++    ptr3 = llvm.PointerType.get(address_space=3)
++    ptr1 = llvm.PointerType.get(address_space=1)
++    nuw = arith.IntegerOverflowFlags.nuw
++
++    def order():
++        rocdl.sched_barrier(0)
++
++    def flags(v):
++        return ir.IntegerAttr.get(T.i32, v)
++
++    def add(v, c):
++        return arith.addi(raw(v), raw(i32(c)), overflow_flags=nuw)
++
++    def lds_ptr(at):
++        return llvm.inttoptr(ptr3, raw(at))
++
++    def word_type(c):
++        return T.i32 if c == 1 else _vec(c, T.i32)
++
++    # cols is 8 (TP4: 4 dwords on half==0) or 4 (TP8: 2 dwords on half==0).
++    col_dwords = cols * yb // 4  # 4 for TP4, 2 for TP8
++    col0 = bid * i32(cols)
++    half = lane >> 4
++    line = ldy * yb
++    y_size = i64(n_rows) * line
++    y_rsrc = rocdl.get_buffer_rsrc(_buffer_ptr(y_ptr, T.i32, 16, y_size))
++    to_y = (lane & 15) * line + half * (8 * yb)
++    zero_off = raw((shard_start + col0) * yb)
++
++    def y_offset(a):
++        ok = ((lane & 15) + a * 16 < n_rows) & (half == 0)
++        return _fence(ok.select(to_y + a * 16 * line, i32(RING_DROP)))
++
++    offsets = [y_offset(a) for a in range(mr)]
++    z4, z8 = tdm_ops._zero_dgroup_v4i32(), tdm_ops._zero_dgroup_v8i32()
++
++    def group1(valid, rcount):
++        words = [i32(0), i32(part_bytes << 16), valid << 16, i32(pitch << 16)]
++        words += [i32(rcount), i32(row_bytes), i32(1 << 16), i32(0)]
++        return vector.from_elements(v8i, [raw(v) for v in words])
++
++    # Wave 0..3 compute partials and write them to LDS; waves 4..6 skip cleanly.
++    def _compute_and_store_partials():
++        k0 = i64(wave * (parts * part_bytes))
++        x_at = x_norm_ptr + k0
++        w_at = w_up_ptr + i64(col0) * row_bytes + k0
++        x_lds = lds_base + wave * wave_bytes
++        w_lds = x_lds + parts * x_tile
++        g_x = group1(n_rows, rows)
++        g_w = group1(i32(cols), cols)
++
++        for c in range(parts):
++            # TH_LOAD_NT (1) for W_up (read once by this CTA); CPOL_DEV (16) for X_norm!
++            _emit_tensor_load(
++                w_lds + c * w_tile, w_at + c * part_bytes, g_w, 1, v4i, z4, z8
++            )
++            _emit_tensor_load(
++                x_lds + c * x_tile, x_at + c * part_bytes, g_x, CPOL_DEV, v4i, z4, z8
++            )
++        order()
++
++        # Fragment LDS base addresses
++        row_x = lane & 15
++        x_reg = [
++            _fence(x_lds + c * x_tile + row_x * pitch + half * 16)
++            for c in range(parts)
++        ]
++        r_w = lane & 15
++        r_w = (r_w < cols).select(r_w, i32(cols - 1))
++        w_reg = [
++            _fence(w_lds + c * w_tile + r_w * pitch + half * 16) for c in range(parts)
++        ]
++
++        def fragment(base, at):
++            v = [
++                llvm.load(v8b, lds_ptr(add(base, at + h * 32)), alignment=16)
++                for h in range(2)
++            ]
++            return llvm.shufflevector(v16b, *v, list(range(16)))
++
++        zero = raw(fx.full(8, 0.0, fx.Float32))
++        acc = [zero, zero]
++        held = []
++        for c in range(parts):
++            order()
++            rocdl.s_wait_tensorcnt(2 * (parts - 1 - c))
++            order()
++
++            def load_step(j, c=c):
++                w_f = fragment(w_reg[c], j * 64)
++                x_fs = [fragment(x_reg[c], a * 16 * pitch + j * 64) for a in range(mr)]
++                return w_f, x_fs
++
++            ready = {j: load_step(j) for j in range(min(DIRECT_AHEAD, ks))}
++            order()
++            for j in range(ks):
++                w_f, x_fs = ready.pop(j)
++                # Strictly alternating acc[0], acc[1] -> 0 #250127 hazards!
++                for a in range(mr):
++                    acc[a] = raw_rocdl.wmma_f32_16x16x32_bf16_(v8f, w_f, x_fs[a], acc[a])
++                held.append([w_f] + x_fs)
++                if len(held) > 2:
++                    for v in held.pop(0):
++                        _pin(v)
++                if j + DIRECT_AHEAD < ks:
++                    ready[j + DIRECT_AHEAD] = load_step(j + DIRECT_AHEAD)
++                order()
++        for vs in held:
++            for v in vs:
++                _pin(v)
++
++        # Store this wave's 2 partial accumulators into LDS sums area
++        sums_ptr = lds_base + sums_off
++        put = _fence(sums_ptr + wave * (mr * 1024) + lane * 16)
++
++        def split_f32(v, h):
++            return llvm.bitcast(
++                v4i, llvm.shufflevector(v4f, v, v, list(range(4 * h, 4 * h + 4)))
++            )
++
++        for a in range(mr):
++            for h in range(2):
++                llvm.store(
++                    split_f32(acc[a], h),
++                    lds_ptr(add(put, a * 1024 + h * 512)),
++                    alignment=16,
++                )
++        # Keep old_y in LDS (tiny scratch? No, only wave 0/1 need it after barrier:
++        # store before_saved in wave-private registers? Wait: scf.if cannot return MLIR
++        # values from Python list across branch! So we store old_y or re-issue after!)
++        # Actually, issuing old_y load right after lds_barrier on wave 0/1 is 1 vector load
++        # (latency hidden behind the 3 wave partial LDS loads) AND keeps zero extra VGPRs
++        # across the barrier!
++
++    _if(wave < i32(DIRECT_WAVES), _compute_and_store_partials)
++
++    # Convergent workgroup barrier across ALL 7 waves!
++    lds_barrier()
++
++    def _reduce_and_store(owner: int):
++        sums_ptr = lds_base + sums_off
++        get = _fence(sums_ptr + lane * 16)
++        # Issue old_y load first so it overlaps with the 4 LDS loads
++        y_old = raw_rocdl.raw_ptr_buffer_load(
++            word_type(col_dwords),
++            y_rsrc,
++            raw(offsets[owner]),
++            zero_off,
++            aux=flags(0),
++        )
++        got = []
++        for wv in range(DIRECT_WAVES):
++            off = (wv * mr + owner) * 1024
++            v = [
++                llvm.load(v4f, lds_ptr(add(get, off + h * 512)), alignment=16)
++                for h in range(2)
++            ]
++            got.append(llvm.shufflevector(v8f, *v, list(range(8))))
++        # Deterministic K-order FP32 sum: w0 + w1 + w2 + w3 (exact match to DirectPlan!)
++        total = got[0]
++        for v in got[1:]:
++            total = arith.addf(total, v)
++        if col_dwords == 4:
++            old_v4i = y_old
++        else:
++            old_v4i = llvm.shufflevector(v4i, y_old, y_old, [0, 1, 1, 1])
++        total = arith.addf(total, arith.extf(v8f, llvm.bitcast(v8b, old_v4i)))
++        words = llvm.bitcast(v4i, arith.truncf(v8b, total))
++        if col_dwords == 4:
++            store_v = words
++        else:
++            store_v = llvm.shufflevector(word_type(col_dwords), words, words, [0, 1])
++        raw_rocdl.raw_ptr_buffer_store(
++            store_v, y_rsrc, raw(offsets[owner]), zero_off, aux=flags(0)
++        )
++
++    for owner in range(mr):
++        _if(wave == i32(owner), lambda o=owner: _reduce_and_store(o))
++
++
++def _phase_b_ring(
++    x_norm_ptr: fx.Int64,
++    w_up_ptr: fx.Int64,
++    y_ptr: fx.Int64,
++    shard_start: fx.Int32,
++    n_rows: fx.Int32,
++    m0: fx.Int32,
++    col0: fx.Int32,
++    wave: fx.Int32,
++    lane: fx.Int32,
++    lds_base: fx.Int32,
++    *,
++    k: int,
++    ldy: int,
++    tm: int,
++    m_waves: int,
++):
++    """Phase B unclustered 5-slot TDM ring (``ring64`` for M=33..128; ``ring192`` for
++    M=129..288).
++
++    * ``tn = 16`` (``nr = 1``), ``mr = tm // (m_waves * 16) >= 2`` -> strictly cycling
++      ``mr >= 2`` accumulators per wave => mathematically 0 ``#250127`` hazards!
++    * Sequential ``K = 0..3583`` (28 stages of 128) => strict 0-ULP match to TdmRingPlan.
++    * All 7 waves execute every ``lds_barrier()`` convergently (zero divergence).
++    * Zero epilogue LDS transpose: every lane holds 8 contiguous BF16 columns (16 B).
++    """
++    tn = 16
++    assert tm % (m_waves * 16) == 0
++    mr = tm // (m_waves * 16)
++    assert mr >= 2, f"mr={mr} < 2 would trigger #250127 WMMA hazard"
++    ks = k // RING_K  # 28 stages
++    slots = RING_SLOTS  # 5
++    slot_bytes, _ = _ring_lds_bytes(tm, tn, slots)
++    row_bytes = k * 2
++    yb = 2
++
++    # Loader waves:
++    # - ring64  (tm=64,  m_waves=2): wave 0 loads X[0..63], wave 1 loads W[0..15]
++    # - ring192 (tm=192, m_waves=4): wave 0 loads X[0..95], wave 1 loads X[96..191],
++    #                                wave 2 loads W[0..15]
++    x_loaders = 1 if tm == 64 else 2
++    x_chunk_rows = tm // x_loaders  # 64 for ring64, 96 for ring192
++    n_loaders = x_loaders + 1  # 2 for ring64, 3 for ring192
++
++    raw, i32, i64 = fx.as_ir_value, fx.Int32, fx.Int64
++    v4i, v8i = _vec(4, T.i32), _vec(8, T.i32)
++    v8b, v16b = _vec(8, T.bf16), _vec(16, T.bf16)
++    v8f = _vec(8, T.f32)
++    ptr3 = llvm.PointerType.get(address_space=3)
++    ptr1 = llvm.PointerType.get(address_space=1)
++    nuw = arith.IntegerOverflowFlags.nuw
++
++    def order():
++        rocdl.sched_barrier(0)
++
++    def flags(v):
++        return ir.IntegerAttr.get(T.i32, v)
++
++    def add(v, c):
++        return arith.addi(raw(v), raw(i32(c)), overflow_flags=nuw)
++
++    def lds_ptr(at):
++        return llvm.inttoptr(ptr3, raw(at))
++
++    # TDM group1 descriptor with 16 B hardware pad after every 256 B (RING_PITCH = 272 B)
++    pad_word0 = i32((1 << 20) | (5 << 22) | (3 << 25))
++    z4, z8 = tdm_ops._zero_dgroup_v4i32(), tdm_ops._zero_dgroup_v8i32()
++
++    def make_g1(valid_rows, tile_rows):
++        width = i32(RING_K * 2 << 16)
++        words = [pad_word0, width, valid_rows << 16, width, i32(tile_rows)]
++        words += [i32(row_bytes), i32(1 << 16), i32(0)]
++        return vector.from_elements(v8i, [raw(v) for v in words])
++
++    # Precompute stage-invariant TDM base addresses & descriptors ONCE per loader wave
++    if x_loaders == 1:
++        x_start = m0
++        x_dst_rel = i32(0)
++    else:
++        x_start = m0 + wave * i32(x_chunk_rows)
++        x_dst_rel = wave * i32(x_chunk_rows * RING_PITCH)
++    x_valid = wave_uniform_i32(fx.max(i32(0), fx.min(i32(x_chunk_rows), n_rows - x_start)))
++    x_safe_start = wave_uniform_i32((x_start < n_rows).select(x_start, i32(0)))
++    x_base0 = x_norm_ptr + i64(x_safe_start) * row_bytes
++    x_dst0 = lds_base + x_dst_rel
++    g1_x = make_g1(x_valid, x_chunk_rows)
++
++    w_base0 = w_up_ptr + i64(col0) * row_bytes
++    w_dst0 = lds_base + i32(tm * RING_PITCH)
++    g1_w = make_g1(i32(tn), tn)
++
++    def _issue_stage(stage: int):
++        slot = stage % slots
++        s_off = i32(slot * slot_bytes)
++        stage_k_bytes = i64(stage * (RING_K * 2))
++        _if(
++            wave < i32(x_loaders),
++            lambda: _emit_tensor_load(
++                x_dst0 + s_off, x_base0 + stage_k_bytes, g1_x, CPOL_DEV, v4i, z4, z8
++            ),
++        )
++        _if(
++            wave == i32(x_loaders),
++            lambda: _emit_tensor_load(
++                w_dst0 + s_off, w_base0 + stage_k_bytes, g1_w, 0, v4i, z4, z8
++            ),
++        )
++
++    # Prologue: issue first (slots - 1) = 4 TDM loads into slots 0, 1, 2, 3
++    for s in range(slots - 1):
++        _issue_stage(s)
++    order()
++
++    # Precompute compute-wave fragment base addresses & output offsets
++    # (Done on all waves cleanly in registers; only compute waves 0..m_waves-1 use them)
++    half = lane >> 4
++    lane_k = (lane & 15) * RING_PITCH + half * 16
++    wave_rows = mr * 16  # 32 for ring64, 48 for ring192
++    px0 = [
++        _fence(lds_base + i32(sl * slot_bytes) + wave * (wave_rows * RING_PITCH) + lane_k)
++        for sl in range(slots)
++    ]
++    pw0 = [
++        _fence(lds_base + i32(sl * slot_bytes + tm * RING_PITCH) + lane_k)
++        for sl in range(slots)
++    ]
++
++    def load_frag(base, k_off):
++        v = [
++            llvm.load(v8b, lds_ptr(add(base, k_off + h * 32)), alignment=16)
++            for h in range(2)
++        ]
++        return llvm.shufflevector(v16b, *v, list(range(16)))
++
++    # Output buffer descriptor & per-block offsets
++    line = ldy * yb
++    y_size = i64(n_rows) * line
++    y_rsrc = rocdl.get_buffer_rsrc(_buffer_ptr(y_ptr, T.i32, 16, y_size))
++    zero_off = raw((shard_start + col0) * yb)
++    is_compute = wave < i32(m_waves)
++
++    y_offs = []
++    for a in range(mr):
++        r = m0 + wave * i32(wave_rows) + i32(a * 16) + (lane & 15)
++        ok = is_compute & (r < n_rows)
++        y_offs.append(_fence(ok.select(r * line + half * 16, i32(RING_DROP))))
++
++    # Preload old_y across compute waves (waves >= m_waves get RING_DROP -> dropped)
++    y_old = [
++        raw_rocdl.raw_ptr_buffer_load(v4i, y_rsrc, raw(y_offs[a]), zero_off, aux=flags(0))
++        for a in range(mr)
++    ]
++
++    # Accumulators (zero-initialized on all waves; only compute waves update them!)
++    # Keeping `acc` in SSA outside `if`? Wait: instead of updating inside `_if` (which
++    # doesn't return Python lists), we keep the compute K-step inside `for s` cleanly by
++    # having `wave < m_waves` run WMMAs OR wait — in FlyDSL/MLIR, can we mutate `acc`
++    # across an `scf.if`? NO! `scf.if` without yield cannot update outer Python list `acc`!
++    # Check: if we use `scf.IfOp` with `results` OR simpler: let ALL 7 waves? NO, waves 4..6
++    # have `wave >= m_waves` so `px0` would read out of LDS bounds if they ran DS loads!
++    # SOLUTION: Use `scf.IfOp` with `results=[v8f]*mr` (returning updated `acc` on compute
++    # waves and `acc` unchanged on non-compute waves)! Clean, zero spills, 100% SSA!
++    from flydsl._mlir.dialects import scf
++
++    zero = raw(fx.full(8, 0.0, fx.Float32))
++    acc = [zero] * mr
++    res_types = [v8f] * mr
++
++    for s in range(ks):
++        slot = s % slots
++        # 1. Loader waves wait until stage `s` has landed in `slot`
++        wait_cnt = min(slots - 2, ks - 1 - s)
++        _if(wave < i32(n_loaders), lambda wc=wait_cnt: rocdl.s_wait_tensorcnt(wc))
++
++        # 2. Convergent WG barrier across ALL 7 waves:
++        #    - guarantees stage `s` is visible in `slot` for all compute waves
++        #    - drains all DS loads from `(s - 1) % 5 == (s + 4) % 5` via s_wait_dscnt 0
++        lds_barrier()
++
++        # 3. Loader waves immediately prefetch stage `s + 4` into now-free slot `(s + 4) % 5`
++        if s + slots - 1 < ks:
++            _issue_stage(s + slots - 1)
++
++        # 4. Compute waves execute 4 K-steps of WMMAs on `slot`
++        if_op = scf.IfOp(raw(is_compute), res_types, has_else=True)
++        with ir.InsertionPoint(if_op.then_block):
++            cur = list(acc)
++            # Prefetch sub=0 fragments before entering sub=0..3
++            w_f = [load_frag(pw0[slot], sub * 64) for sub in range(RING_STEPS)]
++            x_f = [
++                [
++                    load_frag(px0[slot], a * (16 * RING_PITCH) + sub * 64)
++                    for a in range(mr)
++                ]
++                for sub in range(RING_STEPS)
++            ]
++            order()
++            for sub in range(RING_STEPS):
++                # Strictly cycling a = 0..mr-1 (mr >= 2) -> 0 #250127 hazards!
++                for a in range(mr):
++                    cur[a] = raw_rocdl.wmma_f32_16x16x32_bf16_(
++                        v8f, w_f[sub], x_f[sub][a], cur[a]
++                    )
++                order()
++            scf.YieldOp(cur)
++        with ir.InsertionPoint(if_op.else_block):
++            scf.YieldOp(list(acc))
++        acc = list(if_op.results)
++
++    # Epilogue: compute waves add old_y in FP32, round once to BF16, store to Y_shard
++    def _store_epilogue():
++        for a in range(mr):
++            total = arith.addf(acc[a], arith.extf(v8f, llvm.bitcast(v8b, y_old[a])))
++            words = llvm.bitcast(v4i, arith.truncf(v8b, total))
++            raw_rocdl.raw_ptr_buffer_store(
++                words, y_rsrc, raw(y_offs[a]), zero_off, aux=flags(0)
++            )
++
++    _if(is_compute, _store_epilogue)
++
++
++def make_expert_reduce_norm_up_kernel(
++    layout: RowLayout,
++    *,
++    topk: int = 16,
++    up_n: int = 1792,
++    ldy: int = 7168,
++    phase_b_mode: str = "direct32",
++):
++    """Build fused Phase A (expert_reduce + AR + RMSNorm) + Barrier + Phase B (latent_up)
++    kernel for *layout* and *phase_b_mode* in ``('direct32', 'ring64', 'ring192')``."""
++    if layout.two_hops:
++        raise ValueError("expert_reduce_norm_up uses 1-hop exchange")
++    if (
++        layout.hidden != 3584
++        or layout.packs != 2
++        or layout.waves != 7
++        or layout.world_size not in (4, 8)
++        or topk != 16
++    ):
++        raise ValueError("only hidden=3584, waves=7, topk=16, world_size in (4, 8)")
++    if up_n not in (1792, 896):
++        raise ValueError(f"unsupported up_n={up_n} (expected 1792 for TP4 or 896 for TP8)")
++    if phase_b_mode not in PHASE_B_MODES:
++        raise ValueError(f"unknown phase_b_mode={phase_b_mode!r}")
++
++    threads = layout.threads  # 224 (7 waves)
++    k = layout.hidden  # 3584
++    if phase_b_mode == "direct32":
++        cols = up_n // 224
++        _, _, _, _, phase_b_lds = _direct32_lds_bytes(k, 32, cols)
++    elif phase_b_mode == "ring64":
++        _, phase_b_lds = _ring_lds_bytes(64, 16, RING_SLOTS)
++    else:
++        _, phase_b_lds = _ring_lds_bytes(192, 16, RING_SLOTS)
++
++    phase_a_lds = threads * 4  # 896 B
++    shared_bytes = max(phase_a_lds, phase_b_lds)
++    assert shared_bytes <= RING_LDS, f"shared_bytes={shared_bytes} > {RING_LDS}"
++
++    @fx.struct
++    class Shared:
++        data: fx.Array[fx.BFloat16, shared_bytes // 2, 256]
++
++    name = f"expert_reduce_norm_up_ws{layout.world_size}_r{layout.rank}_n{up_n}_{phase_b_mode}"
++
++    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
++    def expert_reduce_norm_up(
++        experts_ptr: fx.Int64,
++        index_ptr: fx.Int64,
++        state_ptr: fx.Int64,
++        norm_ptr: fx.Int64,
++        inbox0: fx.Int64,
++        inbox1: fx.Int64,
++        inbox2: fx.Int64,
++        inbox3: fx.Int64,
++        n_rows: fx.Int32,
++        limit: fx.Int32,
++        eps: fx.Int64,
++        inbox4: fx.Int64,
++        inbox5: fx.Int64,
++        inbox6: fx.Int64,
++        inbox7: fx.Int64,
++        x_norm_ptr: fx.Int64,
++        w_up_ptr: fx.Int64,
++        y_ptr: fx.Int64,
++        shard_start: fx.Int32,
++    ):
++        prefetch_kernel_code(layout.waves)
++        ex = _ExpertUpExchange(
++            layout,
++            index_ptr=index_ptr,
++            topk=topk,
++            inp_ptr=experts_ptr,
++            state_ptr=state_ptr,
++            inboxes=[inbox0, inbox1, inbox2, inbox3, inbox4, inbox5, inbox6, inbox7],
++            n_rows=n_rows,
++            limit=limit,
++        )
++        shared = fx.SharedAllocator(static=True).allocate(Shared).peek()
++        lds_base = fx.Int32(fx.ptrtoint(shared.data.ptr))
++        sums_addr = fx.Int64(fx.ptrtoint(shared.data.ptr))
++        bid = ex.block
++
++        # ---- Phase A: 128 Senders / 128 Readers (M = 1..288 strided) ----
++        _if(
++            bid < fx.Int32(HALF_GRID),
++            ex.send_strided,
++            lambda: ex.read_strided(norm_ptr, x_norm_ptr, eps, sums_addr),
++        )
++
++        # ---- Phase A -> Phase B: Device-Scope Monotonic Atomic Grid Barrier ----
++        # 1. Drain all Phase A vector stores & write back to device coherence point.
++        rocdl.s_wait_storecnt(0)
++        fx.memory_fence(
++            ordering=fx.AtomicOrdering.Release, syncscope=rocdl.SyncScope.Agent
++        )
++        lds_barrier()  # all 7 waves finished global_wb scope:SCOPE_DEV
++
++        # 2. Wave 0 arrives once via atomic_add_agent (SCOPE_DEV) & polls via scalar s_load_dev.
++        bar_addr = state_ptr + fx.Int64(ex.bar_at) * fx.Int64(4)
++        gen_addr = state_ptr + fx.Int64(ex.cta_gen_at + bid) * fx.Int64(4)
++        err_addr = state_ptr + fx.Int64(ex.error_at) * fx.Int64(4)
++
++        _if(
++            ex.wave == fx.Int32(0),
++            lambda: ex.barrier_arrive_and_poll(bar_addr, gen_addr, err_addr),
++        )
++
++        # 3. Release all 7 waves & invalidate CU caches at device scope before Phase B reads.
++        lds_barrier()
++        fx.memory_fence(
++            ordering=fx.AtomicOrdering.Acquire, syncscope=rocdl.SyncScope.Agent
++        )
++
++        # 4. Abort Phase B cleanly if any CTA timed out in Phase A or the barrier.
++        err_now = _s_load_dev_i32(err_addr)
++
++        # ---- Phase B: latent_up (3584 -> up_n) + residual add into shared_output ----
++        if phase_b_mode == "direct32":
++            active_ctas = 224  # 1792/8 (TP4) or 896/4 (TP8)
++            _if(
++                (err_now == fx.Int32(0)) & (bid < fx.Int32(active_ctas)),
++                lambda: _phase_b_direct32(
++                    x_norm_ptr,
++                    w_up_ptr,
++                    y_ptr,
++                    shard_start,
++                    n_rows,
++                    bid,
++                    ex.wave,
++                    ex.lane,
++                    lds_base,
++                    k=k,
++                    up_n=up_n,
++                    ldy=ldy,
++                ),
++            )
++        else:
++            tm = 64 if phase_b_mode == "ring64" else 192
++            m_waves = 2 if phase_b_mode == "ring64" else 4
++            n_tiles = up_n // 16  # 112 (TP4) or 56 (TP8) — both multiples of 8!
++            active_ctas = 2 * n_tiles  # 224 (TP4) or 112 (TP8)
++            m_tile = bid // fx.Int32(n_tiles)
++            n_tile = bid - m_tile * fx.Int32(n_tiles)
++            m0 = m_tile * fx.Int32(tm)
++            col0 = n_tile * fx.Int32(16)
++            _if(
++                (err_now == fx.Int32(0))
++                & (bid < fx.Int32(active_ctas))
++                & (m0 < n_rows),
++                lambda: _phase_b_ring(
++                    x_norm_ptr,
++                    w_up_ptr,
++                    y_ptr,
++                    shard_start,
++                    n_rows,
++                    m0,
++                    col0,
++                    ex.wave,
++                    ex.lane,
++                    lds_base,
++                    k=k,
++                    ldy=ldy,
++                    tm=tm,
++                    m_waves=m_waves,
++                ),
++            )
++
++    @flyc.jit
++    def launch_expert_reduce_norm_up(
++        experts_ptr: fx.Int64,
++        index_ptr: fx.Int64,
++        state_ptr: fx.Int64,
++        norm_ptr: fx.Int64,
++        inbox0: fx.Int64,
++        inbox1: fx.Int64,
++        inbox2: fx.Int64,
++        inbox3: fx.Int64,
++        n_rows: fx.Int32,
++        limit: fx.Int32,
++        eps: fx.Int64,
++        inbox4: fx.Int64,
++        inbox5: fx.Int64,
++        inbox6: fx.Int64,
++        inbox7: fx.Int64,
++        x_norm_ptr: fx.Int64,
++        w_up_ptr: fx.Int64,
++        y_ptr: fx.Int64,
++        shard_start: fx.Int32,
++        stream: fx.Stream = fx.Stream(None),  # noqa: B008
++    ):
++        expert_reduce_norm_up(
++            experts_ptr,
++            index_ptr,
++            state_ptr,
++            norm_ptr,
++            inbox0,
++            inbox1,
++            inbox2,
++            inbox3,
++            n_rows,
++            limit,
++            eps,
++            inbox4,
++            inbox5,
++            inbox6,
++            inbox7,
++            x_norm_ptr,
++            w_up_ptr,
++            y_ptr,
++            shard_start,
++        ).launch(grid=(GRID_CTAS, 1, 1), block=(threads, 1, 1), stream=stream)
++
++    launch_expert_reduce_norm_up.func.__name__ = f"launch_{name}"
++    launch_expert_reduce_norm_up.compile_hints["llvm_options"] = {
++        "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
++        "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
++    }
++    return launch_expert_reduce_norm_up
++
++
++__all__ = [
++    "GRID_CTAS",
++    "PHASE_B_MODES",
++    "expert_inbox_bytes",
++    "expert_up_host_error_at",
++    "expert_up_state_i32",
++    "make_expert_reduce_norm_up_kernel",
++]
+diff --git a/aiter/ops/flydsl/expert_reduce_norm_up.py b/aiter/ops/flydsl/expert_reduce_norm_up.py
+new file mode 100644
+--- /dev/null
++++ b/aiter/ops/flydsl/expert_reduce_norm_up.py
+@@ -0,0 +1,205 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Host launch for the gfx1250 fused MoE tail: expert output sum + all-reduce +
++RMSNorm (Phase A) + device-scope monotonic grid barrier + latent_up GEMM + residual
++add into shared_output shard (Phase B), in a single persistent launch.
++
++Opt-in via ``VLLM_K31_TAIL_NORM=3``.
++"""
++
++from __future__ import annotations
++
++import struct
++
++import torch
++from flydsl.expr.typing import Int32, Int64
++
++from .comm_collectives_host_shared import (
++    DEFAULT_WAIT_TRIPS,
++    BoundedWaits,
++    _cuda_index,
++    check_launch_outside_capture,
++    preload_launcher,
++)
++from .kernels.comm.expert_reduce_norm_up import (
++    GRID_CTAS,
++    PHASE_B_MODES,
++    expert_up_host_error_at,
++    expert_up_state_i32,
++    make_expert_reduce_norm_up_kernel,
++)
++from .kernels.comm.row_exchange import RowLayout
++from .kernels.comm.two_shot_allreduce import MAX_WORLD
++from .kernels.tensor_shim import _run_compiled, current_stream_arg
++
++
++def phase_b_mode_for_rows(n_rows: int) -> str:
++    """Select Phase B schedule for ``n_rows`` in ``[1, 288]``."""
++    if n_rows <= 32:
++        return "direct32"
++    if n_rows <= 128:
++        return "ring64"
++    return "ring192"
++
++
++class ExpertReduceNormUp(BoundedWaits):
++    """Persistent 256-CTA launch wrapper for ``expert_reduce_norm_up``."""
++
++    def __init__(
++        self,
++        *,
++        rank: int,
++        world_size: int,
++        inbox_ptrs: list[int],
++        hidden: int = 3584,
++        up_n: int = 1792,
++        ldy: int = 7168,
++        max_rows: int = 288,
++        topk: int = 16,
++        device: torch.device,
++        wait_trips: int = DEFAULT_WAIT_TRIPS,
++    ):
++        if len(inbox_ptrs) != world_size:
++            raise ValueError(f"{len(inbox_ptrs)} inboxes for {world_size} ranks")
++        if world_size not in (4, 8):
++            raise ValueError(f"unsupported world_size={world_size}")
++        if hidden != 3584 or topk != 16:
++            raise ValueError(f"unsupported hidden={hidden}, topk={topk}")
++        if up_n not in (1792, 896):
++            raise ValueError(f"unsupported up_n={up_n}")
++        if max_rows % 32 or not 0 < max_rows <= 288:
++            raise ValueError(f"max_rows must be a multiple of 32 in (0, 288], got {max_rows}")
++        if not 0 < wait_trips < 1 << 31:
++            raise ValueError(f"wait_trips must fit int32, got {wait_trips}")
++
++        owner = type(self).__name__
++        index = _cuda_index(device, owner=owner)
++        super().__init__(owner=owner, rank=rank, device_index=index)
++        self.world_size = world_size
++        self.hidden = hidden
++        self.up_n = up_n
++        self.ldy = ldy
++        self.max_rows = max_rows
++        self.topk = topk
++        self._units = torch.cuda.get_device_properties(index).multi_processor_count
++        self._wait_trips = wait_trips
++        self._inboxes = list(inbox_ptrs) + [0] * (MAX_WORLD - world_size)
++        self._state = self._new_state(
++            expert_up_state_i32(max_rows), expert_up_host_error_at(max_rows)
++        )
++        # Persistent L2-hot X_norm scratch (<= 1.97 MiB for max_rows=288, hidden=3584).
++        # Pre-allocated outside HIP graph capture so graph replays do zero allocations.
++        self._x_norm = torch.empty(
++            (max_rows, hidden), dtype=torch.bfloat16, device=f"cuda:{index}"
++        )
++        self._launches = {}
++
++    def _launch(self, mode: str):
++        if mode not in self._launches:
++            layout = RowLayout(
++                world_size=self.world_size,
++                rank=self.rank,
++                hidden=self.hidden,
++                max_rows=self.max_rows,
++                two_hops=False,
++                rows_per_block=1,
++            )
++            launch = make_expert_reduce_norm_up_kernel(
++                layout,
++                topk=self.topk,
++                up_n=self.up_n,
++                ldy=self.ldy,
++                phase_b_mode=mode,
++            )
++            self._launches[mode] = launch
++        return self._launches[mode]
++
++    def preload(self) -> None:
++        """Compile and load all Phase B bucket kernels before HIP graph capture."""
++        with torch.cuda.device(self._device_index):
++            for mode in PHASE_B_MODES:
++                launch = self._launch(mode)
++                preload_launcher(launch, *self._args([0] * 5, 0, 0.0, 0))
++
++    def _args(self, ptrs, n_rows: int, eps: float, shard_start: int):
++        experts, index, norm, w_up, y = ptrs
++        inboxes = [Int64(p) for p in self._inboxes]
++        return (
++            Int64(experts),
++            Int64(index),
++            Int64(self._state.data_ptr()),
++            Int64(norm),
++            *inboxes[:4],
++            Int32(n_rows),
++            Int32(self._wait_trips),
++            Int64(struct.unpack("<q", struct.pack("<d", float(eps)))[0]),
++            *inboxes[4:],
++            Int64(self._x_norm.data_ptr()),
++            Int64(w_up),
++            Int64(y),
++            Int32(shard_start),
++            current_stream_arg(self._device_index),
++        )
++
++    def pays(self, n_rows: int) -> bool:
++        """Persistent 256-CTA kernel covers the entire decode range ``1..max_rows``."""
++        return self._units >= GRID_CTAS and 0 < n_rows <= self.max_rows
++
++    def takes(
++        self,
++        experts: torch.Tensor,
++        index: torch.Tensor,
++        w_up: torch.Tensor,
++        shared_output: torch.Tensor,
++        shard_start: int,
++    ) -> bool:
++        """Shape/layout check only, so all ranks agree identically."""
++        n_rows = index.numel() // self.topk if index.numel() % self.topk == 0 else 0
++        return (
++            experts.dtype == torch.bfloat16
++            and experts.dim() == 2
++            and experts.shape[1] == self.hidden
++            and experts.is_contiguous()
++            and index.dtype == torch.int32
++            and index.is_contiguous()
++            and index.numel() <= experts.shape[0]
++            and index.numel() % self.topk == 0
++            and 0 < n_rows <= self.max_rows
++            and w_up.dtype == torch.bfloat16
++            and w_up.shape == (self.up_n, self.hidden)
++            and w_up.is_contiguous()
++            and shared_output.dtype == torch.bfloat16
++            and shared_output.dim() == 2
++            and shared_output.shape[0] == n_rows
++            and shared_output.shape[1] == self.ldy
++            and shared_output.is_contiguous()
++            and 0 <= shard_start
++            and shard_start + self.up_n <= self.ldy
++            and shard_start % 8 == 0
++        )
++
++    def __call__(
++        self,
++        experts: torch.Tensor,
++        index: torch.Tensor,
++        norm_weight: torch.Tensor,
++        eps: float,
++        w_up: torch.Tensor,
++        shared_output: torch.Tensor,
++        shard_start: int,
++    ) -> None:
++        """Fused Phase A + Barrier + Phase B mutating ``shared_output`` in place."""
++        self.check()
++        if not self.takes(experts, index, w_up, shared_output, shard_start):
++            raise ValueError(
++                f"no fused tail+up kernel for experts={tuple(experts.shape)} "
++                f"index={tuple(index.shape)} w_up={tuple(w_up.shape)} "
++                f"shared_output={tuple(shared_output.shape)} shard_start={shard_start}"
++            )
++        n_rows = index.numel() // self.topk
++        mode = phase_b_mode_for_rows(n_rows)
++        launch = self._launch(mode)
++        check_launch_outside_capture(launch, owner=self._owner)
++        ptrs = [t.data_ptr() for t in (experts, index, norm_weight, w_up, shared_output)]
++        _run_compiled(launch, *self._args(ptrs, n_rows, eps, shard_start))
+diff --git a/aiter/dist/device_communicators/custom_all_reduce.py b/aiter/dist/device_communicators/custom_all_reduce.py
+--- a/aiter/dist/device_communicators/custom_all_reduce.py
++++ b/aiter/dist/device_communicators/custom_all_reduce.py
+@@ -58,6 +58,7 @@
+         overlap,
+     )
+     from aiter.ops.flydsl.expert_reduce_norm import ExpertReduceNorm
++    from aiter.ops.flydsl.expert_reduce_norm_up import ExpertReduceNormUp
+     from aiter.ops.flydsl.ipc_heap import IpcHeap
+     from aiter.ops.flydsl.kernels.comm.expert_reduce_norm import expert_inbox_bytes
+     from aiter.ops.flydsl.kernels.comm.query_score_gather import (
+@@ -1672,6 +1673,7 @@
+         self._fly_attn_res_max_rows = self._fly_attn_res_cap()
+         self._fly_query_gather = {}  # one engine for query_score_gather
+         self._fly_expert_norm = {}  # per row length, for expert_reduce_norm
++        self._fly_expert_norm_up = {}  # per (hidden, up_n), for VLLM_K31_TAIL_NORM=3
+ 
+         # Rows a source the gfx1250 DCP merge takes, 0 where it does not run
+         # (see custom_dcp_merge).
+@@ -3095,6 +3097,79 @@
+         engine(_lamport_aligned(experts), index, norm_weight, eps, out)
+         return out
+ 
++    def should_expert_reduce_norm_up(
++        self, rows: int, hidden: int, up_n: int = 1792
++    ) -> bool:
++        """Opt-in (VLLM_K31_TAIL_NORM=3): whether fused Phase A (expert_reduce +
++        AR + RMSNorm) + Barrier + Phase B (latent_up + residual add) takes *rows*
++        tokens across the full M=1..288 decode range."""
++        if (
++            self.world_size not in (4, 8)
++            or hidden != 3584
++            or up_n != 7168 // self.world_size
++            or not 0 < rows <= _EXPERT_NORM_MAX_ROWS
++            or getattr(self, "_fly_attn_res_max_rows", 0) == 0
++        ):
++            return False
++        key = (hidden, up_n)
++        if key not in self._fly_expert_norm_up:
++            props = torch.cuda.get_device_properties(self.device)
++            if (
++                os.environ.get("VLLM_K31_TAIL_NORM", "0") != "3"
++                or not props.gcnArchName.startswith("gfx1250")
++                or props.multi_processor_count < 256
++            ):
++                return False
++            if torch.cuda.is_current_stream_capturing():
++                return False
++
++            def build(ptrs):
++                engine = ExpertReduceNormUp(
++                    rank=self.rank,
++                    world_size=self.world_size,
++                    inbox_ptrs=ptrs,
++                    hidden=hidden,
++                    up_n=up_n,
++                    ldy=7168,
++                    max_rows=_EXPERT_NORM_MAX_ROWS,
++                    device=self.device,
++                )
++                engine.preload()
++                return engine
++
++            self._fly_expert_norm_up[key] = self._build_on_fly_inbox(
++                f"fly_expert_norm_up_{hidden}_{up_n}",
++                expert_inbox_bytes(self.world_size, _EXPERT_NORM_MAX_ROWS),
++                build,
++            )
++        engine = self._fly_expert_norm_up[key]
++        return engine is not None and engine.pays(rows)
++
++    def expert_reduce_norm_up(
++        self,
++        experts: torch.Tensor,
++        index: torch.Tensor,
++        norm_weight: torch.Tensor,
++        eps: float,
++        up_weight: torch.Tensor,
++        shared_output: torch.Tensor,
++        shard_start: int,
++    ) -> None:
++        """Fused expert_reduce + AR + RMSNorm + latent_up residual add into
++        *shared_output*[:, shard_start:shard_start+up_n]. Opt-in (=3)."""
++        hidden = experts.shape[-1]
++        up_n = up_weight.shape[0]
++        engine = self._fly_expert_norm_up[(hidden, up_n)]
++        engine(
++            _lamport_aligned(experts),
++            index,
++            _lamport_aligned(norm_weight),
++            eps,
++            up_weight,
++            shared_output,
++            shard_start,
++        )
++
+     def should_query_score_gather(
+         self, q_nope: torch.Tensor, q_pe: torch.Tensor, scores: torch.Tensor
+     ) -> bool:
+@@ -5069,7 +5144,12 @@
+         self._fly_pull = None
+         _close_quietly(getattr(self, "_fly_two_shot", None))
+         self._fly_two_shot = None
+-        for name in ("_fly_attn_res", "_fly_query_gather", "_fly_expert_norm"):
++        for name in (
++            "_fly_attn_res",
++            "_fly_query_gather",
++            "_fly_expert_norm",
++            "_fly_expert_norm_up",
++        ):
+             for engine in getattr(self, name, {}).values():
+                 _close_quietly(engine)
+             setattr(self, name, {})

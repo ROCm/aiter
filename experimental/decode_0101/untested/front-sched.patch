@@ -1,0 +1,265 @@
+--- a/aiter/ops/flydsl/kernels/gemm_a16w16_tdm_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/gemm_a16w16_tdm_gfx1250.py
+@@ -1770,6 +1770,8 @@
+     rows = is_b.select(i32(half_n), i32(half_m))
+     # As a constant this bound turns the clamp of `valid` into v_med3_i32 and the descriptor into VGPR copies
+     rows = i32(rocdl.readfirstlane(T.i32, raw(rows)))
++    if outputs is not None:
++        rows = _local(rows)
+     src = is_b.select(i64(fx.ptrtoint(w)), i64(fx.ptrtoint(x)))
+     limit = is_b.select(i32(p.n), m)
+ 
+@@ -1835,10 +1837,11 @@
+ 
+     def tensor_load(g0, g1):
+         # gfx1250 context-save workaround. The next issued instruction must be V_NOP.
++        # Keep g0, g1 live across v_nop so LLVM cannot insert a copy/reload between them.
+         rocdl.sched_barrier(0)
+         rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=0)
+         rocdl.sched_barrier(0)
+-        llvm.inline_asm(None, [], "v_nop", "", has_side_effects=True)
++        llvm.inline_asm(None, [g0, g1], "v_nop", "s,s", has_side_effects=True)
+         rocdl.sched_barrier(0)
+ 
+     # ---- the first requests go out before anything else
+@@ -2079,9 +2082,136 @@
+     if p.single and p.residual:  # the two that the first WMMA needs come first
+         fragments = [0, p.nr] + [f for f in fragments if f not in (0, p.nr)]
+ 
++    burst_sched = outputs is not None and p.early and p.depth == 2 and not p.edge
++    burst_subs = 2 if (burst_sched and 4 * p.nf <= 24) else 1
++
++    def _load_substep(st, slot, sub):
++        k_offset = sub * 64
++        out = [[None, None] for _ in range(p.nf)]
++        for qi in range(2 * p.nf):
++            f, h_ = fragments[qi >> 1], qi & 1
++            out[f][h_] = fragment_half(st["px"], st["pw"], slot, 2 * f + h_, k_offset)
++        return out
++
++    def _run_wmma_sub(st, frag_halves, stage, sub):
++        acc = st["acc"]
++        final = stage == p.ks - 1 and sub == RING_STEPS - 1
++        frag = [join(v) for v in frag_halves]
++        for i in range(p.nw):
++            a, b = divmod(i, p.nr)
++            old = zero if stage == 0 and sub == 0 else acc[a][b]
++            new = wmma(frag[b], frag[p.a_fragment(a, b)], old, final)
++            (st["res"] if final else acc)[a][b] = new
++            order()
++        return frag
++
+     def stages(first, count, st, refill, wait_next, stores=None, begin=0):
+         """Stages first + begin .. first + count - 1 of a tile (first None: a turn of the middle loop, or of the
+         loop over the block rows of the last tile if there are stores)."""
++        if burst_sched and not stores:
++            # Non-expert-mode burst schedule for gfx1250:
++            # Without amdgpu-expert-scheduling-mode, every WMMA->DS_LD switch pays ~22 idle cycles
++            # of XDL pipeline drain plus ~6 cycles returning DS_LD->WMMA (~28 cyc/switch), and
++            # TDM->v_nop->DS_LD pays ~14 idle cycles whereas TDM->v_nop->WMMA pays 0.
++            # We batch DS_LD bursts (2 substeps when 4*nf <= 24, else 1 substep to stay within the
++            # 24-entry DS FIFO), collapse the two per-stage WG barriers into one single barrier at
++            # end of sub=1 (overlapping the XDL drain), and fuse TDM+v_nop immediately after the
++            # sub=0..1 DS_LD burst and before the sub=2 WMMA burst. K-order is 100% bit-exact.
++            h = st["h"]
++            for s in range(begin, count):
++                slot = s % p.slots
++                nxt_slot = (slot + 1) % p.slots
++                stage = None if first is None else first + s
++                syncs = p.cs > 1 and slot % p.sync == 0
++                h0_halves, h1_halves = h[0], h[1]
++                if burst_subs == 2:
++                    # Half 1: wait previous burst inside XDL drain, load sub=2,3 of `slot`, run sub=0,1 WMMAs
++                    order()
++                    rocdl.s_wait_dscnt(0)
++                    order()
++                    h2_halves = _load_substep(st, slot, 2)
++                    h3_halves = _load_substep(st, slot, 3)
++                    order()
++                    if syncs:
++                        signal_cluster()
++                        order()
++                    f0 = _run_wmma_sub(st, h0_halves, stage, 0)
++                    f1 = _run_wmma_sub(st, h1_halves, stage, 1)
++                    for v in f0 + f1:
++                        _pin(v)
++                    order()
++                    # Single WG barrier per stage: proves all waves finished reading `slot` AND `nxt_slot` TDM landed
++                    if syncs:
++                        cluster_wait()
++                        order()
++                    rocdl.s_wait_dscnt(0)
++                    wait_next(s)
++                    rocdl.s_barrier_signal(WG_BARRIER)
++                    issue = refill(s, slot)
++                    rocdl.s_barrier_wait(WG_BARRIER)
++                    order()
++                    # Half 2: load sub=0,1 of `nxt_slot`, fuse TDM refill of `slot` + v_nop, run sub=2,3 WMMAs
++                    nxt0 = _load_substep(st, nxt_slot, 0)
++                    nxt1 = _load_substep(st, nxt_slot, 1)
++                    issue()
++                    order()
++                    f2 = _run_wmma_sub(st, h2_halves, stage, 2)
++                    f3 = _run_wmma_sub(st, h3_halves, stage, 3)
++                    for v in f2 + f3:
++                        _pin(v)
++                    order()
++                    h[:] = [nxt0, nxt1]
++                else:
++                    # 1-substep clean burst (nf >= 7: 14..16 ds_load per burst <= 16, zero DS FIFO stall)
++                    # Sub 0: wait h0 inside XDL drain, load sub=2 of `slot`, run sub=0 WMMAs
++                    order()
++                    rocdl.s_wait_dscnt(2 * p.nf)
++                    order()
++                    h2_halves = _load_substep(st, slot, 2)
++                    order()
++                    if syncs:
++                        signal_cluster()
++                        order()
++                    f0 = _run_wmma_sub(st, h0_halves, stage, 0)
++                    for v in f0:
++                        _pin(v)
++                    order()
++                    # Sub 1: wait h1 inside XDL drain, load sub=3 of `slot`, run sub=1 WMMAs
++                    rocdl.s_wait_dscnt(2 * p.nf)
++                    order()
++                    h3_halves = _load_substep(st, slot, 3)
++                    order()
++                    f1 = _run_wmma_sub(st, h1_halves, stage, 1)
++                    for v in f1:
++                        _pin(v)
++                    order()
++                    # Single WG barrier per stage at end of Sub 1
++                    if syncs:
++                        cluster_wait()
++                        order()
++                    rocdl.s_wait_dscnt(0)
++                    wait_next(s)
++                    rocdl.s_barrier_signal(WG_BARRIER)
++                    issue = refill(s, slot)
++                    rocdl.s_barrier_wait(WG_BARRIER)
++                    order()
++                    # Sub 2: h2,h3 already ready (dscnt==0); load sub=0 of `nxt_slot`, fuse TDM+v_nop, run sub=2 WMMAs
++                    nxt0 = _load_substep(st, nxt_slot, 0)
++                    issue()
++                    order()
++                    f2 = _run_wmma_sub(st, h2_halves, stage, 2)
++                    for v in f2:
++                        _pin(v)
++                    order()
++                    # Sub 3: h3 already ready; load sub=1 of `nxt_slot`, run sub=3 WMMAs
++                    nxt1 = _load_substep(st, nxt_slot, 1)
++                    order()
++                    f3 = _run_wmma_sub(st, h3_halves, stage, 3)
++                    for v in f3:
++                        _pin(v)
++                    order()
++                    h[:] = [nxt0, nxt1]
++            return
+         plan = p.row_turns if p.gated and p.row_turns else p.stores
+         start = (
+             0
+@@ -2192,6 +2322,55 @@
+ 
+     def last_stage(slot, st):
+         """The last stage of the last tile: no refills, no barriers, stores as soon as rows are done."""
++        if burst_sched and p.nw <= 16:
++            # Final stage K-order burst schedule (stage == p.ks - 1): zero interleaving, zero extra drains.
++            h0_halves, h1_halves = st["h"][0], st["h"][1]
++            if burst_subs == 2:
++                order()
++                rocdl.s_wait_dscnt(0)
++                order()
++                h2_halves = _load_substep(st, slot, 2)
++                h3_halves = _load_substep(st, slot, 3)
++                order()
++                f0 = _run_wmma_sub(st, h0_halves, p.ks - 1, 0)
++                f1 = _run_wmma_sub(st, h1_halves, p.ks - 1, 1)
++                for v in f0 + f1:
++                    _pin(v)
++                order()
++                rocdl.s_wait_dscnt(0)
++                order()
++                f2 = _run_wmma_sub(st, h2_halves, p.ks - 1, 2)
++                f3 = _run_wmma_sub(st, h3_halves, p.ks - 1, 3)
++                for v in f2 + f3:
++                    _pin(v)
++                order()
++            else:
++                order()
++                rocdl.s_wait_dscnt(2 * p.nf)
++                order()
++                h2_halves = _load_substep(st, slot, 2)
++                order()
++                f0 = _run_wmma_sub(st, h0_halves, p.ks - 1, 0)
++                for v in f0:
++                    _pin(v)
++                order()
++                rocdl.s_wait_dscnt(2 * p.nf)
++                order()
++                h3_halves = _load_substep(st, slot, 3)
++                order()
++                f1 = _run_wmma_sub(st, h1_halves, p.ks - 1, 1)
++                for v in f1:
++                    _pin(v)
++                order()
++                rocdl.s_wait_dscnt(0)
++                order()
++                f2 = _run_wmma_sub(st, h2_halves, p.ks - 1, 2)
++                f3 = _run_wmma_sub(st, h3_halves, p.ks - 1, 3)
++                for v in f2 + f3:
++                    _pin(v)
++                order()
++            store_outputs(st["res"], *st["place"], range(p.mr))
++            return
+         acc, res, segs = st["acc"], st["res"], {}
+         frag = {(d, f): join(v) for d, h in enumerate(st["h"]) for f, v in enumerate(h)}
+         n, held, late, loads, issued = len(p.order), {}, [], 0, []
+@@ -2316,6 +2495,8 @@
+                 if stage < p.ks:
+                     g0 = group0(to[slot], base, stage)
+                     return lambda: tensor_load(g0, g1)
++                if p.single:
++                    return lambda: None
+                 g0 = group0(to[slot], nxt[0], stage - p.ks)
+                 return lambda: _if(go(), lambda: tensor_load(g0, g1_next))
+ 
+@@ -2323,6 +2504,8 @@
+                 to_come = p.ks - 2 - (first + s)  # loads that still come in a last tile
+                 if to_come >= p.open:
+                     rocdl.s_wait_tensorcnt(p.open)
++                elif p.single:
++                    rocdl.s_wait_tensorcnt(max(0, to_come))
+                 else:
+                     _if(
+                         go(),
+@@ -3363,6 +3546,7 @@
+     cluster_m: int,
+     cluster_n: int,
+     device_id: int = 0,
++    opts: tuple = (),
+ ):
+     """The ring GEMM for a W that holds the rows of up to three GEMMs of one X, each with an output of its own.
+ 
+@@ -3373,7 +3557,7 @@
+         raise ValueError("a wave takes whole pairs of 16 gate and 16 up rows")
+     fp32 = any(kind == "f32" for kind, _, _ in outputs)
+     tile = (tile_m, tile_n, cluster_m, cluster_n)
+-    p = TdmRingPlan(n, k, *tile, 4 if fp32 else 2, False, n, multi_out=True)
++    p = TdmRingPlan(n, k, *tile, 4 if fp32 else 2, False, n, multi_out=True, opts=opts)
+ 
+     @fx.struct
+     class SharedStorage:
+@@ -3411,10 +3595,10 @@
+         )
+ 
+     kinds = "_".join(f"{kind}{rows}" for kind, rows, _ in outputs)
+-    kernel._func.__name__ = f"hgemm_tdmring_multi_out_{kinds}_k{k}_t{tile_m}x{tile_n}_c{cluster_m}x{cluster_n}"
++    opt_tag = "".join("_" + o for o in sorted(opts))
++    kernel._func.__name__ = f"hgemm_tdmring_multi_out_{kinds}_k{k}_t{tile_m}x{tile_n}_c{cluster_m}x{cluster_n}{opt_tag}"
+     launch.compile_hints["waves_per_eu"] = 1
+     launch.compile_hints["llvm_options"] = {
+-        "amdgpu-expert-scheduling-mode": True,
+         "amdgpu-kernarg-preload": True,
+         "amdgpu-kernarg-preload-count": 8,
+     }
