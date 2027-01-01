@@ -281,8 +281,44 @@ def test_causal_conv1d_varlen(
     )
 
 
+@pytest.mark.parametrize("dim", [4096, 8192, 16384])
+@pytest.mark.parametrize("seqlen", [64, 2048])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_causal_conv1d_prefill_tuned(dim, seqlen, width, dtype):
+    _check_varlen(1, False, dim, seqlen, width, False, True, dtype)
+
+
+@pytest.mark.parametrize("state_layout", ["SD", "DS"])
+@pytest.mark.parametrize("lengths", [(64, 64, 64, 64), (63, 64, 64, 65)])
+def test_causal_conv1d_prefill_tuned_packed(lengths, state_layout):
+    # Same packed token count, but only equal lengths qualify for a tuned tile.
+    _check_varlen(
+        len(lengths),
+        False,
+        6144,
+        sum(lengths),
+        4,
+        False,
+        True,
+        torch.bfloat16,
+        lengths=lengths,
+        state_layout=state_layout,
+    )
+
+
 def _check_varlen(
-    batch, with_padding, dim, seqlen, width, has_bias, silu_activation, itype
+    batch,
+    with_padding,
+    dim,
+    seqlen,
+    width,
+    has_bias,
+    silu_activation,
+    itype,
+    *,
+    lengths=None,
+    state_layout="SD",
 ):
     device = "cuda"
     torch.cuda.empty_cache()
@@ -297,19 +333,22 @@ def _check_varlen(
     padded_batch_size = batch_size + padding
     nsplits = padded_batch_size - 1
 
-    eos_pos = torch.randperm(seqlen - 1, device=device)[:nsplits].sort().values
+    if lengths is None:
+        eos_pos = torch.randperm(seqlen - 1, device=device)[:nsplits].sort().values
 
-    seqlens.append(
-        torch.diff(
-            torch.cat(
-                [
-                    torch.tensor([-1], device=device),
-                    eos_pos,
-                    torch.tensor([seqlen - 1], device=device),
-                ]
-            )
-        ).tolist()
-    )
+        seqlens.append(
+            torch.diff(
+                torch.cat(
+                    [
+                        torch.tensor([-1], device=device),
+                        eos_pos,
+                        torch.tensor([seqlen - 1], device=device),
+                    ]
+                )
+            ).tolist()
+        )
+    else:
+        seqlens.append(list(lengths))
     assert sum(seqlens[-1]) == seqlen
     assert all(s > 0 for s in seqlens[-1])
 
@@ -335,6 +374,8 @@ def _check_varlen(
     final_states = torch.randn(
         total_entries, width - 1, dim, device=x.device, dtype=x.dtype
     ).transpose(1, 2)
+    if state_layout == "DS":
+        final_states = final_states.contiguous()
     final_states_ref = final_states.clone()
     has_initial_states = torch.randint(
         0, 2, (cumsum.shape[0] - 1,), dtype=torch.bool, device=x.device
@@ -396,11 +437,3 @@ def _check_varlen(
     )
     unpadded_out = out[:, : out_ref_tensor.shape[-1]]
     assert torch.allclose(unpadded_out, out_ref_tensor, rtol=rtol, atol=atol)
-
-
-@pytest.mark.parametrize("dim", [4096, 8192, 16384])
-@pytest.mark.parametrize("seqlen", [64, 2048])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("width", [2, 3, 4])
-def test_causal_conv1d_prefill_tuned(dim, seqlen, width, dtype):
-    _check_varlen(1, False, dim, seqlen, width, False, True, dtype)
