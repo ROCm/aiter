@@ -24,14 +24,23 @@ def generate_rmsnorm_inputs(M, N, dtype):
     return x, weight
 
 
-def torch_rmsnorm(x, g, out_dtype=torch.float16, epsilon=1e-6):
-    _M, N = x.shape
-    # cast to float32 as the triton kernel
+def torch_rmsnorm(
+    x, g, out_dtype=torch.float16, epsilon=1e-6, bias_in=None, activation=None
+):
+    # act(rmsnorm(x + bias_in) * g) over the last dim, in float32 as the triton
+    # kernel, with one cast to out_dtype after the activation
+    N = x.shape[-1]
     x_f32 = x.float()
+    if bias_in is not None:
+        x_f32 = x_f32 + bias_in.float()
     g_f32 = g.float()
-    rms = torch.sqrt(torch.sum(x_f32 * x_f32, dim=-1) * 1 / N)
+    rms = torch.sqrt(torch.sum(x_f32 * x_f32, dim=-1, keepdim=True) / N + epsilon)
     rsigma = 1.0 / rms
-    rms_norm_f32 = x_f32 * rsigma.unsqueeze(1) * g_f32
+    rms_norm_f32 = x_f32 * rsigma * g_f32
+    if activation == "silu":
+        rms_norm_f32 = torch.nn.functional.silu(rms_norm_f32)
+    elif activation is not None:
+        raise ValueError(f"no reference for activation {activation!r}")
     rms_norm = rms_norm_f32.to(out_dtype)
     return rms_norm
 
@@ -558,3 +567,33 @@ def test_rms_norm_dynamic_per_token_fp8_quant(
 
     torch.testing.assert_close(xq_dequant, ref_xq_dequant, atol=atol, rtol=rtol)
     torch.testing.assert_close(x_normed, ref_x_normed, atol=atol, rtol=rtol)
+
+
+def get_bias_act_vals():
+    # One shape per kernel path: _rms_norm_kernel non-blocked (a Wan 2.2 VAE shape,
+    # N not a power of two), _rms_norm_kernel blocked (N over the block cap) and
+    # _rmsnorm_kernel_large_m_small_n (M > 8192, N <= 2048; a Wan 2.2 VAE shape)
+    return [(1568, 320), (3, 40000), (25088, 160)]
+
+
+@pytest.mark.parametrize("in_dtype_str", ["fp32", "bf16"])
+@pytest.mark.parametrize(
+    "has_bias, activation", [(True, None), (False, "silu"), (True, "silu")]
+)
+@pytest.mark.parametrize("M, N", get_bias_act_vals())
+def test_rmsnorm_bias_activation(M, N, has_bias, activation, in_dtype_str):
+    dtype = str_to_torch_dtype[in_dtype_str]
+    torch.manual_seed(0)
+    x, weight = generate_rmsnorm_inputs(M, N, dtype)
+    bias_in = torch.randn(N, dtype=dtype, device="cuda") if has_bias else None
+    eps = 1e-6
+
+    y_ref = torch_rmsnorm(x, weight, dtype, eps, bias_in=bias_in, activation=activation)
+    y = rms_norm(x, weight, eps, bias_in=bias_in, activation=activation)
+
+    if dtype == torch.float32:
+        atol, rtol = 1e-4, 1e-4
+    else:
+        atol, rtol = 1e-2, 1e-2
+    assert y.dtype == dtype and y.shape == x.shape
+    torch.testing.assert_close(y, y_ref, atol=atol, rtol=rtol)
