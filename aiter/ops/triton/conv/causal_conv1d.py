@@ -8,7 +8,11 @@ from aiter.ops.triton._triton_kernels.conv.causal_conv1d import (
     _causal_conv1d_fwd_kernel,
     _causal_conv1d_update_kernel,
 )
-from aiter.ops.triton.utils.conv_config_utils import get_conv_config
+from aiter.ops.triton.utils.conv_config_utils import (
+    format_shape_key_1d,
+    get_conv_config,
+    has_conv_config,
+)
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -166,17 +170,6 @@ def causal_conv1d_fn(
         assert is_channel_last, "Need to run in channel-last layout"
 
     max_seq_len = max(seq_lens_cpu)
-    shape_key = None
-    variants = ()
-    # A packed batch with unequal lengths can have the same total token count.
-    if (
-        conv_states is not None
-        and x.stride(0) == 1
-        and max_seq_len * len(seq_lens_cpu) == cu_seqlen
-    ):
-        shape_key = f"B={len(seq_lens_cpu)},D={dim},T={cu_seqlen},W={width},{x.dtype}"
-        variants = ("SD" if conv_states.stride(1) == 1 else "DS",)
-    config = get_conv_config("CAUSAL_CONV1D", shape_key=shape_key, variants=variants)
 
     def grid(META):
         return (
@@ -185,7 +178,7 @@ def causal_conv1d_fn(
             triton.cdiv(dim, META["BLOCK_N"]),
         )
 
-    _causal_conv1d_fwd_kernel[grid](
+    args = (
         # Pointers to matrices
         x,
         weight,
@@ -213,18 +206,37 @@ def causal_conv1d_fn(
         stride_o_token,
         # others
         pad_slot_id,
-        # META
-        HAS_BIAS=bias is not None,
-        KERNEL_WIDTH=width,
-        SILU_ACTIVATION=activation in ["silu", "swish"],
-        HAS_INITIAL_STATES=has_initial_state is not None,
-        HAS_CACHE=conv_states is not None,
-        IS_CONTINUOUS_BATCHING=cache_indices is not None,
-        USE_PAD_SLOT=pad_slot_id is not None,
-        NP2_STATELEN=np2_statelen,
-        # launch_cooperative_grid=True
-        **config,
     )
+    meta = {
+        "HAS_BIAS": bias is not None,
+        "KERNEL_WIDTH": width,
+        "SILU_ACTIVATION": activation in ["silu", "swish"],
+        "HAS_INITIAL_STATES": has_initial_state is not None,
+        "HAS_CACHE": conv_states is not None,
+        "IS_CONTINUOUS_BATCHING": cache_indices is not None,
+        "USE_PAD_SLOT": pad_slot_id is not None,
+        "NP2_STATELEN": np2_statelen,
+    }
+    config_name = "CAUSAL_CONV1D"
+    if has_conv_config(config_name):
+        shape_key = None
+        variants = ()
+        # A packed batch with unequal lengths can have the same total token count.
+        if (
+            conv_states is not None
+            and x.stride(0) == 1
+            and max_seq_len * len(seq_lens_cpu) == cu_seqlen
+        ):
+            shape_key = format_shape_key_1d(
+                len(seq_lens_cpu), dim, cu_seqlen, width, str(x.dtype)
+            )
+            variants = ("SD" if conv_states.stride(1) == 1 else "DS",)
+        config = get_conv_config(config_name, shape_key=shape_key, variants=variants)
+        _causal_conv1d_fwd_kernel[grid](*args, **meta, **config)
+    else:
+        _causal_conv1d_fwd_kernel[grid](
+            *args, **meta, BLOCK_M=8, BLOCK_N=256, num_stages=2
+        )
     return out
 
 
