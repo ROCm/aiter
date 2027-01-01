@@ -5,6 +5,7 @@ GEMM (gfx1250, BF16)."""
 
 import functools
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -16,10 +17,12 @@ CONFIG = Path(__file__).parent / "configs/moe/moe_front_gemm_gfx1250.json"
 
 @aot_factory("moe_front_gemm_gfx1250")
 @functools.cache  # an evicted launcher would break the CUDA graphs that captured it
-def _launcher(device: torch.device, *config):
+def _launcher(device: torch.device, *config, grouped_lds=False):
     from .kernels.gemm_a16w16_tdm_gfx1250 import build_gemm_tdm_multi_out_gfx1250
 
-    return build_gemm_tdm_multi_out_gfx1250(*config, device_id=device.index)
+    return build_gemm_tdm_multi_out_gfx1250(
+        *config, device_id=device.index, grouped_lds=grouped_lds
+    )
 
 
 @functools.cache
@@ -32,7 +35,7 @@ def _tiles(d, experts, latent, k):
 _plans = {}
 
 
-def _plan(x, w, *outs, beta, linear_beta):
+def _plan(x, w, *outs, beta, linear_beta, grouped_lds=False):
     """The launch for tensors with these layouts, None if the kernel or the config has none."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
@@ -88,7 +91,12 @@ def _plan(x, w, *outs, beta, linear_beta):
         ("f32", experts, ()),
         ("bf16", size, ()),
     )
-    launcher = _launcher.lazy(device, kinds, k, *tile)
+    tm, tn, cm, cn = tile
+    grouped_lds = (
+        grouped_lds and 64 <= tm <= 128 and tm % 32 == 0 and tn in (64, 128)
+        and m <= tm * cm and -(-n // (tn * cn)) * cm * cn <= RING_CUS
+    )
+    launcher = _launcher.lazy(device, kinds, k, *tile, grouped_lds=grouped_lds)
     groups = ring_workgroups(m, n, *tile)
     elements = (fx.BFloat16, fx.BFloat16, fx.BFloat16, fx.Float32, fx.BFloat16)
 
@@ -134,12 +142,15 @@ def moe_front_gemm(
     kernel.
     """
     tensors = (x, w, shared, router, latent)
-    key = (beta, linear_beta) + tuple(
+    grouped_lds = os.getenv("AITER_MOE_FRONT_GROUP_LDS") == "1"
+    key = (beta, linear_beta, grouped_lds) + tuple(
         [(t.shape, t.stride(), t.dtype, t.device) for t in tensors]
     )
     launch = _plans.get(key)
     if launch is None:
-        launch = _plan(*tensors, beta=beta, linear_beta=linear_beta)
+        launch = _plan(
+            *tensors, beta=beta, linear_beta=linear_beta, grouped_lds=grouped_lds
+        )
         if launch is None:
             return False
         _plans[key] = launch

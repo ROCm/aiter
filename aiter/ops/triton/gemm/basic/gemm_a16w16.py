@@ -241,6 +241,25 @@ _MAX_PLANS = 4096
 _STORE_ENV = "AITER_GFX1250_A16W16_STORE"  # overrides the config entry: no plan
 
 
+def _kda_ring_group(m, n, k, ring, dtype, ldy, add_residual):
+    """Opt in for plain TP4 KDA projections whose tuned tiles fit one round."""
+    if (
+        (n, k) not in ((12448, 7168), (7168, 3072))
+        or dtype != torch.bfloat16 or ldy != n or add_residual
+        or len(ring) != 4 or not all(type(v) is int for v in ring)
+    ):
+        return False
+    tm, tn, cm, cn = ring
+    if (
+        tm not in (64, 96, 128) or tn not in (64, 128, 160, 224)
+        or (k == 3072 and tn > 128)
+        or cm not in (1, 2, 4) or cn not in (1, 2, 4)
+    ):
+        return False
+    groups = -(-m // (tm * cm)) * -(-n // (tn * cn)) * cm * cn
+    return 0 < groups <= 256
+
+
 def _plan_key(x, w, y, *options):
     out = None if y is None else (y.shape, y.stride(), y.dtype, y.device)
     return (
@@ -301,6 +320,7 @@ def _gemm_a16w16_native(
     add_residual: bool = False,
 ) -> torch.Tensor:
     """Runs the kernels of gemm_a16w16_. config is the serialized string."""
+    kda_group = os.getenv("AITER_KDA_GROUP_LDS") == "1"
     key = None
     if (
         USE_LRU_CACHE
@@ -310,7 +330,7 @@ def _gemm_a16w16_native(
         and not persistent
         and not skip_reduce
     ):
-        key = _plan_key(x, w, y, dtype, kernel_type, backend, add_residual)
+        key = _plan_key(x, w, y, dtype, kernel_type, backend, add_residual, kda_group)
         plan = _PLANS.get(key)
         if plan is not None:
             out = plan(x, w, y)
@@ -634,6 +654,11 @@ def _gemm_a16w16_native(
                 gemm_a16w16_tdm_row_plan,
             )
 
+            if kda_group and _kda_ring_group(
+                M, N, K, ring, y.dtype if y is not None else dtype or x.dtype,
+                y.stride(0) if y is not None else N, add_residual,
+            ):
+                ring = (*ring, "grouped_lds", "single")
             args = (x, w, y, dtype, ring)
             out = gemm_a16w16_tdm_row(*args, add_residual=add_residual)
             if out is not None:  # None: a call that it does not support

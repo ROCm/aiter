@@ -288,7 +288,7 @@ AOT_CACHES = {
     },
     "gemm_a16w16_tdm_ring_gfx1250": {
         "sources": _GFX1250_A16W16_TDM_GEMM,
-        "env": _GFX1250_GEMM_ENV,
+        "env": (*_GFX1250_GEMM_ENV, "AITER_KDA_GROUP_LDS"),
     },
     "gemm_a16w16_tdm_direct_gfx1250": {
         "sources": (
@@ -317,7 +317,7 @@ AOT_CACHES = {
     },
     "moe_front_gemm_gfx1250": {
         "sources": _GFX1250_A16W16_TDM_GEMM,
-        "env": _GFX1250_GEMM_ENV,
+        "env": (*_GFX1250_GEMM_ENV, "AITER_MOE_FRONT_GROUP_LDS"),
     },
     "batched_gemm_bf16_tdm_gfx1250": {
         "sources": (

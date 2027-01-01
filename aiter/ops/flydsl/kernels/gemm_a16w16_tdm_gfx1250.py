@@ -1148,7 +1148,7 @@ RING_STRIP = 16  # M tiles of a strip of the tile order
 # edge: the 256-row windows of neighbours overlap by 16 rows, a wave computes 7 block rows and 4 blocks of the shared
 # ones. edge4: the same for the four windows of a cluster alone, 976 rows, and 5 of the shared blocks. strip32: strips of 32 M tiles. nt: non-temporal stores, they leave the L2 to the inputs. early: the stores of
 # the last tile go out as soon as their data is there.
-RING_OPTS = frozenset(("wave", "single", "edge", "edge4", "strip32", "nt", "early"))
+RING_OPTS = frozenset(("wave", "single", "edge", "edge4", "strip32", "nt", "early", "grouped_lds"))
 EDGE4_ROWS = 4 * 240 + 16
 # edge4, for (cx, wm): the first shared block, counted over both ends of the window, and the count, both waves together
 EDGE4_BLOCKS = ((0, 10), (10, 10), (6, 8), (14, 7), (7, 10), (17, 7), (10, 10), (20, 8))
@@ -1701,7 +1701,7 @@ def _gated_activation(gate, up, gate_beta, up_beta):
     yield llvm.shufflevector(_vec(8, T.bf16), *halves, list(range(8)))
 
 
-def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
+def _tdm_ring_body(x, w, y, m, lds, p, outputs=None, grouped_lds=False):
     if "wave" in p.opts:
         # No fx op sets the wave scheduling mode.
         llvm.inline_asm(
@@ -1770,6 +1770,8 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
     rows = is_b.select(i32(half_n), i32(half_m))
     # As a constant this bound turns the clamp of `valid` into v_med3_i32 and the descriptor into VGPR copies
     rows = i32(rocdl.readfirstlane(T.i32, raw(rows)))
+    if grouped_lds and outputs is None:
+        rows = _local(rows)
     src = is_b.select(i64(fx.ptrtoint(w)), i64(fx.ptrtoint(x)))
     limit = is_b.select(i32(p.n), m)
 
@@ -2147,7 +2149,20 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
                     cluster_wait()
                     order()
                 if first_load <= i:
-                    q_end = 2 * p.nf if i == p.nw - 1 else min(q + 2, 2 * p.nf)
+                    if grouped_lds:
+                        # Issue consecutive LDS reads in one batch. Each batch
+                        # stays in this K substep and ends before the next
+                        # signal, wait, refill or tensor load. Thus every
+                        # explicit wait sees the same number of pending reads.
+                        bounds = (p.w1, p.w2, p.sig1, p.sig1 + 2, p.sig2)
+                        if syncs:
+                            bounds += (p.syn1, p.syn2)
+                        limit = min([v - sub * p.nw for v in bounds if v > pos] + [p.nw])
+                        q_end = 2 * p.nf
+                        if limit < p.nw:
+                            q_end = min(q_end, 2 * (limit - first_load))
+                    else:
+                        q_end = 2 * p.nf if i == p.nw - 1 else min(q + 2, 2 * p.nf)
                     for qi in range(q, q_end):
                         k_offset = ahead % RING_STEPS * 64
                         f, h_ = fragments[qi >> 1], qi & 1
@@ -2446,6 +2461,13 @@ def build_gemm_tdm_ring_gfx1250(
     device_id: int = 0,
 ):
     tile = (tile_m, tile_n, cluster_m, cluster_n)
+    grouped_lds = "grouped_lds" in opts
+    if grouped_lds and (
+        frozenset(opts) != {"single", "grouped_lds"}
+        or fp32_out or gated or add_residual or ldy != n
+        or cluster_m not in (1, 2, 4) or cluster_n not in (1, 2, 4)
+    ):
+        raise ValueError("grouped LDS reads require a plain single-round BF16 output")
     p = TdmRingPlan(
         n, k, *tile, 4 if fp32_out else 2, add_residual, ldy, opts=opts, gated=gated
     )
@@ -2457,7 +2479,7 @@ def build_gemm_tdm_ring_gfx1250(
     @flyc.kernel
     def kernel(x: fx.Pointer, w: fx.Pointer, y: fx.Pointer, m: fx.Int32):
         shared = fx.SharedAllocator(static=True).allocate(SharedStorage).peek()
-        _tdm_ring_body(x, w, y, m, fx.Int32(fx.ptrtoint(shared.data.ptr)), p)
+        _tdm_ring_body(x, w, y, m, fx.Int32(fx.ptrtoint(shared.data.ptr)), p, grouped_lds=grouped_lds)
 
     @flyc.jit
     def launch(
@@ -2496,6 +2518,8 @@ def build_gemm_tdm_ring_gfx1250(
         "amdgpu-kernarg-preload": True,
         "amdgpu-kernarg-preload-count": 8,
     }
+    if grouped_lds:
+        launch.compile_hints["llvm_options"].pop("amdgpu-expert-scheduling-mode", None)
     return launch
 
 
@@ -3363,6 +3387,8 @@ def build_gemm_tdm_multi_out_gfx1250(
     cluster_m: int,
     cluster_n: int,
     device_id: int = 0,
+    *,
+    grouped_lds: bool = False,
 ):
     """The ring GEMM for a W that holds the rows of up to three GEMMs of one X, each with an output of its own.
 
@@ -3391,7 +3417,7 @@ def build_gemm_tdm_multi_out_gfx1250(
         shared = fx.SharedAllocator(static=True).allocate(SharedStorage).peek()
         lds = fx.Int32(fx.ptrtoint(shared.data.ptr))
         to = [(*output, y) for output, y in zip(outputs, (y0, y1, y2))]
-        _tdm_ring_body(x, w, y0, m, lds, p, to)
+        _tdm_ring_body(x, w, y0, m, lds, p, to, grouped_lds=grouped_lds)
 
     @flyc.jit
     def launch(
@@ -3412,10 +3438,14 @@ def build_gemm_tdm_multi_out_gfx1250(
 
     kinds = "_".join(f"{kind}{rows}" for kind, rows, _ in outputs)
     kernel._func.__name__ = f"hgemm_tdmring_multi_out_{kinds}_k{k}_t{tile_m}x{tile_n}_c{cluster_m}x{cluster_n}"
+    if grouped_lds:
+        kernel._func.__name__ += "_grouped_lds"
     launch.compile_hints["waves_per_eu"] = 1
     launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": True,
         "amdgpu-kernarg-preload": True,
         "amdgpu-kernarg-preload-count": 8,
     }
+    if grouped_lds:
+        launch.compile_hints["llvm_options"].pop("amdgpu-expert-scheduling-mode", None)
     return launch
