@@ -1,0 +1,10 @@
+{
+    "any": {
+        "BLOCK_M": 128,
+        "BLOCK_H": 32,
+        "BLOCK_K": 32,
+        "STAGES": 3,
+        "WARPS_M": 2,
+        "WARPS_N": 2
+    }
+}
