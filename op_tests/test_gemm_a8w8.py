@@ -1207,15 +1207,62 @@ def run_int8_4wave_dispatch_checks():
     )
 
 
+def _sample_flydsl_fp8_rows(rows):
+    """Keep one FP8 row per kernel/split-K, favoring shared AOT warm-ups."""
+    fp8 = rows["q_dtype_w"].str.contains("float8", na=False)
+    if not fp8.any():
+        return rows
+
+    # The full kernel name distinguishes copy, LDS and prefetch variants.
+    group = ["tile", "splitK"]
+    nk = ["N", "K"]
+    candidates = rows.loc[fp8, nk + ["splitK"]].copy()
+    candidates["tile"] = rows.loc[fp8, "kernelName"]
+    # Multiple M values for the same group and weight count only once.
+    candidates = candidates.drop_duplicates(group + nk).copy()
+    candidates["only_choice"] = ~candidates.duplicated(group, keep=False)
+
+    # Prefer weights required by any group, then those covering more groups.
+    weights = candidates.groupby(nk)
+    candidates["required"] = weights["only_choice"].transform("any")
+    candidates["coverage"] = weights["tile"].transform("size")
+    ranked = candidates.sort_values(
+        ["required", "coverage"], ascending=False, kind="stable"
+    )
+    selected = ranked.drop_duplicates(group)
+    # Keep CSV order, all INT8 rows, and a replayable warm-up per weight.
+    selected_weights = pd.MultiIndex.from_frame(selected[nk])
+    row_weights = pd.MultiIndex.from_frame(rows[nk])
+    warmed_weights = pd.MultiIndex.from_frame(
+        rows.loc[fp8 & rows.index.isin(selected.index) & (rows["M"] > 1), nk]
+    )
+    warmups = rows.loc[
+        fp8
+        & (rows["M"] > 1)
+        & row_weights.isin(selected_weights)
+        & ~row_weights.isin(warmed_weights)
+    ].drop_duplicates(nk)
+    return rows[~fp8 | rows.index.isin(selected.index) | rows.index.isin(warmups.index)]
+
+
 def _iter_flydsl_csv_cases(compare_hipblaslt=False):
     """Yield (test_gemm kwargs, bench metadata) for flydsl tuned CSV rows."""
     gfx, cu = get_gfx(), get_cu_num()
     merged_csv = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
     df = pd.read_csv(merged_csv)
     rows = df[(df["gfx"] == gfx) & (df["cu_num"] == cu) & (df["libtype"] == "flydsl")]
+    total = len(rows)
+    if (
+        gfx == "gfx950"
+        and total > 100
+        and not compare_hipblaslt
+        and os.environ.get("AITER_GEMM_A8W8_SAMPLE_FP8") == "1"
+    ):
+        rows = _sample_flydsl_fp8_rows(rows)
     aiter.logger.info(
-        "%d flydsl rows for %s cu=%d from %s",
+        "%d/%d flydsl rows for %s cu=%d from %s",
         len(rows),
+        total,
         gfx,
         cu,
         os.path.basename(merged_csv),
@@ -1240,7 +1287,7 @@ def _iter_flydsl_csv_cases(compare_hipblaslt=False):
                 "quant_mode": "per-token",
                 "pad_a": 128,
                 "skip_ck": True,
-                # This sweep validates FlyDSL dispatch for every tuned shape.
+                # This sweep validates FlyDSL dispatch for the selected shapes.
                 # The legacy sweep and test_hipb_mm.py cover ordinary hipb_mm.
                 "test_hipb": compare_hipblaslt,
                 "bpreshuffle_iters": bpreshuffle_iters,
