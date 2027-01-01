@@ -7,6 +7,7 @@ from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.logger import AiterTritonLogger  # debug
 
 _LOGGER = AiterTritonLogger()
@@ -1814,6 +1815,6 @@ _KERNEL_MAP = {
 }
 
 _PRESHUFFLE_KERNEL_MAP = {
-    "bandwidth_bound": _gemm_a8w8_blockscale_preshuffle_bandwidth_bound_kernel,
-    "compute_bound": _gemm_a8w8_blockscale_preshuffle_compute_bound_kernel,
+    "bandwidth_bound": fast_launch(_gemm_a8w8_blockscale_preshuffle_bandwidth_bound_kernel),
+    "compute_bound": fast_launch(_gemm_a8w8_blockscale_preshuffle_compute_bound_kernel),
 }

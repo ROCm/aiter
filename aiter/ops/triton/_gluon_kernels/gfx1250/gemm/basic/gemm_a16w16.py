@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import math
 
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 _GLUON_REPR_KEYS = [
     "BLOCK_M",
@@ -27,6 +29,7 @@ _gemm_a16w16_compute_bound_repr = make_kernel_repr(
 )
 
 
+@functools.cache
 def create_store_layout(BLOCK_N, num_warps, elem_bits=16):
     """Blocked layout for the compute_bound kernel's coalesced register store: 16-byte vectors along N."""
     vec = min(128 // elem_bits, BLOCK_N)
@@ -46,6 +49,7 @@ def _pad_interval(extent, elem_bits):
     return min(extent, _MAX_PAD_INTERVAL_DWORDS * 32 // elem_bits)
 
 
+@functools.cache
 def create_shared_layouts(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
@@ -78,6 +82,7 @@ def create_shared_layouts(
     return (SHARED_LAYOUT_A, SHARED_LAYOUT_B)
 
 
+@functools.cache
 def create_wmma_layouts(num_warps, warp_bases=None):
     if warp_bases is None:
         warp_bases = []
@@ -934,6 +939,6 @@ def _gemm_a16w16_compute_bound_kernel(
 
 
 _KERNEL_MAP = {
-    "bandwidth_bound": _gemm_a16w16_bandwidth_bound_kernel,
-    "compute_bound": _gemm_a16w16_compute_bound_kernel,
+    "bandwidth_bound": fast_launch(_gemm_a16w16_bandwidth_bound_kernel),
+    "compute_bound": fast_launch(_gemm_a16w16_compute_bound_kernel),
 }

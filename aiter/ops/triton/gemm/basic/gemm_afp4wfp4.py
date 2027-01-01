@@ -24,8 +24,11 @@ from aiter.ops.triton._triton_kernels.gemm.basic.gemm_afp4wfp4 import (
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import deserialize_str, serialize_dict
 from aiter.ops.triton.utils.device_info import get_num_xcds
+from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.gemm_config_utils import clamp_num_buffers
 from aiter.ops.triton.utils.logger import AiterTritonLogger
+
+_gemm_afp4wfp4_launch = fast_launch(_triton_gemm_afp4wfp4_kernel)
 
 _LOGGER = AiterTritonLogger()
 
@@ -186,7 +189,7 @@ def gemm_afp4wfp4_(
 
         impl = _gluon_gemm_afp4wfp4_gfx950_kernel
     else:
-        impl = _triton_gemm_afp4wfp4_kernel
+        impl = _gemm_afp4wfp4_launch
 
     M, K = x.shape
     N, K = w.shape

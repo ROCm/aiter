@@ -8,6 +8,7 @@ from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 _GLUON_REPR_KEYS = [
     "BLOCK_M",
@@ -984,6 +985,6 @@ def create_compute_bound_layouts(
 
 
 _KERNEL_MAP = {
-    "bandwidth_bound": _batched_gemm_bf16_bandwidth_bound_kernel,
-    "compute_bound": _batched_gemm_bf16_compute_bound_kernel,
+    "bandwidth_bound": fast_launch(_batched_gemm_bf16_bandwidth_bound_kernel),
+    "compute_bound": fast_launch(_batched_gemm_bf16_compute_bound_kernel),
 }

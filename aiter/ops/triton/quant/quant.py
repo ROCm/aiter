@@ -336,7 +336,7 @@ def dynamic_mxfp4_quant(
         backend, even_scale, "scaling_mode='even'"
     ):
         from aiter.ops.triton._gluon_kernels.gfx1250.quant.quant import (
-            gluon_dynamic_mxfp4_quant_kernel_gfx1250,
+            dynamic_mxfp4_quant_fast,
         )
 
         cfg = get_quant_config("MXFP4", M=M, N=N)
@@ -351,7 +351,7 @@ def dynamic_mxfp4_quant(
         )
         even_m_n = (M % BLOCK_SIZE_M == 0) and (N % (BLOCK_SIZE_N * NUM_ITER) == 0)
 
-        gluon_dynamic_mxfp4_quant_kernel_gfx1250[grid](
+        dynamic_mxfp4_quant_fast[grid](
             x,
             x_fp4,
             blockscale_e8m0,

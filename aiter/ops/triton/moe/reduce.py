@@ -8,14 +8,17 @@ from aiter.ops.triton._triton_kernels.moe.reduce import (
     _scatter_grouped,
 )
 from aiter.ops.triton.utils._triton.arch_info import is_tdm_avail
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 try:
     from aiter.ops.triton._gluon_kernels.gfx1250.moe.reduce import (
-        reduce_grouped_gluon as _reduce_grouped_gluon,
+        reduce_grouped_gluon,
     )
     from aiter.ops.triton._gluon_kernels.gfx1250.moe.reduce import (
         reduce_grouped_gluon_num_warps as _reduce_grouped_gluon_num_warps,
     )
+
+    _reduce_grouped_gluon = fast_launch(reduce_grouped_gluon)
 except (ImportError, ModuleNotFoundError):
     _reduce_grouped_gluon = None
     _reduce_grouped_gluon_num_warps = None

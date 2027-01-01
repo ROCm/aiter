@@ -40,11 +40,14 @@ whose sizes change on every call then hits without a miss per size.
 
 These launches go through ``kernel[grid]`` and are not cached: launches with a
 launch-enter or launch-exit hook, a pre-run hook, or a stages-inspection hook;
-launches under torch.compile tracing; launches after a global the kernel reads
-was rebound to an unequal value (Triton raises for them); launches of an
-autotuned config that has a ``pre_hook``; launches of a kernel built under
-``TRITON_INTERPRET=1``; launches with a tuple argument or with an argument that
-cannot be hashed, after which the wrapper stays on the ordinary path.
+launches while a caller has replaced ``JITFunction.run``, for example to compile
+kernels without running them; launches under torch.compile tracing; launches
+after a global the kernel reads was rebound to an unequal value (Triton raises
+for them); launches of an autotuned config that has a ``pre_hook``; launches of
+a kernel built under ``TRITON_INTERPRET=1``; launches with a tuple for a
+non-constexpr parameter, a tuple that holds anything but numbers, strings,
+``None`` and such tuples, or an argument that cannot be hashed, after which the
+wrapper stays on the ordinary path.
 
 A hit checks those globals by identity against the objects seen at the last
 full check, and runs Triton's equality check only after a rebind. A global
@@ -54,7 +57,6 @@ caught on a hit; that includes a list field of a Gluon layout.
 
 import contextlib
 from collections import ChainMap, OrderedDict
-from itertools import repeat
 from operator import itemgetter
 from typing import Any, NamedTuple
 
@@ -88,7 +90,11 @@ _BYPASS = False
 # not key on it.
 _FPSAN = "fpsan_homomorphic_casts" in knobs.compilation.knob_descriptors
 
+# The file of Triton's own ``JITFunction.run``.
+_JIT_FILE = JITFunction.__init__.__code__.co_filename
+
 _MISSING = object()
+_PLAIN = (int, float, bool, str)
 _Tensor = torch.Tensor
 
 
@@ -114,6 +120,12 @@ def recording():
         _MISSES = was
 
 
+def _run_is_replaced() -> bool:
+    """Whether a caller put its own function in place of ``JITFunction.run``."""
+    code = getattr(JITFunction.run, "__code__", None)
+    return code is None or code.co_filename != _JIT_FILE
+
+
 def _wide_int_spec(v: int) -> str:
     """The class Triton specializes a non-constexpr int outside i32 on."""
     if -(2**63) <= v < 2**63:
@@ -128,6 +140,18 @@ def _wide_int_spec(v: int) -> str:
 def _tensor_spec(v) -> tuple:
     """What `HIPBackend.get_tensor_specialization` reads off a tensor."""
     return (v.dtype, v.data_ptr() % 16 == 0, v.untyped_storage().nbytes() <= _MAX_INT32)
+
+
+def _typed(v: tuple) -> tuple:
+    """A tuple argument with the type of every item: (2,) == (2.0,)."""
+    return tuple([_typed(i) if type(i) is tuple else (type(i), i) for i in v])
+
+
+def _is_plain(v: tuple) -> bool:
+    """Whether `_typed` tells `v` from every tuple Triton compiles differently."""
+    return all(
+        _is_plain(i) if type(i) is tuple else i is None or type(i) in _PLAIN for i in v
+    )
 
 
 def _same_objects(groups) -> bool:
@@ -233,6 +257,7 @@ class _FastLaunch:
                 self._disabled
                 or _BYPASS
                 or self._jit.pre_run_hooks
+                or _run_is_replaced()
                 or runtime.add_stages_inspection_hook is not None
                 or (
                     h.calls
@@ -353,7 +378,7 @@ class _FastLaunch:
                         append(v.stride())
                     continue
                 append(type(v))
-                append(v)
+                append(_typed(v) if type(v) is tuple else v)
             return tuple(key)
 
         layout = (n_args, *kwargs)
@@ -363,6 +388,10 @@ class _FastLaunch:
         pick_runtime, pick_constexpr = pickers
         constexprs = pick_constexpr(values)
         types = tuple(map(type, constexprs))
+        if tuple in types:
+            constexprs = tuple(
+                [_typed(v) if type(v) is tuple else v for v in constexprs]
+            )
         if types not in self._tensorless:
             if any(issubclass(t, _Tensor) for t in types):
                 # By value a tensor would key on its identity and stay alive in
@@ -417,9 +446,14 @@ class _FastLaunch:
         """Launch the ordinary way, and keep what it worked out."""
         if _MISSES is not None:
             _MISSES.append((self._jit.__name__, key))
-        if any(map(isinstance, (*args, *kwargs.values()), repeat(tuple))):
-            # Triton specializes each item of a tuple, but the key holds the
-            # tuple by value, and (2,) == (2.0,).
+        if any(
+            isinstance(v, tuple)
+            and (runtime or type(v) is not tuple or not _is_plain(v))
+            for v, runtime in zip(
+                (*args, *kwargs.values()), self._runtime(len(args), kwargs)
+            )
+        ):
+            # Triton specializes each item of a runtime tuple on its own.
             self._disabled = True
             return self._kernel[grid](*args, **kwargs)
 

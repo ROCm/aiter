@@ -7,6 +7,9 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.topk import (
     _topk,
 )
 from aiter.ops.triton.moe.moe_routing.bitmatrix import Bitmatrix
+from aiter.ops.triton.utils.fast_launch import fast_launch
+
+_topk_launch = fast_launch(_topk)
 
 
 def grouped_topk(
@@ -254,7 +257,7 @@ def topk(
     sp_size = torch.numel(scratchpad_partials)
     sp_blocks = triton.cdiv(sp_size, BLOCK_SP)
     pids = max(triton.cdiv(n_rows, BLOCK_M), s_blocks + sp_blocks)
-    _topk[(pids,)](
+    _topk_launch[(pids,)](
         x,
         x.stride(0),  # inputs
         y_vals,  # output [topk]

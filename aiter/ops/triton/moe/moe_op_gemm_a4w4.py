@@ -23,8 +23,12 @@ from aiter.ops.triton.moe.reduce import (
 from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
+
+_decode_launch = fast_launch(_moe_gemm_a4w4_decode)
+_prefill_launch = fast_launch(_moe_gemm_a4w4_prefill)
 
 
 def _prefill_lds_bytes(config, x_scales_preload, xs_slab_cols):
@@ -499,7 +503,7 @@ def moe_gemm_a4w4(
             X_SCALES_TDM=x_scales_tdm,
         )
         # launch gluon kernel
-        _moe_gemm_a4w4_decode[(grid,)](
+        _decode_launch[(grid,)](
             y_ptr,
             stride_y_m,
             stride_y_n,
@@ -611,7 +615,7 @@ def moe_gemm_a4w4(
         ):
             l2_prefetch_distance = 0
         # launch gluon kernel
-        _moe_gemm_a4w4_prefill[(grid,)](
+        _prefill_launch[(grid,)](
             y_ptr,
             stride_y_m,
             stride_y_n,

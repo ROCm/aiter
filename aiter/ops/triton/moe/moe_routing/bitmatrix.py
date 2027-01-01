@@ -7,6 +7,9 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.bitmatrix import (
     _sum_bitmatrix_memset,
     _sum_bitmatrix_rows,
 )
+from aiter.ops.triton.utils.fast_launch import fast_launch
+
+_sum_rows_launch = fast_launch(_sum_bitmatrix_rows)
 
 
 @dataclass
@@ -62,7 +65,7 @@ def sum_bitmatrix_rows(x, out_ret, partials_block_size=None):
     out_partials = x.scratchpad_partials
 
     # output tensors
-    _sum_bitmatrix_rows[(pids_x, pids_y)](
+    _sum_rows_launch[(pids_x, pids_y)](
         x.data,
         n_rows,
         x.data.stride(0),

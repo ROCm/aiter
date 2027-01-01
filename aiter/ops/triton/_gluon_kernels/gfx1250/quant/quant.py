@@ -7,6 +7,7 @@ from triton.experimental.gluon import language as gl
 from aiter.ops.triton._gluon_kernels.common.utils import mx_e8m0_scale
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_ceil_scale_from_amax
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 _gluon_dynamic_mxfp4_quant_kernel_gfx1250_repr = make_kernel_repr(
     "gluon_dynamic_mxfp4_quant_kernel_gfx1250",
@@ -264,6 +265,9 @@ def gluon_dynamic_mxfp4_quant_kernel_gfx1250(
 
     # The CTA must not retire with a TDM store still outstanding.
     gl.amd.gfx1250.tdm.async_wait(0)
+
+
+dynamic_mxfp4_quant_fast = fast_launch(gluon_dynamic_mxfp4_quant_kernel_gfx1250)
 
 
 _gluon_dynamic_mxfp8_quant_kernel_gfx1250_repr = make_kernel_repr(

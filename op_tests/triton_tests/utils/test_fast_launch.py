@@ -10,7 +10,9 @@ Triton's own cache key, or check that a launch which needs Triton's side
 effects (hooks, global checks, config pre-hooks) still gets them.
 """
 
+import functools
 import itertools
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -20,7 +22,11 @@ from triton import knobs
 from triton.compiler.compiler import make_backend
 from triton.knobs import HookChain
 from triton.runtime import driver
-from triton.runtime.jit import compute_cache_key, create_function_from_signature
+from triton.runtime.jit import (
+    JITFunction,
+    compute_cache_key,
+    create_function_from_signature,
+)
 
 from aiter.ops.triton.utils import fast_launch
 
@@ -84,6 +90,15 @@ def _scale_by_first_kernel(x_ptr, out_ptr, factors, n, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=mask) * factors[0], mask=mask)
+
+
+@triton.jit
+def _scale_by_constexpr_tuple_kernel(
+    x_ptr, out_ptr, n, FACTORS: tl.constexpr, BLOCK: tl.constexpr
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=mask) * FACTORS[0], mask=mask)
 
 
 _OFFSET = tl.constexpr(2.0)
@@ -458,6 +473,38 @@ def test_a_pre_run_hook_runs_on_every_launch(monkeypatch):
     assert calls == [1, 1]
 
 
+def test_a_replaced_run_gets_every_launch(monkeypatch):
+    """A caller may compile kernels without running them, as vLLM's warm-up
+    does for the MoE routing kernels: no launch may get past it."""
+    wrapped = fast_launch.fast_launch(_axpy_kernel)
+    x, y, out = _axpy_inputs(256)
+    run = JITFunction.run
+
+    def compile_only(self, *args, warmup, **kwargs):
+        return run(self, *args, warmup=True, **kwargs)
+
+    out.zero_()
+    for cached in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(JITFunction, "run", compile_only)
+            for _ in range(2):
+                _axpy(wrapped, x, y, out)
+        assert not out.any()
+        assert bool(wrapped._cache) == cached
+        _axpy(wrapped, x, y, out)
+        assert torch.equal(out, x * 0.5 + y)
+        out.zero_()
+
+
+@_runs_on_cpu
+def test_any_other_run_counts_as_replaced(monkeypatch):
+    run = JITFunction.run
+    assert not fast_launch._run_is_replaced()
+    for other in (functools.wraps(run)(lambda *a, **k: None), functools.partial(run)):
+        monkeypatch.setattr(JITFunction, "run", other)
+        assert fast_launch._run_is_replaced()
+
+
 class _HookChainSubclass(HookChain):
     pass
 
@@ -530,6 +577,54 @@ def test_a_tuple_argument_takes_the_ordinary_path(by_specialization):
         wrapped[(2,)](x, out, factors, 256, BLOCK=128)
         torch.testing.assert_close(out, x * 2, rtol=0, atol=0)
     assert not wrapped._cache
+
+
+@_runs_on_cpu
+@pytest.mark.parametrize("by_specialization", [False, True])
+def test_a_constexpr_tuple_is_keyed_with_the_type_of_every_item(by_specialization):
+    """(1,), (True,) and (1.0,) are equal, but Triton compiles them apart."""
+    wrapped = fast_launch.fast_launch(
+        _scale_by_constexpr_tuple_kernel, by_specialization=by_specialization
+    )
+    x, out = torch.empty(64), torch.empty(64)
+    tuples = [(2,), (2.0,), (1,), (True,), (1.0,), (), ((2, 4), 8), ((2, 4.0), 8)]
+    tuples += [(2, 4, 8), ((2,), (4, 8)), (None,), ("2",)]
+    keys = {wrapped._key(0, (x, out, 64, t, 32), {}) for t in tuples}
+    keys |= {wrapped._key(0, (x, out, 64), {"FACTORS": t, "BLOCK": 32}) for t in tuples}
+    assert len(keys) == 2 * len(tuples)
+
+
+@pytest.mark.parametrize("by_specialization", [False, True])
+def test_a_constexpr_tuple_launch_is_cached(by_specialization):
+    wrapped = fast_launch.fast_launch(
+        _scale_by_constexpr_tuple_kernel, by_specialization=by_specialization
+    )
+    x = torch.randn(256, device="cuda", dtype=torch.float32)
+    for factors in ((2,), (2.0,), (3, (4, 5))):
+        want, got = torch.empty_like(x), torch.empty_like(x)
+        _scale_by_constexpr_tuple_kernel[(4,)](x, want, 256, factors, 64)
+        wrapped[(4,)](x, got, 256, factors, 64)
+        with fast_launch.recording() as misses:
+            got.zero_()
+            wrapped[(4,)](x, got, 256, factors, 64)
+        assert not misses
+        assert torch.equal(got, want)
+
+
+class _Pair(NamedTuple):
+    first: int
+    second: int
+
+
+@pytest.mark.parametrize("factors", [_Pair(2, 3), (2, torch.float32)])
+def test_a_constexpr_tuple_of_other_items_takes_the_ordinary_path(factors):
+    wrapped = fast_launch.fast_launch(_scale_by_constexpr_tuple_kernel)
+    x = torch.randn(256, device="cuda", dtype=torch.float32)
+    for _ in range(2):
+        out = torch.empty_like(x)
+        wrapped[(4,)](x, out, 256, factors, 64)
+        assert torch.equal(out, x * 2)
+    assert wrapped._disabled
 
 
 @pytest.mark.parametrize("backend", ["eager", "inductor"])

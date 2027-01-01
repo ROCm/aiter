@@ -12,6 +12,9 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk
 from aiter.ops.triton.utils._triton.arch_info import is_tdm_avail
+from aiter.ops.triton.utils.fast_launch import fast_launch
+
+_combined_routing_launch = fast_launch(_combined_routing)
 
 # HERD (Hot-Expert Routing for Decode): when AITER_TRITON_USE_HERD is set, the flat-topk
 # path uses fused min-unique routing (top-(k+1) -> drop least-batch-popular -> keep-k)
@@ -119,7 +122,7 @@ def sort_tokens(expt_scal, expt_indx, n_expts_tot, bitmatrix, block_m, HIST_BLOC
 
     indx_offs = partial_hist
 
-    _combined_routing[(blocks1a + blocks1b,)](
+    _combined_routing_launch[(blocks1a + blocks1b,)](
         topk_indx,
         gate_indx,
         gate_scal,  # outputs
