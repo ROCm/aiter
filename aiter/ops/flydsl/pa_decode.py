@@ -23,6 +23,7 @@ from aiter.utility import dtypes
 
 from .kernels.pa_decode.traits import (
     d256_page64_pipe,
+    gfx950_trims_grid,
     nhd_max_query_length,
     nvfp4_kv,
     require_nhd_pipe,
@@ -304,14 +305,32 @@ def launch_pa_decode_ps_reduce(
     if dual:
         # Partition groups fill the CTA while the grid stays within 16 waves
         # per CU. D128 sequences averaging at most 32 partitions keep one, or
-        # on gfx1250 the four that split their 32-partition rung.
+        # on gfx1250 the four that split their 32-partition rung. gfx950 takes
+        # up to eight: a skewed batch's long rows (above 32 live partitions)
+        # then split their partial loads over the groups; a group of at most
+        # 64 partitions issues its chunk before the weight barrier, where one
+        # group of 128 or 256 loads them all after it, and eight groups halve
+        # the chunk each wave loads and weights. Group 0 adds the group sums,
+        # so those rows round differently from one group's partition-order
+        # sum. Where fewer than four groups fit the budget, gfx950 keeps one:
+        # two groups of 128 partitions still load after the barrier, and ran
+        # slower than one. Multi-query rows stop at four: on padded tables
+        # whose live rows are all short (at most 32 partitions), eight
+        # groups' idle waves cost 2-4% of the call.
         group_waves = head_size // wave // (2 if pairs else 1)
         budget = max_cta_waves * props.multi_processor_count
         max_groups = max_cta_waves // group_waves
-        if head_size == 128 and exp_sums.shape[1] <= DUAL_REGISTER_PARTITIONS * batch:
+        short_plan = (
+            head_size == 128 and exp_sums.shape[1] <= DUAL_REGISTER_PARTITIONS * batch
+        )
+        if short_plan:
             max_groups = SPLIT_GROUPS if arch in ("gfx1250", "gfx1250-strict") else 1
+            if arch == "gfx950":
+                max_groups = (2 if query_seq_len == 1 else 1) * SPLIT_GROUPS
         while 2 * groups <= max_groups and 2 * groups * group_waves * ctas <= budget:
             groups *= 2
+        if short_plan and arch == "gfx950" and groups < SPLIT_GROUPS:
+            groups = 1
         per_seq = rows * kv_heads
         if (
             arch not in ("gfx1250", "gfx1250-strict")
@@ -1008,7 +1027,9 @@ def pa_decode(
     Refresh ``work_plan`` on the current stream after changing lengths. Its
     max_partitions is bounded by device CUs. Match sliding_window and, for
     windowed plans, query_length. Scratch is [KV heads, capacity, query rows
-    (, D)], with query rows = query_length * query_group_size.
+    (, D)], with query rows = query_length * query_group_size. A gfx950 call
+    bounded by ``max_context_length`` or a window may pack its partials into
+    the leading KV heads x launched slots rows of it.
 
     ``max_context_length`` selects the scheduling bound, rounded up to
     whole pages as in tuning. This keeps the selected specialization independent
@@ -1591,6 +1612,12 @@ def pa_decode(
             )
 
     schedule_context_length = int(max_blocks_per_seq) * int(block_size)
+    # The schedule bound is the table's width unless the caller passes a
+    # max_context_length below it. A bound that reaches the width (ATOM's
+    # runtime path, or an exact-width table bounded by its longest row) tells
+    # no more than none (ATOM's graph path): the host cannot tell those tables
+    # from padded ones. See select().
+    bound_below_table_width = False
     if max_context_length is not None:
         if (
             isinstance(max_context_length, bool)
@@ -1601,6 +1628,9 @@ def pa_decode(
                 "max_context_length must be a nonnegative host integer within "
                 "block-table capacity"
             )
+        bound_below_table_width = (
+            max_context_length + block_size - 1
+        ) // block_size < max_blocks_per_seq
         schedule_context_length = (
             (max_context_length + block_size - 1) // block_size * block_size
         )
@@ -1665,6 +1695,21 @@ def pa_decode(
     )
     one_partition_output = direct_output and num_partitions == 1
     num_compute_units = torch.cuda.get_device_properties(dev).multi_processor_count
+    # A gfx950 call bounded by max_context_length or a window gives each
+    # sequence at most max_partitions tasks, packed from slot 0, so it can
+    # launch just those slots (in whole XCD rounds) and keep later heads and
+    # query splits from queuing behind empty ones. The reducer then strides
+    # each KV head's partials by the launched slots.
+    trim_slots = None
+    if (
+        arch == "gfx950"
+        and not direct_output
+        and (max_context_length is not None or sliding_window > 0)
+    ):
+        xcds = max(1, get_num_xcds())
+        trim_slots = min(
+            work_plan.capacity, -(-num_seqs * max_partitions // xcds) * xcds
+        )
     # Other gfx1250 plans merge each sequence's tasks, at most P of them, in a
     # cluster of P CTAs. Its idle CTAs wait at the cluster barrier, so the grid
     # stays within the plan's or the default two-per-CU budget. gfx1250 keeps
@@ -1835,6 +1880,8 @@ def pa_decode(
             cluster_seqs=cluster_seqs,
             cluster_steps=cluster_steps,
             cluster_runs=cluster_runs,
+            grid_slots=trim_slots,
+            bound_below_table_width=bound_below_table_width,
             **(
                 {
                     "quant_dtype": "mxfp8" if quant_mx else "fp8",
@@ -1844,6 +1891,16 @@ def pa_decode(
                 else {}
             ),
         )
+    grid_slots = work_plan.capacity
+    if trim_slots is not None and gfx950_trims_grid(
+        trim_slots,
+        grid_slots,
+        num_kv_heads,
+        compiled["query_splits"],
+        compiled["split_major"],
+        sliding_window,
+    ):
+        grid_slots = trim_slots
 
     total_rows = query_length * query_group_size
     expected_scalar_shape = (num_kv_heads, work_plan.capacity, total_rows)
@@ -1966,7 +2023,7 @@ def pa_decode(
                 (context_lengths if cluster_merge else work_plan.work_info),
                 fx.Int32,
             ),
-            work_plan.capacity,
+            grid_slots,
             *merge_args,
             s,
         )
@@ -1984,9 +2041,9 @@ def pa_decode(
                 output_5d.stride(1),
                 output_5d.stride(2),
                 output_5d.stride(3),
-                pmax.stride(0),
+                pmax.stride(1) * grid_slots,
                 pmax.stride(1),
-                pout.stride(0),
+                pout.stride(1) * grid_slots,
                 pout.stride(1),
                 pout.stride(2),
                 query_seq_len=query_length,

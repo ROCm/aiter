@@ -81,7 +81,7 @@ from flydsl.expr.typing import T
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-from .pa_decode.context import PaDecodeContext
+from .pa_decode.context import PaDecodeContext, xcd_query_ids
 from .pa_decode.op_merge import (
     MERGE_HEAD_DIM,
     MERGE_PARTITIONS,
@@ -278,6 +278,8 @@ def compile_pa_decode_tile(
     wave_pairs: bool = False,
     wave_dims: bool = False,
     causal: bool = True,
+    grid_slots: int | None = None,
+    bound_below_table_width: bool = True,
 ):
     """Select and cache a PA-decode kernel and launch wrapper.
 
@@ -329,6 +331,15 @@ def compile_pa_decode_tile(
     plan's ``reduce_info``, slot s runs packed task s and zero-fills sequence s
     when it owns no task, and ``pout`` is the output.
     ``work_capacity`` is a positive host integer matching the work plan.
+    ``grid_slots`` (gfx950 tile+reducer plans) is the leading plan slots a
+    context or window bound proves hold every task. When ``gfx950_trims_grid``
+    accepts it, the caller launches that many slots, slot-major, and strides
+    each KV head's partials by them (``query_splits`` and ``split_major`` of
+    the returned dict decide it); otherwise it launches ``work_capacity``.
+    ``bound_below_table_width=False`` says ``max_context_length`` is the block
+    table's width: the caller passed no bound, or one that reaches the width
+    (also an exact-width table bounded by its longest row); see
+    ``PaDecodeSchedule.select``.
     Positive ``sliding_window`` includes the query token.
     Plans cover the MTP window union; scores are masked per query row.
     ``causal=False`` lets every query row see the whole context; its window is
@@ -453,6 +464,8 @@ def compile_pa_decode_tile(
         mask_unowned_kv=mask_unowned_kv,
         causal=causal,
         direct_output=direct_output,
+        grid_slots=grid_slots,
+        bound_below_table_width=bound_below_table_width,
     )
     cached = _PA_DECODE_TILE_CACHE.get(schedule.cache_key)
     if cached is not None:
@@ -645,7 +658,12 @@ def compile_pa_decode_tile(
 
         # Skip cleared padding records: no scratch writes or Q loads.
         # This CTA-uniform guard keeps every task barrier convergent.
-        slot = fx.Int32(gpu.block_id("y" if traits.SPLIT_MAJOR else "x"))
+        remap = xcd_query_ids(traits)
+        slot = (
+            fx.Int32(gpu.block_id("y" if traits.SPLIT_MAJOR else "x"))
+            if remap is None
+            else remap[0]
+        )
         work = fx.recast_iter(fx.Int32, work_info_ptr)
         if const_expr(traits.DIRECT and traits.kv_dtype != MXFP4_KV_DTYPE):
             # One-partition plan, capacity == batch: slot s runs packed task s
@@ -923,16 +941,21 @@ def compile_pa_decode_tile(
     if architecture == "gfx950":
         # The leading arguments preload into the free user SGPRs (14 dwords on
         # gfx950), so the task skips a kernarg round trip.
-        pa_decode_tile_launch.compile_hints["llvm_options"] = {
+        llvm_options = {
             "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
             "amdgpu-kernarg-preload-count": min(16, AITER_FLYDSL_KERNARG_PRELOAD_COUNT),
         }
+        if traits.WIDE_KV_ILP_SCHED:
+            llvm_options["amdgpu-sched-strategy"] = "iterative-ilp"
+        pa_decode_tile_launch.compile_hints["llvm_options"] = llvm_options
     if traits.FP8_MTP4_LEAN or traits.WAVES_PER_EU_2:
         # Two CTAs per CU: hold the allocator to 256 registers per wave.
         pa_decode_tile_launch.compile_hints["waves_per_eu"] = 2
     compiled = {
         "launch": pa_decode_tile_launch,
         "kernel": pa_decode_tile_kernel,
+        "query_splits": traits.query_splits,
+        "split_major": traits.SPLIT_MAJOR,
     }
     return _PA_DECODE_TILE_CACHE.setdefault(traits.cache_key, compiled)
 
