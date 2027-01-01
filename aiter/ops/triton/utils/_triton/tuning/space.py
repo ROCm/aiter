@@ -44,6 +44,7 @@ SEARCH_SPACE = {
     "persistent": [True, False],
     "N_FIRST": [False, True],
     "TILE_MAJOR": [False, True],
+    "TILE_MAJOR_INTERLEAVED": [False, True],
     # triton gemm_a16w16: load the tile of B as [N, K] and transpose it in registers
     "LOAD_B_NK": [False, True],
     "FUSED_SPLITK": [False, True],

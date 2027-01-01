@@ -82,6 +82,11 @@ class KernelSpec:
     cta_split: Callable | None = None
     # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
     vector_tiles: bool = False
+    # A family can opt in to timing both TN layouts through its DEFAULT.json.
+    token_major_key: str | None = None
+
+    def time_both_layouts(self, backend, keys):
+        return backend == "triton" and self.token_major_key in keys
 
     def default_backend(self, arch):
         return "gluon" if arch in self.gluon_default_archs else "triton"
@@ -211,6 +216,7 @@ def add_splitk_block_size(config, K):
 
 @kernel(
     "BATCHED_GEMM-A16W16",
+    token_major_key="TILE_MAJOR_INTERLEAVED",
     dims=("B", "M", "N", "K"),
     gluon_archs=(
         "gfx1250",
@@ -222,7 +228,7 @@ def add_splitk_block_size(config, K):
     ),
     gluon_ignored_keys=("GROUP_SIZE_M", "matrix_instr_nonkdim"),
 )
-def batched_gemm_bf16(shape, backend):
+def batched_gemm_bf16(shape, backend, token_major=False):
     import torch
 
     from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import (
@@ -235,19 +241,28 @@ def batched_gemm_bf16(shape, backend):
     B, M, N, K = shape["B"], shape["M"], shape["N"], shape["K"]
     # compute_bound takes no bias
     x, w, bias, y = generate_batched_gemm_a16w16_inputs(
-        B, M, N, K, torch.bfloat16, output=True, add_bias=False
+        B, M, N, K, torch.bfloat16, output=True, add_bias=False, token_major=token_major
     )
 
     def call(config, x, w, bias, y):
         if backend == "triton":
             add_splitk_block_size(config, K)
+            # Explicit configs bypass the wrapper's installed-layout policy. The
+            # generator interleaves X and Y together, except at equal strides (B=1).
+            if config is not None and x.stride(0) < x.stride(1):
+                config["TILE_MAJOR"] = config.get("TILE_MAJOR", False) and config.get(
+                    "TILE_MAJOR_INTERLEAVED", False
+                )
         return gemm(
             x, w, bias=bias, dtype=torch.bfloat16, YQ=y, config=config, backend=backend
         )
 
     def should_skip(config):
         if backend != "gluon":
-            return False
+            # The wrapper ignores the interleaved flag when tile order is off.
+            return bool(
+                config.get("TILE_MAJOR_INTERLEAVED") and not config.get("TILE_MAJOR")
+            )
         block_k = config["BLOCK_SIZE_K"]
         num_buffers = config.get("NUM_BUFFERS", 2)
         k_tiles = cdiv(cdiv(K, config.get("NUM_KSPLIT", 1)), block_k)

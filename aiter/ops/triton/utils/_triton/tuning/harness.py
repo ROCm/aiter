@@ -22,6 +22,7 @@ Record fields:
   cu_num    CU count of the worker's device (get_config_cu_num()); null when it cannot be read
   is_tuned  baseline only: a specialized file served this shape
   us, us_min, us_max, tflops   per-launch time from graph replay (median, min, max)
+  layout_us per-layout medians when us, us_min and us_max are geometric means across layouts
   error     the exception text when status is error
   dur_s     wall time of the candidate
 """
@@ -30,6 +31,7 @@ import argparse
 import copy
 import gc
 import json
+import math
 import os
 import sys
 import time
@@ -103,6 +105,27 @@ def time_with_cuda_graph(call, config, copies, calls=24, replays=25):
     return times[len(times) // 2], times[0], times[-1]
 
 
+def prepare_layouts(spec, shape, backend, call, inputs, cold_mb, paired):
+    if not paired:
+        return [(call, make_cold_copies(inputs, cold_mb))]
+    token_call, token_inputs, _ = spec.setup(shape, backend, token_major=True)
+    return [
+        (call, make_cold_copies(inputs, cold_mb // 2)),
+        (token_call, make_cold_copies(token_inputs, cold_mb // 2)),
+    ]
+
+
+def time_layouts(layouts, config, calls, replays):
+    call, copies = layouts[0]
+    batch = time_with_cuda_graph(call, config, copies, calls, replays)
+    if len(layouts) == 1:
+        return batch, {}
+    call, copies = layouts[1]
+    token = time_with_cuda_graph(call, config, copies, calls, replays)
+    score = tuple(math.sqrt(b * t) for b, t in zip(batch, token))
+    return score, {"batch_major": round(batch[0], 3), "token_major": round(token[0], 3)}
+
+
 def gpu_alive():
     import torch
 
@@ -156,7 +179,8 @@ def benchmark(
     from aiter.ops.triton.utils.config_utils import get_config_cu_num
 
     keys, _, _ = load_defaults(spec, backend, cu_num)
-    copies = make_cold_copies(inputs, cold_mb)
+    paired = spec.time_both_layouts(backend, keys)
+    layouts = prepare_layouts(spec, shape, backend, call, inputs, cold_mb, paired)
     common = {
         "kernel": spec.name,
         "backend": backend,
@@ -170,7 +194,8 @@ def benchmark(
         dict(
             common,
             status="ready",
-            n_copies=len(copies),
+            n_copies=len(layouts[0][1]),
+            paired=paired,
             calls=calls,
             replays=replays,
             cold_mb=cold_mb,
@@ -194,9 +219,11 @@ def benchmark(
                 if explicit:
                     candidate = record["config"]
                 # otherwise candidate stays None: the wrapper's own installed-config path
-            median, low, high = time_with_cuda_graph(
-                call, candidate, copies, calls, replays
+            (median, low, high), times = time_layouts(
+                layouts, candidate, calls, replays
             )
+            if times:
+                record["layout_us"] = times
             record.update(
                 us=round(median, 3),
                 us_min=round(low, 3),
