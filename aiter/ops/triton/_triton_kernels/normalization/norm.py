@@ -221,6 +221,7 @@ def _fused_add_layernorm_kernel(
     )  # Stores residual_out
     _mean += _x_block.to(tl.float32)
     mean = tl.sum(_mean, axis=0) / n_cols
+    _x_block = _x_block.to(res_out_ptr.dtype.element_ty)  # as the store rounds it
 
     if loop_num > 0:
         # The loops below load the earlier blocks of residual_out back, and may split
