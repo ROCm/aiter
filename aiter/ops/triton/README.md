@@ -158,7 +158,7 @@ Tests use the same folders under `op_tests/triton_tests/`. Old flat imports
 | Tile lookup for ragged batches | `_triton_kernels/common/segment_tile.py` |
 | Gluon helpers: sigmoid, MXFP scale, RoPE | `_gluon_kernels/common/utils.py` |
 | Power-of-two scaling of a tile into fp16 range before an fp16 cast | `scale_to_fp16_range` in `_triton_kernels/common/fp16_range.py` (Triton) and `_gluon_kernels/common/utils.py` (Gluon) |
-| Device copy of a contiguous tensor in host code, without a PyTorch copy | `copy_into` in `_triton_kernels/common/tensor_copy.py` |
+| Device copy of a contiguous tensor in host code, without a PyTorch copy | `copy_into` and `copy_if_shared` in `utils/tensor_copy.py`, kernel in `_triton_kernels/common/tensor_copy.py` |
 | gfx950 multi-GPU Gluon helpers: polls, error records, peer stores | `_gluon_kernels/common/comms_gfx950.py` |
 | IPC buffers of a gfx950 Gluon multi-GPU op | `comms/ipc_buffers.py::IpcCommBuffers` |
 | Architecture checks | `utils/_triton/arch_info.py::get_arch` |

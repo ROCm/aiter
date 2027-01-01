@@ -8,10 +8,10 @@ from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._gluon_kernels.common.utils import scale_to_fp16_range
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
-from aiter.ops.triton._triton_kernels.common.tensor_copy import copy_into
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.device_info import get_num_xcds
 from aiter.ops.triton.utils.fast_launch import fast_launch
+from aiter.ops.triton.utils.tensor_copy import copy_if_shared
 
 SH_WS = gl.constexpr(gl.SwizzledSharedLayout(8, 1, 16, [1, 0]))
 SH_FLAT = gl.constexpr(gl.SwizzledSharedLayout(8, 1, 1, [1, 0]))
@@ -1488,11 +1488,11 @@ def gluon_k2_c(
         # CTA-wide check; with the scan in the launch a second launch costs more
         # than the scaling (MI355X, aiter#9977); a checkpoint can land in the state
         # cache the redo reads.
-        return k2_c_fast[grid](**kw)
-    # Run unscaled, then redo scaled only the programs whose state overflowed.
-    # The redo reads v after the first launch wrote out, which may share its memory.
-    if out.untyped_storage().data_ptr() == v_input.untyped_storage().data_ptr():
-        kw["v_input"] = copy_into(torch.empty_like(v_input), v_input)
+        k2_c_fast[grid](**kw)
+        return
+    # Run unscaled, then redo scaled only the programs whose state or output went
+    # non-finite. The redo reads v after the first launch wrote out.
+    kw["v_input"] = copy_if_shared(v_input, out)
     flags = torch.empty(grid[0] * grid[1], dtype=torch.int32, device=v_input.device)
     for attempt in (0, 1):
         k2_c_fast[grid](**kw, redo_flags=flags, ATTEMPT=attempt)

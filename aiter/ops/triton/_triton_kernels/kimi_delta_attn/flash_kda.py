@@ -64,7 +64,6 @@ import triton.language as tl
 
 from aiter.ops.triton._triton_kernels.common.fp16_range import scale_to_fp16_range
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
-from aiter.ops.triton._triton_kernels.common.tensor_copy import copy_into
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils import (
     CHUNK_DELTA_ATTN_TRITON_AUTOTUNE,
     autotune_cache_kwargs,
@@ -76,9 +75,11 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
     tensor_cache,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
+from aiter.ops.triton.utils.tensor_copy import copy_if_shared
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
 from aiter.utility.graph_alloc import (
     _capture_id,
@@ -418,6 +419,20 @@ def _seg_occupancy_class(num_segs: int) -> int:
     return max(1, num_segs).bit_length()
 
 
+_segment_repr = make_kernel_repr(
+    "_flash_kda_segment_kernel",
+    [
+        "BW",
+        "HAS_V",
+        "COMPUTE_OUTPUT",
+        "STORE_H_OUT",
+        "STORE_FINAL",
+        "PAGED_CACHE",
+        "ATTEMPT",
+    ],
+)
+
+
 @triton.autotune(
     configs=autotune_configs(
         "CHUNK_DELTA_ATTN", _K2_CONFIGS, default_config=_K2_DEFAULT_CONFIG
@@ -447,7 +462,7 @@ def _seg_occupancy_class(num_segs: int) -> int:
         ),
     }
 )
-@triton.jit
+@triton.jit(repr=_segment_repr)
 def _flash_kda_segment_kernel(
     ws_kd,
     ws_qd,
@@ -2036,15 +2051,13 @@ def flash_kda_fwd(
 
         if not launch_args["HAS_V"]:
             # Without v |u| <= 1 (unit-norm keys, beta and decay <= 1): no redo.
-            return _segment_fast[grid](W=W, **launch_args)
+            _segment_fast[grid](W=W, **launch_args)
+            return
         # The second launch redoes, scaled, only the programs the first flagged,
         # so the first keeps main's occupancy. It reads v after the first wrote out.
-        v_in, out = launch_args["v_input"], launch_args["out"]
-        if (
-            out is not None
-            and out.untyped_storage().data_ptr() == v_in.untyped_storage().data_ptr()
-        ):
-            launch_args["v_input"] = copy_into(torch.empty_like(v_in), v_in)
+        launch_args["v_input"] = copy_if_shared(
+            launch_args["v_input"], launch_args["out"]
+        )
         flags = torch.empty(
             triton.cdiv(W, _K2_MIN_BW) * num_segs * H, dtype=torch.int32, device=dev
         )
