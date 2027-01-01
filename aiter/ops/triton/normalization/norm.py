@@ -69,6 +69,8 @@ def _layernorm_forward_with_add(
         rstd,
         x.stride(0),
         y.stride(0),
+        res_in.stride(0),
+        res_out.stride(0),
         M,
         N,
         epsilon,
@@ -115,6 +117,7 @@ def _layernorm_backward(
         _db = None
 
     grid_bwd = (tile_num,)
+    # An expanded dy can have zero strides. Its layout can differ from both x and dx.
     _layernorm_bwd_dx_fused_triton[grid_bwd](
         dx,
         dy,
@@ -125,6 +128,10 @@ def _layernorm_backward(
         mu,
         rsigma,
         x.stride(0),
+        dy.stride(0),
+        dy.stride(1),
+        dx.stride(0),
+        dx.stride(1),
         N,
         NUM_ROWS=M,
         BLOCK_SIZE_N=BLOCK_SIZE,
@@ -159,6 +166,8 @@ def _layernorm_backward(
             mu,
             rsigma,
             x.stride(0),
+            dy.stride(0),
+            dy.stride(1),
             dw,
             db,
             M,
@@ -506,6 +515,8 @@ def layernorm2d_fwd_with_add_dynamicquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0),
+        residual_in.stride(0),
+        residual_out.stride(0),
         M,
         N,
         epsilon,
@@ -580,6 +591,8 @@ def layernorm2d_fwd_with_add_smoothquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0),
+        residual_in.stride(0),
+        residual_out.stride(0),
         M,
         N,
         epsilon,

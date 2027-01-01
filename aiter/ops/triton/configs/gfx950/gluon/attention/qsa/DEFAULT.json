@@ -1,0 +1,6 @@
+{
+    "sparse_paged_gqa": {
+        "max_splits": 32,
+        "workgroups_per_cu": 4
+    }
+}

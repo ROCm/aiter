@@ -16,6 +16,8 @@ import weakref
 import torch
 from flydsl.compiler.kernel_function import CompilationContext
 
+from aiter.jit.utils.build_targets import base_gfx_arch, is_gfx1250_family
+
 from .kernels.conv.conv3d_gfx950_utils import (
     BF16_BYTES,
     CONV_COMPILE_HINTS,
@@ -38,7 +40,7 @@ from .kernels.conv.conv3d_transpose import (
     TR_VEC,
     compile_transpose_ncdhw_ndhwc,
 )
-from .kernels.tensor_shim import _compile_and_keep
+from .kernels.tensor_shim import _compile_and_keep, _current_device
 
 # ---------------------------------------------------------------------------
 # Which cards this op runs on
@@ -55,7 +57,8 @@ def _check_supported_arch():
 
     # get_gfx matches the tuned table / tuner stamp; strip feature suffixes.
     gfx = get_gfx().split(":", 1)[0]
-    if gfx not in SUPPORTED_GFX:
+    # gfx1250-strict keeps the gfx1250 backend's TDM and bf16 16x16x32 WMMA.
+    if base_gfx_arch(gfx) not in SUPPORTED_GFX:
         raise RuntimeError(
             f"flydsl_conv_implicit requires one of {list(SUPPORTED_GFX)}, got {gfx}. "
             f"gfx950 uses mfma_f32_16x16x32_bf16 (TILE_K={TILE_K}); "
@@ -619,19 +622,24 @@ def _dispatch(exe, *args, stream=None):
     on top of its tensors (the transpose's ``s``); empty for every other kernel.
     The steady state calls the function the first launch got (the entry the
     cache loaded, or the JIT's when there is none) directly, as before the
-    cache.
+    cache. A JIT's function launches only on the GPU it was built on, so each GPU
+    keeps its own. The launch goes to the GPU of the output (``args[0]``), which
+    need not be the current one.
     """
-    cf = getattr(exe, "_cf", None)
-    if cf is not None:
-        cf(*args, *exe.extra_args, _as_stream(stream))
-        return
-    with CompilationContext.compile_hints(
-        getattr(exe, "compile_hints", CONV_COMPILE_HINTS)
-    ):
-        # None under COMPILE_ONLY (a prebuild): nothing was launched.
-        exe._cf = _compile_and_keep(
-            exe.launcher, *args, *exe.extra_args, _as_stream(stream)
-        )
+    with torch.cuda.device(args[0].device):
+        device = _current_device()
+        kept = exe.__dict__.setdefault("_cf_by_device", {})
+        cf = kept.get(device)
+        if cf is not None:
+            cf(*args, *exe.extra_args, _as_stream(stream))
+            return
+        with CompilationContext.compile_hints(
+            getattr(exe, "compile_hints", CONV_COMPILE_HINTS)
+        ):
+            # None under COMPILE_ONLY (a prebuild): nothing was launched.
+            kept[device] = _compile_and_keep(
+                exe.launcher, *args, *exe.extra_args, _as_stream(stream)
+            )
 
 
 def _ncdhw_to_ndhwc(x, stream):
@@ -646,7 +654,10 @@ def _ncdhw_to_ndhwc(x, stream):
     out = torch.empty((n, t, h, w, c), device=x.device, dtype=x.dtype)
     exe = compile_transpose_ncdhw_ndhwc(n, c, s)
     _dispatch(
-        exe, out, x, stream=torch.cuda.current_stream() if stream is None else stream
+        exe,
+        out,
+        x,
+        stream=torch.cuda.current_stream(x.device) if stream is None else stream,
     )
     return out
 
@@ -925,7 +936,7 @@ def _conv3d_impl(
     # gfx1250: separate TDM+WMMA backend (host pre-pad, NDHWC, C aligned to 32).
     # Use the already-normalized x / pad_mode / (pt,ph,pw) so asymmetric and
     # non-zero modes that were materialized above are not padded twice.
-    if _current_gfx() == "gfx1250":
+    if is_gfx1250_family(_current_gfx()):
         from .conv3d_gfx1250 import run_conv3d_gfx1250
 
         return run_conv3d_gfx1250(
@@ -977,7 +988,7 @@ def _conv3d_impl(
     c = groups * cgp
     crs = cgp * kt * kh * kw
 
-    launch_stream = torch.cuda.current_stream() if stream is None else stream
+    launch_stream = torch.cuda.current_stream(x.device) if stream is None else stream
     has_bias = bias is not None
     bias_arg = (
         bias.to(torch.float32).contiguous()
@@ -1000,37 +1011,39 @@ def _conv3d_impl(
         dyn_hw = _dyn_hw_ok(
             n, groups * _pad_channels(c_in // groups), d, h, w, k, npq, the_tile
         )
-        exe = compile_conv3d_implicit(
-            _implicit_param_from_problem(
-                n,
-                c_in,
-                d,
-                h,
-                w,
-                k,
-                kt,
-                kh,
-                kw,
-                st,
-                sh,
-                sw,
-                pt,
-                ph,
-                pw,
-                dt,
-                dh,
-                dw,
-                groups,
-                has_bias,
-                sk,
-                the_tile,
-                the_wgm,
-                out_ndhwc,
-                pad_mode,
-                dyn_hw,
-                block_rows=the_block_rows,
+        # compile_conv3d_implicit reads the XCD count of the current device.
+        with torch.cuda.device(x.device):
+            exe = compile_conv3d_implicit(
+                _implicit_param_from_problem(
+                    n,
+                    c_in,
+                    d,
+                    h,
+                    w,
+                    k,
+                    kt,
+                    kh,
+                    kw,
+                    st,
+                    sh,
+                    sw,
+                    pt,
+                    ph,
+                    pw,
+                    dt,
+                    dh,
+                    dw,
+                    groups,
+                    has_bias,
+                    sk,
+                    the_tile,
+                    the_wgm,
+                    out_ndhwc,
+                    pad_mode,
+                    dyn_hw,
+                    block_rows=the_block_rows,
+                )
             )
-        )
         _dispatch(exe, y, x_ndhwc, w_packed, bias_arg, stream=launch_stream)
         return y, sk
 

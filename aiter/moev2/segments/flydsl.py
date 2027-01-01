@@ -24,10 +24,12 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES, fhmoe_reduce_output_nbytes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
+    a16wmix_w_layout,
 )
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
@@ -114,6 +116,15 @@ def _is_flydsl_stage2(stage2: Callable) -> bool:
     return func is _flydsl_stage2_wrapper or getattr(func, "_is_flydsl_stage2", False)
 
 
+def _is_a8w4_gfx942_stage1(stage1: Callable) -> bool:
+    """Whether `stage1` runs a gfx942 a8w4 FlyDSL kernel (the `_g942` names), which
+    allocates and returns its own sorted bf16 intermediate."""
+    if getattr(stage1, "func", stage1) is not _flydsl_stage1_wrapper:
+        return False
+    kernel_name = getattr(stage1, "keywords", {}).get("kernelName", "")
+    return _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(kernel_name)
+
+
 def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:
     """Return whether stage2 reaches common runtime reduce resolution."""
     if not _is_flydsl_stage2(stage2):
@@ -126,9 +137,9 @@ def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:
             f"kernel, got {kernel_name!r}"
         )
     # The a16w-mix launcher returns before the environment override.
-    # MXFP4 and INT4 follow only their configured kernel mode. BF16 has no
-    # reduce epilogue and stays atomic, so AITER_FLYDSL_FORCE_REDUCE must
-    # not skip the output zero-init (the atomic would add into stale memory).
+    # MXFP4, INT4 and BF16 follow only their configured kernel mode, so
+    # AITER_FLYDSL_FORCE_REDUCE must not skip the output zero-init of an
+    # atomic name (the atomic would add into stale memory).
     return not (
         parsed.get("a_dtype") == "bf16"
         and parsed.get("b_dtype") in ("fp4", "int4", "bf16")
@@ -144,7 +155,7 @@ def stage2_uses_route_reduce(stage2: Callable) -> bool:
         if parsed is None:
             return False
         # The a16w-mix launcher honors explicit atomic/reduce table modes for
-        # both MXFP4 and INT4; sorting must allocate the matching output layout.
+        # MXFP4, INT4 and BF16; sorting must allocate the matching output layout.
         return parsed.get("mode", "atomic") == "reduce"
     if func is _opus_a8w4.opus_a8w4_stage2_wrapper:
         return _opus_a8w4.stage2_uses_route_reduce(stage2)
@@ -195,14 +206,26 @@ def _stage2_uses_fp8_route_output(
     """Return whether runtime reduce output uses packed FP8 value/scale rows."""
     if stage2_fp8 is None:
         stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
-    if not stage2_fp8 or return_per_slot:
-        return False
-    if not _stage2_honors_runtime_reduce_override(stage2):
+    if return_per_slot or not _stage2_honors_runtime_reduce_override(stage2):
         return False
     kernel_name = getattr(stage2, "keywords", {}).get("kernelName", "")
     parsed = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name)
     assert parsed is not None
+    if not stage2_fp8 and parsed.get("route_out_dtype") != "fp8":
+        return False
     return parsed.get("b_dtype") in ("fp4", "fp8")
+
+
+def _flydsl_v2_stage2_fp8_route_out(
+    cfg: dict | None, stage2_fp8: bool | None = None
+) -> bool:
+    """Return whether a parsed v2 GEMM2 name writes FP8 route rows; `stage2_fp8`
+    (None: AITER_FLYDSL_STAGE2_FP8) selects them for every reduce name."""
+    if cfg is None or cfg["epilog"] != "reduce":
+        return False
+    if stage2_fp8 is None:
+        stage2_fp8 = _flydsl_stage2_fp8_enabled()
+    return cfg["out_dtype"] == "fp8" or stage2_fp8
 
 
 def _flydsl_route_output_nbytes(
@@ -295,6 +318,8 @@ def _flydsl_stage1_wrapper(
     fused_shared_w1=None,
     fused_shared_w1_scale=None,
     shared_inter_bf16=None,
+    block_m: int | None = None,
+    gate_mode: str | None = None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -304,8 +329,21 @@ def _flydsl_stage1_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
+    # A16W4 stage 1 reads one expert ID per M tile. A different sort
+    # block can make it read the wrong expert's weights and bias.
+    if (
+        kernelName.startswith("flydsl_moe1_abf16_wfp4_")
+        and block_m is not None
+        and int(block_m) != parsed["tile_m"]
+    ):
+        raise ValueError(
+            f"FlyDSL stage1 sorting layout mismatch: moe_sorting uses "
+            f"block_m={block_m}, but {kernelName} expects {parsed['tile_m']}"
+        )
     if out_dtype is not None:
         parsed = {**parsed, "out_dtype": out_dtype}
+    if gate_mode is not None:
+        parsed = {**parsed, "gate_mode": gate_mode}
     if activation == ActivationType.Swiglu:
         act = "swiglu"
     elif activation == ActivationType.Situv2:
@@ -360,6 +398,11 @@ def _flydsl_stage1_wrapper(
     )
 
 
+def _check_reduction_routes(a_dtype: torch.dtype, w_dtype: torch.dtype) -> bool:
+    # Check the original activations. A4W4 may also use FP8 between stages.
+    return w_dtype == dtypes.fp4x2 and a_dtype in (dtypes.fp4x2, dtypes.fp8)
+
+
 def _flydsl_stage2_wrapper(
     inter_states,
     w1,
@@ -388,6 +431,7 @@ def _flydsl_stage2_wrapper(
     force_reduce=None,
     stage2_fp8=None,
     requires_reduce=None,
+    zeroed_routes: torch.Tensor | None = None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -415,7 +459,8 @@ def _flydsl_stage2_wrapper(
             f"sort_block_m={effective_sort_block_m}. Select a kernel with "
             f"_sbm{int(block_m)}."
         )
-    return moe_kernels.flydsl_moe_stage2(
+    return moe_kernels._flydsl_moe_stage2_impl(
+        zeroed_routes=zeroed_routes,
         inter_states=inter_states,
         w2=w2,
         sorted_token_ids=sorted_token_ids,
@@ -448,6 +493,7 @@ def _flydsl_stage2_wrapper(
         topk_ids=topk_ids,
         skip_dropped_routes=skip_dropped_routes,
         use_valid_token_count=use_valid_token_count,
+        fp8_route_out=parsed.get("route_out_dtype") == "fp8",
         fused_shared_w2=fused_shared_w2,
         fused_shared_w2_scale=fused_shared_w2_scale,
         shared_inter_bf16=shared_inter_bf16,
@@ -489,6 +535,7 @@ def _stage2_scratch(slot, shape, dtype, device):
     buf = _STAGE2_SCRATCH.get(key)
     if buf is None or buf.numel() < nbytes:
         _STAGE2_SCRATCH.pop(key, None)
+        del buf  # Drop the local reference before allocating the larger buffer.
         buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
         _STAGE2_SCRATCH[key] = buf
     return buf[:nbytes].view(dtype).view(shape)
@@ -585,6 +632,8 @@ def _flydsl_v2_stage2_wrapper(
     scatter_intermediate=None,
     stage2_fp8=None,
     mxfp4_intermediate=None,
+    clear_unwritten_routes: bool = False,
+    zeroed_routes: torch.Tensor | None = None,
     **_kwargs,
 ):
     """``scatter_intermediate``: None (the default) or a dict. With a dict and the
@@ -668,9 +717,22 @@ def _flydsl_v2_stage2_wrapper(
             f"(model_dim={model_dim_runtime}, topk={topk})"
         )
     target = out
-    _s2_fp8_inter = epilog == "reduce" and stage2_fp8
-    if _s2_fp8_inter:
-        _s2_fp8_inter = sorted_weights is not None and topk_weights is not None
+    if cfg["out_dtype"] not in ("bf16", "fp8") or (
+        cfg["out_dtype"] == "fp8" and epilog != "reduce"
+    ):
+        raise ValueError(
+            f"FlyDSL v2 GEMM2 {kernelName}: out_dtype must be bf16, or fp8 "
+            "with epilog='reduce'"
+        )
+    _s2_fp8_inter = _flydsl_v2_stage2_fp8_route_out(cfg, stage2_fp8)
+    if _s2_fp8_inter and (sorted_weights is None or topk_weights is None):
+        if cfg["out_dtype"] == "fp8":
+            raise ValueError(
+                f"FlyDSL v2 GEMM2 {kernelName} applies the route weights in the "
+                "reduction and requires sorted_weights and topk_weights "
+                "(doweight_stage1=0)"
+            )
+        _s2_fp8_inter = False
     # AITER_MXFP4_INTERMEDIATE: the same deferred-weight route rows, values in MXFP4.
     _s2_fp4_inter = (
         not _s2_fp8_inter
@@ -717,43 +779,48 @@ def _flydsl_v2_stage2_wrapper(
 
             if model_dim_runtime % FP8OUT_SCALE_BLK_MIN != 0:
                 raise ValueError(
-                    "AITER_FLYDSL_STAGE2_FP8 requires model_dim to be divisible "
+                    "FP8 route output requires model_dim to be divisible "
                     f"by {FP8OUT_SCALE_BLK_MIN}"
                 )
             _fp8_scale_blk = fp8out_scale_blk(model_dim_runtime)
             _fp8_pitch_align = FP8OUT_PITCH_ALIGN
 
-            target = _stage2_scratch(
-                "target",
-                (
-                    token_num * topk,
-                    fp8out_row_bytes(
-                        model_dim_runtime,
-                        scale_blk=_fp8_scale_blk,
-                        pitch_align=_fp8_pitch_align,
-                    ),
+            shape = (
+                token_num * topk,
+                fp8out_row_bytes(
+                    model_dim_runtime,
+                    scale_blk=_fp8_scale_blk,
+                    pitch_align=_fp8_pitch_align,
                 ),
-                torch.uint8,
-                out.device,
             )
         elif _s2_fp4_inter:
             from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp4out_row_bytes
 
-            target = _stage2_scratch(
-                "target",
-                (token_num * topk, fp4out_row_bytes(model_dim_runtime)),
-                torch.uint8,
-                out.device,
-            )
+            shape = (token_num * topk, fp4out_row_bytes(model_dim_runtime))
         else:
-            target = _stage2_scratch(
-                "target", (token_num, topk, model_dim_runtime), out.dtype, out.device
-            )
-        if expert_mask is not None:
-            # EP sorting omits remote and fake routes, so GEMM2 intentionally
-            # leaves their per-route slots unwritten. Zero them before the
-            # masked reduction to prevent speculative loads of stale NaN data.
-            target.zero_()
+            shape = (token_num, topk, model_dim_runtime)
+        dtype = torch.uint8 if _defer_w else out.dtype
+        if zeroed_routes is not None:
+            from aiter.ops.flydsl.moe_kernels import _zeroed_route_view
+
+            target = _zeroed_route_view(zeroed_routes, shape, dtype)
+        else:
+            target = _stage2_scratch("target", shape, dtype, out.device)
+            if expert_mask is not None:
+                # EP sorting also omits remote experts.
+                target.zero_()
+            elif clear_unwritten_routes:
+                from aiter.ops.flydsl.moe_kernels import _clear_incomplete_rows
+
+                _clear_incomplete_rows(
+                    target,
+                    topk_ids,
+                    num_valid_ids,
+                    token_num,
+                    topk,
+                    num_experts,
+                    use_valid_token_count,
+                )
     mxfp4_moe_gemm2(
         inter_sorted_quant=_mxfp4_scale_u8(inter_states),
         inter_sorted_shuffled_scale=_mxfp4_scale_u8(a2_scale),
@@ -851,6 +918,11 @@ def _flydsl_v2_stage2_wrapper(
 
 
 def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=None):
+    # FlyDSL's fp8-activation stage-1 kernels (MXFP4 and MXFP8 weights) read the
+    # gate/up-interleaved preshuffle only: the registry builds each of them with
+    # gate_mode "interleave" (the "_gui" names), whatever w1 is tagged with.
+    if q_dtype_a == dtypes.fp8 and gate_mode != GateMode.INTERLEAVE:
+        return False
     if gate_up_interleave is not None:
         return (gate_up_interleave is False and gate_mode == GateMode.SEPARATED) or (
             gate_up_interleave is True and gate_mode == GateMode.INTERLEAVE
@@ -860,8 +932,166 @@ def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=
     ) or (q_dtype_a == dtypes.fp8 and gate_mode == GateMode.INTERLEAVE)
 
 
+def _a16w4_port_w_layout(activation):
+    """w_layout the a16w-mix port compiles for this activation, or None.
+
+    None means this activation is not the a16w4 SiTUv2 route. The string comes
+    from a16wmix_w_layout, which is also what the port is launched with.
+    """
+    if ActivationType(activation) != ActivationType.Situv2:
+        return None
+    return a16wmix_w_layout()
+
+
+def _a16w4_w1_layout_unsupported(
+    activation, gate_mode, gate_up_interleave, scale_gate_up_interleave=None
+):
+    """Why the a16w-mix port cannot read this w1, or None.
+
+    The SiTUv2 port reads separated gate/up (GGUU) w1 and w1_scale, the layout of
+    shuffle_weight_a16w4(w1, 16, False) and shuffle_scale_a16w4(w1_scale, E, False).
+    It ignores gate_mode, so gate_mode=INTERLEAVE contradicts the layout it reads
+    and is rejected too. gate_up_interleave and scale_gate_up_interleave are the
+    tags of w1 and w1_scale. An untagged w1 and w1_scale (None) with SEPARATED keep
+    running: the bytes of a GUGU shuffle are not detectable.
+
+    caller_gugu below is true if any signal says GUGU. That is right for
+    the separated port only. A port that reads GUGU would have to accept a w1
+    only when gate_mode is INTERLEAVE and both tags are True, so the
+    port_gugu branch is not a ready-made rule for it.
+    """
+    layout = _a16w4_port_w_layout(activation)
+    if layout is None:
+        return None
+    caller_gugu = (
+        GateMode(gate_mode) == GateMode.INTERLEAVE
+        or gate_up_interleave is True
+        or scale_gate_up_interleave is True
+    )
+    port_gugu = layout == "guinterleave"
+    if caller_gugu == port_gugu:
+        return None
+    if port_gugu:
+        return (
+            "separated (GGUU) w1; the a16w4 SiTUv2 kernel reads the "
+            "gate/up-interleaved layout"
+        )
+    if gate_up_interleave is True or scale_gate_up_interleave is True:
+        tagged = "w1" if gate_up_interleave is True else "w1_scale"
+        return (
+            f"{tagged} is tagged gate_up_interleave=True (gate/up-interleaved); "
+            "the a16w4 SiTUv2 kernel reads separated gate/up, prepare w1 and "
+            "w1_scale with shuffle_weight_a16w4(w1, 16, False) and "
+            "shuffle_scale_a16w4(w1_scale, E, False)"
+        )
+    return (
+        "gate_mode=INTERLEAVE asks for gate/up-interleaved w1; the a16w4 SiTUv2 "
+        "kernel reads separated gate/up and ignores gate_mode, pass "
+        "gate_mode=SEPARATED"
+    )
+
+
+def _fp8_gate_up_unsupported(
+    arch, q_type, q_dtype_a, q_dtype_w, gate_mode, gate_up_interleave=None
+):
+    """fp8 activations into MXFP4 or MXFP8 weights on gfx950 whose gate/up layout
+    FlyDSL's fp8 stage 1 does not read. Past that fallback only CK is left, which has
+    no kernel for them there: CK2stages builds no fp8-activation MXFP4 instance and its
+    MXFP8 module does not compile, and CK-Tile builds no fp8-activation split-K. Tuned
+    MXMOE rows, which read either layout, still run them."""
+    return (
+        arch == "gfx950"
+        and q_type == QuantType.per_1x32
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w in (dtypes.fp4x2, dtypes.fp8)
+        and not _flydsl_mxfp4_layout_is_compatible(
+            q_dtype_a, gate_mode, gate_up_interleave
+        )
+    )
+
+
+def _opus_a8w4_stage1_layout_mismatch(gate_mode, gate_up_interleave=None):
+    """Why an Opus a8w4 stage 1 cannot read this call's w1, or None. It takes no
+    gate_mode and reads the gate/up-interleaved preshuffle only, and the tuned tables
+    have no gate_mode column, so a tuned row may name it for separated gate/up."""
+    if gate_mode == GateMode.INTERLEAVE and gate_up_interleave in (None, True):
+        return None
+    return (
+        f"it reads {GateMode.INTERLEAVE.value} gate/up weights, got "
+        f"gate_mode={gate_mode.value!r} and gate_up_interleave={gate_up_interleave}"
+    )
+
+
+def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=None):
+    """Why FlyDSL stage 1 `kernel_name` cannot read this call's w1, or None.
+
+    It reads w1 in the gate/up layout of its registry entry (the fp8-activation "_gui"
+    kernels: interleaved) whatever gate_mode the call passes, and the tuned tables
+    have no gate_mode column, so a tuned row may name a kernel for the other layout.
+    """
+    params = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name) or {}
+    # The gfx942 a8w4 ("_g942") kernels read w1 relaid by shuffle_weight_a8w4_gfx942,
+    # which refuses interleaved gate/up, and check_a8w4_gfx942_inputs refuses any
+    # other w1, so their layout is checked where the weights are relaid.
+    if _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(params):
+        return None
+    kernel_gate_mode = params.get("gate_mode")
+    if kernel_gate_mode not in (GateMode.SEPARATED.value, GateMode.INTERLEAVE.value):
+        return None
+    kernel_interleave = kernel_gate_mode == GateMode.INTERLEAVE.value
+    if kernel_interleave == (gate_mode == GateMode.INTERLEAVE) and (
+        gate_up_interleave in (None, kernel_interleave)
+    ):
+        return None
+    return (
+        f"it reads {kernel_gate_mode} gate/up weights, got "
+        f"gate_mode={gate_mode.value!r} and gate_up_interleave={gate_up_interleave}"
+    )
+
+
+def _a16w4_flydsl_row_takes_bias(
+    gfx: str,
+    kn1: str,
+    kn2: str,
+    activation: ActivationType,
+    has_stage2_bias: bool,
+    fully_shuffled: bool,
+    out_dtype: torch.dtype,
+    doweight_stage1: bool,
+) -> bool:
+    """Whether a tuned a16w4 FlyDSL row serves a call with a per-expert bias.
+
+    Both weights must be preshuffled. The a16w4 (`abf16_wfp4`) stage 1 adds
+    bias1. Stage 2 adds bias2 before applying the route weight and writing BF16.
+    fused_moe hands a bias to the stages only for Swiglu, so any other activation
+    would run the row without it.
+    """
+    return (
+        gfx == "gfx950"
+        and fully_shuffled
+        and out_dtype == dtypes.bf16
+        and not doweight_stage1
+        and kn1.startswith("flydsl_moe1_abf16_wfp4_")
+        and activation == ActivationType.Swiglu
+        and (not has_stage2_bias or kn2.startswith("flydsl_moe2_abf16_wfp4_"))
+    )
+
+
 def _needs_swiglu_bias_support(dtype, quant_type):
     return dtype in [dtypes.bf16, dtypes.fp16] and quant_type == QuantType.per_1x32
+
+
+def _a16w4_reads_interleaved_w1(activation, gate_mode, gate_up_interleave=None):
+    """Whether the a16w4 FlyDSL stage 1 reads gate/up-interleaved W1 for this call.
+
+    It reads separated W1 (w_layout="standard"); SiLU calls with interleaved W1
+    (shuffle_weight_a16w4(w1, 16, True)) use its w_layout="guinterleave" variant.
+    """
+    return (
+        activation == ActivationType.Silu
+        and gate_mode == GateMode.INTERLEAVE
+        and gate_up_interleave is not False
+    )
 
 
 def _can_reroute_mxfp4_to_flydsl(
@@ -878,18 +1108,152 @@ def _can_reroute_mxfp4_to_flydsl(
     doweight_stage1,
     gate_mode,
     gate_up_interleave=None,
+    is_ep=False,
 ):
-    """Whether the heuristic FlyDSL path accepts this MXFP4 shape and layout."""
+    """Whether the heuristic FlyDSL path accepts this MXFP4 shape and layout.
+
+    SiLU calls with an expert mask (`is_ep`) are not taken: the a16w4 kernels do not
+    run it, and CK-Tile's split-K does at the smallest token counts."""
     return (
         dtype == dtypes.bf16
         and q_type == QuantType.per_1x32
         and q_dtype_w == dtypes.fp4x2
         and q_dtype_a == dtypes.bf16
-        and activation == ActivationType.Swiglu
+        and (
+            activation == ActivationType.Swiglu
+            or (activation == ActivationType.Silu and not is_ep)
+        )
         and inter_dim % 128 == 0
         and model_dim % 256 == 0
-        and _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave)
+        and (
+            _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave)
+            or _a16w4_reads_interleaved_w1(activation, gate_mode, gate_up_interleave)
+        )
         and is_shuffled
         and use_g1u1
         and not doweight_stage1
     )
+
+
+def _a16w4_flydsl_route(
+    *,
+    model_dim,
+    inter_dim,
+    dtype,
+    q_dtype_a,
+    q_dtype_w,
+    q_type,
+    activation,
+    is_shuffled,
+    use_g1u1,
+    doweight_stage1,
+    gate_mode,
+    gate_up_interleave=None,
+    is_ep=False,
+):
+    """The a16w4 FlyDSL route `fused_moe` takes for a bf16-activation MXFP4 call, or None.
+
+    "SiTUv2", "Swiglu" (re-routed off CK-Tile for inter_dim % 256 != 0) or "SiLU"
+    (gfx950, without expert mask: those calls keep the route they had). The legacy
+    `_fused_moe_impl` and moev2's `a16w4_unsupported` then reject what the kernels
+    cannot run (arch, bias, expert masking, layout).
+    """
+    if (
+        q_dtype_a != dtypes.bf16
+        or q_dtype_w != dtypes.fp4x2
+        or q_type != QuantType.per_1x32
+    ):
+        return None
+    if activation == ActivationType.Situv2:
+        return "SiTUv2"
+    if activation == ActivationType.Swiglu and inter_dim % 256 != 0:
+        route = "Swiglu"
+    elif activation == ActivationType.Silu and get_gfx_runtime() == "gfx950":
+        route = "SiLU"
+    else:
+        return None
+    takes = _can_reroute_mxfp4_to_flydsl(
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        dtype=dtype,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=q_dtype_w,
+        q_type=q_type,
+        activation=activation,
+        is_shuffled=is_shuffled,
+        use_g1u1=use_g1u1,
+        doweight_stage1=doweight_stage1,
+        gate_mode=gate_mode,
+        gate_up_interleave=gate_up_interleave,
+        is_ep=is_ep,
+    )
+    return route if takes else None
+
+
+def _a16w4_route_takes_bias(route, arch, gate_mode):
+    """Whether the a16w4 FlyDSL `route` runs a per-expert bias: only SwiGLU hands it to
+    the stages, with separated weights, and its largest default tile needs 128 KiB of
+    LDS, more than gfx942 provides."""
+    return route == "Swiglu" and arch == "gfx950" and gate_mode == GateMode.SEPARATED
+
+
+def supports_a16w4_moe(
+    *,
+    activation,
+    model_dim,
+    inter_dim,
+    gate_mode=GateMode.SEPARATED,
+    dtype=dtypes.bf16,
+    has_bias=False,
+    has_expert_mask=False,
+) -> bool:
+    """Whether `fused_moe` runs this MXFP4 MoE with bf16 activations (a16w4) on this GPU.
+
+    The call is `fused_moe(..., activation=activation, quant_type=QuantType.per_1x32,
+    quant_dtype_a=dtypes.bf16, gate_mode=gate_mode)` with fp4x2 weights prepared by
+    `shuffle_weight_a16w4` / `shuffle_scale_a16w4` (W1 gate/up-interleaved when
+    `gate_mode` is INTERLEAVE), g1u1 W1, `doweight_stage1=False` and a `dtype` output,
+    `has_bias` for per-expert biases and `has_expert_mask` for an expert mask. True
+    when every token count runs with neither operand quantized, on the a16w4 FlyDSL
+    kernels: SiTUv2, Swiglu with inter_dim % 256 != 0 and, on gfx950, SiLU, within the
+    shapes those kernels take (inter_dim % 128 == 0, model_dim % 256 == 0). SiLU with
+    interleaved W1 runs its smallest batches on CK-Tile's split-K, in bf16 too. False
+    when `fused_moe` would quantize the activations or raise, and for Swiglu with
+    inter_dim % 256 == 0, which runs on CK-Tile. With `has_bias`, True only for Swiglu
+    with separated W1 on gfx950. `resolve_activation_dtype` answers which activation
+    dtype `fused_moe` picks when `quant_dtype_a` is not given.
+    """
+    try:
+        activation = ActivationType(activation)
+        gate_mode = GateMode(gate_mode)
+    except (TypeError, ValueError):
+        return False  # not an activation or a gate mode
+    interleaved = gate_mode == GateMode.INTERLEAVE
+    route = _a16w4_flydsl_route(
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        dtype=dtype,
+        q_dtype_a=dtypes.bf16,
+        q_dtype_w=dtypes.fp4x2,
+        q_type=QuantType.per_1x32,
+        activation=activation,
+        is_shuffled=True,
+        use_g1u1=True,
+        doweight_stage1=False,
+        gate_mode=gate_mode,
+        gate_up_interleave=interleaved,
+        is_ep=has_expert_mask,
+    )
+    arch = get_gfx_runtime()
+    if route is None or has_expert_mask or arch not in ("gfx942", "gfx950"):
+        return False
+    if has_bias and not _a16w4_route_takes_bias(route, arch, gate_mode):
+        return False
+    if route == "SiTUv2":
+        return (
+            dtype in (dtypes.bf16, dtypes.fp16)
+            and not interleaved
+            and inter_dim % 128 == 0
+            and model_dim % 256 == 0
+        )
+    return True
