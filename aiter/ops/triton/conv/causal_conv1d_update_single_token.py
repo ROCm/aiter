@@ -277,6 +277,11 @@ def fused_reshape_causal_conv1d_update_single_token(
     BLOCK_Z = 512
     num_program_write_z = triton.cdiv(num_v_heads * head_v_dim, BLOCK_Z)
 
+    config = get_conv_config(
+        "FUSED_RESHAPE_CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN",
+        shape_key=f"B={batch},D={dim},T={seqlen},W={width},{x.dtype}",
+    )
+
     def grid(META):
         return (
             batch,
@@ -334,8 +339,8 @@ def fused_reshape_causal_conv1d_update_single_token(
         IS_APC_ENABLED=block_idx_last_scheduled_token is not None,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
         INTERLEAVED_QKVZ=interleaved,
+        **config,
     )
     if unsqueeze:
         out = out.squeeze(-1)

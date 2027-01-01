@@ -590,3 +590,50 @@ def test_causal_conv1d_update_single_token_config_per_arch(
         assert cfg["num_warps"] == expected_warps
     finally:
         ccu._get_conv_config_cached.cache_clear()
+
+
+@cuda_ok
+@pytest.mark.parametrize("batch", [128, 256])
+@pytest.mark.parametrize("layout", ["flat", "interleaved"])
+def test_fused_reshape_causal_conv1d_bf16(batch, layout):
+    torch.manual_seed(0)
+    kwargs = {"device": "cuda", "dtype": torch.bfloat16}
+    q, k = torch.randn(2, batch, 16, 128, **kwargs)
+    v, z = torch.randn(2, batch, 16, 256, **kwargs)
+    b, a = torch.randn(2, batch, 16, 2, **kwargs)
+    qkv = torch.cat([t.flatten(1) for t in (q, k, v)], dim=1)
+    if layout == "flat":
+        x = torch.cat((qkv, z.flatten(1)), dim=1)
+        ba = torch.cat((b.flatten(1), a.flatten(1)), dim=1)
+    else:
+        x = torch.cat((q, k, v, z), dim=2).flatten(1)
+        ba = torch.cat((b, a), dim=2).flatten(1)
+    weight = torch.randn(8192, 4, **kwargs)
+    state = torch.randn(batch, 3, 8192, **kwargs).transpose(1, 2)
+    window = torch.cat((state, qkv.unsqueeze(-1)), dim=-1)
+    expected = torch.nn.functional.silu((window.float() * weight.float()).sum(-1))
+    z_out = torch.empty(batch, 32, 128, **kwargs)
+    core = torch.ones_like(z_out)
+
+    out, b_out, a_out = fused_reshape_causal_conv1d_update_single_token(
+        x,
+        batch,
+        16,
+        32,
+        128,
+        128,
+        ba,
+        z_out,
+        core,
+        state,
+        weight,
+        activation="silu",
+        qkvz_layout=layout,
+    )
+
+    torch.testing.assert_close(out, expected.bfloat16(), rtol=1e-2, atol=6e-2)
+    torch.testing.assert_close(state, window[..., 1:], rtol=0, atol=0)
+    torch.testing.assert_close(b_out, b.flatten(1), rtol=0, atol=0)
+    torch.testing.assert_close(a_out, a.flatten(1), rtol=0, atol=0)
+    torch.testing.assert_close(z_out, z.view_as(z_out), rtol=0, atol=0)
+    assert torch.count_nonzero(core) == 0
