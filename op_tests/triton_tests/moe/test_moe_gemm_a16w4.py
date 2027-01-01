@@ -3,6 +3,7 @@
 
 import os
 from dataclasses import dataclass, fields
+from functools import lru_cache
 
 import pytest
 import torch
@@ -21,7 +22,7 @@ from aiter.ops.triton.moe.quant_moe import downcast_to_mxfp
 
 # target-specific utilities
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.ops.triton.utils.shuffle import shuffle_scale_moe
+from aiter.ops.triton.utils.shuffle import gfx942_tile_major_pack, shuffle_scale_moe
 from aiter.ops.triton.utils.types import str_to_torch_dtype
 from op_tests.triton_tests.moe.moe_test_utils import assert_close
 from op_tests.triton_tests.utils.mxfp_ref import upcast_from_mxfp
@@ -264,6 +265,92 @@ def test_op(
         backend=backend,
     )
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
+
+
+_TILE_MAJOR_EXPERTS = 32
+
+
+@lru_cache(maxsize=1)
+def _dsv41_experts(tp):
+    """Routed experts of one DeepSeek-V4.1 TP rank (hidden 5120, intermediate
+    2304 / tp), 32 of them: the tile-major copy that the kernel reads and the
+    plain column-major mxfp4 tensors for the torch reference, from the same
+    random bytes."""
+    e, hidden, inter = _TILE_MAJOR_EXPERTS, 5120, 2304 // tp
+    dev, u8 = "cuda", torch.uint8
+    gate_up = torch.randint(0, 256, (e, 2 * inter, hidden // 2), dtype=u8, device=dev)
+    gate_up_s = torch.randint(
+        117, 123, (e, 2 * inter, hidden // 32), dtype=u8, device=dev
+    )
+    down = torch.randint(0, 256, (e, hidden, inter // 2), dtype=u8, device=dev)
+    down_s = torch.randint(119, 125, (e, hidden, inter // 32), dtype=u8, device=dev)
+    tiled = (
+        gfx942_tile_major_pack(gate_up, gate_up_s, scale_rounds=True),
+        gfx942_tile_major_pack(down, down_s, scale_rounds=False),
+    )
+    plain = tuple(t.transpose(1, 2) for t in (gate_up, gate_up_s, down, down_s))
+    return tiled, plain
+
+
+# m values whose routing (32 experts, top-6) lands on the four gfx942 block_m tables
+_TILE_MAJOR_M = [1, 128, 256, 1024]
+
+
+@pytest.mark.parametrize("m", _TILE_MAJOR_M)
+@pytest.mark.parametrize("tp", [4, 8])
+def test_op_gfx942_tile_major(tp, m):
+    """w_layout="GFX942_TILE_MAJOR" reads the unpadded tile-major copy and
+    matches the torch reference, for w13 with SwiGLU and for w2 with gammas and
+    the top-k combine. The m values exercise the four gfx942 block_m tables.
+    TP4 w2 rows end in a 32-byte K step, TP8 w2 rows in a 16-byte one. SwiGLU
+    runs without a clamp (limit=None): the clamp's inline-asm clip() is a
+    separate issue and would make this a test of clip() instead of the layout."""
+    if arch_info.get_arch() != _TUNED_ARCH:
+        pytest.skip("the gfx942 tables give the padded and unpadded shapes one tile")
+    torch.manual_seed(0)
+    tiled, plain = _dsv41_experts(tp)
+    (t13, t13_s, swz13), (t2, t2_s, swz2) = tiled
+    p13, p13_s, p2, p2_s = plain
+    logits = torch.randn((m, _TILE_MAJOR_EXPERTS), dtype=torch.float16, device="cuda")
+    rdata, gindx, sindx = routing(logits, 6)
+    x = torch.randn((m, 5120), dtype=torch.bfloat16, device="cuda")
+    common = (None, None, None, rdata)
+
+    h_t = moe_gemm_a16w4(
+        x,
+        t13,
+        None,
+        t13_s,
+        *common,
+        gather_indx=gindx,
+        swizzle_mx_scale=swz13,
+        w_layout="GFX942_TILE_MAJOR",
+        apply_swiglu=True,
+        alpha=1.0,
+        limit=None,
+        swiglu_add_residual=False,
+    )
+    r13 = upcast_from_mxfp(p13, p13_s, torch.bfloat16, axis=1)
+    h_ref = moe_gemm_torch(
+        x, r13, None, rdata, gindx, None, None, True, 1.0, None, False
+    )
+    assert_close(h_ref, h_t, maxtol=4e-1, rmstol=4e-2)
+
+    gammas = rdata.gate_scal
+    y_t = moe_gemm_a16w4(
+        h_t,
+        t2,
+        None,
+        t2_s,
+        *common,
+        scatter_indx=sindx,
+        gammas=gammas,
+        swizzle_mx_scale=swz2,
+        w_layout="GFX942_TILE_MAJOR",
+    )
+    r2 = upcast_from_mxfp(p2, p2_s, torch.bfloat16, axis=1)
+    y_ref = moe_gemm_torch(h_t, r2, None, rdata, None, sindx, gammas)
+    assert_close(y_ref, y_t, maxtol=4e-1, rmstol=4e-2)
 
 
 def _ep_setup(
