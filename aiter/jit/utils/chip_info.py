@@ -483,7 +483,7 @@ def get_num_compute_partitions() -> int | None:
     disagree, and in an AOT replay. An AOT replay describes no GPU of this
     node. Does not start HIP.
     """
-    if os.getenv("AITER_AOT_REPLAY") == "1":
+    if aot_replay_arch() is not None:
         return None
     gpus: dict[str, list[int]] = {}  # num_xcc of each KFD node, by PCI device
     hidden = False
