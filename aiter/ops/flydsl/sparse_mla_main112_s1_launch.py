@@ -25,8 +25,14 @@ from .kernels.sparse_mla_main112_s1_pipeline_core import (
 from .kernels.sparse_mla_main112_s1_raw_core import (
     build_sparse_mla_main112_s1_raw as _raw_builder,
 )
+from .kernels.sparse_mla_main112_s1_small_core import (
+    build_sparse_mla_main112_s1 as _small_builder,
+)
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
-from .sparse_mla_primary_dispatch import main112_default_api_enabled
+from .sparse_mla_primary_dispatch import (
+    main112_default_api_enabled,
+    main112_small_default_api_enabled,
+)
 
 # Resolve the optional Torch API once; never cache a live stream handle.
 _MAIN112_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
@@ -253,7 +259,7 @@ def clear_public_compiled_cache():
 
 
 def prewarm_sparse_mla_main112_s1(device):
-    """Compile both default/fallback specializations before capture or timing.
+    """Compile default/fallback specializations before capture or timing.
 
     This optional warmup is not a tuning switch. Normal eager execution also
     compiles the selected specialization on its first call.
@@ -267,6 +273,7 @@ def prewarm_sparse_mla_main112_s1(device):
             public_compiled_main112_s1(_combined_builder, index),
             public_compiled_main112_s1(_raw_builder, index),
             public_compiled_main112_s1(_pipeline_builder, index),
+            public_compiled_main112_s1(_small_builder, index),
         )
 
 
@@ -330,9 +337,13 @@ def _launch_main112_s1_validated(
         output_address,
         tokens,
     )
-    # The accepted normal S1 pipeline has its own immutable API template.
-    # Aliased metadata and uncaptured grids retain their original factory.
-    if metadata_safe and main112_default_api_enabled(tokens, 1):
+    # N02 and N03 retain separate, content-keyed complete API factories.
+    # The accepted N1 metadata alias has only one workgroup: all CSR
+    # bounds are retained before its terminal output publication. Other
+    # metadata/output overlaps keep the original raw factory.
+    if main112_small_default_api_enabled(tokens, 1) and (metadata_safe or tokens == 1):
+        builder = _small_builder
+    elif metadata_safe and main112_default_api_enabled(tokens, 1):
         builder = _pipeline_builder
     else:
         builder = _combined_builder if metadata_safe else _raw_builder

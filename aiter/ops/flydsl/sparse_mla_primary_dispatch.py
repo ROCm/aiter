@@ -5,6 +5,7 @@ The r116 comparison covers all 784 captured modes in these complete N/S groups.
 N16/S5 uses a three-slot, two-pending KV64 gather pipeline. The primary retains
 the main144 interface and normalized partials; reduce remains a separate kernel.
 The accepted r152 unsplit pipeline is enabled for its captured N/S range.
+The accepted N02 small-S1 template covers N1/2/4/8/16/32/64/128.
 Other unsplit scenes retain actual native main; no tuning environment is required.
 """
 
@@ -122,5 +123,15 @@ _ACCEPTED_MAIN112_TOKENS = frozenset(
 )
 
 
+# N02 r532: all 520 captured graph modes and four eager modes qualified.
+_ACCEPTED_MAIN112_SMALL_TOKENS = frozenset((1, 2, 4, 8, 16, 32, 64, 128))
+
+
+def main112_small_default_api_enabled(tokens, num_splits):
+    return num_splits == 1 and tokens in _ACCEPTED_MAIN112_SMALL_TOKENS
+
+
 def main112_default_api_enabled(tokens, num_splits):
-    return num_splits == 1 and tokens in _ACCEPTED_MAIN112_TOKENS
+    return num_splits == 1 and (
+        tokens in _ACCEPTED_MAIN112_TOKENS or tokens in _ACCEPTED_MAIN112_SMALL_TOKENS
+    )
