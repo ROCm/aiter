@@ -596,9 +596,11 @@ def test_causal_conv1d_update_single_token_config_per_arch(
 @pytest.mark.parametrize("batch", [128, 256, 512])
 @pytest.mark.parametrize("state_layout", ["SD", "DS"])
 @pytest.mark.parametrize("layout", ["flat", "interleaved"])
-def test_fused_reshape_causal_conv1d_bf16(batch, layout, state_layout):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_fused_reshape_causal_conv1d_tuned(batch, layout, state_layout, width, dtype):
     torch.manual_seed(0)
-    kwargs = {"device": "cuda", "dtype": torch.bfloat16}
+    kwargs = {"device": "cuda", "dtype": dtype}
     q, k = torch.randn(2, batch, 16, 128, **kwargs)
     v, z = torch.randn(2, batch, 16, 256, **kwargs)
     b, a = torch.randn(2, batch, 16, 2, **kwargs)
@@ -609,8 +611,10 @@ def test_fused_reshape_causal_conv1d_bf16(batch, layout, state_layout):
     else:
         x = torch.cat((q, k, v, z), dim=2).flatten(1)
         ba = torch.cat((b, a), dim=2).flatten(1)
-    weight = torch.randn(8192, 4, **kwargs)
-    state = _conv_state_in_layout(torch.randn(batch, 8192, 3, **kwargs), state_layout)
+    weight = torch.randn(8192, width, **kwargs)
+    state = _conv_state_in_layout(
+        torch.randn(batch, 8192, width - 1, **kwargs), state_layout
+    )
     window = torch.cat((state, qkv.unsqueeze(-1)), dim=-1)
     expected = torch.nn.functional.silu((window.float() * weight.float()).sum(-1))
     z_out = torch.empty(batch, 32, 128, **kwargs)
@@ -632,7 +636,8 @@ def test_fused_reshape_causal_conv1d_bf16(batch, layout, state_layout):
         qkvz_layout=layout,
     )
 
-    torch.testing.assert_close(out, expected.bfloat16(), rtol=1e-2, atol=6e-2)
+    rtol, atol = (1e-2, 6e-2) if dtype == torch.bfloat16 else (3e-3, 5e-3)
+    torch.testing.assert_close(out, expected.to(dtype), rtol=rtol, atol=atol)
     torch.testing.assert_close(state, window[..., 1:], rtol=0, atol=0)
     torch.testing.assert_close(b_out, b.flatten(1), rtol=0, atol=0)
     torch.testing.assert_close(a_out, a.flatten(1), rtol=0, atol=0)
