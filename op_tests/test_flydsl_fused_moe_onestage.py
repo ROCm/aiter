@@ -200,6 +200,16 @@ def test_edge_cases(fmt, dim=D):
     refused(
         lambda: prepare_fused_moe_onestage_weights(w1[:, :128], w2[:, :, :64], fmt=fmt)
     )
+    # D 512 runs its own kernels only for the inter dims they support (supports()); the rest take the
+    # general kernels, with their own weight layout
+    fallback = {"bf16": 384, "mxfp8": 3072}.get(fmt) if D == 512 else None
+    if fallback:
+        x, w1, w2, topk_weight, topk_ids = make_inputs(
+            64, 8, fallback, 2, seed=2, dim=D
+        )
+        weights = prepare_fused_moe_onestage_weights(w1, w2, fmt=fmt)
+        got = flydsl_fused_moe_onestage(x, weights, topk_weight, topk_ids)
+        check_close(got, run_torch(x, w1, w2, topk_weight, topk_ids, fmt), fmt)
     aiter.logger.info("fused_moe_onestage %s D %d: edge cases pass", fmt, D)
 
 
@@ -235,7 +245,7 @@ def main():
         type=int,
         nargs="*",
         default=[256],
-        help="model dim; 512 (bf16 only): MAGI-2's 16-head MoE, e.g. -d 512 -e 512 -i 2048 -k 8 -t 188000",
+        help="model dim; 512: MAGI-2's 16-head MoE, e.g. -d 512 -e 512 -i 2048 -k 8 -t 188000",
     )
     parser.add_argument(
         "--no-edge", action="store_true", help="skip the edge-case checks"

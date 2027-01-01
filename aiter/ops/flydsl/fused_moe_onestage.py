@@ -38,18 +38,35 @@ MAX_TOKENS = 2**22  # at D 256; max_tokens(D) in general
 
 def max_tokens(D: int) -> int:
     return MAX_TOKENS * 256 // D
+
+
 MAX_TOPK = 64
 
 
-def _kernel(fmt: str):
+def _kernel(fmt: str, D: int, inter: int):
+    """The kernel module for fmt at model dim D and inter dim I.
+
+    D 512 has its own scheduled kernels (kernels/fused_moe_onestage_*_d512.py) for the inter dims their
+    supports() accepts; other shapes take the general kernels. A module owns its weight layout, so
+    prepare_w and moe must come from the same module: both call this with the same (fmt, D, I).
+    """
+    if fmt not in FORMATS:
+        raise ValueError(f"fmt must be one of {FORMATS}, got {fmt!r}")
+    if D == 512:
+        if fmt == "bf16":
+            from .kernels import fused_moe_onestage_bf16_d512 as k
+        elif fmt == "mxfp8":
+            from .kernels import fused_moe_onestage_mxfp8_d512 as k
+        else:
+            from .kernels import fused_moe_onestage_mxfp6_d512 as k
+        if k.supports(inter):
+            return k
     if fmt == "bf16":
         from .kernels import fused_moe_onestage_bf16 as k
     elif fmt == "mxfp8":
         from .kernels import fused_moe_onestage_mxfp8 as k
-    elif fmt == "mxfp6":
-        from .kernels import fused_moe_onestage_mxfp6 as k
     else:
-        raise ValueError(f"fmt must be one of {FORMATS}, got {fmt!r}")
+        from .kernels import fused_moe_onestage_mxfp6 as k
     return k
 
 
@@ -76,7 +93,8 @@ def prepare_fused_moe_onestage_weights(
 
     The MX formats are quantized PREPARE_CHUNK experts at a time. The caller may free w1 / w2 afterwards.
     """
-    kernel = _kernel(fmt)
+    if fmt not in FORMATS:
+        raise ValueError(f"fmt must be one of {FORMATS}, got {fmt!r}")
     if w1.dim() != 3 or w2.dim() != 3:
         raise ValueError(
             f"w1 must be [E, 2I, D] and w2 [E, D, I], got {tuple(w1.shape)} and {tuple(w2.shape)}"
@@ -106,6 +124,7 @@ def prepare_fused_moe_onestage_weights(
         or w1.device != w2.device
     ):
         raise ValueError("w1 and w2 must be float tensors on one GPU")
+    kernel = _kernel(fmt, D, inter)
     with torch.no_grad():
         if fmt == "bf16":
             tensors = kernel.prepare_w(w1, w2)
@@ -208,7 +227,7 @@ def flydsl_fused_moe_onestage(
     ):
         raise ValueError(f"out must be contiguous bf16 [T, {weights.model_dim}]")
     if T:
-        _kernel(weights.fmt).moe(
+        _kernel(weights.fmt, weights.model_dim, weights.inter_dim).moe(
             x,
             weights.tensors,
             topk_weight,
