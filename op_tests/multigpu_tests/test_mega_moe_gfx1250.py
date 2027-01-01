@@ -918,7 +918,15 @@ def _check_m31_router(ctx):
                     kernel.serves_router(tokens, bound) == (tokens <= 80),
                     f"{tokens} tokens: wrong router",
                 )
-                n = 0 if step == ctx.rank + 1 else tokens
+                n = tokens
+                if step == ctx.rank + 1:
+                    n = step % 2  # an idle rank: no rows, or one
+                # The last rows are padding in every other step.
+                count = None
+                if step % 2:
+                    count = torch.tensor(
+                        [n - 3 if n > 3 else n], dtype=torch.int32, device=ctx.device
+                    )
                 for turn in range(3):
                     x = bf16((n, hidden), 1.0)
                     if n and turn == 2:
@@ -933,7 +941,8 @@ def _check_m31_router(ctx):
                             weight,
                             bias,
                             topk,
-                            router_split_k(n, 128, hidden, x.dtype, x.dtype),
+                            router_split_k(max(n, 8), 128, hidden, x.dtype, x.dtype),
+                            num_valid_rows=count,
                             topk_weights=want_w,
                             topk_ids=want_i,
                         )
@@ -947,7 +956,9 @@ def _check_m31_router(ctx):
                     }
                     want = mega(x, want_w, want_i, **kw).clone()
                     got_w, got_i = torch.empty_like(want_w), torch.empty_like(want_i)
-                    got = mega(x, got_w, got_i, router=(weight, bias), **kw)
+                    got = mega(
+                        x, got_w, got_i, router=(weight, bias, True, count), **kw
+                    )
                     for name, a, b in (
                         ("ids", got_i, want_i),
                         ("weights", got_w.view(torch.int32), want_w.view(torch.int32)),
@@ -964,7 +975,8 @@ def _check_m31_router(ctx):
 
 def _check_m31_next_norm(ctx):
     """M3.1 decode with the next layer's RMSNorm in its reduce against the same
-    step before rmsnorm2d_fwd_with_add: the rows and the residual, bit for bit."""
+    step before rmsnorm2d_fwd_with_add (and the MXFP8 quantization): the rows and
+    the residual, bit for bit."""
     from unittest.mock import patch
 
     from aiter import ActivationType
@@ -974,6 +986,7 @@ def _check_m31_next_norm(ctx):
         MegaMoERecipe,
     )
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+    from aiter.ops.quant import dynamic_per_group_scaled_quant
     from aiter.ops.rmsnorm import rmsnorm2d_fwd_with_add
 
     if ctx.world not in (4, 8):
@@ -1023,6 +1036,9 @@ def _check_m31_next_norm(ctx):
                 n = 0 if step == ctx.rank + 1 else tokens
                 for turn in range(3):
                     x, res = bf16((n, hidden), 1.0), bf16((n, hidden), 2.0)
+                    if n:
+                        res[n // 2] = float("inf")  # a row that norms to zero and NaN
+                    res0 = res.clone()
                     ids = torch.rand((n, experts), generator=gen, device=ctx.device)
                     ids = ids.argsort(-1)[:, :topk].int()
                     weights = torch.rand((n, topk), generator=gen, device=ctx.device)
@@ -1049,9 +1065,29 @@ def _check_m31_next_norm(ctx):
                         residual=res,
                         **kw,
                     )
-                    for name, a, b in (("rows", got, want), ("residual", res, want_r)):
+                    res_out = torch.empty_like(res0)
+                    values, scales = mega(
+                        x,
+                        weights,
+                        ids,
+                        next_norm=(norm_w, 1e-6, gemma, True),
+                        residual=(res0, res_out),
+                        **kw,
+                    )
+                    want_v, want_s = torch.empty_like(values), torch.empty_like(scales)
+                    if n:
+                        dynamic_per_group_scaled_quant(
+                            want_v, want, want_s, 32, shuffle_scale=False
+                        )
+                    for name, a, b in (
+                        ("rows", got, want),
+                        ("residual", res, want_r),
+                        ("MXFP8 values", values, want_v),
+                        ("MXFP8 scales", scales, want_s),
+                        ("MXFP8 residual", res_out, want_r),
+                    ):
                         check(
-                            torch.equal(a.view(torch.int16), b.view(torch.int16)),
+                            torch.equal(a.view(torch.uint8), b.view(torch.uint8)),
                             f"{name} at {tokens}, turn {turn}",
                         )
             check.settle()

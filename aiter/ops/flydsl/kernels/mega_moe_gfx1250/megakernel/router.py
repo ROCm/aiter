@@ -132,7 +132,8 @@ def select(kc):
     """(expert id, routing weight) of this wave's route."""
     lane, wave, token = kc.lane, kc.wave, kc.bid
     spin_end, alive, spin_fail = kc.spin_end, kc.alive, kc.spin_fail
-    K, renorm, has_bias = kc.K, kc.ROUTER[0], kc.ROUTER[1]
+    K = kc.K
+    renorm, has_bias, counted = kc.ROUTER
     ws = _ws(kc)
     tile = token >> fx.Int32(4)
     base = (
@@ -152,6 +153,9 @@ def select(kc):
             word(rb, lane + fx.Int32(i * WAVE), 0).bitcast(fx.Float32)
             for i in range_constexpr(ept)
         ]
+
+    if const_expr(counted):
+        rows = word(create_buffer_resource_from_addr(kc.addr_router[2]), fx.Int32(0), 0)
 
     def read():
         # Not volatile (each would wait for its own data): the fence, no
@@ -185,6 +189,11 @@ def select(kc):
         for s in range_constexpr(SPLIT_K)
     ]
     w_, id_ = select_topk(parts, bias, lane, K, renorm, 1.0)
+    if const_expr(counted):
+        # A padding row goes nowhere: flydsl_moe_router_topk's (0, -1).
+        padding = token >= rows
+        w_ = fx.Float32(padding.select(fx.Float32(0.0), w_))
+        id_ = fx.Int32(padding.select(fx.Int32(-1), id_))
     # The reduce of any CTA reads the ids back; the caller may read both.
     # They retire before this wave's rows leave (dispatch_slots.produce).
     for addr, val in ((kc.addr_ids, id_), (kc.addr_wts, w_.bitcast(fx.Int32))):

@@ -36,6 +36,7 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     prefetch_code_ahead,
 )
 
+from ..config import _WAVE_SIZE as WAVE
 from ..s1f_stage1 import SCOPE_DEV, SCOPE_SYS
 from .protocol import FLAG_STRIDE, _load_i32_sys, _route_id, device_fn
 
@@ -50,6 +51,8 @@ RCP_HIDDEN = 0x392AAAAA
 FIRST_CTA = 192
 #: The code from the wait to the kernel's end, past the 64 KB the cache holds.
 TAIL_CHUNKS = 3
+#: 1 / 448 (E4M3's largest magnitude), the FP32 above it.
+RCP_448 = 0x3B124925
 
 
 def _f32(raw):
@@ -84,13 +87,76 @@ def _wave_sum(x):
     return lo.bitcast(fx.Float32) + hi.bitcast(fx.Float32)
 
 
+def _u16_max(a, b):
+    """The larger of each pair of 16-bit magnitudes (sign bits clear)."""
+    a, b = (fx.Vector.from_elements([v], fx.Int32).bitcast(fx.Int16) for v in (a, b))
+    return fx.Int32(fx.Vector(fx.max(a, b)).bitcast(fx.Int32)[0])
+
+
+def _store_mxfp8(ys, out, scales, t, lane, wave):
+    """A wave's bf16 runs as E4M3, with a row-major E8M0 per 32 columns (four
+    neighbouring lanes): the bits of quantizing the bf16 row."""
+    width = fx.Int32(WAVE)
+    tops = []
+    for r in range_constexpr(0, RUNS, 2):
+        # Two runs a dword: each one's largest magnitude in a half.
+        two = []
+        for y in ys[r : r + 2]:
+            m = [fx.Int32(y[i]) & fx.Int32(0x7FFF7FFF) for i in range_constexpr(4)]
+            two.append(_u16_max(_u16_max(m[0], m[1]), _u16_max(m[2], m[3])))
+        lo, hi = fx.Int32(0xFFFF), fx.Int32(-65536)
+        a = (two[0] & lo) | (two[1] << fx.Int32(16))
+        b = ((two[0] >> fx.Int32(16)) & lo) | (two[1] & hi)
+        m = _u16_max(a, b)
+        for x in (1, 2):
+            m = _u16_max(m, m.shuffle_xor(fx.Int32(x), width))
+        tops += [m << fx.Int32(16), m & hi]
+    picked = fx.Int32(0)
+    for r in range_constexpr(RUNS):
+        # The power of two from top / 448 up, in the exponent; the rest is noise
+        # the convert does not read. maxnum: a NaN row's groups take the floor.
+        top = fx.maxnumf(fx.Int32(tops[r]).bitcast(fx.Float32), fx.Float32(1e-10))
+        code = (top * fx.Int32(RCP_448).bitcast(fx.Float32)).bitcast(fx.Int32)
+        code = code + fx.Int32(0x7FFFFF)
+        q = fx.rocdl.cvt_scalef32_pk8_fp8_bf16(
+            T.vec(2, T.i32),
+            arith.unwrap(fx.Vector(ys[r]).bitcast(fx.BFloat16)),
+            arith.unwrap(code.bitcast(fx.Float32)),
+        )
+        buffer_store(
+            fx.Vector(getattr(q, "result", q)),
+            out,
+            t * fx.Int32(HIDDEN // 4)
+            + wave * fx.Int32(RUNS * 64)
+            + lane * fx.Int32(2)
+            + fx.Int32(r * 64),
+        )
+        # Lanes 0-15 and 16-31 each gather four groups' bytes to a dword.
+        byte = ((code >> fx.Int32(23)) & fx.Int32(0xFF)) << (
+            ((lane >> fx.Int32(2)) & fx.Int32(3)) << fx.Int32(3)
+        )
+        for x in (4, 8):
+            byte = byte | byte.shuffle_xor(fx.Int32(x), width)
+        picked = fx.Int32(((lane & fx.Int32(15)) == fx.Int32(r)).select(byte, picked))
+    # One store a wave: 12 lanes, a dword each, 48 bytes in a row.
+    buffer_store(
+        picked,
+        scales,
+        t * fx.Int32(HIDDEN // 128)
+        + wave * fx.Int32(RUNS * 2)
+        + (lane & fx.Int32(15)) * fx.Int32(2)
+        + (lane >> fx.Int32(4)),
+        mask=(lane & fx.Int32(15)) < fx.Int32(RUNS),
+    )
+
+
 @device_fn
 def reduce_norm(kc):
     """reduce_arrival's wait and sum over a token, then the residual and norm."""
     K, E, H = kc.K, kc.E, kc.H
     lane, wave, tok, gen, npes = kc.lane, kc.wave, kc.tok, kc.gen, kc.npes
     spin_end, alive, spin_fail = kc.spin_end, kc.alive, kc.spin_fail
-    eps, gemma = kc.NORM
+    eps, gemma, mxfp8 = kc.NORM
     actl = kc.rsrc_actl
     stride = int(kc.comb_slot_stride)
     comb = create_buffer_resource_from_addr(
@@ -102,8 +168,14 @@ def reduce_norm(kc):
     t = fx.Int32((kc.bid < first).select(kc.bid + fx.Int32(kc.G), kc.bid)) - first
     if t < tok:
         out, weight, res_in, res_out = (
-            create_buffer_resource_from_addr(a) for a in (kc.addr_out, *kc.addr_norm)
+            create_buffer_resource_from_addr(a)
+            for a in (kc.addr_out, *kc.addr_norm[:3])
         )
+        if const_expr(mxfp8):
+            # Sized: a masked store sends its idle lanes to offset 0x7FFFFFFF.
+            scales = create_buffer_resource_from_addr(
+                kc.addr_norm[3], num_records_bytes=kc.G * (H // 32)
+            )
         # Run r of this wave, in dwords of a row.
         col = wave * fx.Int32(RUNS * 128) + lane * fx.Int32(4)
         row = t * fx.Int32(H // 2) + col
@@ -284,8 +356,12 @@ def reduce_norm(kc):
         # epsilon is a C double there.
         var = (mean.to(fx.Float64) + fx.Float64(eps)).to(fx.Float32)
         scale = fx.Float32(fx.rocdl.rsq(T.f32, arith.unwrap(var)))
-        for r in range_constexpr(RUNS):
-            y = (xs[r] * scale) * ws[r]
-            buffer_store(
-                y.to(fx.BFloat16).bitcast(fx.Int32), out, row + fx.Int32(r * 128)
-            )
+        ys = [
+            ((xs[r] * scale) * ws[r]).to(fx.BFloat16).bitcast(fx.Int32)
+            for r in range_constexpr(RUNS)
+        ]
+        if const_expr(mxfp8):
+            _store_mxfp8(ys, out, scales, t, lane, wave)
+        else:
+            for r in range_constexpr(RUNS):
+                buffer_store(ys[r], out, row + fx.Int32(r * 128))

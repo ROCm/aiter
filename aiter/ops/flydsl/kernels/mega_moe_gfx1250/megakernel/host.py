@@ -56,6 +56,17 @@ from .shared import (
 ROUTER_SERVE_TOKENS = 80
 
 
+def mxfp8_rows(x):
+    """Unwritten MXFP8 rows of x's shape: E4M3 values, row-major E8M0 per 32."""
+    import torch
+
+    from aiter.utility import dtypes
+
+    values = torch.empty(x.shape, dtype=dtypes.fp8, device=x.device)
+    shape = (x.shape[0], x.shape[1] // 32)
+    return values, torch.empty(shape, dtype=dtypes.fp8_e8m0, device=x.device)
+
+
 class MegaKernel:
     """A single-kernel MegaMoE bound to one MegaMoE's arena and combine:
     ``layout="slots"`` keeps fixed expert slots, ``layout="compact"`` the
@@ -683,7 +694,7 @@ class MegaKernel:
             1.0,
             1.0,
             *(ptr(buf) for _ in range(9)),
-            *(buf for _ in range(5)),
+            *(buf for _ in range(7)),
             fx.Stream(torch.cuda.current_stream()),
         )
         try:
@@ -732,10 +743,12 @@ class MegaKernel:
         output with the staged combine's rounding (megakernel.shared).
         ``routed_scale`` multiplies the routed sum in the reduce (a
         compile-time constant of the kernel).
-        ``router``: ``(weight, bias or None, renorm)``; the kernel then routes
-        hidden_states itself and writes topk_weights / topk_ids.
-        ``next_norm``: ``(weight, epsilon, gemma, residual, residual_out)``; the
-        reduce then adds the residual and returns the sum's RMSNorm."""
+        ``router``: ``(weight, bias or None, renorm, row count or None)``; the
+        kernel then routes hidden_states itself and writes topk_weights /
+        topk_ids.
+        ``next_norm``: ``(weight, epsilon, gemma, mxfp8, residual, residual_out)``;
+        the reduce then adds the residual and returns the sum's RMSNorm, with
+        mxfp8 as mxfp8_rows."""
         import flydsl.compiler as flyc
         import flydsl.expr as fx
         import torch
@@ -768,17 +781,20 @@ class MegaKernel:
             route = self.route.data_ptr()
         else:
             rows, route = self.rows, 0
-        spec, rt_ptrs = (), [0, 0]
+        spec, rt_ptrs = (), [0, 0, 0]
         if router is not None:
-            weight, bias, renorm = router
-            spec = (bool(renorm), bias is not None)
+            weight, bias, renorm, count = router
+            spec = (bool(renorm), bias is not None, count is not None)
             route = self._router_scratch().data_ptr()
-            rt_ptrs = [weight.data_ptr(), 0 if bias is None else bias.data_ptr()]
-        norm, norm_ptrs = (), [0, 0, 0]
+            rt_ptrs = [0 if t is None else t.data_ptr() for t in (weight, bias, count)]
+        norm, norm_ptrs, normed = (), [0, 0, 0, 0], None
         if next_norm is not None:
-            weight, eps, gemma, *residuals = next_norm
-            norm = (float(eps), bool(gemma))
-            norm_ptrs = [t.data_ptr() for t in (weight, *residuals)]
+            weight, eps, gemma, mxfp8, *residuals = next_norm
+            norm = (float(eps), bool(gemma), bool(mxfp8))
+            norm_ptrs = [*(t.data_ptr() for t in (weight, *residuals)), 0]
+            if mxfp8:
+                normed = mxfp8_rows(hidden_states)
+                out, norm_ptrs[3] = normed[0], normed[1].data_ptr()
         w1_u8 = _grouped_weight_uint8(w1)
         w2_u8 = _grouped_weight_uint8(w2)
         (tab1, tab2), placed = self._placement(w1_u8, w1_scale, w2_u8, w2_scale)
@@ -857,7 +873,7 @@ class MegaKernel:
             norm,
         )
         _run_compiled(launch, *args)
-        return self.res.output(tokens)
+        return self.res.output(tokens) if normed is None else normed
 
     def errors(self) -> int:
         """Routes dropped for a full expert slot since construction."""

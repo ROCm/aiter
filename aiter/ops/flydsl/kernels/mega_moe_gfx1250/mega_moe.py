@@ -387,7 +387,7 @@ class MegaMoEGfx1250:
         post_gemm2_rms_eps: float = 1e-6,
         router: tuple | None = None,
         next_norm: tuple | None = None,
-        residual: torch.Tensor | None = None,
+        residual: torch.Tensor | tuple | None = None,
     ) -> torch.Tensor:
         """Run one MoE layer: dispatch, its expert GEMM, then combine.
 
@@ -451,16 +451,20 @@ class MegaMoEGfx1250:
         unless the recipe names one.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
-        ``router``: MiniMax-M3.1's ``(weight, bias or None[, renorm=True])`` instead
-        of finished routes. topk_weights / topk_ids, when given, are then outputs.
+        ``router``: MiniMax-M3.1's ``(weight, bias or None[, renorm=True[,
+        num_valid_rows=None]])`` instead of finished routes; rows from the int32
+        num_valid_rows on are padding and run no expert. topk_weights / topk_ids, when given, are then outputs.
         The persistent decode kernel routes inside its launch; any other step
         launches flydsl_moe_router_topk first. Both give the same bits.
-        ``next_norm``: the next layer's RMSNorm, ``(weight, epsilon[, gemma=True])``,
-        over this layer's output plus ``residual`` (bf16 ``[tokens, hidden]``).
-        forward then returns the normalized rows and leaves the sum in
-        ``residual``. The persistent decode kernel runs it in its reduce; any
-        other step launches rmsnorm2d_fwd_with_add behind the MoE. Both give the
-        same bits.
+        ``next_norm``: the next layer's RMSNorm, ``(weight, epsilon[, gemma=True[,
+        mxfp8=False]])``, over this layer's output plus ``residual`` (bf16
+        ``[tokens, hidden]``, or a pair of them: in and out). forward then
+        returns the normalized rows and leaves the sum in ``residual`` (the
+        pair's second). With mxfp8 the rows are ``(E4M3 values, row-major E8M0
+        bytes per 32 columns)``, new tensors, quantized from the bf16 row. The
+        persistent decode kernel runs all of it in its reduce; any other step
+        launches rmsnorm2d_fwd_with_add, and the quantization, behind the MoE.
+        Both give the same bits.
         """
         if next_norm is not None:
             next_norm = self._check_next_norm(hidden_states, next_norm, residual)
@@ -632,23 +636,22 @@ class MegaMoEGfx1250:
     __call__ = forward
 
     def _check_router(self, x, router, weights, ids):
-        """``router`` as (weight, bias, renorm), and its two output tensors."""
-        from aiter.ops.flydsl.moe_front_gfx1250 import router_split_k
-
-        weight, bias, renorm = (*router, True)[:3]
+        """``router`` as (weight, bias, renorm, row count), and its two outputs."""
+        weight, bias, renorm, count = (*router, *(True, None)[len(router) - 2 :])
         tokens = int(x.shape[0])
         n, k = weight.shape
-        if tokens and not router_split_k(tokens, n, k, x.dtype, x.dtype):
+        if tokens and not self._router_split(x, weight):
             raise ValueError(
                 f"router: no single-launch router for {tokens} x {n} x {k}"
             )
         for name, t, dtype, shape in (
             ("weight", weight, torch.bfloat16, (n, x.shape[1])),
             ("bias", bias, torch.float32, (n,)),
+            ("num_valid_rows", count, torch.int32, None),
         ):
             if t is not None and (
                 t.dtype != dtype
-                or tuple(t.shape) != shape
+                or (t.numel() != 1 if shape is None else tuple(t.shape) != shape)
                 or not t.is_contiguous()
                 or t.device != x.device
                 or t.data_ptr() % 4
@@ -658,34 +661,44 @@ class MegaMoEGfx1250:
             weights = torch.empty((tokens, self.topk), device=x.device)
         if ids is None:
             ids = torch.empty((tokens, self.topk), dtype=torch.int32, device=x.device)
-        return (weight, bias, bool(renorm)), weights, ids
+        return (weight, bias, bool(renorm), count), weights, ids
+
+    @staticmethod
+    def _router_split(x, weight):
+        """The single-launch router's split for x, or None. A step under its 8
+        rows (an idle rank's placeholder) takes it too: refusing one there would
+        leave the other ranks waiting in their launch."""
+        from aiter.ops.flydsl.moe_front_gfx1250 import router_split_k
+
+        return router_split_k(max(x.shape[0], 8), *weight.shape, x.dtype, x.dtype)
 
     def _route(self, x, router, weights, ids):
-        from aiter.ops.flydsl.moe_front_gfx1250 import (
-            flydsl_moe_router_topk,
-            router_split_k,
-        )
+        from aiter.ops.flydsl.moe_front_gfx1250 import flydsl_moe_router_topk
 
         if x.shape[0]:
-            weight, bias, renorm = router
-            split = router_split_k(x.shape[0], *weight.shape, x.dtype, x.dtype)
+            weight, bias, renorm, count = router
             flydsl_moe_router_topk(
                 x,
                 weight,
                 bias,
                 self.topk,
-                split,
+                self._router_split(x, weight),
                 need_renorm=renorm,
+                num_valid_rows=count,
                 topk_weights=weights,
                 topk_ids=ids,
             )
 
     def _check_next_norm(self, x, next_norm, residual):
-        """``next_norm`` as (weight, epsilon, gemma, residual in, residual out)."""
-        weight, eps, gemma = (*next_norm, True)[:3]
+        """``next_norm`` as (weight, epsilon, gemma, mxfp8, residual in, out)."""
+        weight, eps, gemma, mxfp8 = (*next_norm, *(True, False)[len(next_norm) - 2 :])
+        pair = residual if isinstance(residual, tuple) else (residual, residual)
+        if len(pair) != 2:
+            raise ValueError("residual must be a tensor or (in, out)")
         for name, t, shape in (
             ("weight", weight, (x.shape[1],)),
-            ("residual", residual, tuple(x.shape)),
+            ("residual", pair[0], tuple(x.shape)),
+            ("residual", pair[1], tuple(x.shape)),
         ):
             if (
                 t is None
@@ -698,19 +711,28 @@ class MegaMoEGfx1250:
                 raise ValueError(
                     f"next_norm {name} must be contiguous, 16-byte aligned bf16 {shape}"
                 )
-        return weight, float(eps), bool(gemma), residual, residual
+        return weight, float(eps), bool(gemma), bool(mxfp8), *pair
 
     def _run_next_norm(self, x, next_norm):
         """``next_norm`` in a launch of its own, where the MoE's did not run it."""
-        if next_norm is None or not x.shape[0]:
+        if next_norm is None:
             return x
+        from aiter.ops.quant import dynamic_per_group_scaled_quant
         from aiter.ops.rmsnorm import rmsnorm2d_fwd_with_add
 
-        weight, eps, gemma, residual, residual_out = next_norm
+        from .megakernel.host import mxfp8_rows
+
+        weight, eps, gemma, mxfp8, residual, residual_out = next_norm
+        if not x.shape[0]:
+            return mxfp8_rows(x) if mxfp8 else x
         out = torch.empty_like(x)
         rmsnorm2d_fwd_with_add(
             out, x, residual, residual_out, weight, eps, gemma_norm=gemma
         )
+        if mxfp8:
+            values, scales = mxfp8_rows(x)
+            dynamic_per_group_scaled_quant(values, out, scales, 32, shuffle_scale=False)
+            return values, scales
         return out
 
     def _megakernel_for(self, bound):
@@ -998,16 +1020,16 @@ class MegaMoEGfx1250:
         """The warmup's name for a forward with ``router``."""
         if router is None or not mk.serves_router(0, bound):
             return {}
-        _, bias, renorm = (*router, True)[:3]
-        return {"route": (bool(renorm), bias is not None)}
+        _, bias, renorm, count = (*router, *(True, None)[len(router) - 2 :])
+        return {"route": (bool(renorm), bias is not None, count is not None)}
 
     @staticmethod
     def _norm_variant(mk, next_norm, in_kernel_shared) -> dict:
         """The warmup's name for a forward with ``next_norm``."""
         if next_norm is None or not mk.serves_norm(in_kernel_shared, 0):
             return {}
-        _, eps, gemma = (*next_norm, True)[:3]
-        return {"norm": (float(eps), bool(gemma))}
+        _, eps, gemma, mxfp8 = (*next_norm, *(True, False)[len(next_norm) - 2 :])
+        return {"norm": (float(eps), bool(gemma), bool(mxfp8))}
 
     def prefetch_compact_plan(
         self,

@@ -1581,19 +1581,27 @@ def test_s1f_uses_bound_ep_group_only(monkeypatch):
 def test_router_arguments(monkeypatch):
     from aiter.ops.flydsl import moe_front_gfx1250 as front
 
-    monkeypatch.setattr(front, "router_split_k", lambda m, *_: 8 if m <= 128 else 0)
+    monkeypatch.setattr(
+        front, "router_split_k", lambda m, *_: 8 if 8 <= m <= 128 else None
+    )
     check = MM.MegaMoEGfx1250._check_router
-    mega = types.SimpleNamespace(topk=4)
+    mega = types.SimpleNamespace(topk=4, _router_split=MM.MegaMoEGfx1250._router_split)
     x = torch.zeros(24, 6144, dtype=torch.bfloat16)
     weight = torch.zeros(128, 6144, dtype=torch.bfloat16)
     bias = torch.zeros(128)
 
     router, weights, ids = check(mega, x, (weight, bias), None, None)
-    assert router == (weight, bias, True)
+    assert router[0] is weight and router[1] is bias and router[2:] == (True, None)
     assert (weights.shape, weights.dtype) == ((24, 4), torch.float32)
     assert (ids.shape, ids.dtype) == ((24, 4), torch.int32)
     router, got_w, got_i = check(mega, x, (weight, None, False), weights, ids)
-    assert router == (weight, None, False) and got_w is weights and got_i is ids
+    assert router[0] is weight and router[1:] == (None, False, None)
+    assert got_w is weights and got_i is ids
+    count = torch.zeros(1, dtype=torch.int32)
+    assert check(mega, x, (weight, None, True, count), None, None)[0][3] is count
+
+    # An idle rank's one placeholder row routes like the others.
+    assert check(mega, x[:1], (weight, bias), None, None)[1].shape == (1, 4)
 
     with pytest.raises(ValueError, match="router weight must be"):
         check(mega, x, (weight.float(), bias), None, None)
@@ -1603,6 +1611,9 @@ def test_router_arguments(monkeypatch):
         check(mega, x, (weight, bias[:64]), None, None)
     with pytest.raises(ValueError, match="router bias must be"):
         check(mega, x, (weight, torch.zeros(256)[::2]), None, None)
+    for bad in (count.long(), torch.zeros(2, dtype=torch.int32)):
+        with pytest.raises(ValueError, match="router num_valid_rows must be"):
+            check(mega, x, (weight, bias, True, bad), None, None)
     with pytest.raises(ValueError, match="no single-launch router"):
         check(mega, x.repeat(6, 1), (weight, bias), None, None)
 
@@ -1646,14 +1657,17 @@ def test_next_norm_arguments():
     weight, residual = torch.zeros(6144, dtype=x.dtype), torch.zeros_like(x)
 
     got = check(None, x, (weight, 1e-6), residual)
-    assert got[0] is weight and got[1:3] == (1e-6, True)
-    assert got[3] is residual and got[4] is residual
-    assert check(None, x, (weight, 1e-5, False), residual)[1:3] == (1e-5, False)
+    assert got[0] is weight and got[1:4] == (1e-6, True, False)
+    assert got[4] is residual and got[5] is residual
+    out = torch.zeros_like(x)
+    got = check(None, x, (weight, 1e-5, False, True), (residual, out))
+    assert got[1:4] == (1e-5, False, True)
+    assert got[4] is residual and got[5] is out
 
     for bad in (weight.float(), weight[:3072], torch.zeros(12288, dtype=x.dtype)[::2]):
         with pytest.raises(ValueError, match="next_norm weight must be"):
             check(None, x, (bad, 1e-6), residual)
-    for bad in (None, residual.float(), residual[:8]):
+    for bad in (None, residual.float(), residual[:8], (residual, None)):
         with pytest.raises(ValueError, match="next_norm residual must be"):
             check(None, x, (weight, 1e-6), bad)
 
