@@ -13,6 +13,10 @@ from aiter.ops.triton._triton_kernels.normalization.norm import (
     _quant_fused_add_layernorm_kernel,
     _quant_layernorm_kernel,
 )
+from aiter.ops.triton.utils.common_utils import (
+    get_row_scale_stride,
+    get_smoothquant_xscale_stride,
+)
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.types import get_dtype_max
 
@@ -354,6 +358,7 @@ def layernorm2d_fwd_with_dynamicquant(
         tuple(weight.shape),
         tuple(yscale.shape),
     )
+    yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     M, N = input.shape
 
     # Less than 64KB per feature: enqueue fused kernel
@@ -361,6 +366,7 @@ def layernorm2d_fwd_with_dynamicquant(
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(N))
 
     xscale = None
+    xscale_stride = 0
     IS_SMOOTH = False
     DTYPE_MAX = get_dtype_max(out.dtype)
 
@@ -378,6 +384,8 @@ def layernorm2d_fwd_with_dynamicquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0),
+        yscale_row_stride,
+        xscale_stride,
         M,
         N,
         epsilon,
@@ -420,6 +428,8 @@ def layernorm2d_fwd_with_smoothquant(
         tuple(xscale.shape),
         tuple(yscale.shape),
     )
+    xscale_stride = get_smoothquant_xscale_stride(xscale, input.shape[1])
+    yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     M, N = input.shape
 
     # Less than 64KB per feature: enqueue fused kernel
@@ -443,6 +453,8 @@ def layernorm2d_fwd_with_smoothquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0),
+        yscale_row_stride,
+        xscale_stride,
         M,
         N,
         epsilon,
@@ -489,6 +501,7 @@ def layernorm2d_fwd_with_add_dynamicquant(
         residual_in.shape,
         yscale.shape,
     )
+    yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     M, N = input.shape
 
     # Less than 64KB per feature: enqueue fused kernel
@@ -496,6 +509,7 @@ def layernorm2d_fwd_with_add_dynamicquant(
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(N))
 
     xscale = None
+    xscale_stride = 0
     IS_SMOOTH = False
     DTYPE_MAX = get_dtype_max(out.dtype)
 
@@ -515,6 +529,8 @@ def layernorm2d_fwd_with_add_dynamicquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0),
+        yscale_row_stride,
+        xscale_stride,
         residual_in.stride(0),
         residual_out.stride(0),
         M,
@@ -566,6 +582,8 @@ def layernorm2d_fwd_with_add_smoothquant(
         tuple(xscale.shape),
         tuple(yscale.shape),
     )
+    xscale_stride = get_smoothquant_xscale_stride(xscale, input.shape[1])
+    yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     M, N = input.shape
 
     # Less than 64KB per feature: enqueue fused kernel
@@ -591,6 +609,8 @@ def layernorm2d_fwd_with_add_smoothquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0),
+        yscale_row_stride,
+        xscale_stride,
         residual_in.stride(0),
         residual_out.stride(0),
         M,

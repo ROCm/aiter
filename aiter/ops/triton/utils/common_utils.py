@@ -36,6 +36,63 @@ def switch_to_contiguous_if_needed(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous()
 
 
+def get_smoothquant_xscale_stride(
+    xscale: torch.Tensor, n_cols: int, name: str = "xscale"
+) -> int:
+    """Check a SmoothQuant per-channel scale and return its element stride.
+
+    The SmoothQuant kernels load the scale at `cols * stride`, so `xscale` is
+    used in place. A one-element scale returns stride 0, so every column reads
+    the same value. A scale with `n_cols` elements, such as `(N,)`, `(1, N)` or
+    a strided view like `buf[:, 0]`, returns the stride between its elements.
+    Any other element count, or a shape with more than one dimension larger
+    than 1, raises `ValueError` instead of letting the kernel read past the tensor.
+    """
+    numel = xscale.numel()
+    if numel == 1:
+        return 0
+    if numel != n_cols:
+        raise ValueError(
+            f"{name} must have 1 or {n_cols} elements, got shape "
+            f"{tuple(xscale.shape)} ({numel} elements)."
+        )
+    strides = [st for sz, st in zip(xscale.shape, xscale.stride()) if sz != 1]
+    if len(strides) != 1:
+        raise ValueError(
+            f"{name} must be a vector with {n_cols} elements along one dimension, "
+            f"got shape {tuple(xscale.shape)}."
+        )
+    return strides[0]
+
+
+def get_row_scale_stride(
+    yscale: torch.Tensor, n_rows: int, name: str = "yscale"
+) -> int:
+    """Check an output per-row scale and return the stride between its rows.
+
+    `yscale` is `(n_rows,)` or `(n_rows, 1)`. A strided view such as `buf[:, 0]`
+    is fine because the kernels store at `row * stride`. Any other shape raises
+    `ValueError` instead of letting the kernel write outside the tensor. A zero
+    row stride with more than one row, such as an expanded view, also raises
+    `ValueError` because all rows would write to the same address.
+    """
+    if yscale.ndim not in (1, 2) or (yscale.ndim == 2 and yscale.shape[1] != 1):
+        raise ValueError(
+            f"{name} must have shape ({n_rows},) or ({n_rows}, 1), got "
+            f"{tuple(yscale.shape)}."
+        )
+    if yscale.shape[0] != n_rows:
+        raise ValueError(
+            f"{name} must have {n_rows} rows, got shape {tuple(yscale.shape)}."
+        )
+    if yscale.stride(0) == 0 and n_rows > 1:
+        raise ValueError(
+            f"{name} must not have a zero row stride, got stride "
+            f"{tuple(yscale.stride())}."
+        )
+    return yscale.stride(0)
+
+
 def max_addressable_bytes(t: torch.Tensor) -> int:
     span = 1
     for size, stride in zip(t.shape, t.stride()):
