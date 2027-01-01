@@ -1,0 +1,6 @@
+{
+    "_fp8_to_fp16_kv_bshd": {
+        "BLOCK_S": 64,
+        "num_warps": 4
+    }
+}
