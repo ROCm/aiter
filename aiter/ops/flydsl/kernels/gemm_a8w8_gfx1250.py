@@ -888,11 +888,12 @@ def build_gemm_a8w8_task(
                     _lv(ptr, (tile, 1), (box_stride, stage)),
                     blk,
                 )
-                # The second branch is a runtime one, so the two do not merge.
-                if const_expr(gate is None):  # noqa: SIM114
+                # Without a gate the copy always runs; a gate is a runtime condition.
+                if const_expr(gate is None):
                     fx.copy(atom, tg[None, kt_i32], ts[None, 0])
-                elif gate:
-                    fx.copy(atom, tg[None, kt_i32], ts[None, 0])
+                else:
+                    if gate:
+                        fx.copy(atom, tg[None, kt_i32], ts[None, 0])
                 return
             ts, tg = fx.rocdl.cdna5.tdm_partition(
                 atom,

@@ -46,6 +46,7 @@ from aiter.fused_moe import (
 from aiter.ops.flydsl.moe_common import GateMode, apply_gate_up
 from aiter.ops.quant import per_1x32_f4_quant
 from aiter.ops.shuffle import moe_shuffle_weight_scale
+from aiter.test_common import checkAllclose
 from aiter.utility import dtypes, fp4_utils
 
 # Build every tensor straight on the device (like op_tests/test_moe_2stage.py) so
@@ -91,6 +92,14 @@ DATA_FORMATS = ("a4w4", "a8w4", "a8w8")
 # logits_diff = ||x-y||^2 / (||x||^2 + ||y||^2).  rel_l2 is kept as an
 # informational print only; logits_diff < 0.01 is the actual pass/fail gate.
 LOGITS_DIFF_TOL = 0.01
+# a8w8 elementwise gate (checkAllclose), in units of the RMS of each reference
+# row. fp8 keeps three mantissa bits: on gfx1250 99% of the values are in 0.012
+# RMS, single values miss by as much as 0.36 RMS, and the largest mismatch ratio
+# is 4e-6. A row that the kernel did not write misses in about 90% of its
+# values, which is 1e-4 of an 8192-token batch.
+A8W8_ELEM_ATOL = 0.1
+A8W8_ELEM_RTOL = 0.02
+A8W8_ELEM_MISMATCH_TOL = 2e-5
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +643,23 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return float(diff / base)
 
 
+def _row_mismatch_ratio(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    """``checkAllclose`` mismatch ratio against the fp32 reference, with each
+    row divided by the RMS of its reference row."""
+    ref = expected.float()
+    rms = ref.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-12)
+    return float(
+        checkAllclose(
+            actual.float() / rms,
+            ref / rms,
+            rtol=A8W8_ELEM_RTOL,
+            atol=A8W8_ELEM_ATOL,
+            tol_err_ratio=A8W8_ELEM_MISMATCH_TOL,
+            printLog=False,
+        )
+    )
+
+
 def _logits_diff(actual: torch.Tensor, expected: torch.Tensor) -> float:
     """MoE accuracy metric from op_tests/test_moe_2stage.py (calc_diff):
 
@@ -675,7 +701,7 @@ def _gemm_work_metrics(
     bandwidth is effective bandwidth rather than measured HBM traffic.
     """
     input_bytes = 0.5 if data_format == "a4w4" else 1.0
-    weight_bytes = 0.5
+    weight_bytes = 1.0 if data_format == "a8w8" else 0.5
     output_bytes = 2.0
     stage1_n = 2 * inter_dim
     routed_rows = tokens * topk
@@ -740,6 +766,11 @@ def _rates(
         ("a8w4", True, False, 1197712, 605840),
         ("a8w4", False, True, 1206928, 605840),
         ("a8w4", False, False, 1206928, 605840),
+        # MXFP8 weights are one byte for each value: 17 experts, 1114112 more bytes.
+        ("a8w8", True, True, 2307360, 1162896),
+        ("a8w8", True, False, 2311824, 1162896),
+        ("a8w8", False, True, 2321040, 1162896),
+        ("a8w8", False, False, 2321040, 1162896),
     ],
 )
 def test_shared_expert_byte_accounting(
@@ -873,8 +904,25 @@ def run_moe(
         assert (
             passed
         ), f"grouped {tag} {mode} vs ref logits_diff={ld:.4e} > {LOGITS_DIFF_TOL}"
+    mismatch = 0.0
+    if data_format == "a8w8":
+        # logits_diff is a batch sum: one wrong row of 1024 keeps it near 5e-4.
+        mismatch = _row_mismatch_ratio(out, ref)
+        print(
+            f"[sanity {tag}] {mode}: mismatch_ratio={mismatch:.2e} "
+            f"(gate<={A8W8_ELEM_MISMATCH_TOL}, atol={A8W8_ELEM_ATOL} row RMS, "
+            f"rtol={A8W8_ELEM_RTOL})",
+            flush=True,
+        )
+        passed = passed and mismatch <= A8W8_ELEM_MISMATCH_TOL
+        if raise_on_fail:
+            assert passed, (
+                f"grouped {tag} {mode} vs ref mismatch_ratio={mismatch:.2e} > "
+                f"{A8W8_ELEM_MISMATCH_TOL}"
+            )
     metrics = {
         "logits_diff": ld,
+        "mismatch_ratio": mismatch,
         "rel_l2": rel,
         "passed": passed,
         "grouped_norm": float(out.float().norm()),
@@ -1333,6 +1381,112 @@ def test_grouped_a8w8_swiglu_matches_torch_ref(tokens, bias_dtype, monkeypatch):
     assert len(calls) == 2
 
 
+def test_a8w8_elementwise_gate_catches_one_wrong_row():
+    """One unwritten row of 1024 passes logits_diff and fails the elementwise
+    gate; an error of 0.01 RMS in each value passes both. No GPU."""
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    ref = torch.randn(1024, 512, generator=gen, device="cpu") * 1.0e4
+    near = ref + 100.0 * torch.randn(1024, 512, generator=gen, device="cpu")
+    assert _row_mismatch_ratio(near, ref) == 0.0
+    dropped = near.clone()
+    dropped[5] = 0.0
+    assert _logits_diff(dropped, ref) < LOGITS_DIFF_TOL
+    assert _row_mismatch_ratio(dropped, ref) > A8W8_ELEM_MISMATCH_TOL
+    swapped = near.clone()
+    swapped[[5, 6]] = swapped[[6, 5]]
+    assert _logits_diff(swapped, ref) < LOGITS_DIFF_TOL
+    assert _row_mismatch_ratio(swapped, ref) > A8W8_ELEM_MISMATCH_TOL
+
+
+def _a8w8_operands(device, m=128, n=256, k=512, experts=2, fused=False):
+    def u8(*shape):
+        return torch.zeros(shape, dtype=torch.uint8, device=device)
+
+    return {
+        "XQ": u8(m, k),
+        "WQ": u8(experts, n, k),
+        "x_scale": u8(m, k // 32),
+        "w_scale": u8(experts, n, k // 32),
+        "Out": u8(m, n) if fused else u8(m, n).to(torch.bfloat16),
+        "psum": torch.tensor([64, 128], dtype=torch.int32, device=device),
+        "bias": torch.zeros(experts, n, dtype=torch.float32, device=device),
+        "tile_n": 256,
+        "cluster_n": 1,
+        "w_scale_32x32": False,
+        "swiglu": False,
+        "scale_out": u8(m, n // 32) if fused else None,
+    }
+
+
+@pytest.mark.parametrize("name", ["XQ", "WQ", "x_scale", "w_scale", "scale_out"])
+def test_grouped_a8w8_operands_need_one_byte_storage(name):
+    """The kernels read fp8 and e8m0 bytes: a wider tensor of the same shape is
+    an error. No GPU."""
+    from aiter.ops.flydsl.grouped_gemm_a8w8_gfx1250 import _check_operands
+
+    ops = _a8w8_operands("cpu", fused=name == "scale_out")
+    _check_operands(**ops)
+    ops[name] = ops[name].to(torch.int16)
+    with pytest.raises(RuntimeError, match="unsupported operands"):
+        _check_operands(**ops)
+
+
+@pytest.mark.parametrize("name", ["psum", "bias", "scale_out", "w_scale"])
+def test_grouped_a8w8_operands_need_one_device(name):
+    """An operand that is not on the device of ``XQ`` is an error."""
+    from aiter.ops.flydsl.grouped_gemm_a8w8_gfx1250 import _check_operands
+
+    _require_gfx1250()
+    ops = _a8w8_operands("cuda", fused=name == "scale_out")
+    _check_operands(**ops)
+    ops[name] = ops[name].cpu()
+    with pytest.raises(RuntimeError, match="unsupported operands.*devices"):
+        _check_operands(**ops)
+
+
+@pytest.mark.parametrize("compute", [False, True])
+def test_grouped_a8w8_launch_runs_on_operand_device(compute, monkeypatch):
+    """Both launches run with the device of ``XQ`` as the current device."""
+    from contextlib import contextmanager
+
+    from aiter.ops.flydsl import grouped_gemm_a8w8_gfx1250 as a8w8
+
+    _require_gfx1250()
+    state = {"device": None, "launches": []}
+
+    @contextmanager
+    def on_device(device):
+        state["device"] = device
+        yield
+        state["device"] = None
+
+    def run_compiled(*args, **kwargs):
+        state["launches"].append(state["device"])
+
+    a8w8._g._lazy_import()
+    monkeypatch.setattr(a8w8, "on_device", on_device)
+    monkeypatch.setattr(a8w8._g, "_run_compiled", run_compiled)
+    ops = _a8w8_operands("cuda")
+    tensors = [ops[name] for name in ("XQ", "WQ", "x_scale", "w_scale", "Out", "psum")]
+    if compute:
+        a8w8.run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
+            *tensors, bias=ops["bias"], tile_m=128, tile_n=256, cluster_n=1
+        )
+    else:
+        a8w8.run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
+            *tensors, bias=ops["bias"], tile_m=64, tile_n=256
+        )
+    assert state["launches"] == [ops["XQ"].device]
+
+
+def test_csv_blank_topk_takes_the_cli_topk():
+    """The a8w8 rows have a blank ``topk``; the CSV scenario runs them. No GPU."""
+    assert _csv_topk("", 4) == 4
+    assert _csv_topk(" ", 8) == 8
+    assert _csv_topk("9", 4) == 9
+    assert _csv_topk("-1", 4) == -1
+
+
 def test_grouped_a8w8_swiglu_limit_clamps(monkeypatch):
     calls = _count_a8w8_gemms(monkeypatch)
     run_moe("a8w8", swiglu_limit=1.0)
@@ -1740,6 +1894,11 @@ def _csv_data_format(q_dtype_a: str, q_dtype_w: str = "") -> str:
     raise ValueError(f"unsupported q_dtype_a in CSV: {q_dtype_a!r}")
 
 
+def _csv_topk(topk: str, default: int) -> int:
+    """A blank ``topk`` matches each top-k in the lookup: run it with ``--topk``."""
+    return int(topk) if topk.strip() else default
+
+
 def _csv_activation(act_type: str) -> ActivationType:
     a = act_type.strip()
     if a == "ActivationType.Swiglu":
@@ -1803,7 +1962,7 @@ def _run_csv_file(args, csv_path: str) -> None:
             model_dim = int(rec["model_dim"])
             inter_dim = int(rec["inter_dim"])
             experts = int(rec["expert"])
-            topk = int(rec["topk"])
+            topk = _csv_topk(rec["topk"], args.topk)
             data_format = _csv_data_format(rec["q_dtype_a"], rec.get("q_dtype_w", ""))
             activation = activation_override or _csv_activation(rec["act_type"])
         except (KeyError, ValueError) as exc:

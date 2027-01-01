@@ -21,6 +21,7 @@ import torch
 from torch import Tensor
 
 from . import mxfp8_bpreshuffle_gemm_gfx1250 as _g
+from .kernels.tensor_shim import on_device
 
 MX32_BLOCK_K = 32
 TILE_K = 128
@@ -67,6 +68,8 @@ def _check_operands(
     E, N, _ = WQ.shape
     k_blocks = K // MX32_BLOCK_K
     sb_shape = (E, N // 32 if w_scale_32x32 else N, k_blocks)
+    operands = [XQ, WQ, x_scale, w_scale, Out, psum]
+    operands += [t for t in (bias, scale_out) if t is not None]
     if (
         WQ.shape[2] != K
         or K % TILE_K
@@ -79,6 +82,7 @@ def _check_operands(
             scale_out is not None
             and (
                 Out.element_size() != 1
+                or scale_out.element_size() != 1
                 or scale_out.numel() != Out.numel() // MX32_BLOCK_K
                 or not scale_out.is_contiguous()
             )
@@ -94,6 +98,9 @@ def _check_operands(
             )
         )
         or not all(t.is_contiguous() for t in (XQ, WQ, x_scale, w_scale, Out, psum))
+        # The kernels read fp8 and e8m0 bytes, on the device of the launch.
+        or any(t.element_size() != 1 for t in (XQ, WQ, x_scale, w_scale))
+        or any(t.device != XQ.device for t in operands)
     ):
         raise RuntimeError(
             "[FlyDSL gfx1250 grouped mxfp8_32] unsupported operands: "
@@ -101,7 +108,9 @@ def _check_operands(
             f"{tuple(x_scale.shape)}, w_scale {tuple(w_scale.shape)}, Out "
             f"{tuple(Out.shape)} {Out.dtype}, psum {tuple(psum.shape)}, bias "
             f"{None if bias is None else (tuple(bias.shape), bias.dtype)}, "
-            f"tile_n {tile_n}, cluster_n {cluster_n}"
+            f"tile_n {tile_n}, cluster_n {cluster_n}, dtypes "
+            f"{[str(t.dtype) for t in operands]}, devices "
+            f"{sorted({str(t.device) for t in operands})}"
         )
 
 
@@ -204,50 +213,51 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         x_scale_m16k4,
         int(persistent_programs),
     )
-    _g._run_compiled(
-        _g.gemm_a8w8_launcher.lazy(),
-        _g._ptr_arg(Out),
-        _g._ptr_arg(XQ),
-        _g._ptr_arg(WQ),
-        _g._ptr_arg(x_scale),
-        _g._ptr_arg(w_scale),
-        M,
-        stream,
-        N,
-        K,
-        k_blocks,
-        K,
-        Out.stride(0),
-        *constexpr,
-        MX32_BLOCK_K,
-        1,
-        False,  # batched
-        0,  # preload_ks
-        1,  # batch
-        False,  # a_preshuffle
-        x_scale_m16k4,  # a_scale_preshuffled
-        bool(w_scale_32x32),
-        False,  # k_tail
-        _g._ptr_arg(scale_out if fuse_quant else Out),
-        _g._ptr_arg(psum),
-        _g._ptr_arg(bias if bias is not None else psum),
-        fuse_quant,
-        0,  # k_pipe
-        False,  # b_nt
-        False,  # gate_up
-        swiglu_limit,
-        False,  # swiglu_oai
-        False,  # fuse_act_mul
-        0.0,  # act_limit
-        0,  # pipelined
-        E,  # grouped
-        swiglu,
-        m_align,
-        has_bias,
-        x_scale_m16k4,  # a_scale_m16
-        int(persistent_programs),
-        specialization_key=specialization,
-    )
+    with on_device(XQ.device):
+        _g._run_compiled(
+            _g.gemm_a8w8_launcher.lazy(),
+            _g._ptr_arg(Out),
+            _g._ptr_arg(XQ),
+            _g._ptr_arg(WQ),
+            _g._ptr_arg(x_scale),
+            _g._ptr_arg(w_scale),
+            M,
+            stream,
+            N,
+            K,
+            k_blocks,
+            K,
+            Out.stride(0),
+            *constexpr,
+            MX32_BLOCK_K,
+            1,
+            False,  # batched
+            0,  # preload_ks
+            1,  # batch
+            False,  # a_preshuffle
+            x_scale_m16k4,  # a_scale_preshuffled
+            bool(w_scale_32x32),
+            False,  # k_tail
+            _g._ptr_arg(scale_out if fuse_quant else Out),
+            _g._ptr_arg(psum),
+            _g._ptr_arg(bias if bias is not None else psum),
+            fuse_quant,
+            0,  # k_pipe
+            False,  # b_nt
+            False,  # gate_up
+            swiglu_limit,
+            False,  # swiglu_oai
+            False,  # fuse_act_mul
+            0.0,  # act_limit
+            0,  # pipelined
+            E,  # grouped
+            swiglu,
+            m_align,
+            has_bias,
+            x_scale_m16k4,  # a_scale_m16
+            int(persistent_programs),
+            specialization_key=specialization,
+        )
     return Out
 
 
@@ -327,29 +337,30 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
     # fuse_act_mul, act_limit, l2_prefetch, then the grouped options.
     tail = (False, 32, False, 0, False, False, False, 0.0, False)
     tail += (E, bool(swiglu), float(swiglu_limit), m_align, has_bias)
-    _g._run_compiled(
-        _g._gemm_a8w8_compute_bound_launcher.lazy(),
-        _g._ptr_arg(Out),
-        _g._ptr_arg(XQ),
-        _g._ptr_arg(WQ),
-        _g._ptr_arg(x_scale),
-        _g._ptr_arg(w_scale),
-        M,
-        stream,
-        N,
-        K,
-        k_blocks,
-        K,
-        Out.stride(0),
-        _g._ptr_arg(Out),  # arg_out, not read
-        1,
-        _g._ptr_arg(psum),
-        _g._ptr_arg(bias if bias is not None else psum),
-        *specialization,
-        1,  # batch
-        *tail,
-        specialization_key=specialization + tail,
-    )
+    with on_device(XQ.device):
+        _g._run_compiled(
+            _g._gemm_a8w8_compute_bound_launcher.lazy(),
+            _g._ptr_arg(Out),
+            _g._ptr_arg(XQ),
+            _g._ptr_arg(WQ),
+            _g._ptr_arg(x_scale),
+            _g._ptr_arg(w_scale),
+            M,
+            stream,
+            N,
+            K,
+            k_blocks,
+            K,
+            Out.stride(0),
+            _g._ptr_arg(Out),  # arg_out, not read
+            1,
+            _g._ptr_arg(psum),
+            _g._ptr_arg(bias if bias is not None else psum),
+            *specialization,
+            1,  # batch
+            *tail,
+            specialization_key=specialization + tail,
+        )
     return Out
 
 
