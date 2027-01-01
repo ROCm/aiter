@@ -1,0 +1,8 @@
+{
+    "any": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "num_warps": 4,
+        "waves_per_eu": 4
+    }
+}
