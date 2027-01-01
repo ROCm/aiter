@@ -123,6 +123,39 @@
     },
     "fp8_lazy_min_seqlen_k": 2048
   },
+  "fwd_m16": {
+    "common": {
+      "MFMA_M": 16,
+      "waves_per_eu": 2,
+      "LAZY_RESCALE_THRESHOLD": 8.0,
+      "llvm_fn_attrs": [["amdgpu-agpr-alloc", "0,0"]]
+    },
+    "tiles": {
+      "default": [
+        {"BLOCK_M": 64, "BLOCK_N": 64, "num_warps": 4},
+        {"BLOCK_M": 128, "BLOCK_N": 64, "num_warps": 8},
+        {"BLOCK_M": 256, "BLOCK_N": 64, "num_warps": 8}
+      ],
+      "wide": [
+        {"BLOCK_M": 64, "BLOCK_N": 32, "num_warps": 4},
+        {"BLOCK_M": 128, "BLOCK_N": 32, "num_warps": 8},
+        {"BLOCK_M": 256, "BLOCK_N": 32, "num_warps": 8}
+      ],
+      "wide_head": [
+        {"BLOCK_M": 64, "BLOCK_N": 32, "num_warps": 4},
+        {"BLOCK_M": 128, "BLOCK_N": 32, "num_warps": 8}
+      ]
+    },
+    "min_seqlen_k": {
+      "default": [0, 0, 1024],
+      "window": [0, 0, 3072],
+      "causal": [0, 2048, 2048],
+      "causal_varlen": [0, 4096, 4096],
+      "causal_window": [0, null, null],
+      "fp16": [0, null, null],
+      "wide_head": [0, 0]
+    }
+  },
   "fwd_varlen_fp8": {
     "causal": {
       "BLOCK_M": 128,
