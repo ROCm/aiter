@@ -71,6 +71,7 @@ def _gluon_rms_norm_kernel(
 
     cols = gl.arange(0, BLOCK_SIZE_N, layout=layout)
     col_mask = cols < N
+    out_stride_m = gl.cast(out_stride_m, gl.int64)
 
     it = 0
     for row in range(pid, M, num_pids):

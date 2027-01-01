@@ -42,7 +42,7 @@ def _fused_add_rmsnorm_pad(
     tl.assume(out_stride_m > 0)
     tl.assume(out_stride_n > 0)
 
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     tl.assume(pid_m >= 0)
 
     n_offs = tl.arange(0, BLOCK_SIZE_N)

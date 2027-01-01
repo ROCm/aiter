@@ -91,8 +91,9 @@ def _rms_norm_kernel(
     if USE_BLOCKED:
         # Persistent loop for rows
         for row_idx in tl.range(row_start, n_rows, program_stride, num_stages=1):
-            row_input_ptr = input_ptr + row_idx * input_row_stride
-            row_output_ptr = output_ptr + row_idx * output_row_stride
+            row_idx_i64 = row_idx.to(tl.int64)
+            row_input_ptr = input_ptr + row_idx_i64 * input_row_stride
+            row_output_ptr = output_ptr + row_idx_i64 * output_row_stride
 
             # Accumulate sum of squares
             n_cols_blks = tl.cdiv(n_cols, BLOCK_SIZE) - 1
@@ -149,7 +150,8 @@ def _rms_norm_kernel(
     else:
         mask = col_offsets < n_cols
         for row_idx in tl.range(row_start, n_rows, program_stride, num_stages=2):
-            input_ptrs = input_ptr + row_idx * input_row_stride + col_offsets
+            row_idx_i64 = row_idx.to(tl.int64)
+            input_ptrs = input_ptr + row_idx_i64 * input_row_stride + col_offsets
             input_ptrs = tl.multiple_of(input_ptrs, (16,))
             row = tl.load(input_ptrs, mask=mask, other=0.0, cache_modifier=".cg").to(
                 tl.float32
@@ -164,7 +166,7 @@ def _rms_norm_kernel(
 
             rms_norm = row * norm_factor * g
 
-            output_ptrs = output_ptr + row_idx * output_row_stride + col_offsets
+            output_ptrs = output_ptr + row_idx_i64 * output_row_stride + col_offsets
             output_ptrs = tl.multiple_of(output_ptrs, (16,))
             tl.store(output_ptrs, rms_norm.to(output_ptr.type.element_ty), mask=mask)
 
@@ -238,9 +240,10 @@ def _quant_rms_norm_kernel(
     if USE_BLOCKED:
         # Persistent loop for rows
         for row_idx in tl.range(row_start, n_rows, program_stride, num_stages=1):
-            row_input_ptr = input_ptr + row_idx * input_row_stride
-            row_output_ptr = output_ptr + row_idx * output_row_stride
-            row_aux_ptr = aux_ptr + row_idx * aux_row_stride
+            row_idx_i64 = row_idx.to(tl.int64)
+            row_input_ptr = input_ptr + row_idx_i64 * input_row_stride
+            row_output_ptr = output_ptr + row_idx_i64 * output_row_stride
+            row_aux_ptr = aux_ptr + row_idx_i64 * aux_row_stride
 
             # Accumulate sum of squares
             n_cols_blks = tl.cdiv(n_cols, BLOCK_SIZE) - 1
@@ -280,7 +283,7 @@ def _quant_rms_norm_kernel(
 
                 if DUMP_INTERMEDIATE:
                     tl.store(
-                        out_intermediate_ptr + row_idx * n_cols + cols,
+                        out_intermediate_ptr + row_idx_i64 * n_cols + cols,
                         rms_norm.to(out_intermediate_ptr.type.element_ty),
                     )
 
@@ -309,7 +312,7 @@ def _quant_rms_norm_kernel(
 
             if DUMP_INTERMEDIATE:
                 tl.store(
-                    out_intermediate_ptr + row_idx * n_cols + cols,
+                    out_intermediate_ptr + row_idx_i64 * n_cols + cols,
                     rms_norm.to(out_intermediate_ptr.type.element_ty),
                     mask=mask,
                 )
@@ -370,7 +373,8 @@ def _quant_rms_norm_kernel(
     else:
         mask = col_offsets < n_cols
         for row_idx in tl.range(row_start, n_rows, program_stride, num_stages=2):
-            input_ptrs = input_ptr + row_idx * input_row_stride + col_offsets
+            row_idx_i64 = row_idx.to(tl.int64)
+            input_ptrs = input_ptr + row_idx_i64 * input_row_stride + col_offsets
             input_ptrs = tl.multiple_of(input_ptrs, (16,))
             row = tl.load(input_ptrs, mask=mask, other=0.0, cache_modifier=".cg").to(
                 tl.float32
@@ -384,7 +388,7 @@ def _quant_rms_norm_kernel(
 
             if DUMP_INTERMEDIATE:
                 tl.store(
-                    out_intermediate_ptr + row_idx * n_cols + col_offsets,
+                    out_intermediate_ptr + row_idx_i64 * n_cols + col_offsets,
                     rms_norm.to(out_intermediate_ptr.type.element_ty),
                     mask=mask,
                 )
@@ -409,7 +413,7 @@ def _quant_rms_norm_kernel(
                 CLAMP_OUT=CLAMP_OUT,
             )
 
-            output_ptrs = output_ptr + row_idx * output_row_stride + col_offsets
+            output_ptrs = output_ptr + row_idx_i64 * output_row_stride + col_offsets
             output_ptrs = tl.multiple_of(output_ptrs, (16,))
             tl.store(output_ptrs, rms_norm.to(output_ptr.type.element_ty), mask=mask)
 
@@ -470,10 +474,11 @@ def _fused_add_rmsnorm_kernel(
     if USE_BLOCKED:
         # Persistent loop for rows
         for row_idx in tl.range(row_start, n_rows, program_stride, num_stages=1):
-            row_input_ptr = input_ptr + row_idx * input_row_stride
-            row_output_ptr = output_ptr + row_idx * output_row_stride
-            row_res_in_ptr = res_in_ptr + row_idx * res_in_row_stride
-            row_res_out_ptr = res_out_ptr + row_idx * res_out_row_stride
+            row_idx_i64 = row_idx.to(tl.int64)
+            row_input_ptr = input_ptr + row_idx_i64 * input_row_stride
+            row_output_ptr = output_ptr + row_idx_i64 * output_row_stride
+            row_res_in_ptr = res_in_ptr + row_idx_i64 * res_in_row_stride
+            row_res_out_ptr = res_out_ptr + row_idx_i64 * res_out_row_stride
 
             # Accumulate sum of squares
             n_cols_blks = tl.cdiv(n_cols, BLOCK_SIZE) - 1
@@ -546,15 +551,16 @@ def _fused_add_rmsnorm_kernel(
     else:
         mask = col_offsets < n_cols
         for row_idx in tl.range(row_start, n_rows, program_stride, num_stages=2):
-            input_ptrs = input_ptr + row_idx * input_row_stride + col_offsets
+            row_idx_i64 = row_idx.to(tl.int64)
+            input_ptrs = input_ptr + row_idx_i64 * input_row_stride + col_offsets
             input_ptrs = tl.multiple_of(input_ptrs, (16,))
             row = tl.load(input_ptrs, mask=mask, other=0.0, cache_modifier=".cg")
-            res_in_ptrs = res_in_ptr + row_idx * res_in_row_stride + col_offsets
+            res_in_ptrs = res_in_ptr + row_idx_i64 * res_in_row_stride + col_offsets
             res_in_ptrs = tl.multiple_of(res_in_ptrs, (16,))
             res_in = tl.load(res_in_ptrs, mask=mask, other=0.0, cache_modifier=".cg")
             row += res_in
             # Stores residual_out
-            res_out_ptrs = res_out_ptr + row_idx * res_out_row_stride + col_offsets
+            res_out_ptrs = res_out_ptr + row_idx_i64 * res_out_row_stride + col_offsets
             res_out_ptrs = tl.multiple_of(res_out_ptrs, (16,))
             tl.store(res_out_ptrs, row.to(res_out_ptr.type.element_ty), mask=mask)
             row = row.to(tl.float32)
@@ -569,7 +575,7 @@ def _fused_add_rmsnorm_kernel(
 
             rms_norm = row * norm_factor * g
 
-            output_ptrs = output_ptr + row_idx * output_row_stride + col_offsets
+            output_ptrs = output_ptr + row_idx_i64 * output_row_stride + col_offsets
             output_ptrs = tl.multiple_of(output_ptrs, (16,))
             tl.store(output_ptrs, rms_norm.to(output_ptr.type.element_ty), mask=mask)
 
@@ -642,11 +648,12 @@ def _quant_fused_add_rmsnorm_kernel(
     if USE_BLOCKED:
         # Persistent loop for rows
         for row_idx in tl.range(row_start, n_rows, program_stride, num_stages=1):
-            row_input_ptr = input_ptr + row_idx * input_row_stride
-            row_output_ptr = output_ptr + row_idx * output_row_stride
-            row_res_in_ptr = res_in_ptr + row_idx * res_in_row_stride
-            row_res_out_ptr = res_out_ptr + row_idx * res_out_row_stride
-            row_aux_ptr = aux_ptr + row_idx * aux_row_stride
+            row_idx_i64 = row_idx.to(tl.int64)
+            row_input_ptr = input_ptr + row_idx_i64 * input_row_stride
+            row_output_ptr = output_ptr + row_idx_i64 * output_row_stride
+            row_res_in_ptr = res_in_ptr + row_idx_i64 * res_in_row_stride
+            row_res_out_ptr = res_out_ptr + row_idx_i64 * res_out_row_stride
+            row_aux_ptr = aux_ptr + row_idx_i64 * aux_row_stride
 
             # Accumulate sum of squares
             n_cols_blks = tl.cdiv(n_cols, BLOCK_SIZE) - 1
@@ -774,15 +781,16 @@ def _quant_fused_add_rmsnorm_kernel(
     else:
         mask = col_offsets < n_cols
         for row_idx in tl.range(row_start, n_rows, program_stride, num_stages=2):
-            input_ptrs = input_ptr + row_idx * input_row_stride + col_offsets
+            row_idx_i64 = row_idx.to(tl.int64)
+            input_ptrs = input_ptr + row_idx_i64 * input_row_stride + col_offsets
             input_ptrs = tl.multiple_of(input_ptrs, (16,))
             row = tl.load(input_ptrs, mask=mask, other=0.0, cache_modifier=".cg")
-            res_in_ptrs = res_in_ptr + row_idx * res_in_row_stride + col_offsets
+            res_in_ptrs = res_in_ptr + row_idx_i64 * res_in_row_stride + col_offsets
             res_in_ptrs = tl.multiple_of(res_in_ptrs, (16,))
             res_in = tl.load(res_in_ptrs, mask=mask, other=0.0, cache_modifier=".cg")
             row += res_in
             # Stores residual_out
-            res_out_ptrs = res_out_ptr + row_idx * res_out_row_stride + col_offsets
+            res_out_ptrs = res_out_ptr + row_idx_i64 * res_out_row_stride + col_offsets
             res_out_ptrs = tl.multiple_of(res_out_ptrs, (16,))
             tl.store(res_out_ptrs, row.to(res_out_ptr.type.element_ty), mask=mask)
             row = row.to(tl.float32)
@@ -811,7 +819,7 @@ def _quant_fused_add_rmsnorm_kernel(
                 DTYPE_MAX,
             )
 
-            output_ptrs = output_ptr + row_idx * output_row_stride + col_offsets
+            output_ptrs = output_ptr + row_idx_i64 * output_row_stride + col_offsets
             output_ptrs = tl.multiple_of(output_ptrs, (16,))
             tl.store(output_ptrs, rms_norm.to(output_ptr.type.element_ty), mask=mask)
 
@@ -847,10 +855,11 @@ def _rmsnorm_bwd_triton(
 
     if USE_BLOCKED:
         for row_idx in tl.range(row_start, n_rows, NUM_PRGMS, num_stages=1):
-            row_input_ptr = input_ptr + row_idx * input_row_stride
-            row_grad_output_ptr = grad_output_ptr + row_idx * output_row_stride
-            row_dx_ptr = dx_ptr + row_idx * input_row_stride
-            row_dg_ptr = dg_ptr + row_idx * input_row_stride
+            row_idx_i64 = row_idx.to(tl.int64)
+            row_input_ptr = input_ptr + row_idx_i64 * input_row_stride
+            row_grad_output_ptr = grad_output_ptr + row_idx_i64 * output_row_stride
+            row_dx_ptr = dx_ptr + row_idx_i64 * input_row_stride
+            row_dg_ptr = dg_ptr + row_idx_i64 * input_row_stride
 
             # Compute gradients sum of all colums for each row
             n_cols_blks = tl.cdiv(n_cols, BLOCK_SIZE) - 1
@@ -936,11 +945,12 @@ def _rmsnorm_bwd_triton(
         dg_col_redux = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
 
         for row_idx in tl.range(row_start, n_rows, NUM_PRGMS, num_stages=2):
-            input_ptrs = input_ptr + row_idx * input_row_stride + col_offsets
+            row_idx_i64 = row_idx.to(tl.int64)
+            input_ptrs = input_ptr + row_idx_i64 * input_row_stride + col_offsets
             grad_output_ptrs = (
-                grad_output_ptr + row_idx * output_row_stride + col_offsets
+                grad_output_ptr + row_idx_i64 * output_row_stride + col_offsets
             )
-            dx_ptrs = dx_ptr + row_idx * input_row_stride + col_offsets
+            dx_ptrs = dx_ptr + row_idx_i64 * input_row_stride + col_offsets
 
             input_ptrs = tl.multiple_of(input_ptrs, (16,))
             grad_output_ptrs = tl.multiple_of(grad_output_ptrs, (16,))
@@ -962,7 +972,7 @@ def _rmsnorm_bwd_triton(
             dg_col_redux += dg.to(tl.float32)
 
         tl.store(
-            dg_ptr + tl.program_id(0) * input_row_stride + col_offsets,
+            dg_ptr + tl.program_id(0).to(tl.int64) * input_row_stride + col_offsets,
             dg_col_redux,
             mask=mask,
         )
@@ -996,7 +1006,7 @@ def _rmsnorm_bwd_dg_reduce_triton(
     for i in range(0, n_rows, BLOCK_SIZE_M):
         rows = i + tl.arange(0, BLOCK_SIZE_M)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < n_cols)
-        offs = rows[:, None] * n_cols + cols[None, :]
+        offs = rows[:, None].to(tl.int64) * n_cols + cols[None, :]
         acc += tl.load(dg_in_ptr + offs, mask=mask, other=0.0, cache_modifier=".cg").to(
             tl.float32
         )
@@ -1036,8 +1046,8 @@ def _rmsnorm_kernel_large_m_small_n(
     NUM_WARPS: tl.constexpr,
     NUM_STAGES: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    m_off = tl.cast(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), tl.int64)
+    pid_m = tl.program_id(0).to(tl.int64)
+    m_off = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
     n_off = tl.cast(tl.arange(0, BLOCK_N), tl.int64)
 
     mask_m = m_off < M
@@ -1097,8 +1107,8 @@ def _rmsnorm_bwd_kernel_large_m_small_n(
     # dimension is parallelized across the whole grid (mirror of the forward
     # _rmsnorm_kernel_large_m_small_n). dgamma is reduced over rows within the
     # block into a per-program partial, then finished by _rmsnorm_bwd_dg_reduce.
-    pid_m = tl.program_id(0)
-    m_off = tl.cast(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), tl.int64)
+    pid_m = tl.program_id(0).to(tl.int64)
+    m_off = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
     n_off = tl.cast(tl.arange(0, BLOCK_N), tl.int64)
 
     mask_m = m_off < M

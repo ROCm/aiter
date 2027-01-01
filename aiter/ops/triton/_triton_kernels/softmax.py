@@ -21,7 +21,7 @@ def _softmax_kernel_online(
     BLOCK_SIZE: tl.constexpr,
 ):
 
-    row_start = tl.program_id(0)
+    row_start = tl.program_id(0).to(tl.int64)
     row_idx = row_start
 
     # loop 1, find max and sum
