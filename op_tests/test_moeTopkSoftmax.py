@@ -102,34 +102,104 @@ def test_asm(
     return topk_weights, topk_ids
 
 
+def ref_topk_ids(gating, topk):
+    # The kernels select on the fp32 gating logits and pick the lower expert id
+    # on an exact tie, so routing is deterministic. torch.topk leaves tie order
+    # unspecified; a stable descending sort keeps the lower id first.
+    return torch.argsort(gating.float(), dim=-1, descending=True, stable=True)[:, :topk]
+
+
+def asm_supported(dtype, E, topk):
+    return (
+        (E, topk)
+        in [(128, 4), (128, 6), (128, 8), (256, 6), (256, 8), (384, 8), (640, 8)]
+        and dtype in [dtypes.bf16, dtypes.fp32]
+        and get_gfx() in ["gfx942", "gfx950"]
+    )
+
+
 @benchmark()
 def test_topk_softmax(dtype, token, E, topk, renormalize=True):
     gating_output = torch.randn((token, E + 10), dtype=dtype, device="cuda")
     # making gating_output as strided tensor for testing
     gating_output = gating_output[:, :E]
-    (topk_weights_a, topk_ids_a), _avg_a = test_nofuse(gating_output, topk, renormalize)
-    id_ref, _ref = torch.sort(topk_ids_a)
-    w_ref = topk_weights_a.gather(1, _ref)
+    _, _avg_a = test_nofuse(gating_output, topk, renormalize)
+    ids_ref = ref_topk_ids(gating_output, topk)
+    probs = torch.softmax(gating_output.float(), dim=-1)
 
     func_dict = {"hip": test_fuse, "asm": test_asm}
     ret = {}
     for tag, func in func_dict.items():
-        if tag == "asm" and not (
-            (E, topk)
-            in [(128, 4), (128, 6), (128, 8), (256, 6), (256, 8), (384, 8), (640, 8)]
-            and dtype in [dtypes.bf16, dtypes.fp32]
-            and get_gfx() in ["gfx942", "gfx950"]
-        ):
+        if tag == "asm" and not asm_supported(dtype, E, topk):
             continue
         gating_output = gating_output.contiguous() if tag == "asm" else gating_output
         (topk_weights, topk_ids), us = func(gating_output, topk, renormalize)
         topk_ids = topk_ids.to(dtypes.i32)
-        id, _ref = torch.sort(topk_ids)
-        weight = topk_weights.gather(1, _ref)
-        ret[f"{tag} err"] = checkAllclose(w_ref, weight, msg=f"{tag} topk_weights")
-        checkAllclose(id_ref, id, msg=f"{tag} topk_ids")
+        # A duplicated tied id still matches on value, so check uniqueness too.
+        s = topk_ids.sort(dim=-1).values
+        invalid = (s[:, 1:] == s[:, :-1]).any(dim=-1) | (s[:, 0] < 0) | (s[:, -1] >= E)
+        checkAllclose(
+            invalid.to(dtypes.fp32),
+            torch.zeros_like(invalid, dtype=dtypes.fp32),
+            rtol=0,
+            atol=0,
+            tol_err_ratio=0,
+            msg=f"{tag} topk_ids unique and in range",
+        )
+        # The lower-id tie rule is part of the contract, so one wrong id fails too.
+        # The asm kernel ranks fp32 logits a few ulp apart after rounding, so it
+        # may swap two distinct logits that close; exact ties must still match.
+        g = gating_output.float()
+        x_ref = g.gather(1, ids_ref)
+        x_got = g.gather(1, topk_ids.long().clamp(0, E - 1))
+        gap = (x_got - x_ref).abs()
+        u = torch.finfo(torch.float32).eps / 2
+        near = (gap > 0) & (gap <= 4 * u * torch.maximum(x_got.abs(), x_ref.abs()))
+        wrong = (topk_ids != ids_ref) & ~near
+        checkAllclose(
+            wrong.to(dtypes.fp32),
+            torch.zeros_like(wrong, dtype=dtypes.fp32),
+            rtol=0,
+            atol=0,
+            tol_err_ratio=0,
+            msg=f"{tag} topk_ids",
+        )
+        w_ref = probs.gather(1, ids_ref)
+        if renormalize:
+            w_ref = w_ref / w_ref.sum(dim=-1, keepdim=True)
+        ret[f"{tag} err"] = checkAllclose(
+            w_ref, topk_weights, msg=f"{tag} topk_weights"
+        )
         ret[f"{tag} us"] = us
     return ret
+
+
+def run_tie_checks(E=128, topk=8, tokens=64):
+    """Both kernels must pick the lower expert id on an exact tie, so the same
+    gating row routes to the same experts on every run."""
+    # Four distinct values, so every row ties at the k-th score.
+    gating = torch.randint(0, 4, (tokens, E)).to(dtypes.bf16)
+    # Every expert tied: the lowest ids win.
+    gating[0] = 1.0
+    # Seven clear winners at the highest ids, then the rest tied at 0: the last
+    # pick is expert 0, the tied expert furthest from the winners.
+    gating[1] = 0.0
+    gating[1, E - (topk - 1) :] = torch.arange(topk - 1, 0, -1).to(dtypes.bf16)
+    expected = ref_topk_ids(gating, topk).to(dtypes.i32)
+    assert expected[0].tolist() == list(range(topk))
+    assert expected[1].tolist() == list(range(E - (topk - 1), E)) + [0]
+
+    funcs = {"hip": test_fuse}
+    if asm_supported(dtypes.bf16, E, topk):
+        funcs["asm"] = test_asm
+    for tag, func in funcs.items():
+        (_, ids), _ = func(gating.contiguous(), topk, True)
+        bad = (ids.to(dtypes.i32) != expected).any(dim=-1)
+        assert not bad.any(), (
+            f"{tag}: {int(bad.sum())} of {tokens} tied rows do not pick the "
+            "lower expert id"
+        )
+    aiter.logger.info("tie checks passed: %s pick the lower id on ties", list(funcs))
 
 
 # this function test a value/index pair, like the output of a topk function
@@ -988,6 +1058,7 @@ for dtype in args.dtype:
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("moeTopkSoftmax summary (markdown):\n%s", df_md)
+run_tie_checks()
 
 df = []
 for token in args.token:
