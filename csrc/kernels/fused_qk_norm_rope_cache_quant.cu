@@ -539,6 +539,7 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
         int64_t prev_slot_idx   = slot_mapping[prev_first_token_idx];
         int64_t preTg_block_idx = prev_slot_idx >> page_size_log2;
         int64_t last_token_idx  = batch_end_idx - 1;
+        first_token_idx         = last_token_idx;
         slot_idx                = slot_mapping[last_token_idx];
         block_idx               = slot_idx >> page_size_log2;
         if(preTg_block_idx == block_idx)
