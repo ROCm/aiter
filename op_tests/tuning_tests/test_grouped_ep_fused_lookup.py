@@ -7,10 +7,11 @@ The compact-plan alignment lookup and fused_moe both ask
 win only when that flag is set. A lookup that leaves it false stays on the
 generic row, and the plan alignment would disagree with the fused GEMM.
 
-Requires torch (importing aiter pulls it in). No GPU: ``GPU_ARCHS`` and
-``CU_NUM`` stand in for the device.
+Requires torch (importing aiter pulls it in) and a gfx1250 GPU: the lookup
+keys on the live arch (``get_gfx_runtime``), which ``GPU_ARCHS`` does not
+override. ``CU_NUM`` stands in for the CU count.
 
-Run:
+Run, on a gfx1250 GPU host:
     GPU_ARCHS=gfx1250 CU_NUM=256 python3 -m unittest \
         op_tests.tuning_tests.test_grouped_ep_fused_lookup -v
 """

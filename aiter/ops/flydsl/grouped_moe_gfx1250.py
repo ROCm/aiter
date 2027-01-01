@@ -240,6 +240,10 @@ def _find_grouped_config(
     ``split_m`` is the M before padding. A compatible row tuned at a token in
     ``[split_m, token_num)`` splits that power-of-two bucket and serves M
     instead of the bucket's row; the smallest such token wins.
+
+    A row with a blank ``tile_m`` is no row, whatever its other cells hold:
+    when it is the one chosen, the lookup returns ``None`` (a miss, so the
+    caller's defaults) for its token and for every wider bucket capped to it.
     """
     from aiter.jit.utils.chip_info import get_cu_num
 
@@ -381,8 +385,9 @@ def _find_grouped_config(
 
     matches.sort(key=_by_measured_us)
     chosen = matches[0]
-    # A row that names no tile stops the cap above: its tokens, and every wider
-    # one without a row, keep the caller's defaults, as if the table had no row.
+    # A row with a blank tile_m is no row, whatever its other cells hold: its
+    # token, and every wider one the cap above sends to it, keep the caller's
+    # defaults, as on a miss.
     if not _cell(chosen, "tile_m"):
         return None
     # Once per shape: lru_cache runs this body a single time for each key, and
