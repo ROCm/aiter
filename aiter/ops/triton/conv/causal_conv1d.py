@@ -165,14 +165,20 @@ def causal_conv1d_fn(
         assert (dim, width) == weight.shape
         assert is_channel_last, "Need to run in channel-last layout"
 
-    # Only use shape-specific tiles for channel-contiguous input and state.
+    max_seq_len = max(seq_lens_cpu)
     shape_key = None
-    if conv_states is not None and conv_states.stride(1) == 1 and x.stride(0) == 1:
+    variants = ()
+    # A packed batch with unequal lengths can have the same total token count.
+    if (
+        conv_states is not None
+        and x.stride(0) == 1
+        and max_seq_len * len(seq_lens_cpu) == cu_seqlen
+    ):
         shape_key = f"B={len(seq_lens_cpu)},D={dim},T={cu_seqlen},W={width},{x.dtype}"
-    config = get_conv_config("CAUSAL_CONV1D", shape_key=shape_key)
+        variants = ("SD" if conv_states.stride(1) == 1 else "DS",)
+    config = get_conv_config("CAUSAL_CONV1D", shape_key=shape_key, variants=variants)
 
     def grid(META):
-        max_seq_len = max(seq_lens_cpu)
         return (
             len(seq_lens_cpu),  # batch_size
             (max_seq_len + META["BLOCK_M"] - 1) // META["BLOCK_M"],

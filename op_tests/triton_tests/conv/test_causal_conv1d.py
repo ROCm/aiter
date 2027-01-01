@@ -398,7 +398,7 @@ def _check_varlen(
     assert torch.allclose(unpadded_out, out_ref_tensor, rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("dim", [4096, 8192])
+@pytest.mark.parametrize("dim", [4096, 8192, 16384])
 @pytest.mark.parametrize("seqlen", [64, 2048])
 def test_causal_conv1d_prefill_bf16(dim, seqlen):
     _check_varlen(1, False, dim, seqlen, 4, False, True, torch.bfloat16)
