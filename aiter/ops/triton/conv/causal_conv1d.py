@@ -8,6 +8,7 @@ from aiter.ops.triton._triton_kernels.conv.causal_conv1d import (
     _causal_conv1d_fwd_kernel,
     _causal_conv1d_update_kernel,
 )
+from aiter.ops.triton.utils.conv_config_utils import get_conv_config
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -164,6 +165,12 @@ def causal_conv1d_fn(
         assert (dim, width) == weight.shape
         assert is_channel_last, "Need to run in channel-last layout"
 
+    # Only use shape-specific tiles for channel-contiguous input and state.
+    shape_key = None
+    if conv_states is not None and conv_states.stride(1) == 1 and x.stride(0) == 1:
+        shape_key = f"B={len(seq_lens_cpu)},D={dim},T={cu_seqlen},W={width},{x.dtype}"
+    config = get_conv_config("CAUSAL_CONV1D", shape_key=shape_key)
+
     def grid(META):
         max_seq_len = max(seq_lens_cpu)
         return (
@@ -210,9 +217,7 @@ def causal_conv1d_fn(
         USE_PAD_SLOT=pad_slot_id is not None,
         NP2_STATELEN=np2_statelen,
         # launch_cooperative_grid=True
-        BLOCK_M=8,
-        BLOCK_N=256,
-        num_stages=2,
+        **config,
     )
     return out
 

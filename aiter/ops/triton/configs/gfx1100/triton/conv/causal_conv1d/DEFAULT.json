@@ -1,0 +1,34 @@
+{
+    "shapes": {
+        "B=1,D=4096,T=64,W=4,torch.bfloat16": {
+            "BLOCK_M": 4,
+            "BLOCK_N": 128,
+            "num_warps": 4,
+            "num_stages": 2
+        },
+        "B=1,D=4096,T=2048,W=4,torch.bfloat16": {
+            "BLOCK_M": 16,
+            "BLOCK_N": 64,
+            "num_warps": 1,
+            "num_stages": 2
+        },
+        "B=1,D=8192,T=64,W=4,torch.bfloat16": {
+            "BLOCK_M": 4,
+            "BLOCK_N": 128,
+            "num_warps": 4,
+            "num_stages": 2
+        },
+        "B=1,D=8192,T=2048,W=4,torch.bfloat16": {
+            "BLOCK_M": 16,
+            "BLOCK_N": 64,
+            "num_warps": 1,
+            "num_stages": 2
+        }
+    },
+    "any": {
+        "BLOCK_M": 8,
+        "BLOCK_N": 256,
+        "num_warps": 4,
+        "num_stages": 2
+    }
+}

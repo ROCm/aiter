@@ -276,6 +276,14 @@ def test_causal_conv1d_update_with_batch_gather(
 def test_causal_conv1d_varlen(
     batch, with_padding, dim, seqlen, width, has_bias, silu_activation, itype
 ):
+    _check_varlen(
+        batch, with_padding, dim, seqlen, width, has_bias, silu_activation, itype
+    )
+
+
+def _check_varlen(
+    batch, with_padding, dim, seqlen, width, has_bias, silu_activation, itype
+):
     device = "cuda"
     torch.cuda.empty_cache()
     rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (3e-3, 5e-3)
@@ -388,3 +396,9 @@ def test_causal_conv1d_varlen(
     )
     unpadded_out = out[:, : out_ref_tensor.shape[-1]]
     assert torch.allclose(unpadded_out, out_ref_tensor, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dim", [4096, 8192])
+@pytest.mark.parametrize("seqlen", [64, 2048])
+def test_causal_conv1d_prefill_bf16(dim, seqlen):
+    _check_varlen(1, False, dim, seqlen, 4, False, True, torch.bfloat16)
