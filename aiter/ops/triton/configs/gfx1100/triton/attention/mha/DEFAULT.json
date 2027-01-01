@@ -70,7 +70,7 @@
   "bkwd_fused" : {
     "preprocess_kernel": {
       "PRE_BLOCK": 128
-    }, 
+    },
     "dkdvdq_kernel_N64" : {
         "BLOCK_M": 16,
         "BLOCK_N": 64,
@@ -79,7 +79,7 @@
         "waves_per_eu": 2,
         "BLK_SLICE_FACTOR": 1,
         "matrix_instr_nonkdim": 16
-    }, 
+    },
     "dkdvdq_kernel_N128" : {
         "BLOCK_M": 16,
         "BLOCK_N": 128,
@@ -93,7 +93,7 @@
   "bkwd_onekernel" : {
     "preprocess_kernel": {
       "PRE_BLOCK": 128
-    }, 
+    },
     "onekernel" : {
         "BLOCK_M1": 32,
         "BLOCK_N1": 128,

@@ -805,16 +805,25 @@ def fused_dynamic_mxfp4_quant_moe_sort(
 
     Args:
         x: The input tensor, typically fp16 or bf16.
-        scaling_mode: The method to calculate MX block scaling.
-            - "even" (default): `even_round` in `quark.torch.quantization.utils`.
-            - etc.
+        scaling_mode: The method to calculate MX block scaling. Only "even"
+            (`even_round` in `quark.torch.quantization.utils`) is supported;
+            `aiter.ops.triton.quant.dynamic_mxfp4_quant` also has "ceil" and
+            "roundup".
         sorted_ids: The indices used for sorting.
 
     shuffle is not supported here
 
     Returns:
         A tuple of (x_fp4, blockscale_e8m0).
+
+    Raises:
+        ValueError: If ``scaling_mode`` is not "even".
     """
+    if scaling_mode != "even":
+        raise ValueError(
+            "fused_dynamic_mxfp4_quant_moe_sort supports scaling_mode='even' only, "
+            f"got {scaling_mode!r}"
+        )
     # Assume x is 2D-Tensor for now
     M, N = x.shape
 
@@ -1002,7 +1011,7 @@ def _fused_quant_fp8_sort_kernel(
         x_fp8 = tl.clamp(x_reshaped * quant_scale, DTYPE_MIN, DTYPE_MAX)
         x_fp8 = x_fp8.reshape(BLOCK_SIZE_M, BLOCK_SIZE_N * QUANT_BLOCK_SIZE)
 
-        scale_e8m0 = (scale_e8m0_unbiased.to(tl.uint8) + 127).to(tl.uint8)
+        scale_e8m0 = (scale_e8m0_unbiased + 127).to(tl.uint8)
         scale_e8m0 = scale_e8m0.reshape(BLOCK_SIZE_M, BLOCK_SIZE_N)  # [BLOCK_SIZE_M]
 
         out_offs_n = (pid_n * BLOCK_SIZE_N + n) * QUANT_BLOCK_SIZE + tl.arange(
