@@ -7,6 +7,7 @@ import triton.experimental.gluon.language as gl
 from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
 
+from aiter.ops.triton._gluon_kernels.common.utils import flush_lds
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _GLUON_REPR_KEYS = [
@@ -380,6 +381,7 @@ def _batched_gemm_bf16_bandwidth_bound_kernel(
         else:
             c_out = accumulator.to(c_ptr.type.element_ty)
         c_buffer.store(c_out)
+        flush_lds()
         # All waves must finish their LDS writes before TDM reads the tile.
         gl.barrier()
         c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
@@ -564,6 +566,7 @@ def _stage_quadrant(
     smemC.permute([0, 2, 1, 3]).reshape([CTAS_M * HALF_M, CTAS_N * HALF_N]).store(
         acc.to(dtype)
     )
+    flush_lds()
 
 
 @gluon.jit(repr=_batched_gemm_bf16_compute_bound_repr)
@@ -910,6 +913,7 @@ def _batched_gemm_bf16_compute_bound_kernel(
                 .reshape([CTAS_M, HALF_M, CTAS_N, HALF_N])
                 .permute([0, 2, 1, 3])
             )
+            flush_lds()
             gl.barrier()
             gl.amd.gfx1250.tdm.async_store(c_desc, offsets=[0, 0, 0, 0], src=smemC)
         else:

@@ -6,6 +6,7 @@ import math
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
+from aiter.ops.triton._gluon_kernels.common.utils import flush_lds
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _GLUON_REPR_KEYS = [
@@ -916,6 +917,7 @@ def _gemm_a16w16_compute_bound_kernel(
             layout=SHARED_LAYOUT_C,
         )
         c_buffer.store(accumulator.to(c_ptr.type.element_ty))
+        flush_lds()
 
         # Ensure all wavefronts have finished writing to LDS before TDM reads it.
         gl.barrier()

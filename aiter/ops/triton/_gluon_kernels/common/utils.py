@@ -17,6 +17,29 @@ if not hasattr(gl.shared_memory_descriptor, "reinterpret"):
     gl.shared_memory_descriptor.reinterpret = gl.shared_memory_descriptor._reinterpret
 
 
+@gluon.jit
+def flush_lds():
+    """Push this wave's LDS stores out of the pipeline, for a TDM store that reads them.
+
+    gfx1250 erratum: a TDM store may read LDS from before ds_stores that s_wait_dscnt
+    has already retired. An OR of 0 from six lanes pushes them out, as LLVM does since
+    llvm/llvm-project#250834. Call it after the stores, before the barrier.
+    """
+    gl.inline_asm(
+        "s_mov_b32 $0, exec_lo\n"
+        "s_mov_b32 exec_lo, 0x3f\n"
+        "v_mov_b32_e32 $1, 0\n"
+        "s_wait_alu depctr_va_vdst(0)\n"  # expert scheduling drops this check
+        "ds_or_b32 $1, $1\n"
+        "s_mov_b32 exec_lo, $0\n"
+        "s_wait_dscnt 0x0",
+        "=&s,=&v,~{memory}",
+        [],
+        [gl.int32, gl.int32],
+        is_pure=False,
+    )
+
+
 @gluon.constexpr_function
 def _use_scaled_fp8_wmma(a_dtype, b_dtype, acc_layout):
     # gfx1250-strict has no unscaled fp8/bf8 16x16x128 WMMA, so use v_wmma_scale_f32_16x16x128_f8f6f4.

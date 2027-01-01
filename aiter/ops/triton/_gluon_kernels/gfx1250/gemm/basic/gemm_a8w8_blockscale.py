@@ -5,6 +5,7 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._gluon_kernels.common.utils import flush_lds
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.logger import AiterTritonLogger  # debug
@@ -407,6 +408,7 @@ def _gemm_a8w8_blockscale_bandwidth_bound_kernel(
         layout=tdm_shared_c,
     )
     tdm_smem_c.store(acc.to(c_ptr.type.element_ty))
+    flush_lds()
 
     # wait for all wavefronts before write
     gl.barrier()
@@ -762,6 +764,7 @@ def _gemm_a8w8_blockscale_compute_bound_kernel(
         layout=tdm_shared_c,
     )
     tdm_smem_c.store(acc.to(c_ptr.type.element_ty))
+    flush_lds()
 
     gl.barrier()
 
@@ -1306,6 +1309,7 @@ def _gemm_a8w8_blockscale_preshuffle_bandwidth_bound_kernel(
         layout=tdm_shared_c,
     )
     tdm_smem_c.store(acc.to(c_ptr.type.element_ty))
+    flush_lds()
 
     gl.barrier()
 
@@ -1792,6 +1796,7 @@ def _gemm_a8w8_blockscale_preshuffle_compute_bound_kernel(
         layout=tdm_shared_c,
     )
     tdm_smem_c.store(acc.to(c_ptr.type.element_ty))
+    flush_lds()
 
     gl.barrier()
 

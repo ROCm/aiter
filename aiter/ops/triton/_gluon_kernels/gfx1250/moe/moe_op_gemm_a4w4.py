@@ -5,6 +5,7 @@ import triton.experimental.gluon.language as gl
 from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
 
+from aiter.ops.triton._gluon_kernels.common.utils import flush_lds
 from aiter.ops.triton._gluon_kernels.gfx1250.quant.fused_mxfp4_quant import (
     _mxfp4_quant_op,
 )
@@ -1368,6 +1369,7 @@ def _moe_gemm_a4w4_prefill(
             layout=SHARED_LAYOUT_Y,
         )
         y_buffer.store(out)
+        flush_lds()
         # Rows are addressed by index, so the descriptor carries only the column
         # position; no start_m bias applies, dst is already absolute.
         y_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
@@ -1399,6 +1401,7 @@ def _moe_gemm_a4w4_prefill(
             layout=SHARED_LAYOUT_Y,
         )
         y_buffer.store(out)
+        flush_lds()
         gl.amd.gfx1250.tdm.async_store(
             y_desc, [block_id * BLOCK_M, pid_n * OUT_BLOCK_N], y_buffer
         )
@@ -2203,6 +2206,7 @@ def _moe_gemm_a4w4_decode(
             layout=SHARED_LAYOUT_Y,
         )
         y_buffer.store(out)
+        flush_lds()
         # Rows are addressed by index, so the descriptor carries only the column
         # position; no start_m bias applies, dst is already absolute.
         y_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
@@ -2234,6 +2238,7 @@ def _moe_gemm_a4w4_decode(
             layout=SHARED_LAYOUT_Y,
         )
         y_buffer.store(out)
+        flush_lds()
         gl.amd.gfx1250.tdm.async_store(
             y_desc, [block_id * BLOCK_M, pid_n * OUT_BLOCK_N], y_buffer
         )

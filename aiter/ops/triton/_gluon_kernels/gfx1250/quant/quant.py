@@ -4,7 +4,7 @@
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from aiter.ops.triton._gluon_kernels.common.utils import mx_e8m0_scale
+from aiter.ops.triton._gluon_kernels.common.utils import flush_lds, mx_e8m0_scale
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_ceil_scale_from_amax
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
@@ -89,6 +89,7 @@ def _mxfp4_quant_tile(
 
     out_buf = out_smem.index(compute_idx % NUM_BUFFERS)
     out_buf.store(out_fp4)
+    flush_lds()
     gl.barrier()
     gl.amd.gfx1250.tdm.async_store(
         out_desc,
