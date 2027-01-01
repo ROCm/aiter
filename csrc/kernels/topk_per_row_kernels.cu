@@ -4459,12 +4459,21 @@ __global__ void radix_topk_one_block_kernel(T const* in,
     __shared__ Counter<T, IdxT> counter;
     // Histogram is dead before the stable final emit. Reuse its LDS for scan
     // and sort temporary storage instead of increasing per-block LDS pressure.
+    // Only the STABLE instantiations touch the scan/sort temporaries, but a union
+    // is sized by its largest member, so naming them unconditionally charges every
+    // instantiation for storage it never uses. On wave32 targets that pushed the
+    // 1024-thread, 12-bit configuration past the 64 KiB LDS limit. Empty structs
+    // for the non-stable case keep the union at histogram size there and leave the
+    // STABLE layout byte-identical.
+    struct Empty1 {};
+    struct Empty2 {};
+    struct Empty3 {};
     __shared__ union
     {
         IdxT histogram[num_buckets];
-        typename StableScanT::TempStorage stable_scan;
-        typename StableSort1T::TempStorage stable_sort_1;
-        typename StableSort2T::TempStorage stable_sort_2;
+        std::conditional_t<STABLE, typename StableScanT::TempStorage, Empty1> stable_scan;
+        std::conditional_t<STABLE, typename StableSort1T::TempStorage, Empty2> stable_sort_1;
+        std::conditional_t<STABLE, typename StableSort2T::TempStorage, Empty3> stable_sort_2;
     } scratch;
     IdxT* histogram = scratch.histogram;
 
