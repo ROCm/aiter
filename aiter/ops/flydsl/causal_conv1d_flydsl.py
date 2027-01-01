@@ -154,7 +154,7 @@ def build_causal_conv1d_flydsl_module(
 
         if fast:
             # fast path: fully interior, coalesced, no bounds/state
-            cur = (feat_start + f_base) * sx0 + gt1
+            cur = (feat_start + f_base) * sx0 + gt1 * sx1
             fstep = FG * sx0
             raws = []
             for j in fx.range_constexpr(ELEMS):
@@ -162,7 +162,9 @@ def build_causal_conv1d_flydsl_module(
                 if fx.const_expr(j + 1 < ELEMS):
                     cur = cur + fstep
             do_halo = hc < (KW - 1)
-            prefix_off = do_halo.select((feat_start + hf) * sx0 + (tok_gbase + hc), 0)
+            prefix_off = do_halo.select(
+                (feat_start + hf) * sx0 + (tok_gbase + hc) * sx1, 0
+            )
             prefix_v = fx_elem_dtype(x_r[prefix_off])
             lds_idx = f_base * LDS_PAD + (t_const + (KW - 1))
             for j in fx.range_constexpr(ELEMS):
@@ -181,7 +183,7 @@ def build_causal_conv1d_flydsl_module(
                 gf = (feat_start + f_base) + (j * FG)
                 gf_ok = gf < dim
                 safe_gf = gf_ok.select(gf, 0)
-                raw = fx_elem_dtype(x_r[safe_gf * sx0 + body_gt])
+                raw = fx_elem_dtype(x_r[safe_gf * sx0 + body_gt * sx1])
                 val = (body_ok & gf_ok).select(raw, zero_e)
                 lds_st(
                     val,
@@ -195,7 +197,7 @@ def build_causal_conv1d_flydsl_module(
                 wp = (tok_start + hc) - (KW - 1)
                 wp_in = (wp >= 0) & (wp < seqlen)
                 both = wp_in & gf_ok
-                safe_xoff = both.select(gf * sx0 + (seq_start + wp), 0)
+                safe_xoff = both.select(gf * sx0 + (seq_start + wp) * sx1, 0)
                 xv = both.select(
                     fx_elem_dtype(x_r[safe_xoff]),
                     zero_e,
@@ -292,7 +294,7 @@ def build_causal_conv1d_flydsl_module(
                 in_coord = fx.Int32(ci_r[seq_idx * sci])
                 pos_x = (seqlen - (KW - 1)) + slot
                 x_in = pos_x >= 0
-                safe_x = x_in.select(gfeat * sx0 + (seq_start + pos_x), 0)
+                safe_x = x_in.select(gfeat * sx0 + (seq_start + pos_x) * sx1, 0)
                 val_x = fx_elem_dtype(x_r[safe_x])
                 hi8 = fx.Int8(hi_r[seq_idx])
                 hi_nz = hi8 != 0
