@@ -179,6 +179,14 @@ def ref_gdn_decode(
     return normalized, quantized.view(-1, num_v_heads * head_v_dim), scales
 
 
+def assert_scales_match_output(scales, out, num_v_heads, head_v_dim):
+    """Check the scales against the returned bf16 output, which the kernel
+    quantizes. Most scales are smaller than ATOL, so a comparison with the
+    reference within ATOL can pass zero or doubled scales."""
+    absmax = out.float().view(-1, num_v_heads, head_v_dim).abs().amax(-1)
+    torch.testing.assert_close(scales, absmax / FP8_MAX, atol=0, rtol=1e-5)
+
+
 def make_inputs(
     batch,
     num_k_heads=4,
@@ -371,11 +379,11 @@ def test_fused_gdn_decode_correctness(batch, state_dtype):
     )
 
     torch.testing.assert_close(out.float(), ref_norm.float(), atol=ATOL, rtol=ATOL)
-    torch.testing.assert_close(scales, ref_scales, atol=ATOL, rtol=ATOL)
+    nv, hd = inp["num_v_heads"], inp["head_v_dim"]
+    assert_scales_match_output(scales, out, nv, hd)
     # Compare FP8 in value space, not code space: a 1-ULP e4m3 code difference
     # near the top of the range is huge as a raw integer and meaningless as a
     # value. Dequantize with each side's own scale.
-    nv, hd = inp["num_v_heads"], inp["head_v_dim"]
     torch.testing.assert_close(
         quant.float().view(-1, nv, hd) * scales[:, :, None],
         ref_quant.float().view(-1, nv, hd) * ref_scales[:, :, None],
@@ -429,8 +437,8 @@ def test_fused_gdn_decode_correctness_ratio(batch, num_k_heads, ratio, state_dty
     )
 
     torch.testing.assert_close(out.float(), ref_norm.float(), atol=ATOL, rtol=ATOL)
-    torch.testing.assert_close(scales, ref_scales, atol=ATOL, rtol=ATOL)
     nv, hd = inp["num_v_heads"], inp["head_v_dim"]
+    assert_scales_match_output(scales, out, nv, hd)
     torch.testing.assert_close(
         quant.float().view(-1, nv, hd) * scales[:, :, None],
         ref_quant.float().view(-1, nv, hd) * ref_scales[:, :, None],
@@ -943,10 +951,8 @@ def test_fused_gdn_decode_sigmoid_gate(num_k_heads, ratio, qkvz_layout, state_dt
         gate_activation="sigmoid",
     )
     torch.testing.assert_close(out.float(), ref_norm.float(), atol=ATOL, rtol=ATOL)
-    torch.testing.assert_close(scales, ref_scales, atol=ATOL, rtol=ATOL)
-    # The scales are small, so the check above also passes zero or doubled
-    # scales; the dequantized values catch both.
     nv, hd = ops["num_v_heads"], ops["head_v_dim"]
+    assert_scales_match_output(scales, out, nv, hd)
     torch.testing.assert_close(
         quant.float().view(-1, nv, hd) * scales[:, :, None],
         ref_quant.float().view(-1, nv, hd) * ref_scales[:, :, None],
@@ -1005,7 +1011,8 @@ def test_fused_gdn_decode_zero_padded_rows(
         qsl = torch.zeros(batch + 1, dtype=torch.int32, device=device)
         qsl[1:] = torch.cumsum((~pad).to(torch.int32), 0)
     ops = to_flat_layout(inp) if qkvz_layout == "flat" else inp
-    for zero_padded_rows in (False, True):
+    # The default arm leaves the argument out, as callers written before it do.
+    for zeroing in ({}, {"zero_padded_rows": True}):
         conv_state = ops["conv_state"].clone()
         ssm_state = ops["ssm_state"].clone()
         # out is a row slice of a larger buffer, as vLLM passes it
@@ -1035,7 +1042,7 @@ def test_fused_gdn_decode_zero_padded_rows(
             query_start_loc=qsl,
             out=out,
             gate_activation=gate_activation,
-            zero_padded_rows=zero_padded_rows,
+            **zeroing,
         )
         torch.testing.assert_close(
             out[~pad].float(), ref_norm[~pad].float(), atol=ATOL, rtol=ATOL
@@ -1046,7 +1053,7 @@ def test_fused_gdn_decode_zero_padded_rows(
         torch.testing.assert_close(
             conv_state.float(), ref_inp["conv_state"].float(), atol=ATOL, rtol=ATOL
         )
-        if zero_padded_rows:
+        if zeroing:
             assert torch.equal(out[pad], torch.zeros_like(out[pad]))
         else:
             assert torch.isnan(out[pad].float()).all()
