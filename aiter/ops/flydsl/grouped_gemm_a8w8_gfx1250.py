@@ -414,6 +414,11 @@ def flydsl_grouped_gemm_a8w8_masked(
         "swiglu_limit": swiglu_limit,
     }
     if compute:
+        if persistent_workers:
+            raise ValueError(
+                "[FlyDSL gfx1250 grouped mxfp8_32] the compute-bound kernel has no "
+                "persistent programs"
+            )
         if scale_out is not None:
             raise ValueError(
                 "[FlyDSL gfx1250 grouped mxfp8_32] the compute-bound kernel does "

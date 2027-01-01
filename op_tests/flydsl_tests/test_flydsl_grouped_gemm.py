@@ -1355,6 +1355,40 @@ def test_grouped_a8w8_compute_bound_tile(monkeypatch):
     assert calls == [(128, 2, 2)] * 2
 
 
+def test_grouped_a8w8_compute_bound_tile_rejects_persistent_workers():
+    """2x2 waves with persistent programs: an error, not a launch without them.
+    No GPU."""
+    from aiter.ops.flydsl.grouped_gemm_a8w8_gfx1250 import (
+        flydsl_grouped_gemm_a8w8_masked,
+    )
+
+    m, n, k, experts = 128, 256, 512, 2
+
+    def fp8(*shape):
+        return torch.zeros(shape, dtype=torch.uint8, device="cpu")
+
+    with pytest.raises(ValueError, match="no persistent programs"):
+        flydsl_grouped_gemm_a8w8_masked(
+            out=torch.zeros(m, n, dtype=torch.bfloat16, device="cpu"),
+            a=fp8(m, k),
+            w=fp8(experts, n, k),
+            a_scale=fp8(m, k // 32),
+            w_scale=fp8(experts, n, k // 32),
+            psum=torch.tensor([64, 128], dtype=torch.int32, device="cpu"),
+            contiguous_m=m,
+            N=n,
+            K=k,
+            n_experts=experts,
+            tile_m=128,
+            tile_n=256,
+            tile_k=128,
+            m_warp=2,
+            n_warp=2,
+            num_buffers=4,
+            persistent_workers=96,
+        )
+
+
 def test_grouped_a8w8_gptoss_row_selects_persistent_workers(monkeypatch):
     """The tuned GPT-OSS decode row launches both a8w8 GEMMs with 96 programs."""
     calls = _count_a8w8_gemms(

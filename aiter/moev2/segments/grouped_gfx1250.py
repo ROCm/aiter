@@ -35,6 +35,7 @@ ACTIVATIONS = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2
 # a8w4 inside it.
 GFX1250 = ("gfx1250", "gfx1250-strict")
 # The weight dtypes it reads as MXFP4: ATOM's loader keeps the packed bytes as uint8.
+# This segment declines MXFP8 weights; the legacy path runs them (grouped a8w8).
 WEIGHT_DTYPES = (dtypes.fp4x2, dtypes.u8)
 
 
