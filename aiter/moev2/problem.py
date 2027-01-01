@@ -220,6 +220,10 @@ class CallFacts:
       (`segments.sort.fused_decode_inputs`).
     - `unsorted_routes`: the routing tensors are what a GEMM1 that routes the call
       itself, a block per route, reads (`segments.sort.unsorted_routes_inputs`).
+    - `decode_inputs_fp8`: the activations and routing tensors are what the fp8
+      per-1x128 fused decode sort reads (`segments.sort.fused_decode_fp8_inputs`).
+    - `bf16_small_m`: legacy runs the call on gfx1201's bf16 small-M kernel ahead of
+      its dispatch (`segments.small_m.small_m_inputs`; exact token counts).
     """
 
     out_over_4gib: bool = False
@@ -229,6 +233,8 @@ class CallFacts:
     opus_stage2_fp8: bool = True
     decode_inputs: bool = False
     unsorted_routes: bool = False
+    decode_inputs_fp8: bool = False
+    bf16_small_m: bool = False
 
 
 # The values of `MoeProblem.features` (the kinds of problem field: `MoeProblem`).

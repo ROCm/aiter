@@ -32,7 +32,7 @@ from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import scale_spec
 from .base import Cap, Params, Segment
-from .flydsl import _flydsl_stage1_wrapper
+from .flydsl import _flydsl_stage1_wrapper, _is_a8w4_gfx942_stage1
 from .mxmoe import _mxfp4_a4w4_stage1_fw
 
 _FEATURES = frozenset(
@@ -410,6 +410,9 @@ def inter_from_stage1(run, a1_scale):
     elif metadata.fuse_quant == "fp8" and isinstance(a2, tuple):
         a2, a2_scale = a2[0], a2[1]
         a2 = a2.view(token_num, topk, -1)
+    elif _is_a8w4_gfx942_stage1(metadata.stage1):
+        # Its bf16 sorted intermediate goes to the a16w4 stage 2 as it is.
+        a2_scale = None
     else:
         a2, a2_scale = quant_inter_mxfp4(
             a2,

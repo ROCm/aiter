@@ -37,9 +37,9 @@ the moev2 docstrings and comments still exists.
 - **family**: the kernel-name prefix a segment's tuned rows carry.
   `kernel_names.FAMILIES`, `base.Segment.owns`
 - **capability**: one combination of problem fields a segment supports. `base.Cap`
-- **reach** (ranked, tuned, hibernating): how dispatch gets to a segment without a
-  tuned row. `base.Segment`, `base.REACHES`; hibernating segments are tested by
-  `tests/moe_dispatch/hibernating.py`.
+- **reach** (ranked, tuned, hibernating, ahead): how dispatch gets to a segment
+  without a tuned row. `base.Segment`, `base.REACHES`; hibernating segments are tested
+  by `tests/moe_dispatch/hibernating.py`.
 - **structure parameter**: a parameter every segment of a plan must agree on (sort
   `block_m`). `base.Segment`, `plan.MoePlan.params`
 - **fits**, **check**, **decline** a row: a structure cannot run a row another may; the
@@ -114,7 +114,11 @@ the moev2 docstrings and comments still exists.
   legacy to v2. `paths.Path`, `paths.ENTRIES`, `paths.route_to_v2`, `paths.DECLINED`
 - **why_not**, **takes**: a local path's refusal reasons and the problems it runs.
   `local.why_not`, `migration/local.py`
-- **whole graph**: a tuned row's implementation of the whole chain as one segment.
+- **whole graph**: an implementation of the whole chain as one segment, named by a
+  tuned row (or ranked: legacy's gfx942 default for a clamped SiLU).
   `whole_graph.WholeGraph`
+- **ahead of dispatch**: a segment legacy `_fused_moe_impl` runs before its dispatch,
+  from call facts: no tuned row is read and no lookup logged for the call.
+  `Segment.ahead_of_dispatch`, `small_m.SmallMBf16`
 - **coverage**: per taken problem, a plan, a gap, a legacy region, a declined row or a
   raise. `coverage.KINDS`

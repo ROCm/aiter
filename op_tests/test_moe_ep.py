@@ -115,6 +115,11 @@ quant_algo = [
 ]
 
 
+def _strided(t):
+    """`t` as a view with a step of 2 over storage that also holds other values."""
+    return torch.stack([t, t.roll(1, 0)], -1).flatten(-2)[..., ::2]
+
+
 def test_fmoe_ep(
     dtype,
     token,
@@ -257,6 +262,23 @@ def test_fmoe_ep(
         # msg = f"[perf] {token=}, quant={quantstr}, {model_dim=}, {inter_dim=}, {E=}, {shared_E=}, {topk=}, {ep=}, dtype: {dtype}, torch_avg: {avg_c:<8.2f} us, asm_avg: {avg_b:>8.2f} us, ck_avg: {avg_ck:>8.2f} us, uplift: {avg_c/avg_b-1:.1%}"
         # checkAllclose(ref2, out_b, rtol=0.01, atol=10, msg=msg)
         checkAllclose(ref2, out_ck, rtol=0.01, atol=10, msg="ck check")
+
+        out_strided = fused_moe(
+            input,
+            w1_qt_aiter,
+            w2_qt_aiter,
+            _strided(topk_weights),
+            _strided(topk_ids),
+            _strided(expert_mask),
+            quant_type=aiter.QuantType.No,
+            activation=ActivationType.Silu,
+            doweight_stage1=False,
+        )
+        # Repeated calls differ in rounding only; a misread input changes whole rows.
+        # No division: both outputs are all zero when no route of the token is local.
+        err = (out_strided.float() - out_ck.float()).norm().item()
+        norm = out_ck.float().norm().item()
+        assert err <= 0.05 * norm, f"strided inputs change the output: {err} of {norm}"
 
     else:
         w1, fc1_scale = pertoken_quant(w1, quant_dtype=quant_dtype)

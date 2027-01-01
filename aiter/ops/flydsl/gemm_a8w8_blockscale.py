@@ -13,6 +13,7 @@ import torch
 from torch import Tensor
 
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.jit.utils.chip_info import get_num_xcds
 
 from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     TILE_K,
@@ -25,6 +26,9 @@ from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
 
 # The FP8 format each kernel's MFMAs read; int8/uint8 are raw storage of it.
 _FP8_DTYPE = {"gfx950": torch.float8_e4m3fn, "gfx942": torch.float8_e4m3fnuz}
+_PADDED_ROW_SHAPES = frozenset(
+    {(576, 7168), (4096, 4096), (5120, 5120), (25600, 5120), (32768, 1536)}
+)
 
 
 def is_supported(
@@ -108,17 +112,22 @@ def _compile_gemm(
     K: int,
     kernel_name: str,
     device: torch.device,
-    out_dtype: torch.dtype = torch.bfloat16,
+    out_dtype: torch.dtype,
+    num_xcds: int,
 ):
     ker_obj = kernels_by_name[kernel_name]
     if ker_obj.gfx == "gfx942":
         from .kernels.gemm_a8w8_blockscale_8wave_gfx942 import (
             compile_gemm_fp8_blockscale_gfx942 as compile_gemm_fp8_blockscale,
         )
+
+        xcd_kwargs = {}
     else:
         from .kernels.gemm_a8w8_blockscale_8wave_gfx950 import (
             compile_gemm_fp8_blockscale_gfx950 as compile_gemm_fp8_blockscale,
         )
+
+        xcd_kwargs = {"num_xcds": num_xcds}
 
     if out_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("FlyDSL blockscale requires BF16 or FP16 output")
@@ -131,6 +140,7 @@ def _compile_gemm(
         N,
         K,
         preshuffle_b=ker_obj.preshuffle_b,
+        **xcd_kwargs,
     )
     # Match the prototype's flyc.compile[{"opt_level": 2}] without a global knob.
     launch.compile_hints["opt_level"] = 2
@@ -152,6 +162,7 @@ def run_gemm_a8w8_blockscale(
     Preshuffled B: shuffle_weight(WQ, (16,16)) and column-major x_scale.
     Both use w_scale[ceil(N/128),K/128] and BF16/FP16 output; IDs 0/1 run on
     gfx950, IDs 2/3 on gfx942.
+    ID 2 reads padded WQ rows of the (N, K) in ``_PADDED_ROW_SHAPES`` in place.
     """
     ker_obj = kernels_by_name.get(kernel_name)
     if ker_obj is None:
@@ -170,16 +181,31 @@ def run_gemm_a8w8_blockscale(
     with torch.cuda.device(XQ.device):
         sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
         out_contiguous = Out.contiguous()
-        # Every tensor is contiguous and only Out's dtype varies, so the
+        num_xcds = get_num_xcds(device_index=XQ.device.index)
+        reads_row_stride = (
+            ker_obj.gfx == "gfx942"
+            and not preshuffle_b
+            and (N, K) in _PADDED_ROW_SHAPES
+        )
+        # A tile's B offsets are i32, so its TILE_N rows must span under 2 GiB.
+        if not (
+            reads_row_stride
+            and WQ.stride(1) == 1
+            and K <= WQ.stride(0) < 2**31 // TILE_N
+        ):
+            WQ = WQ.contiguous()
+        # Row strides are run-time values and only Out's dtype varies, so the
         # compile arguments determine the launcher's argument signature. The
         # device keeps one launcher per device on the JIT path; on disk the
-        # entry is shared by every device.
+        # entry is shared by every device. The workgroup remap is built for the
+        # device's XCD count, which the cache fingerprint does not cover, so it
+        # is a compile argument too.
         # Keep matrix dimensions separate in the launch ABI: flattening a
         # >2**31-element matrix overflows a dynamic i32 FlyDSL extent.
         _run_compiled(
-            _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype),
+            _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, num_xcds),
             XQ.contiguous().view(torch.int8),
-            WQ.contiguous().view(torch.int8),
+            WQ.view(torch.int8),
             out_contiguous,
             sa,
             sb,

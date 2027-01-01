@@ -65,10 +65,36 @@ def family(problem) -> str:
     return {dtypes.fp4x2: "a4w4", dtypes.fp8: "a8w4"}.get(act, "a16w4")
 
 
+def _fp8():
+    from aiter import dtypes
+
+    return dtypes.fp8
+
+
 def _int8_doweight(problem):
     from aiter import dtypes
 
     return problem.w1.dtype == dtypes.i8 and "doweight_stage1" in problem.features
+
+
+def _a1_scale_dropped(problem):
+    """An ignored `a1_scale` of activations already low precision (fp8), which legacy
+    casts to bf16 or MX-quantizes without it."""
+    from aiter import dtypes
+    from aiter.moev2.migration.local import per_1x32_scales_ignored
+
+    return (
+        per_1x32_scales_ignored(problem)
+        and "a1_scale" in problem.features
+        and problem.in_dtype not in (dtypes.bf16, dtypes.fp16)
+    )
+
+
+def _per_1x32_scales_ignored(problem):
+    """An ignored `a2_scale`, or the ignored `a1_scale` of bf16/fp16 activations."""
+    from aiter.moev2.migration.local import per_1x32_scales_ignored
+
+    return per_1x32_scales_ignored(problem) and not _a1_scale_dropped(problem)
 
 
 # (feature, predicate, the families no path takes it for, why, triage); first match
@@ -77,7 +103,7 @@ FEATURES = (
     (
         "stage-2 scatter",
         lambda p: "scatter" in p.features,
-        _ALL,
+        _ALL - {"mxfp8"},
         (
             "legacy ignores stage2_scatter outside gfx1250 and deterministic=True: "
             "stage 2 writes the local output, not the peers' combine buffers"
@@ -108,7 +134,7 @@ FEATURES = (
     (
         "g1u0 with a gated activation",
         lambda p: not p.layout.g1u1 and p.activation.kind != "relu2",
-        _ALL - {"a16w16"},
+        _ALL - {"a16w16", "a8w4", "mxfp8"},
         (
             "legacy reads a gate-only w1 as gate and up halves: CK and FlyDSL take "
             "N = w1.size(1) / 2, the ASM stage 1 is g1u1 only, CK-Tile is gate-only "
@@ -124,26 +150,16 @@ FEATURES = (
         "legacy bug",
     ),
     (
-        "GELU",
-        lambda p: p.activation.kind == "gelu",
-        {"a8w4", "mxfp8"},
-        (
-            "legacy's kernels raise at launch (a GPU probe): CK finds no a8w4 "
-            "heuristic kernel and its mxfp8 module fails to build, CK-Tile has no "
-            "GELU instance"
-        ),
-        "legacy bug",
-    ),
-    (
-        "GELU",
-        lambda p: p.activation.kind == "gelu",
+        "GELU (gfx942)",
+        lambda p: p.activation.kind == "gelu" and p.arch == "gfx942",
         {"a16w4"},
         (
-            "CK runs it (a GPU probe: as close to a GELU reference as its SiLU to a "
-            "SiLU one), with the CK 2-stage a16w4 port (1f.2); legacy's ASM Swiglu "
-            "and 1-stage rows run the wrong activation, CK-Tile raises"
+            "legacy quantizes the activations to MXFP4 and runs CK's fp4 x fp4 "
+            "instances, which have no gfx942 code (gen_instances.py wraps every "
+            "fp4-weight instance in #ifndef __gfx942__), or CK-Tile split-K, which "
+            "raises for MXFP4 activations: no kernel runs it there"
         ),
-        "port",
+        "legacy bug",
     ),
     (
         "int8 with doweight_stage1",
@@ -156,32 +172,117 @@ FEATURES = (
         "legacy bug",
     ),
     (
-        "a dedicated tuned table without the shared expert",
-        lambda p: p.extras.get("tuned_table") is not None and p.shared is None,
-        {"a8w4", "mxfp8"},
-        "a config_file= table comes only with fhmoe_",
-        "pending",
+        "fp8 activations whose a1_scale no kernel reads",
+        _a1_scale_dropped,
+        {"a16w4", "a16wi4", "a4w4"},
+        (
+            "legacy drops the a1_scale of fp8 activations not in the GEMM1 format: "
+            "a16w4 and a16wi4 cast them to bf16 without it (GPU probe: 36.6 to 21,933 "
+            "relative error from the bf16 call, 5.103), a4w4 quantizes them with the "
+            "MX quant kernels that take no fp8 input (which abort the process in the "
+            "FHMoE probe, 5.28)"
+        ),
+        "legacy bug",
+    ),
+    (
+        "activation scales no kernel reads",
+        _per_1x32_scales_ignored,
+        _PER_1X32,
+        (
+            "legacy ignores an a2_scale (the intermediate is quantized dynamically "
+            "or stays bf16) and the a1_scale of bf16/fp16 activations it quantizes "
+            "itself (aiter's MX quant takes no static scale); GPU probe: the output is "
+            "the call's without the scale, whatever its value (5.103). To port: take "
+            "and ignore them, as legacy does"
+        ),
+        "port",
     ),
 )
 
+
+def _gfx1201_int8(problem):
+    from aiter import dtypes
+
+    return problem.arch == "gfx1201" and problem.w1.dtype == dtypes.i8
+
+
 KNOWN = (
     Unclaimed(
-        "gfx1201: no v2 path (1b.2)",
+        "per_1x32 on gfx1201 (1b.2)",
+        lambda p: p.arch == "gfx1201" and family(p) in _PER_1X32,
+        (
+            "legacy picks CK, CK-Tile, FlyDSL or MXMOE kernels none of which runs on "
+            "gfx1201: CK's MX MoE kernels build empty off gfx9 and gfx125, CK-Tile's "
+            "bf16 16x16x32 MFMA off gfx950 (no output written), the FlyDSL and MXMOE "
+            "kernels need MFMA (gfx1201 has WMMA only)"
+        ),
+        "legacy bug",
+    ),
+    Unclaimed(
+        "int8 on gfx1201 (1b.2)",
+        _gfx1201_int8,
+        "legacy runs ASM stage 1, which has no gfx1201 kernels (hsa/ has none)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "CK MoE on gfx1201 (1b.2)",
         lambda p: p.arch == "gfx1201",
-        "no path lists gfx1201; porting it needs a gfx1201 GPU gate",
+        "CK MoE is not supported on gfx1201: legacy runs CK 2-stage there, which "
+        "aiter does not support on gfx1201 (v2 runs only legacy's bf16 small-M kernel "
+        "there, for the calls whose facts allow it: `hip.small_m`)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "MXFP4 activations on gfx942",
+        lambda p: p.arch == "gfx942" and family(p) == "a4w4",
+        "legacy picks gfx950-only kernels: FlyDSL and MXMOE issue the scaled MFMA "
+        "(`mfma_scale_f32_16x16x128_f8f6f4`), and the CK and CK-Tile fp4 instances "
+        "are compiled out of the gfx942 code (`#ifndef __gfx942__`)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "MXFP8 weights on gfx942",
+        lambda p: p.arch == "gfx942" and family(p) == "mxfp8",
+        "legacy picks gfx950-only kernels: FlyDSL issues the scaled MFMA, and CK's "
+        "MXFP8 module does not build (5.78)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "fp8 activations into MXFP4 weights on gfx942 off the gfx942 kernels",
+        lambda p: p.arch == "gfx942" and family(p) == "a8w4",
+        "the gfx942 kernels (the `_g942` FlyDSL stage 1, the SiTUv2 1-stage ASM) read "
+        "g1u1 gate/up separated; for interleaved, g1u0 or GELU legacy runs FlyDSL's "
+        "gfx950 fp8 stage 1, which raises on gfx942, or CK or CK-Tile, which build no "
+        "fp4 instance for gfx942, and it ignores stage-2 scatter",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "the shared expert with fp8 hidden states and no activation scales (5.28)",
+        lambda p: p.shared is not None
+        and p.in_dtype == _fp8()
+        and "act_scales" not in p.features,
+        "legacy aborts the process: the FlyDSL FHMoE plan quantizes the activations "
+        "with MX quant kernels that take no fp8 input (a GPU probe: SIGABRT, "
+        "fused_mx_quant_moe_sort_kernel or dynamic_per_group_scaled_quant_kernel not "
+        "implemented for dtype fp8, both gate layouts, M 1 to 2048)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "the shared expert with fp8 activations whose a1_scale no kernel reads (5.28)",
+        lambda p: p.shared is not None and _a1_scale_dropped(p),
+        "fhmoe_ quantizes fp8 activations to MXFP4 (gate and up separated) with MX "
+        "quant kernels that take no fp8 input: the process aborts, as without the "
+        "scale (the entry above)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "the shared expert with activation scales no kernel reads (5.103)",
+        lambda p: p.shared is not None and _per_1x32_scales_ignored(p),
+        "fhmoe_ ignores an a2_scale (it quantizes the intermediate dynamically) and "
+        "the a1_scale of bf16/fp16 activations it quantizes itself, as the per_1x32 "
+        "paths do (5.103); GPU probe: the output is the call's without the scale. To "
+        "port: take and ignore them, as legacy does",
         "port",
-    ),
-    Unclaimed(
-        "per_1x32 MXFP4/MXFP8 activations on gfx942",
-        lambda p: p.arch == "gfx942" and family(p) in {"a4w4", "a8w4", "mxfp8"},
-        "the a4w4, a8w4 and mxfp8 paths are gfx950 only; legacy's dispatch picks "
-        "kernels for these keys on gfx942",
-    ),
-    Unclaimed(
-        "the shared expert (fhmoe_) outside path fhmoe (5.28)",
-        lambda p: p.shared is not None,
-        "path fhmoe takes MXFP4 weights with MXFP4 (or interleaved MXFP8) activations "
-        "on gfx950, without the features it refuses",
     ),
     *(
         Unclaimed(

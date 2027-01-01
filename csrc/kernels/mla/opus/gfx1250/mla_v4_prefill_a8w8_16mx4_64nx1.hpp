@@ -5,6 +5,7 @@
 
 #include <opus/opus.hpp>
 #include "mla_v4_prefill_traits.h"
+#include "mla_prefill_flush_lds.hpp"
 #include <cstdint>
 #include <bit>
 
@@ -603,6 +604,7 @@ __device__ __attribute__((always_inline)) void attention(
         compute_qk(true_type{}, dst, prev, cur, nxt);
         attn_mask_oob_score<T>(v_s[dst.value], seg_len(t), seg_tile(t), rot_rows);
         compute_pv(true_type{}, dst, nxt, cur);
+        s_wait_kmcnt_for(row_ids);  // before row_ids' SGPRs are reused
     };
 
     u32x16_t head_ids = load_row_ids(0);
@@ -634,6 +636,7 @@ __device__ __attribute__((always_inline)) void attention(
     s_wait_dscnt(0_I);
     __builtin_amdgcn_s_barrier();
     load_k_head(T::SLOT_BYTES);
+    s_wait_kmcnt_for(row_ids);
 
     int t = 1;
     for (; t + 1 < num_kv_tiles; t += 2) {
@@ -751,6 +754,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v4_prefill_a8w8_16mx4_64
             });
         });
         s_wait_dscnt(0_I);
+        flush_lds();
         __builtin_amdgcn_s_barrier();
         using po_window = tdm<float, seq<T::PO_ROW_LDS_ELEMS, T::Q_TILE_SIZE>>;
         make_tdm<po_window>((u32_t)reinterpret_cast<uintptr_t>(smem + warp_id * T::Q_TILE_SIZE * T::PO_ROW_LDS_BYTES),
@@ -771,6 +775,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v4_prefill_a8w8_16mx4_64
         store<T::VEC_O>(s_o, cast<D_OUT>(slice(v_o, number<i.value * ACC_PER_TILE>{}, number<(i.value + 1) * ACC_PER_TILE>{})), off);
     });
     s_wait_dscnt(0_I);
+    flush_lds();
     __builtin_amdgcn_s_barrier();
 
     using o_window = tdm<D_OUT, seq<T::O_ROW_LDS_ELEMS, T::Q_TILE_SIZE>>;

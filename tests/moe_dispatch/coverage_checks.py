@@ -19,7 +19,9 @@ it, for each path that takes it:
   shipped tuned row runs it is checked only when every arch runs, a row counting where
   some call runs it (`coverage.fact_variants`);
 - fails on a segment whose boundaries break the op chain's dependencies
-  (`coverage.boundary_errors`), checked once per segment and chain.
+  (`coverage.boundary_errors`), checked once per segment and chain;
+- prints the calls no path takes for a reason outside the grid (`known_call_gaps.py`,
+  checked by `tests/test_moev2_coverage.py`) with their triage.
 
     python tests/moe_dispatch/coverage_checks.py --check [--arch gfx950] [-v]
 
@@ -161,8 +163,9 @@ def check_arch(arch, served, verbose=False):
     )
     for reason, n in bad_rows.most_common():
         lines.append(f"    {n:5d} {reason}")
+    declines = {k.name: k.triage for k in known_declines.KNOWN}
     for name, n in sorted(known.items()):
-        lines.append(f"  known gaps: {name}: {n}")
+        lines.append(f"  known gaps: {name}: {n} [{declines[name]}]")
     lines.append(f"  unclaimed where legacy runs: {sum(unclaimed.values())}")
     triage = {u.name: u.triage for u in known_unclaimed.KNOWN}
     for name, n in unclaimed.most_common():
@@ -206,7 +209,7 @@ def main(argv=None):
 
     snapshot._setup()
     from aiter.moev2.dispatch import coverage
-    from moe_dispatch import arch_sim, known_unclaimed
+    from moe_dispatch import arch_sim, known_call_gaps, known_unclaimed
     from moe_dispatch.ranking_checks import ranked_paths
 
     served = ranked_paths()
@@ -227,6 +230,9 @@ def main(argv=None):
             for u in known_unclaimed.KNOWN
             if u.name not in unclaimed
         ]
+    print(f"call-level gaps (known_call_gaps.py): {len(known_call_gaps.GAPS)}")
+    for gap in known_call_gaps.GAPS:
+        print(f"  {gap.name} [{gap.triage}]")
     tested, test_errors = _hibernating_tests()
     segment_errors = test_errors + coverage.segment_errors(
         served, used=None if args.arch else used, tested=tested
