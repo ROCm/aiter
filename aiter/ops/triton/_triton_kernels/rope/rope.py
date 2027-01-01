@@ -905,6 +905,7 @@ def _rope_kernel_thd_cached_2c_fwd(
     stride_out_y_h,
     stride_out_y_d,
     T,
+    H,
     HAVE_NOPE: tl.constexpr,
     NOPE_FIRST: tl.constexpr,
     INPLACE: tl.constexpr,
@@ -988,6 +989,8 @@ def _rope_kernel_thd_cached_2c_fwd(
 
     d_offs += nope_offs
     for h in tl.range(0, SPLIT_H_SIZE, 1, num_stages=num_stages):
+        # The grid can have more heads than H. Do not load or store them.
+        head_mask = x_mask & (h_start_idx + h < H)
         x_offs = (
             t_offs[:, None] * stride_x_t
             + d_offs[None, :] * stride_x_d
@@ -999,8 +1002,8 @@ def _rope_kernel_thd_cached_2c_fwd(
             + (h_start_idx + h) * stride_y_h
         )
 
-        x = tl.load(x_ptr + x_offs, mask=x_mask)
-        y = tl.load(y_ptr + y_offs, mask=x_mask)
+        x = tl.load(x_ptr + x_offs, mask=head_mask)
+        y = tl.load(y_ptr + y_offs, mask=head_mask)
 
         if IS_NEOX:
             x_rotated = _get_neox_rotated_x(
@@ -1032,27 +1035,27 @@ def _rope_kernel_thd_cached_2c_fwd(
             + d_offs[None, :] * stride_out_y_d
             + (h_start_idx + h) * stride_out_y_h
         )
-        tl.store(out_x_ptr + out_x_offs, out_x, mask=x_mask)
-        tl.store(out_y_ptr + out_y_offs, out_y, mask=x_mask)
+        tl.store(out_x_ptr + out_x_offs, out_x, mask=head_mask)
+        tl.store(out_y_ptr + out_y_offs, out_y, mask=head_mask)
 
         if HAVE_NOPE and not INPLACE:
             if NOPE_FIRST:
-                x = tl.load(x_ptr + x_offs - BLOCK_D * stride_x_d, mask=x_mask)
+                x = tl.load(x_ptr + x_offs - BLOCK_D * stride_x_d, mask=head_mask)
                 tl.store(
-                    out_x_ptr + out_x_offs - BLOCK_D * stride_out_x_d, x, mask=x_mask
+                    out_x_ptr + out_x_offs - BLOCK_D * stride_out_x_d, x, mask=head_mask
                 )
-                y = tl.load(y_ptr + y_offs - BLOCK_D * stride_y_d, mask=x_mask)
+                y = tl.load(y_ptr + y_offs - BLOCK_D * stride_y_d, mask=head_mask)
                 tl.store(
-                    out_y_ptr + out_y_offs - BLOCK_D * stride_out_y_d, y, mask=x_mask
+                    out_y_ptr + out_y_offs - BLOCK_D * stride_out_y_d, y, mask=head_mask
                 )
             else:
-                x = tl.load(x_ptr + x_offs + BLOCK_D * stride_x_d, mask=x_mask)
+                x = tl.load(x_ptr + x_offs + BLOCK_D * stride_x_d, mask=head_mask)
                 tl.store(
-                    out_x_ptr + out_x_offs + BLOCK_D * stride_out_x_d, x, mask=x_mask
+                    out_x_ptr + out_x_offs + BLOCK_D * stride_out_x_d, x, mask=head_mask
                 )
-                y = tl.load(y_ptr + y_offs + BLOCK_D * stride_y_d, mask=x_mask)
+                y = tl.load(y_ptr + y_offs + BLOCK_D * stride_y_d, mask=head_mask)
                 tl.store(
-                    out_y_ptr + out_y_offs + BLOCK_D * stride_out_y_d, y, mask=x_mask
+                    out_y_ptr + out_y_offs + BLOCK_D * stride_out_y_d, y, mask=head_mask
                 )
 
 
@@ -1101,6 +1104,7 @@ def _rope_kernel_thd_cached_2c_bwd(
     stride_out_y_h,
     stride_out_y_d,
     T,
+    H,
     HAVE_NOPE: tl.constexpr,
     NOPE_FIRST: tl.constexpr,
     INPLACE: tl.constexpr,
@@ -1184,6 +1188,8 @@ def _rope_kernel_thd_cached_2c_bwd(
 
     d_offs += nope_offs
     for h in tl.range(0, SPLIT_H_SIZE, 1, num_stages=num_stages):
+        # The grid can have more heads than H. Do not load or store them.
+        head_mask = x_mask & (h_start_idx + h < H)
         x_offs = (
             t_offs[:, None] * stride_x_t
             + d_offs[None, :] * stride_x_d
@@ -1195,8 +1201,8 @@ def _rope_kernel_thd_cached_2c_bwd(
             + (h_start_idx + h) * stride_y_h
         )
 
-        x = tl.load(x_ptr + x_offs, mask=x_mask)
-        y = tl.load(y_ptr + y_offs, mask=x_mask)
+        x = tl.load(x_ptr + x_offs, mask=head_mask)
+        y = tl.load(y_ptr + y_offs, mask=head_mask)
 
         if IS_NEOX:
             x_rotated = _get_neox_rotated_x(
@@ -1228,28 +1234,28 @@ def _rope_kernel_thd_cached_2c_bwd(
             + d_offs[None, :] * stride_out_y_d
             + (h_start_idx + h) * stride_out_y_h
         )
-        tl.store(out_x_ptr + out_x_offs, out_x, mask=x_mask)
-        tl.store(out_y_ptr + out_y_offs, out_y, mask=x_mask)
+        tl.store(out_x_ptr + out_x_offs, out_x, mask=head_mask)
+        tl.store(out_y_ptr + out_y_offs, out_y, mask=head_mask)
 
         if HAVE_NOPE and not INPLACE:
             # TODO check
             if NOPE_FIRST:
-                x = tl.load(x_ptr + x_offs - BLOCK_D * stride_x_d, mask=x_mask)
+                x = tl.load(x_ptr + x_offs - BLOCK_D * stride_x_d, mask=head_mask)
                 tl.store(
-                    out_x_ptr + out_x_offs - BLOCK_D * stride_out_x_d, x, mask=x_mask
+                    out_x_ptr + out_x_offs - BLOCK_D * stride_out_x_d, x, mask=head_mask
                 )
-                y = tl.load(y_ptr + y_offs - BLOCK_D * stride_y_d, mask=x_mask)
+                y = tl.load(y_ptr + y_offs - BLOCK_D * stride_y_d, mask=head_mask)
                 tl.store(
-                    out_y_ptr + out_y_offs - BLOCK_D * stride_out_y_d, y, mask=x_mask
+                    out_y_ptr + out_y_offs - BLOCK_D * stride_out_y_d, y, mask=head_mask
                 )
             else:
-                x = tl.load(x_ptr + x_offs + BLOCK_D * stride_x_d, mask=x_mask)
+                x = tl.load(x_ptr + x_offs + BLOCK_D * stride_x_d, mask=head_mask)
                 tl.store(
-                    out_x_ptr + out_x_offs + BLOCK_D * stride_out_x_d, x, mask=x_mask
+                    out_x_ptr + out_x_offs + BLOCK_D * stride_out_x_d, x, mask=head_mask
                 )
-                y = tl.load(y_ptr + y_offs + BLOCK_D * stride_y_d, mask=x_mask)
+                y = tl.load(y_ptr + y_offs + BLOCK_D * stride_y_d, mask=head_mask)
                 tl.store(
-                    out_y_ptr + out_y_offs + BLOCK_D * stride_out_y_d, y, mask=x_mask
+                    out_y_ptr + out_y_offs + BLOCK_D * stride_out_y_d, y, mask=head_mask
                 )
 
 
