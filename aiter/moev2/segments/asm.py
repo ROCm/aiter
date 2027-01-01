@@ -135,6 +135,20 @@ def asm_stage1(
     return out
 
 
+def _per_expert_scale(scale, E, rows, cols):
+    """View an e8m0 scale as ``(E, per_expert)``.
+
+    ``shuffle_scale`` pads the whole ``[E * rows, cols]`` tensor to 256 rows and
+    8 columns, so when ``E * rows`` is not a multiple of 256 the total is no
+    longer divisible by ``E``. The padding is all at the tail, after the last
+    expert; drop it.
+    """
+    per_expert = rows * ((cols + 7) // 8 * 8)
+    if scale.numel() > E * per_expert:
+        scale = scale.reshape(-1)[: E * per_expert]
+    return scale.view(E, -1)
+
+
 def fused_moe_1stage(
     hidden_states,
     w1,  # [expert(local_expert:EP), inter_dim*2, dim] N,K
@@ -286,8 +300,8 @@ def fused_moe_1stage(
                     token_num=token_num,
                     cols=model_dim,
                 )
-            w1_scale = w1_scale.view(E, -1)
-            w2_scale = w2_scale.view(E, -1)
+            w1_scale = _per_expert_scale(w1_scale, E, w1.shape[1], model_dim // 32)
+            w2_scale = _per_expert_scale(w2_scale, E, w2.shape[1], _inter_dim // 32)
 
         if quant_type == QuantType.per_1x128:
             fmoe_func = functools.partial(
