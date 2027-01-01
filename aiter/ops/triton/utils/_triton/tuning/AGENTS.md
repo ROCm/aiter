@@ -20,9 +20,9 @@ here. Update this file in the same change as any behaviour change.
 
 1. Tunable keys come from the family's `DEFAULT.json`, read through `resolve_config_dir()` and
    `load_config_json()`. No hardcoded key lists, no `json.load(open(...))` on config files.
-2. Keys that are not in the family's `DEFAULT.json` are not tunable: they are never swept, and the
-   installed baseline is timed with those keys stripped (recorded as `dropped_keys`), so a key the
-   kernel does not take is never launched. A key without a `SEARCH_SPACE` entry stops the run with
+2. Sweep only keys in the family's `DEFAULT.json`. For kernel types in the sweep, strip other
+   keys from the installed baseline and record them as `dropped_keys`. Time installed kernel types
+   outside the sweep with their full config. A key without a `SEARCH_SPACE` entry stops the run with
    `Unknown config key 'X' in <DEFAULT.json>: add it to SEARCH_SPACE in space.py first`. Never pin
    or skip it silently.
 3. The whole `SEARCH_SPACE` is swept. No CLI overrides, no caps, no sampling. `BLOCK_SIZE_M/N`
