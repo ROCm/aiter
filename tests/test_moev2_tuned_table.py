@@ -1124,6 +1124,13 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(monkeypatch, tm
     for mode, same in (("replace", True), ("override", False)):
         _use(monkeypatch, [main], mode)
         assert envs.legacy_variable_set("AITER_CONFIG_FMOE") is not same
+    # Both files in another order: the first file's activation-agnostic row wins.
+    other = _csv(tmp_path, "o.csv", [_row(expert=48)])
+    monkeypatch.setenv("AITER_CONFIG_FMOE", os.pathsep.join(map(str, (main, other))))
+    for files, same in (([main, other], True), ([other, main], False)):
+        _use(monkeypatch, files, "replace")
+        assert envs.legacy_variable_set("AITER_CONFIG_FMOE") is not same
+    monkeypatch.setenv("AITER_CONFIG_FMOE", str(main))
     _use(monkeypatch, [main], "replace")
     assert paths.route_to_v2({}) is path
     assert _kernel(tuned_table.lookup(_problem(_row()))) == f"{_CK1}_k"

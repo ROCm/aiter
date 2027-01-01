@@ -1905,6 +1905,52 @@ def test_run_config_reads_the_named_tables_alone(tmp_path, monkeypatch):
     assert rc.dispatched(_ptok()) == (None, "declined: a8w8_ptok: no; a4w4: no")
 
 
+def test_run_config_counts_a_row_used_only_where_its_call_runs_it(
+    tmp_path, monkeypatch
+):
+    """A named table's row is used only where the call runs the row's plan: not where
+    the call's own facts resolve another plan (`executed`), nor where dispatch reads
+    another row of the key (a clamped call's swiglu_limit row, `reads_row`)."""
+    from types import SimpleNamespace
+
+    from aiter.moev2 import api
+    from aiter.moev2.dispatch import tuned_table
+    from aiter.moev2.tuning import run_config as rc
+
+    _use_tables(monkeypatch)
+    table = _legacy_table(tmp_path / "t.csv", [{}])
+    with rc.replace_tables([str(table)]):
+        key = rc.dispatched(_ptok())
+        assert key[1].plan.source == "tuned" and rc.reads_row(_ptok())
+        assert rc.uses_row(_ptok(), key, key)
+        default = rc.dispatched(_ptok(128))
+        assert default[1].plan.source == "default"
+        assert not rc.uses_row(_ptok(), key, default)
+        assert not rc.uses_row(_ptok(), key, (key[0], None))
+        assert not rc.uses_row(_ptok(), key, ("a4w4", key[1]))
+        clamped = rc.with_swiglu_limit(_ptok(), 5.0)
+        assert tuned_table.limit_tag(clamped) and rc.reads_row(clamped)
+        limit_row = tuned_table.Found(cells=dict(_PTOK_ROW), tier=64, exact=True)
+        monkeypatch.setattr(tuned_table, "limit_lookup", lambda problem: limit_row)
+        assert not rc.reads_row(clamped)
+        assert rc.reads_row(_ptok())
+
+    seen = []
+    declines = SimpleNamespace(name="p1", resolve=lambda call: seen.append(call))
+    runs = SimpleNamespace(name="p2", resolve=lambda call: "resolution")
+    unresolved = SimpleNamespace(name="p0", resolve=None)
+    call = {"hidden_states": 1, "w1": 2, "w2": 3, "topk_weight": 4, "topk_ids": 5}
+    monkeypatch.setattr(
+        api, "claiming_paths", lambda call: iter([(declines, call), (runs, call)])
+    )
+    assert rc.executed(call) == ("p2", "resolution")
+    assert seen[0]["activation"] == ActivationType.Silu and seen[0]["w1"] == 2
+    monkeypatch.setattr(api, "claiming_paths", lambda call: iter([(declines, call)]))
+    assert rc.executed(call) == (None, None)
+    monkeypatch.setattr(api, "claiming_paths", lambda call: iter([(unresolved, call)]))
+    assert rc.executed(call) == ("p0", None)
+
+
 def test_run_config_workers_report_failures_and_restart_on_a_lost_device(
     monkeypatch,
 ):

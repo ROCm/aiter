@@ -20,20 +20,20 @@ the device work, as the legacy run's profiler does. `--swiglu-limit` runs every 
 its reference with that limit (legacy's AITER_MXFP4_TUNE_SWIGLU_LIMIT); as in dispatch,
 a clamped SiLU call of the FP8 quant types then reads the shipped swiglu_limit table.
 
-A row reports the path and plan dispatch resolves for its key (the first path taking
-it whose resolution has a plan, as `api.fused_moe` tries them), how the lookup reads
-the key's row (`lookup`: exact, at a smaller token tier, the activation-agnostic row, a
-tuner row, or none), the warnings dispatch logs for the key (a row it discards), the
-time the row records, the time measured, the error ratio, the cosine distance and the
-status: `ok`; `unused` (a named table's row whose call passes, but dispatch runs
-another plan than the row's); `mismatch` (a wrong output); `error` (the call raises, no
-input builder or path takes the key, or the row is not run). A row is not left out:
-a later row of a key already read (dispatch reads the first) is `unused`, an FHMoE row
-or a TP row (path comm_fused), which this does not time, and a row whose key does not
-read, are `error`s with the reason. Rows of another gfx or CU count are skipped, and
-counted; a legacy table's `flydsl_fallback` rows and a plan file's `legacy_replaced`
-rows are read with their key's row, and a plan file's rows of a key on several paths
-are one call.
+A row reports the path and plan its call runs (`executed`: the first claiming path that
+resolves the call, with the call's own facts, as `api.fused_moe` tries them), how the
+lookup reads the key's row (`lookup`: exact, at a smaller token tier, the
+activation-agnostic row, a tuner row, or none), the warnings dispatch logs for the key
+(a row it discards), the time the row records, the time measured, the error ratio, the
+cosine distance and the status: `ok`; `unused` (a named table's row whose call passes,
+but the call runs another plan than the row's: `uses_row`); `mismatch` (a wrong output);
+`error` (the call raises, no input builder or path takes the key, or the row is not
+run). A row is not left out: a later row of a key already read (dispatch reads the
+first) is `unused`, an FHMoE row or a TP row (path comm_fused), which this does not
+time, and a row whose key does not read, are `error`s with the reason. Rows of another
+gfx or CU count are skipped, and counted; a legacy table's `flydsl_fallback` rows and a
+plan file's `legacy_replaced` rows are read with their key's row, and a plan file's rows
+of a key on several paths are one call.
 
 The report goes to stdout (and with `-o` to a CSV of `REPORT_COLUMNS`), with the keys
 of the rows not `ok` in the untuned format, to tune them again. The exit status is 1
@@ -43,6 +43,7 @@ when a row is not `ok`, else 0.
 import contextlib
 import csv
 import functools
+import inspect
 import logging
 import os
 import pathlib
@@ -237,9 +238,9 @@ class Timed:
 
 @dataclass
 class Measured:
-    """What `run` finds for a key: see the module docstring. `used`: the plan dispatch
-    resolves is the row's (`MoePlan.source` "tuned"); `reason`: None when the call
-    passed every check."""
+    """What `run` finds for a key: see the module docstring. `path` and `plan`: what
+    the call runs (`executed`); `used`: that plan is the row's (`uses_row`); `reason`:
+    None when the call passed every check."""
 
     path: str = ""
     plan: str = ""
@@ -271,6 +272,47 @@ def dispatched(problem):
     return None, "declined: " + "; ".join(declines)
 
 
+def executed(call):
+    """`(path, resolution)` of what `api.fused_moe(**call)` runs, resolved with the
+    call's own facts (`Path.resolve`: the first claiming path that does not decline
+    it), or `(None, None)`; a path without `resolve` gives `(name, None)`."""
+    bound = inspect.signature(api.fused_moe).bind(**call)
+    bound.apply_defaults()
+    for path, path_call in api.claiming_paths(dict(bound.arguments)):
+        if path.resolve is None:
+            return path.name, None
+        resolution = path.resolve(path_call)
+        if resolution is not None:
+            return path.name, resolution
+    return None, None
+
+
+def reads_row(problem) -> bool:
+    """Whether dispatch reads the tables' own row of `problem`'s key: its tuner row,
+    which a clamped call does not read, or its exact row, which `resolver.select_row`
+    keeps (it can pick the swiglu_limit table's row or the stage-2 FP8 row instead)."""
+    found = tuned_table.lookup(problem)
+    if found.tuner:
+        return not tuned_table.limit_tag(problem)
+    if found.cells is None or not found.exact or found.tier != problem.shape.m:
+        return False
+    return resolver.select_row(problem, [], found) is found.cells
+
+
+def uses_row(problem, key, run) -> bool:
+    """Whether the call of `problem` runs its row: the key's plan is tuned from the
+    row (`key`: `dispatched`; `reads_row`) and the call runs that plan (`run`:
+    `executed`), which its call facts can change."""
+    (path, resolution), (run_path, run_resolution) = key, run
+    return (
+        resolution.plan.source == "tuned"
+        and run_path == path
+        and run_resolution is not None
+        and run_resolution.plan == resolution.plan
+        and reads_row(problem)
+    )
+
+
 def lookup(problem) -> str:
     """How dispatch's lookup reads `problem`'s row (`tuned_table.lookup`)."""
     found = tuned_table.lookup(problem)
@@ -298,13 +340,16 @@ def _measure(measured, task):
         measured.reason = resolution
         return
     measured.path, measured.plan = path, resolution.plan.describe()
-    measured.used = resolution.plan.source == "tuned"
     measured.lookup = lookup(problem)
     measured.notes = "; ".join(
         str(message) for level, message in resolution.logs if level >= logging.WARNING
     )
     inputs = tuning_inputs.build(problem, task.seed)
     call, ref = inputs.call, inputs.reference
+    run_path, run_resolution = executed(call)
+    if run_resolution is not None:
+        measured.path, measured.plan = run_path, run_resolution.plan.describe()
+    measured.used = uses_row(problem, (path, resolution), (run_path, run_resolution))
     out = api.fused_moe(**call)
     torch.cuda.synchronize()
     measured.err_ratio, measured.cos = _errors(out, ref)

@@ -89,15 +89,18 @@ def tuned_table_files() -> tuple:
     return tuple(f.strip() for f in raw.split(os.pathsep) if f.strip())
 
 
-def _files(raw) -> set:
-    return {os.path.realpath(f.strip()) for f in raw.split(os.pathsep) if f.strip()}
+def _files(raw) -> tuple:
+    return tuple(
+        os.path.realpath(f.strip()) for f in raw.split(os.pathsep) if f.strip()
+    )
 
 
 def legacy_variable_set(name) -> bool:
     """Whether the legacy tuned-table variable `name` is set (non-empty) to other files
     than v2 reads: `AITER_CONFIG_FMOE` or `AITER_CONFIG_FHMOE` naming exactly the files
-    `AITER_MOEV2_TUNED_TABLE` names with `AITER_MOEV2_TUNED_TABLE_MODE=replace` is not,
-    as the legacy code and v2 then read the same rows."""
+    `AITER_MOEV2_TUNED_TABLE` names, in the same order (the first file's
+    activation-agnostic row of a key wins), with `AITER_MOEV2_TUNED_TABLE_MODE=replace`
+    is not, as the legacy code and v2 then read the same rows."""
     raw = os.environ.get(name, "").strip()
     if not raw:
         return False
