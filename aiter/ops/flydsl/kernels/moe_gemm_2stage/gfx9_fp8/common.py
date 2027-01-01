@@ -22,7 +22,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.utils import env
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep
+from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep, _current_device
 
 # RTA can be enabled if accuracy is acceptable. Simplified RTA may reverse NaNs although it should not
 #  occur in practice, so use with caution.
@@ -93,7 +93,8 @@ def _ptr(t):
 # A Float32 pointer argument for a scale the kernel never reads.
 UNREAD_SCALE = flyc.from_c_void_p(fx.Float32, 0)
 
-# The function each launcher's first launch compiled or loaded.
+# The function each launcher's first launch on a GPU compiled or loaded, by
+# (launcher, GPU): a compiled one launches only on the GPU it was built on.
 _COMPILED = {}
 
 
@@ -106,12 +107,13 @@ def launch_compiled(exe, stream, *args):
     COMPILE_ONLY (a prebuild, a preload, an AOT dry run) nothing is launched,
     whether or not a function is kept, and nothing is kept: the kept function
     is left for when execution resumes, as ``_run_compiled`` leaves its own."""
-    compiled = None if env.compile.compile_only else _COMPILED.get(exe)
+    key = (exe, _current_device())
+    compiled = None if env.compile.compile_only else _COMPILED.get(key)
     if compiled is None:
         typed = [_ptr(arg) if isinstance(arg, torch.Tensor) else arg for arg in args]
         compiled = _compile_and_keep(exe, *typed, stream)
         if compiled is not None and not env.compile.compile_only:
-            _COMPILED[exe] = compiled
+            _COMPILED[key] = compiled
         return
     compiled(
         *[arg.data_ptr() if isinstance(arg, torch.Tensor) else arg for arg in args],
@@ -511,6 +513,23 @@ def view_as_torch_tensor(ptr, shape, dtype=None):
     return fx.make_view(ptr, torch_layout(*shape))
 
 
+def make_route_expert(has_num_rows, num_experts=None):
+    """route_expert(expert_id, row, p_num_rows) for a route read from topk_ids
+    without a sort: ``expert_id``, or -1 where a sort would drop the route, a
+    row at or past the device row count at ``p_num_rows`` (CUDA-graph padding)
+    when ``has_num_rows``, or an id at or past ``num_experts``."""
+
+    def route_expert(expert_id, row, p_num_rows):
+        if has_num_rows:
+            num_rows = fx.recast_iter(fx.Int32, _as_ptr(p_num_rows))[0]
+            expert_id = (fx.Int32(row) < num_rows).select(expert_id, fx.Int32(-1))
+        if num_experts is not None:
+            expert_id = (expert_id < num_experts).select(expert_id, fx.Int32(-1))
+        return expert_id
+
+    return route_expert
+
+
 class FlyObjCache:
     """Share MMA and copy builders with optional object caching."""
 
@@ -715,7 +734,7 @@ class FlyObjCache:
 
 def asm_mark(mark: str):
     caller_frame = inspect.currentframe().f_back
-    filename = caller_frame.f_code.co_filename
+    filename = os.path.basename(caller_frame.f_code.co_filename)
     lineno = caller_frame.f_lineno
 
     fx.rocdl.sched_barrier(0)
@@ -798,6 +817,13 @@ class BlockScale:
         self.scale_lds = scale_lds
         self.w_scale = w_scale
         self.n_block = n_block
+
+
+def expert_block_scales(p_w_scale, expert_id, N, K):
+    """Float32 pointer at an expert's [N // 128, K // 128] weight block scales."""
+    return fx.recast_iter(fx.Float32, _as_ptr(p_w_scale)) + expert_id * (
+        (N // BLOCK_SCALE_K) * (K // BLOCK_SCALE_K)
+    )
 
 
 def block_scale_lds_sizes(K, num_threads, prefetch_k=256):
@@ -916,8 +942,15 @@ def _round_bf16_to_e4m3(frag: fx.Tensor, inv_scale):
             frag[crds[2 * half + 1]] = pair[1]
 
 
-def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
-    """Build the shared gather/scatter and split-K helpers without tracing IR."""
+def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK, K_VALID=None):
+    """Build the shared gather/scatter and split-K helpers without tracing IR.
+
+    K is the row length of A and B. The split-K loop stops at K_VALID, so a
+    padded K tail does not reach the result (an even iteration count still
+    prefetches one unused tail block).
+    """
+    if K_VALID is None:
+        K_VALID = K
 
     class TensorWithIndex:
         def __init__(
@@ -1120,9 +1153,9 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
             tid = gpu.thread_idx.x
 
         tile_k_per_wg = TILE_K * splitk_waves
-        assert K % tile_k_per_wg == 0, (
-            f"split-K requires K to be divisible by TILE_K * splitk_waves, "
-            f"got K={K}, TILE_K={TILE_K}, splitk_waves={splitk_waves}"
+        assert K % tile_k_per_wg == 0 and K_VALID % tile_k_per_wg == 0, (
+            f"split-K requires K and K_VALID to be divisible by TILE_K * splitk_waves, "
+            f"got K={K}, K_VALID={K_VALID}, TILE_K={TILE_K}, splitk_waves={splitk_waves}"
         )
 
         if const_expr(block_scale is None):
@@ -1216,7 +1249,7 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         c_frag = tiled_mma.make_fragment_C(c_fake_tensor)
         c_frag.fill(0)
 
-        num_k_iters = K // TILE_K // splitk_waves
+        num_k_iters = K_VALID // TILE_K // splitk_waves
 
         def _prefetch_a(k_idx, buf):
             if const_expr(a_with_index):
