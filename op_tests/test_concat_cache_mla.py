@@ -675,6 +675,49 @@ def test_fused_rope_concat_and_cache_mla(
     return ret
 
 
+def check_strided_kv_c(kv_lora_rank: int, device: str) -> None:
+    """kv_c as a slice of a wider tensor (stride(1) > kv_lora_rank) must give the
+    same cache as its packed copy. Rank 512 runs the DeepSeek prefill kernel, the
+    others the general one."""
+    num_tokens, num_heads, num_kv_heads, pe_dim = 4, 4, 2, 64
+    dtype = torch.bfloat16
+    entry_size = kv_lora_rank + pe_dim
+    q = torch.randn(num_tokens, num_heads, entry_size, dtype=dtype, device=device)
+    kv = torch.randn(num_tokens, num_kv_heads, entry_size, dtype=dtype, device=device)
+    q_nope, q_pe = q.split([kv_lora_rank, pe_dim], dim=-1)
+    kv_c, k_pe = kv.split([kv_lora_rank, pe_dim], dim=-1)
+    assert kv_c.stride(1) == entry_size
+
+    cos, sin = compute_cache(num_tokens, pe_dim // 2, dtype)
+    slots = torch.arange(num_tokens, device=device)
+    scale = torch.tensor(1.0, dtype=torch.float32, device=device)
+    caches = []
+    for kv_c_view in (kv_c.contiguous(), kv_c):
+        kv_cache = torch.zeros(
+            num_tokens, 1, num_kv_heads, entry_size, dtype=dtype, device=device
+        )
+        aiter.fused_qk_rope_concat_and_cache_mla(
+            q_nope,
+            q_pe,
+            kv_c_view,
+            k_pe,
+            kv_cache,
+            torch.empty_like(q),
+            slots,
+            scale,
+            scale,
+            slots,
+            cos.to(device),
+            sin.to(device),
+            True,
+            True,
+        )
+        caches.append(kv_cache)
+    assert torch.equal(
+        caches[0], caches[1]
+    ), f"strided kv_c gives another KV cache for {kv_lora_rank=}"
+
+
 def _sentinel_bytes(storage: torch.Tensor) -> torch.Tensor:
     raw = storage.view(torch.uint8)
     raw.fill_(0xA5)
@@ -964,6 +1007,8 @@ if "normal" in args.case:
 
 
 if "fused_qk" in args.case:
+    for kv_lora_rank in (128, 512):
+        check_strided_kv_c(kv_lora_rank, args.device)
     df = []
     for num_token in args.token:
         num_blocks = num_token // args.block_size
