@@ -385,7 +385,25 @@ def calculate_total_valid_points(cu_count, aligned_k):
     return total
 
 
+def check_llmm1():
+    """LLMM1 (skinny solidx 1) for K / 8 threads that fill 2, 3, 4 and 6 waves, or
+    only part of the last one."""
+    for dtype in [dtypes.bf16, dtypes.fp16]:
+        for k in [768, 1024, 1536, 2048, 3072]:
+            x = torch.randn(1, k, dtype=dtype, device="cuda")
+            w = torch.randn(8, k, dtype=dtype, device="cuda")
+            err = checkAllclose(
+                F.linear(x.float(), w.float()),
+                skinny_gemm(x, w, 1).float(),
+                rtol=2e-2,
+                atol=0.5,
+                msg=f"LLMM1 {dtype} K={k}: ",
+            )
+            assert err == 0, f"LLMM1 is wrong for {dtype} K={k}"
+
+
 def test_skinny_gemm():
+    check_llmm1()
     df = []
     # seed = 8779
     # torch.manual_seed(seed)
