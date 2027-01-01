@@ -481,7 +481,8 @@ def TC_topk_router_metadata_triton(
     E_POW2 = triton.next_power_of_2(E)
     K_POW2 = triton.next_power_of_2(K)
     config = get_sonicmoe_kernel_config("topk_routing")
-    TOKENS_PER_BLOCK = config["ENTRIES_PER_TILE"] // K_POW2
+    # A token can span more entries than the configured tile.
+    TOKENS_PER_BLOCK = max(1, config["ENTRIES_PER_TILE"] // K_POW2)
     n_tiles = triton.cdiv(T, TOKENS_PER_BLOCK)
 
     # Transposed storage avoids cross-CTA histogram writes.
