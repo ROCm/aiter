@@ -399,7 +399,8 @@ def batched_gemm_bf16(
         if YQ is None:
             YQ = torch.empty((B, M, N), dtype=dtype, device=XQ.device)
 
-        if config is None:
+        auto_config = config is None
+        if auto_config:
             config, _ = _get_config(M, N, K, B=B)
 
         num_ksplit = config["NUM_KSPLIT"]
@@ -414,16 +415,21 @@ def batched_gemm_bf16(
         else:
             y_pp = None
 
-        # TILE_MAJOR (from the config) puts the tiles of one batch next to each
-        # other in the grid. The (B, tiles) order scatters the stores of
-        # neighbouring programs over all batches, which is slow when the GEMM is
-        # store-bound (small K). The TILE_MAJOR path uses int32 offsets inside a
-        # batch, so it runs only when they fit.
+        # Interleaved rows have a different store order. Only automatic
+        # lookup uses the layout policy. Keep explicit grid requests intact.
+        config = config.copy()
+        interleaved = config.pop("TILE_MAJOR_INTERLEAVED", False)
+        tile_major = config.get("TILE_MAJOR", False)
+        if auto_config and tile_major:
+            x_interleaved = XQ.stride(0) < XQ.stride(1)
+            y_interleaved = YQ.stride(0) < YQ.stride(1)
+            if x_interleaved or y_interleaved:
+                tile_major = interleaved and x_interleaved and y_interleaved
+
+        # Tile offsets inside one batch must fit in int32.
         out = YQ if num_ksplit == 1 else y_pp
-        tile_major = config.get("TILE_MAJOR", False) and _fits_int32_per_batch(
-            XQ, WQ, out
-        )
-        config = {**config, "TILE_MAJOR": tile_major}
+        tile_major = tile_major and _fits_int32_per_batch(XQ, WQ, out)
+        config["TILE_MAJOR"] = tile_major
         if tile_major:
             grid = lambda META: (
                 META["NUM_KSPLIT"]
