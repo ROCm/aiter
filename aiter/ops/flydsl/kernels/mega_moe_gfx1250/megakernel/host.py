@@ -29,6 +29,7 @@ from .config import (
     wire_row,
 )
 from .kernel import make_megakernel
+from .norm import HIDDEN as NORM_HIDDEN
 from .protocol import (
     CTL_ERR,
     CTL_FAIL,
@@ -265,6 +266,26 @@ class MegaKernel:
             <= ROUTER_SERVE_TOKENS * self.config.world_size
         )
 
+    def _on_arrival(self, shared) -> bool:
+        """Whether the reduce takes each token as it lands; ``shared``: this
+        kernel runs the shared experts too."""
+        if shared and not (self.tile.get("m31_decode") and self.tile["tile_m"] < 64):
+            # In-kernel shared experts keep the gated reduce (and comb_inp), but
+            # for EP8 decode's short steps. With its 64-row tile (120 tokens a
+            # rank) reducing on arrival took 86.2 us a layer against 82.8.
+            return False
+        return bool(self.tile.get("arrival"))
+
+    def serves_norm(self, shared, tokens) -> bool:
+        """Whether the reduce can run the next layer's RMSNorm over ``tokens``
+        local tokens: where it takes them as they land, a CTA each. ``shared``:
+        see _on_arrival."""
+        return (
+            self._on_arrival(shared)
+            and self.config.hidden_dim == NORM_HIDDEN
+            and tokens <= self.workers
+        )
+
     def _router_scratch(self):
         """Filled once: each launch leaves it as it found it."""
         if self._router_ws is None:
@@ -357,6 +378,7 @@ class MegaKernel:
         routed_scale=1.0,
         external_add=False,
         route=(),
+        norm=(),
     ):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
         tile, swiglu_oai, set CTAs, by place, 1x32 weight scales), or ().
@@ -372,6 +394,7 @@ class MegaKernel:
             float(routed_scale),
             external_add,
             route,
+            norm,
         )
         if key not in self._launches:
             from ...tensor_shim import _preload_compiled
@@ -386,7 +409,13 @@ class MegaKernel:
                 )
                 try:
                     launch = self._build(
-                        stage1_act, placed, spec, routed_scale, external_add, route
+                        stage1_act,
+                        placed,
+                        spec,
+                        routed_scale,
+                        external_add,
+                        route,
+                        norm,
                     )
                     # LDS is checked when FlyDSL traces the launcher, not when
                     # the factory returns it. Never cache or execute a failed tile.
@@ -407,15 +436,11 @@ class MegaKernel:
         routed_scale=1.0,
         external_add=False,
         route=(),
+        norm=(),
     ):
         config, arena = self.config, self.res.arena
         geo = config.geometry
-        on_arrival = self.tile.get("arrival")
-        if shared and not (self.tile.get("m31_decode") and self.tile["tile_m"] < 64):
-            # In-kernel shared experts keep the gated reduce (and comb_inp), but
-            # for EP8 decode's short steps. With its 64-row tile (120 tokens a
-            # rank) reducing on arrival took 86.2 us a layer against 82.8.
-            on_arrival = False
+        on_arrival = self._on_arrival(bool(shared))
         return make_megakernel(
             rank=config.rank,
             npes=config.world_size,
@@ -448,6 +473,7 @@ class MegaKernel:
             shared_experts=shared,
             external_add=external_add,
             route=route,
+            next_norm=norm,
             routed_scale=float(routed_scale),
             seg_cols=stream_seg_cols(config) if self.stream else 4,
             **{
@@ -516,6 +542,7 @@ class MegaKernel:
         routed_scale=1.0,
         external_add=False,
         route=(),
+        norm=(),
     ):
         """Every rank compiles its own kernel (the rank is baked in), seconds
         apart: line the ranks up before the first launch, so its waits do not
@@ -535,14 +562,28 @@ class MegaKernel:
             # A later layer may use another placement or shared tile on
             # this rank alone. Compile it locally, without a second barrier.
             return self._launcher(
-                stage1_act, placed, shared, args, routed_scale, external_add, route
+                stage1_act,
+                placed,
+                shared,
+                args,
+                routed_scale,
+                external_add,
+                route,
+                norm,
             )
 
         ladder = self._pipeline_ladder()
         while True:
             try:
                 launch = self._launcher(
-                    stage1_act, placed, shared, args, routed_scale, external_add, route
+                    stage1_act,
+                    placed,
+                    shared,
+                    args,
+                    routed_scale,
+                    external_add,
+                    route,
+                    norm,
                 )
                 break
             except ValueError as err:
@@ -571,6 +612,7 @@ class MegaKernel:
         shared_add=False,
         routed_scale=1.0,
         route=(),
+        norm=(),
     ) -> None:
         """Compile the requested layer variant and line the ranks up for
         its first launch, before any graph capture: a forward that reaches
@@ -603,6 +645,7 @@ class MegaKernel:
             float(routed_scale),
             shared_add,
             route,
+            norm,
         )
         if key in self._launches:
             return
@@ -640,13 +683,19 @@ class MegaKernel:
             1.0,
             1.0,
             *(ptr(buf) for _ in range(9)),
-            buf,
-            buf,
+            *(buf for _ in range(5)),
             fx.Stream(torch.cuda.current_stream()),
         )
         try:
             self._line_up(
-                stage1_act, args, placed, shared, routed_scale, shared_add, route
+                stage1_act,
+                args,
+                placed,
+                shared,
+                routed_scale,
+                shared_add,
+                route,
+                norm,
             )
         except ValueError as err:
             if self._lined_up or shared or "do not fit one CU" not in str(err):
@@ -676,6 +725,7 @@ class MegaKernel:
         shared_add=None,
         routed_scale=1.0,
         router=None,
+        next_norm=None,
     ):
         """``shared_experts``: a SharedExperts over this step's hidden_states
         (its prepared FP8 input), which the kernel runs and adds to the
@@ -683,7 +733,9 @@ class MegaKernel:
         ``routed_scale`` multiplies the routed sum in the reduce (a
         compile-time constant of the kernel).
         ``router``: ``(weight, bias or None, renorm)``; the kernel then routes
-        hidden_states itself and writes topk_weights / topk_ids."""
+        hidden_states itself and writes topk_weights / topk_ids.
+        ``next_norm``: ``(weight, epsilon, gemma, residual, residual_out)``; the
+        reduce then adds the residual and returns the sum's RMSNorm."""
         import flydsl.compiler as flyc
         import flydsl.expr as fx
         import torch
@@ -722,6 +774,11 @@ class MegaKernel:
             spec = (bool(renorm), bias is not None)
             route = self._router_scratch().data_ptr()
             rt_ptrs = [weight.data_ptr(), 0 if bias is None else bias.data_ptr()]
+        norm, norm_ptrs = (), [0, 0, 0]
+        if next_norm is not None:
+            weight, eps, gemma, *residuals = next_norm
+            norm = (float(eps), bool(gemma))
+            norm_ptrs = [t.data_ptr() for t in (weight, *residuals)]
         w1_u8 = _grouped_weight_uint8(w1)
         w2_u8 = _grouped_weight_uint8(w2)
         (tab1, tab2), placed = self._placement(w1_u8, w1_scale, w2_u8, w2_scale)
@@ -786,6 +843,7 @@ class MegaKernel:
             float(situ[1]),
             *(ptr(p) for p in sh_ptrs),
             *rt_ptrs,
+            *norm_ptrs,
             fx.Stream(torch.cuda.current_stream()),
         )
         launch = self._line_up(
@@ -796,6 +854,7 @@ class MegaKernel:
             routed_scale,
             shared_add is not None,
             spec,
+            norm,
         )
         _run_compiled(launch, *args)
         return self.res.output(tokens)

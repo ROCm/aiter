@@ -42,7 +42,7 @@ from ..s1f_stage1 import (
     SCOPE_SYS,
     _uniform,
 )
-from . import dispatch_compact, dispatch_slots, protocol, router, shared
+from . import dispatch_compact, dispatch_slots, norm, protocol, router, shared
 from .protocol import (
     FLAG_SPAN,
     N_TICKET,
@@ -118,6 +118,7 @@ def make_megakernel(
     external_add=False,
     arrival=0,
     route=(),
+    next_norm=(),
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -139,7 +140,8 @@ def make_megakernel(
     ``f32_situ_linear_beta``, then the shared experts' pointers ``sh_x``,
     ``sh_x_scale``, ``sh_w1``, ``sh_w1_scale``, ``sh_w2``, ``sh_w2_scale``,
     ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), i64
-    ``router_w`` and ``router_bias`` (with ``route``), and ``stream``.
+    ``router_w`` and ``router_bias`` (with ``route``), ``norm_w``, ``residual`` and
+    ``residual_out`` (with ``next_norm``), and ``stream``.
 
     ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile[, swiglu_oai]]])``
     of local MXFP8 SiLU (or SwiGLU-OAI) shared FFNs (SharedExperts' layout, ``tokens`` rows each)
@@ -152,6 +154,9 @@ def make_megakernel(
     ``route`` (slots): ``(renorm, has bias)`` of the in-kernel router
     (megakernel.router). ``ids`` and ``wts`` are then outputs and ``addr_route``
     is its scratch, router.ROUTER_WORDS i32.
+    ``next_norm`` (slots, ``arrival`` 2): ``(epsilon, gemma)`` of the next layer's
+    residual add and RMSNorm, run by the reduce (megakernel.norm). ``out`` is then
+    the normalized row.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
     reduce, before the shared outputs are added.
     A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
@@ -370,6 +375,8 @@ def make_megakernel(
         or G < router.MAX_TOKENS
     ):
         raise ValueError("the in-kernel router is MiniMax-M3.1's, on slots")
+    if next_norm and (int(arrival) != 2 or H != norm.HIDDEN):
+        raise ValueError("next_norm is the arrival reduce's, at 6144 columns")
     if external_add and SE:
         raise ValueError("external_add and shared_experts are mutually exclusive")
     # A single M3.1 shared expert has the same number of gate/up and
@@ -687,6 +694,10 @@ def make_megakernel(
     )
     if RED_SCALE != 1.0:
         knob_sfx += f"_rs{RED_SCALE:g}".replace(".", "p")
+    if next_norm:
+        knob_sfx += f"_nn{int(next_norm[1])}e{float(next_norm[0]).hex()}"
+        knob_sfx += "_ipf" * INST_PREFETCH
+        knob_sfx = knob_sfx.replace(".", "p").replace("-", "m").replace("+", "")
 
     # In M3.1 IOD decode a CTA runs only a few tiles. A long sleep after
     # the last readiness check is then visible in the critical path.
@@ -714,6 +725,7 @@ def make_megakernel(
         PARITY_ROWS=bool(arrival),
         ARRIVAL=int(arrival) == 2,
         ROUTER=tuple(bool(v) for v in route),
+        NORM=tuple(next_norm),
         CAP=CAP,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,
@@ -818,6 +830,9 @@ def make_megakernel(
         arg_sh_out: fx.Pointer,
         addr_router_w: fx.Int64,
         addr_router_b: fx.Int64,
+        addr_norm_w: fx.Int64,
+        addr_res_in: fx.Int64,
+        addr_res_out: fx.Int64,
         stream: fx.Stream,
     ):
         lds_holder = [None]
@@ -1041,6 +1056,9 @@ def make_megakernel(
             arg_sh_out: fx.Pointer,
             addr_router_w: fx.Int64,
             addr_router_b: fx.Int64,
+            addr_norm_w: fx.Int64,
+            addr_res_in: fx.Int64,
+            addr_res_out: fx.Int64,
         ):
             tid = fx.Int32(fx.thread_idx.x)
             lane = tid & fx.Int32(WAVE - 1)
@@ -1119,6 +1137,7 @@ def make_megakernel(
                 i32_rows=i32_rows,
                 addr_route=addr_route,
                 addr_router=(addr_router_w, addr_router_b),
+                addr_norm=(addr_norm_w, addr_res_in, addr_res_out),
                 f32_swiglu_limit=f32_swiglu_limit,
                 f32_situ_beta=f32_situ_beta,
                 f32_situ_linear_beta=f32_situ_linear_beta,
@@ -1225,7 +1244,10 @@ def make_megakernel(
             if const_expr(SE and not SH_PAIRED):
                 # The shared items left once this CTA's GEMM units closed.
                 sh_work(False)
-            protocol.reduce(kc)
+            if const_expr(bool(next_norm)):
+                norm.reduce_norm(kc)
+            else:
+                protocol.reduce(kc)
 
         kernel(
             arg_a2,
@@ -1262,6 +1284,9 @@ def make_megakernel(
             arg_sh_out,
             addr_router_w,
             addr_router_b,
+            addr_norm_w,
+            addr_res_in,
+            addr_res_out,
             value_attrs={"rocdl.waves_per_eu": str(WPE)} if WPE else {},
         ).launch(grid=(G, 1, 1), block=(block, 1, 1), stream=stream)
 

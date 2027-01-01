@@ -962,6 +962,106 @@ def _check_m31_router(ctx):
             ctx.comm.barrier()
 
 
+def _check_m31_next_norm(ctx):
+    """M3.1 decode with the next layer's RMSNorm in its reduce against the same
+    step before rmsnorm2d_fwd_with_add: the rows and the residual, bit for bit."""
+    from unittest.mock import patch
+
+    from aiter import ActivationType
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+        MegaMoEGeometry,
+        MegaMoEGfx1250,
+        MegaMoERecipe,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+    from aiter.ops.rmsnorm import rmsnorm2d_fwd_with_add
+
+    if ctx.world not in (4, 8):
+        return
+    hidden, inter, per, topk = 6144, 3072, 16, 4
+    experts = per * ctx.world
+    check = _Checks("M3.1 in-kernel norm")
+    recipe = MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+    )
+    geo = MegaMoEGeometry(ctx.rank, ctx.world, hidden, inter, experts, topk, 128)
+    gen = torch.Generator(device=ctx.device).manual_seed(900 + ctx.rank)
+
+    def bf16(shape, scale, g=gen):
+        x = torch.randn(shape, generator=g, device=ctx.device)
+        return (x * scale).to(torch.bfloat16)
+
+    q1, s1, q2, s2 = ctx.B.raw_quant_weights(
+        bf16((per, 2 * inter, hidden), 0.05), bf16((per, hidden, inter), 0.05)
+    )
+    spec = ctx.B.resolve_spec("a4w4_mxfp4", "swiglu", 4.0, 25.0)
+    w1, w2, w1s, w2s = ctx.B.shuffle_group(
+        q1, s1, q2, s2, spec, per, allow_relayout=False
+    )
+    norm_w = bf16((hidden,), 0.3)
+    decode = {
+        (hidden, inter, ctx.world): mk.by_shape(mk.SLOTS_TILE_STEPS, hidden, inter, 8)
+    }
+    with (
+        patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="0"),
+        patch.dict(mk.SLOTS_TILE_STEPS, decode),
+        patch.object(mk, "_m31_decode", lambda config: True),
+    ):
+        mega = MegaMoEGfx1250.from_recipe(recipe, geo, communicator=ctx.comm)
+        try:
+            # A partial tile after a full one, and a rank without tokens: the
+            # sums a launch leaves behind must not reach the next one.
+            for step, tokens in enumerate((16, 24, 40, 9, 80, 96, 33, 16)):
+                bound = tokens * ctx.world
+                kernel = mega._ep.megakernel_for(bound)
+                check(kernel.serves_norm(False, tokens), f"{tokens} tokens: not served")
+                n = 0 if step == ctx.rank + 1 else tokens
+                for turn in range(3):
+                    x, res = bf16((n, hidden), 1.0), bf16((n, hidden), 2.0)
+                    ids = torch.rand((n, experts), generator=gen, device=ctx.device)
+                    ids = ids.argsort(-1)[:, :topk].int()
+                    weights = torch.rand((n, topk), generator=gen, device=ctx.device)
+                    kw = {
+                        "w1": w1,
+                        "w2": w2,
+                        "w1_scale": w1s,
+                        "w2_scale": w2s,
+                        "recv_token_bound": bound,
+                        "routed_scale": 2.0,
+                    }
+                    out = mega(x, weights, ids, **kw).clone()
+                    gemma = turn != 2
+                    want, want_r = torch.empty_like(out), torch.empty_like(res)
+                    if n:
+                        rmsnorm2d_fwd_with_add(
+                            want, out, res, want_r, norm_w, 1e-6, gemma_norm=gemma
+                        )
+                    got = mega(
+                        x,
+                        weights,
+                        ids,
+                        next_norm=(norm_w, 1e-6, gemma),
+                        residual=res,
+                        **kw,
+                    )
+                    for name, a, b in (("rows", got, want), ("residual", res, want_r)):
+                        check(
+                            torch.equal(a.view(torch.int16), b.view(torch.int16)),
+                            f"{name} at {tokens}, turn {turn}",
+                        )
+            check.settle()
+        finally:
+            torch.cuda.synchronize()
+            ctx.comm.barrier()
+            mega.close()
+            ctx.comm.barrier()
+
+
 CHECKS = (
     _check_pairings,
     _check_rejected_before_alloc,
@@ -976,6 +1076,7 @@ CHECKS = (
     _check_m31_variants,
     _check_m31_workspace,
     _check_m31_router,
+    _check_m31_next_norm,
 )
 
 

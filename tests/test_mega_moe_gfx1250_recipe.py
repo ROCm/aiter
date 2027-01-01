@@ -1638,3 +1638,46 @@ def test_serves_router(change, tokens, bound, served):
     )
     kernel._bound = types.MethodType(host.MegaKernel._bound, kernel)
     assert host.MegaKernel.serves_router(kernel, tokens, bound) is served
+
+
+def test_next_norm_arguments():
+    check = MM.MegaMoEGfx1250._check_next_norm
+    x = torch.zeros(24, 6144, dtype=torch.bfloat16)
+    weight, residual = torch.zeros(6144, dtype=x.dtype), torch.zeros_like(x)
+
+    got = check(None, x, (weight, 1e-6), residual)
+    assert got[0] is weight and got[1:3] == (1e-6, True)
+    assert got[3] is residual and got[4] is residual
+    assert check(None, x, (weight, 1e-5, False), residual)[1:3] == (1e-5, False)
+
+    for bad in (weight.float(), weight[:3072], torch.zeros(12288, dtype=x.dtype)[::2]):
+        with pytest.raises(ValueError, match="next_norm weight must be"):
+            check(None, x, (bad, 1e-6), residual)
+    for bad in (None, residual.float(), residual[:8]):
+        with pytest.raises(ValueError, match="next_norm residual must be"):
+            check(None, x, (weight, 1e-6), bad)
+
+
+@pytest.mark.parametrize(
+    "tile, hidden, shared, tokens, served",
+    [
+        ({}, 6144, True, 24, True),
+        ({}, 6144, False, 24, True),
+        ({}, 6144, True, 384, True),
+        ({}, 6144, True, 385, False),  # a CTA per token
+        ({}, 4096, True, 24, False),
+        ({"arrival": 0}, 6144, False, 24, False),
+        ({"tile_m": 64}, 6144, True, 24, False),  # the gated reduce
+        ({"tile_m": 64}, 6144, False, 24, True),
+    ],
+)
+def test_serves_norm(tile, hidden, shared, tokens, served):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+
+    kernel = types.SimpleNamespace(
+        tile={"m31_decode": True, "arrival": 2, "tile_m": 16, **tile},
+        config=types.SimpleNamespace(hidden_dim=hidden),
+        workers=384,
+    )
+    kernel._on_arrival = types.MethodType(host.MegaKernel._on_arrival, kernel)
+    assert host.MegaKernel.serves_norm(kernel, shared, tokens) is served

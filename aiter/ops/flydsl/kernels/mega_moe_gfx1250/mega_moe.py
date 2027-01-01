@@ -386,6 +386,8 @@ class MegaMoEGfx1250:
         post_gemm2_rms_weight: torch.Tensor | None = None,
         post_gemm2_rms_eps: float = 1e-6,
         router: tuple | None = None,
+        next_norm: tuple | None = None,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run one MoE layer: dispatch, its expert GEMM, then combine.
 
@@ -453,7 +455,17 @@ class MegaMoEGfx1250:
         of finished routes. topk_weights / topk_ids, when given, are then outputs.
         The persistent decode kernel routes inside its launch; any other step
         launches flydsl_moe_router_topk first. Both give the same bits.
+        ``next_norm``: the next layer's RMSNorm, ``(weight, epsilon[, gemma=True])``,
+        over this layer's output plus ``residual`` (bf16 ``[tokens, hidden]``).
+        forward then returns the normalized rows and leaves the sum in
+        ``residual``. The persistent decode kernel runs it in its reduce; any
+        other step launches rmsnorm2d_fwd_with_add behind the MoE. Both give the
+        same bits.
         """
+        if next_norm is not None:
+            next_norm = self._check_next_norm(hidden_states, next_norm, residual)
+        elif residual is not None:
+            raise ValueError("residual is next_norm's")
         if router is not None:
             router, topk_weights, topk_ids = self._check_router(
                 hidden_states, router, topk_weights, topk_ids
@@ -514,7 +526,10 @@ class MegaMoEGfx1250:
             if shared_ready is not None:
                 torch.cuda.current_stream().wait_event(shared_ready)
             ep.drop_pending_plan()
-            return mk.forward(
+            fused_norm = next_norm is not None and mk.serves_norm(
+                shared_experts is not None, hidden_states.shape[0]
+            )
+            out = mk.forward(
                 hidden_states,
                 topk_weights,
                 topk_ids,
@@ -530,7 +545,9 @@ class MegaMoEGfx1250:
                 shared_add=shared_add,
                 routed_scale=routed_scale,
                 **({} if router is None else {"router": router}),
+                **({"next_norm": next_norm} if fused_norm else {}),
             )
+            return out if fused_norm else self._run_next_norm(out, next_norm)
         if router is not None:
             self._route(hidden_states, router, topk_weights, topk_ids)
         topk_weights, routed_scale = self._staged_routed_scale(
@@ -602,7 +619,7 @@ class MegaMoEGfx1250:
             if post_gemm2_rms_weight is None
             else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
         )
-        return ep.combine(
+        out = ep.combine(
             batch.routing,
             quant_bits,
             expert_out,
@@ -610,6 +627,7 @@ class MegaMoEGfx1250:
             post_norm=post_norm,
             **({"routed_scale": routed_scale} if routed_scale != 1.0 else {}),
         )
+        return self._run_next_norm(out, next_norm)
 
     __call__ = forward
 
@@ -662,6 +680,39 @@ class MegaMoEGfx1250:
                 topk_ids=ids,
             )
 
+    def _check_next_norm(self, x, next_norm, residual):
+        """``next_norm`` as (weight, epsilon, gemma, residual in, residual out)."""
+        weight, eps, gemma = (*next_norm, True)[:3]
+        for name, t, shape in (
+            ("weight", weight, (x.shape[1],)),
+            ("residual", residual, tuple(x.shape)),
+        ):
+            if (
+                t is None
+                or t.dtype != torch.bfloat16
+                or tuple(t.shape) != shape
+                or not t.is_contiguous()
+                or t.device != x.device
+                or t.data_ptr() % 16
+            ):
+                raise ValueError(
+                    f"next_norm {name} must be contiguous, 16-byte aligned bf16 {shape}"
+                )
+        return weight, float(eps), bool(gemma), residual, residual
+
+    def _run_next_norm(self, x, next_norm):
+        """``next_norm`` in a launch of its own, where the MoE's did not run it."""
+        if next_norm is None or not x.shape[0]:
+            return x
+        from aiter.ops.rmsnorm import rmsnorm2d_fwd_with_add
+
+        weight, eps, gemma, residual, residual_out = next_norm
+        out = torch.empty_like(x)
+        rmsnorm2d_fwd_with_add(
+            out, x, residual, residual_out, weight, eps, gemma_norm=gemma
+        )
+        return out
+
     def _megakernel_for(self, bound):
         """Staged-only dispatchers need not implement megakernel selection."""
         select = getattr(self._ep, "megakernel_for", None)
@@ -688,6 +739,7 @@ class MegaMoEGfx1250:
             args.get("shared_experts") is not None
             or args.get("routed_scale", 1.0) != 1.0
             or args.get("router") is not None
+            or args.get("next_norm") is not None
         ):
             return None
         call = {"mega": self, **{k: v for k, v in args.items() if k != "self"}}
@@ -902,6 +954,7 @@ class MegaMoEGfx1250:
         shared_add: bool = False,
         routed_scale: float = 1.0,
         router: tuple | None = None,
+        next_norm: tuple | None = None,
     ) -> None:
         """Compile the compact plan this bound needs, before any graph capture.
         ``token_count`` sizes the plan grid; the bound picks the tile.
@@ -920,7 +973,8 @@ class MegaMoEGfx1250:
         For fused FP8 shared experts pass the step's ``shared_experts`` as in
         forward, and the step's ``routed_scale`` (compiled into the megakernel).
         For an external BF16 shared output pass ``shared_add=True`` instead.
-        A step that passes ``router`` to forward passes it here too.
+        A step that passes ``router`` or ``next_norm`` to forward passes it here
+        too.
         Warm each distinct combination before capture; without any of them
         this compiles the unplaced, routed-only variant.
         """
@@ -936,6 +990,7 @@ class MegaMoEGfx1250:
             shared_add=shared_add,
             routed_scale=float(routed_scale),
             **self._router_variant(mk, router, recv_token_bound),
+            **self._norm_variant(mk, next_norm, shared_experts is not None),
         )
 
     @staticmethod
@@ -945,6 +1000,14 @@ class MegaMoEGfx1250:
             return {}
         _, bias, renorm = (*router, True)[:3]
         return {"route": (bool(renorm), bias is not None)}
+
+    @staticmethod
+    def _norm_variant(mk, next_norm, in_kernel_shared) -> dict:
+        """The warmup's name for a forward with ``next_norm``."""
+        if next_norm is None or not mk.serves_norm(in_kernel_shared, 0):
+            return {}
+        _, eps, gemma = (*next_norm, True)[:3]
+        return {"norm": (float(eps), bool(gemma))}
 
     def prefetch_compact_plan(
         self,
