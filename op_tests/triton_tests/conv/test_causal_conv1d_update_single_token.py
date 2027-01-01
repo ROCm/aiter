@@ -593,13 +593,16 @@ def test_causal_conv1d_update_single_token_config_per_arch(
 
 
 @cuda_ok
-@pytest.mark.parametrize("batch", [128, 256])
-def test_causal_conv1d_update_single_token_bf16(batch):
+@pytest.mark.parametrize(
+    "batch,dim", [(32, 6144), (128, 8192), (256, 8192), (512, 8192)]
+)
+@pytest.mark.parametrize("state_layout", ["SD", "DS"])
+def test_causal_conv1d_update_single_token_bf16(batch, dim, state_layout):
     torch.manual_seed(0)
     kwargs = {"device": "cuda", "dtype": torch.bfloat16}
-    x = torch.randn(batch, 8192, **kwargs)
-    weight = torch.randn(8192, 4, **kwargs)
-    state = torch.randn(batch, 3, 8192, **kwargs).transpose(1, 2)
+    x = torch.randn(batch, dim, **kwargs)
+    weight = torch.randn(dim, 4, **kwargs)
+    state = _conv_state_in_layout(torch.randn(batch, dim, 3, **kwargs), state_layout)
     window = torch.cat((state, x.unsqueeze(-1)), dim=-1)
     expected = torch.nn.functional.silu((window.float() * weight.float()).sum(-1))
 
