@@ -454,8 +454,10 @@ def test_fused_add_layernorm_rounded_residual(M=8192, N=1000, eps=1e-5):
     store is only wrong in some launches.
     """
     torch.manual_seed(0)
-    x, res_in = (torch.randn(M, N, device="cuda") for _ in range(2))
-    w, b = (torch.rand(N, device="cuda") for _ in range(2))
+    x, res_in = (
+        torch.randn(M, N, dtype=torch.float32, device="cuda") for _ in range(2)
+    )
+    w, b = (torch.rand(N, dtype=torch.float32, device="cuda") for _ in range(2))
     total = x + res_in
     stored = total.half()
     centered = stored - total.mean(-1, keepdim=True)
