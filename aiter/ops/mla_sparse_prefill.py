@@ -16,6 +16,9 @@ layout is a new dtype case, not a new entry.
   (q, kv fp8), the prefix source fp8 or NVFP4 with ``[*, 32]`` e4m3 scales: opus on gfx950,
   and with an fp8 prefix on gfx1250. H64 NVFP4 ASM on gfx1250 now uses
   :func:`mla_sparse_prefill_v41_fused`, with raw BF16 Q and quantized output.
+* :func:`pa_sparse_prefill_fp8_opus_vllm_paged` (alias :func:`mla_sparse_prefill_v4_vllm`)
+  -- v4 sparse prefill reading vLLM 584-byte ``fp8_ds_mla`` paged KV caches directly with
+  bf16 Q quantized in the kernel prologue (opus a8w8 on gfx950).
 
 ``backend`` forces one backend. A configuration no backend serves raises RuntimeError;
 a bad argument raises ValueError.
@@ -46,6 +49,8 @@ from .mla_sparse_prefill_v41_asm import (
 from .opus.mla import (
     opus_mla_v4_prefill_a8w8_gfx950_fwd,
     opus_mla_v4_prefill_a8w8_gfx1250_fwd,
+    opus_mla_v4_prefill_a8w8_vllm_gfx950_fwd,
+    opus_mla_v4_prefill_a8w8_vllm_mxfp8_gfx950_fwd,
     opus_mla_v4_prefill_a16w16_gfx950_fwd,
     opus_mla_v4_prefill_a16w16_gfx1250_fwd,
     opus_mla_v41_prefill_a8w4_gfx950_fwd,
@@ -280,6 +285,12 @@ _KV_SPLIT_FIT = {
     ("gfx950", "v4_a16w16_16mx1_16nx4"): _SplitFit(
         16, 64, 2, _ANY_COUNT, 130, 0.030, 1.5
     ),
+    ("gfx950", "v4_a8w8_vllm_16mx1_16nx4"): _SplitFit(
+        16, 64, 2, _ANY_COUNT, 30, 0.030, 1.1
+    ),
+    ("gfx950", "v4_a8w8_vllm_32mx4_32nx1"): _SplitFit(
+        128, 32, 1, _ANY_COUNT, 180, 0.014
+    ),
     ("gfx950", "v4_a16w16_32mx4_32nx1"): _SplitFit(128, 32, 1, _ANY_COUNT, 170, 0.018),
     ("gfx950", "v4_a8w8_16mx1_16nx4"): _SplitFit(16, 64, 2, _ANY_COUNT, 30, 0.030, 1.1),
     ("gfx950", "v4_a8w8_32mx4_32nx1"): _SplitFit(128, 32, 1, _ANY_COUNT, 180, 0.014),
@@ -443,6 +454,113 @@ _OPUS_V4_KERNELS = {
         opus_mla_v4_prefill_a8w8_gfx1250_fwd,
     ),
 }
+
+
+def pa_sparse_prefill_fp8_opus_vllm_paged(
+    q: torch.Tensor,
+    unified_kv: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    out: torch.Tensor | None = None,
+    num_kv_splits: int | None = None,
+    out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    positions: torch.Tensor | None = None,
+    cos_sin_cache: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """v4 sparse prefill straight off vLLM ``fp8_ds_mla`` paged caches (gfx950, opus a8w8).
+
+    ``q`` is bf16 ``[N, H, 512]`` and is quantized to fp8 (UE8M0 per 32 NoPE columns,
+    RoPE preserved in bf16) in the kernel prologue: no Q scratch. ``unified_kv`` / ``kv``
+    are the prefix / extend caches, uint8 ``[num_blocks, block_size, 584]`` (power-of-2
+    ``block_size``, 16-byte aligned base and block stride), and the indices are global
+    slots ``phys_block * block_size + pos``.
+
+    Output is bf16 ``[N, H, 512]`` (``out``) by default. With ``out_mxfp8=(data, scale)``
+    -- ``data`` e4m3 ``[N, H * 512]`` and ``scale`` uint8 UE8M0 ``[N, H * 16]`` -- the
+    kernel instead writes the attention output rounded to bf16, inverse-GPT-J-rotated on
+    the trailing 64 columns by ``cos_sin_cache[positions]`` (``positions`` ``[N]`` int64 /
+    int32, ``cos_sin_cache`` fp32 ``[P, 64]`` = ``[cos(32) | sin(32)]``; both omitted
+    quantizes without rotating) and quantized per 32 columns, and returns ``data``.
+    Split-K (``num_kv_splits > 1``) merges fp32 partials first, then rotates and quantizes.
+    """
+    gfx = get_gfx_runtime()
+    if gfx != "gfx950":
+        raise RuntimeError(
+            f"pa_sparse_prefill_fp8_opus_vllm_paged supports gfx950, got {gfx}"
+        )
+    if q.dtype != torch.bfloat16 or q.dim() != 3 or q.size(-1) != 512:
+        raise RuntimeError(
+            f"expects bf16 q of shape [N, H, 512], got dtype={q.dtype} shape={tuple(q.shape)}"
+        )
+    for name, c in (("unified_kv", unified_kv), ("kv", kv)):
+        if c.dtype != torch.uint8 or c.dim() != 3 or c.size(-1) != 584:
+            raise RuntimeError(f"{name} must be uint8 [num_blocks, block_size, 584]")
+    if out_mxfp8 is not None:
+        if out is not None:
+            raise ValueError("out and out_mxfp8 are mutually exclusive")
+        if (positions is None) != (cos_sin_cache is None):
+            raise ValueError(
+                "positions and cos_sin_cache are given together or not at all"
+            )
+        out_data, out_scale = out_mxfp8
+        n, h, _ = q.shape
+        nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
+        fit = _opus_split_fit(gfx, "v4_a8w8_vllm", h)
+        num_kv_splits = _kv_splits(num_kv_splits, fit, n, h, nnz)
+        # Split-K keeps fp32 partials; the fused epilogue (inverse RoPE + per-32 UE8M0 quantization) runs once,
+        # after the final merge.
+        opus_mla_v4_prefill_a8w8_vllm_mxfp8_gfx950_fwd(
+            q,
+            unified_kv,
+            kv_indices_prefix,
+            kv_indptr_prefix,
+            kv,
+            kv_indices_extend,
+            kv_indptr_extend,
+            attn_sink,
+            out_data,
+            out_scale,
+            positions,
+            cos_sin_cache,
+            float(softmax_scale),
+            *_split_args(n, num_kv_splits, h, q.device),
+        )
+        return out_data
+    if positions is not None or cos_sin_cache is not None:
+        raise ValueError("positions / cos_sin_cache apply to out_mxfp8 only")
+    if out is None:
+        out = torch.empty_like(q)
+    elif out.shape != q.shape or out.dtype != q.dtype:
+        raise RuntimeError(
+            f"out shape/dtype mismatch: got shape={tuple(out.shape)} dtype={out.dtype}, "
+            f"expected shape={tuple(q.shape)} dtype={q.dtype}"
+        )
+    n, h, _ = q.shape
+    nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
+    fit = _opus_split_fit(gfx, "v4_a8w8_vllm", h)
+    num_kv_splits = _kv_splits(num_kv_splits, fit, n, h, nnz)
+    opus_mla_v4_prefill_a8w8_vllm_gfx950_fwd(
+        q,
+        unified_kv,
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv,
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
+        out,
+        float(softmax_scale),
+        *_split_args(n, num_kv_splits, h, q.device),
+    )
+    return out
+
+
+mla_sparse_prefill_v4_vllm = pa_sparse_prefill_fp8_opus_vllm_paged
 
 
 def _opus_sparse_prefill_v4(
@@ -1567,6 +1685,8 @@ __all__ = [
     "mla_sparse_prefill_fp8_asm",
     "mla_sparse_prefill_fp8_asm_fwd",
     "mla_sparse_prefill_v4",
+    "mla_sparse_prefill_v4_vllm",
     "mla_sparse_prefill_v41",
     "mla_sparse_prefill_v41_fused",
+    "pa_sparse_prefill_fp8_opus_vllm_paged",
 ]
