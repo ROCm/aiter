@@ -454,7 +454,30 @@ __global__ __launch_bounds__(256) void conv1d_split_qkv_t(const unsigned short* 
         fo      = 2 * k_dim;
     }
 
-    const bool store_fast = (feat_start + TN <= dim) && (tok_start + TM - 1 < seqlen);
+    // A tile that straddles the q/k or k/v boundary picks its output per feature, and takes
+    // the per-thread store path below since the coalesced one writes a single output.
+    const bool one_output = feat_start + TN <= k_dim ||
+                            (feat_start >= k_dim && feat_start + TN <= 2 * k_dim) ||
+                            feat_start >= 2 * k_dim;
+    if(!one_output)
+    {
+        if(gfeat < k_dim)
+        {
+            out_ptr = q_out;
+            out_ts  = stride_q_tok;
+            out_ds  = stride_q_dim;
+            fo      = 0;
+        }
+        else if(gfeat < 2 * k_dim)
+        {
+            out_ptr = k_out;
+            out_ts  = stride_k_tok;
+            out_ds  = stride_k_dim;
+            fo      = k_dim;
+        }
+    }
+
+    const bool store_fast = one_output && (feat_start + TN <= dim) && (tok_start + TM - 1 < seqlen);
     if(store_fast)
     {
         constexpr int STORE_PAD = TN + 1;
