@@ -769,6 +769,11 @@ class AITER_CONFIG:
 
         # Numeric columns compare as numbers, so 256 and 256.0 are one shape.
         comparable = merge_df.apply(as_numbers)
+        # A blank pad means no pad, as in fused_moe.
+        if "intermediate_pad" in comparable.columns:
+            comparable["intermediate_pad"] = pd.to_numeric(
+                comparable["intermediate_pad"], errors="coerce"
+            ).fillna(0)
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
         if not duplicated_mask.any():
             return
@@ -913,6 +918,9 @@ class AITER_CONFIG:
             keys.append("gfx")
         if "_tag" in merge_df.columns:
             keys.append("_tag")
+        # fused_moe matches rows with a nonzero intermediate_pad only to that pad.
+        if "intermediate_pad" in merge_df.columns and "intermediate_pad" not in keys:
+            keys.append("intermediate_pad")
         # Only key on columns actually present in the merged frame. Most
         # families carry cu_num, but some (e.g. the mxscale batched-GEMM
         # table) key on gfx and never carry cu_num; keeping a missing column
@@ -2594,6 +2602,26 @@ def _pybind_develop_hooks():
     return _pybind_develop_hooks_cache
 
 
+def _develop_device(args, kwargs, tensor_cls):
+    """Device of the first GPU tensor argument (list elements included), or -1.
+
+    develop=True C++ entries must guard to that device; the op gets that
+    device's current stream, as a torch op on those tensors would.
+    """
+    for a in (*args, *kwargs.values()) if kwargs else args:
+        if isinstance(a, tensor_cls):
+            device = a.get_device()
+            if device >= 0:
+                return device
+        elif isinstance(a, (list, tuple)):
+            for x in a:
+                if isinstance(x, tensor_cls):
+                    device = x.get_device()
+                    if device >= 0:
+                        return device
+    return -1
+
+
 def _develop_arg(a, convert, tensor_cls):
     """`a` as a develop=True pybind op takes it: a tensor converted, and so is
     every tensor of a list (a std::vector<aiter_tensor_t> argument)."""
@@ -2661,8 +2689,8 @@ def compile_ops(
                         convert,
                         tensor_cls,
                         raw_stream,
-                        current_device,
                     ) = bound
+                    device = _develop_device(args, kwargs, tensor_cls)
                     args = [
                         (
                             convert(a)
@@ -2680,7 +2708,7 @@ def compile_ops(
                             k: _develop_arg(v, convert, tensor_cls)
                             for k, v in kwargs.items()
                         }
-                    set_stream(raw_stream(current_device()))
+                    set_stream(raw_stream(device))
                     return op(*args, **kwargs)
                 else:
                     if custom_build_args is None:
@@ -2938,9 +2966,7 @@ def compile_ops(
                     log_args(func, *args, **kwargs)
                 # develop=True: torch.Tensor -> pybind aiter_tensor_t before C++ (activation, CAR, ...).
                 if develop:
-                    convert, tensor_cls, raw_stream, current_device = (
-                        _pybind_develop_hooks()
-                    )
+                    convert, tensor_cls, raw_stream, _ = _pybind_develop_hooks()
 
                     # Both .so files are loaded by now, so their real paths are
                     # known (a prebuilt module lives in the package dir, a JIT
@@ -2963,6 +2989,7 @@ def compile_ops(
                         else False
                     )
 
+                    device = _develop_device(args, kwargs, tensor_cls)
                     args = tuple(_develop_arg(a, convert, tensor_cls) for a in args)
                     if kwargs:
                         kwargs = {
@@ -2970,7 +2997,8 @@ def compile_ops(
                             for k, v in kwargs.items()
                         }
 
-                    module._set_current_hip_stream(raw_stream(current_device()))
+                    # -1 (no GPU tensor) selects the current device's stream.
+                    module._set_current_hip_stream(raw_stream(device))
                     if (
                         cacheable
                         and not custom_build_args
@@ -2985,7 +3013,6 @@ def compile_ops(
                             convert,
                             tensor_cls,
                             raw_stream,
-                            current_device,
                         )
                 elif cacheable and not custom_build_args and func.arg_checked:
                     bound = (module, op)

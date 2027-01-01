@@ -2,22 +2,19 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Host side of the fused gate_up + SwiGLU + MXFP8 quant GEMM (gfx1250).
 
-* ``gate_up_silu_supported(n2, k)`` is True only on the measured part and
-  gate_up shape (no row count involved); ``gate_up_silu_kernel_for`` serves
-  each M bucket of its table there and returns None elsewhere;
-* every table tile pins its K loop with ``_pl`` and passes
-  ``gate_up_silu_kernel_ok``;
+* ``gate_up_silu_supported(n2, k)`` is True on gfx1250 for any shape meeting
+  the kernel's geometry (``n2 % 128 == 0``, ``k >= 256`` and ``k % 128 == 0``),
+  with no model- or shape-specific whitelist;
+* ``gate_up_silu_kernel_for(m, n2, k)`` reuses main's tuned mxscale bpreshuffle
+  CSV row when compatible and falls back to the generic geometry heuristic
+  otherwise (compute_wmma for compute-bound M, bmm wave-cost model for small M);
 * ``swiglu_limit`` follows aiter ``silu_and_mul`` on the f32 it receives
   (0, -0.0, f32 inf = no clamp; negative or NaN rejected), and the launch
-  rejects bad limits, operand dtypes, strides, shapes, buffers, devices,
-  misaligned bases and kernel names before it touches a GPU;
+  rejects bad limits, operand dtypes, strides, shapes, devices, alignment and
+  kernel names before touching a GPU;
 * with no kernel name the launch picks the tile from the runtime row count,
-  and the functional registered op does that inside a graph compiled once
-  for every row count;
-* a CPU model of the clamp step documents the bf16-rounded gate clamp. Its
-  epilogue model performs the same operations as its silu_and_mul model, so
-  their agreement holds by construction: it shows what the f32 clamp got
-  wrong, it does not test the kernel.
+  and the functional registered op does that inside a graph compiled once for
+  every row count.
 
 Runs on CPU; no case needs a GPU. The numerical check against GEMM +
 silu_and_mul + quantize_fp8 is in op_tests/test_flydsl_batched_gemm.py
@@ -41,56 +38,83 @@ E8M0 = torch.float8_e8m0fnu
 
 
 @pytest.fixture
-def measured(monkeypatch):
-    """Pretend the running GPU is the measured gfx1250 part."""
+def on_gfx1250(monkeypatch):
+    """Pretend the running GPU is gfx1250."""
 
     @torch.compiler.assume_constant_result
     def _yes() -> bool:
         return True
 
-    monkeypatch.setattr(bmm, "_gate_up_silu_device_measured", _yes)
-
-
-def _bucket(m):
-    return next(
-        (name for bound, name in bmm._GATE_UP_SILU_TILES if m <= bound),
-        bmm._GATE_UP_SILU_TILES[-1][1],
-    )
-
-
-def test_picker_buckets(measured):
-    bounds = [bound for bound, _ in bmm._GATE_UP_SILU_TILES]
-    assert bounds == sorted(bounds) and bounds[-1] == bmm.GATE_UP_SILU_MAX_ROWS
-    lo = 1
-    for bound, name in bmm._GATE_UP_SILU_TILES:
-        for m in {lo, (lo + bound) // 2, bound}:
-            assert bmm.gate_up_silu_kernel_for(m, N2, K) == name
-            assert bmm._gate_up_silu_tile(m) == name
-        lo = bound + 1
-    for m in (0, -1, bounds[-1] + 1, 16384):
-        assert bmm.gate_up_silu_kernel_for(m, N2, K) is None
-    # The launch's own pick past the table: the largest bucket's tile.
-    assert bmm._gate_up_silu_tile(16384) == bmm._GATE_UP_SILU_TILES[-1][1]
-    assert bmm.gate_up_silu_supported(N2, K)
+    monkeypatch.setattr(bmm, "_gate_up_silu_device_ok", _yes)
+    monkeypatch.setattr(bmm, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(bmm, "get_cu_num", lambda: 256)
 
 
 @pytest.mark.parametrize(
     "n2,k",
-    [(512, 3072), (3072, 7168), (N2, 7168), (2 * N2, K), (N2, 2 * K), (1152, K)],
+    [(512, 256), (1024, 1024), (3072, 7168), (4608, 5120), (6144, 4096), (1152, 5120)],
 )
-def test_picker_unmeasured_shape(measured, n2, k):
-    # Shapes the tiles may well divide but were never timed at.
-    assert not bmm.gate_up_silu_supported(n2, k)
-    for m in (1, 384, 1345, 4096):
+def test_picker_supports_generic_shapes(on_gfx1250, monkeypatch, n2, k):
+    # Untuned shapes still pick a valid kernel via the generic heuristic across
+    # small, medium, and large M.
+    monkeypatch.setattr(bmm, "_gate_up_silu_tuned_kernel", lambda m, n, kk: None)
+    assert bmm.gate_up_silu_supported(n2, k)
+    for m in (1, 7, 32, 64, 256, 500, 1345, 4096, 16384):
+        name = bmm.gate_up_silu_kernel_for(m, n2, k)
+        assert name is not None and bmm.gate_up_silu_kernel_ok(name), (m, n2, k, name)
+        _, cfg = bmm._parse_gate_up_silu_kernel(name)
+        assert bmm._gate_up_silu_tiles_shape(cfg, n2, k), (m, n2, k, name)
+    for m in (0, -1):
         assert bmm.gate_up_silu_kernel_for(m, n2, k) is None
+
+
+@pytest.mark.parametrize(
+    "n2,k",
+    [(0, 512), (64, 512), (4672, 5120), (512, 0), (512, 128), (512, 320)],
+)
+def test_picker_rejects_bad_geometry(on_gfx1250, n2, k):
+    assert not bmm.gate_up_silu_supported(n2, k)
+    assert bmm.gate_up_silu_kernel_for(16, n2, k) is None
+
+
+def test_dedicated_csv_rows_valid():
+    table, _ = bmm._load_gate_up_silu_tuned()
+    assert table, "gate_up_silu_mxfp8_tuned_gemm.csv must not be empty"
+    for (gfx, cu, m, n2, k, blk), row in table.items():
+        assert blk == "32x32"
+        name = row["kernelName"].strip()
+        assert bmm.gate_up_silu_kernel_ok(name), (m, n2, k, name)
+        _, cfg = bmm._parse_gate_up_silu_kernel(name)
+        assert bmm._gate_up_silu_tiles_shape(cfg, n2, k), (m, n2, k, name)
+
+
+def test_picker_prefers_compatible_tuned_row(on_gfx1250, monkeypatch):
+    monkeypatch.setattr(bmm, "_gate_up_silu_dedicated_tuned", lambda m, n, k: None)
+    tuned = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm2_cn4"
+    )
+    monkeypatch.setattr(
+        "aiter.ops.gemm_op_a8w8.get_mxscale_bpreshuffle_config",
+        lambda m, n, k, blk: {"libtype": "flydsl", "kernelName": tuned},
+    )
+    assert bmm.gate_up_silu_kernel_for(768, N2, K) == tuned
+
+    # Incompatible CSV row (tile_n=32) falls back to generic heuristic.
+    bad_tuned = "flydsl_bmm_mxfp8_32_wmma_t64x32x1024_mw4_nw1_nb3_sk1_cm1_cn1"
+    monkeypatch.setattr(
+        "aiter.ops.gemm_op_a8w8.get_mxscale_bpreshuffle_config",
+        lambda m, n, k, blk: {"libtype": "flydsl", "kernelName": bad_tuned},
+    )
+    got = bmm.gate_up_silu_kernel_for(64, N2, K)
+    assert got is not None and got != bad_tuned and bmm.gate_up_silu_kernel_ok(got)
 
 
 @pytest.mark.parametrize(
     "gfx,cu_num,expect",
     [
         ("gfx1250", 256, True),
-        ("gfx1250", 192, False),
-        ("gfx1250", 96, False),
+        ("gfx1250", 192, True),
+        ("gfx1250-strict", 96, True),
         ("gfx950", 256, False),
         ("gfx942", 304, False),
     ],
@@ -98,33 +122,35 @@ def test_picker_unmeasured_shape(measured, n2, k):
 def test_picker_device_gate(monkeypatch, gfx, cu_num, expect):
     monkeypatch.setattr(bmm, "get_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(bmm, "get_cu_num", lambda: cu_num)
-    assert bmm._gate_up_silu_device_measured() is expect
+    monkeypatch.setattr(bmm, "_gate_up_silu_tuned_kernel", lambda m, n, k: None)
+    assert bmm._gate_up_silu_device_ok() is expect
     assert bmm.gate_up_silu_supported(N2, K) is expect
     got = bmm.gate_up_silu_kernel_for(1345, N2, K)
-    assert got == (_bucket(1345) if expect else None)
+    assert (got is not None) is expect
 
 
 @pytest.mark.parametrize("error", [RuntimeError, KeyError, AssertionError, ValueError])
 def test_picker_undetermined_device(monkeypatch, error):
-    # No GPU, an unknown arch, mixed CU counts, a bad CU_NUM.
     def _fail():
         raise error("cannot tell")
 
-    monkeypatch.setattr(bmm, "get_cu_num", _fail)
-    monkeypatch.setattr(bmm, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(bmm, "get_gfx_runtime", _fail)
     assert not bmm.gate_up_silu_supported(N2, K)
     assert bmm.gate_up_silu_kernel_for(7, N2, K) is None
-    monkeypatch.setattr(bmm, "get_gfx_runtime", _fail)
-    assert bmm.gate_up_silu_kernel_for(7, N2, K) is None
 
 
-def test_table_tiles_pin_k_loop():
-    for _, name in bmm._GATE_UP_SILU_TILES:
-        assert name.endswith("_pl"), name
-        cfg = bmm.parse_bmm_mx32_kernel_name(name)
-        assert cfg is not None and cfg["pipelined"] == 1, name
-        assert bmm.gate_up_silu_kernel_ok(name), name
-        assert bmm._gate_up_silu_tiles_shape(cfg, N2, K), name
+@pytest.mark.parametrize(
+    "name",
+    [
+        "flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1",
+        "flydsl_bmm_mxfp8_32_wmma_t32x64x1024_mw2_nw2_nb3_sk1_cm1_cn1_bnt",
+        "flydsl_bmm_mxfp8_32_wmma_t64x128x512_mw2_nw2_nb3_sk1_cm1_cn1",
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm2_cn4",
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn2",
+    ],
+)
+def test_kernel_ok_accepts(name):
+    assert bmm.gate_up_silu_kernel_ok(name)
 
 
 @pytest.mark.parametrize(
@@ -133,24 +159,18 @@ def test_table_tiles_pin_k_loop():
         None,
         "",
         "not_a_kernel",
-        # split-K / cluster
-        "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk2_cm1_cn1_pl",
-        "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk1_cm2_cn1_pl",
+        # split-K / cluster on bmm
+        "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk2_cm1_cn1",
+        "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk1_cm2_cn1",
         # tile_n not a multiple of 64
-        "flydsl_bmm_mxfp8_32_wmma_t64x96x256_mw2_nw1_nb4_sk1_cm1_cn1_pl",
-        # 32 columns per wave
-        "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw1_nw4_nb4_sk1_cm1_cn1_pl",
-        # 128 columns per wave
-        "flydsl_bmm_mxfp8_32_wmma_t64x256x256_mw2_nw2_nb3_sk1_cm1_cn1_pl",
-        # tile_n 192 (64 per wave, but not a tile the op test runs)
-        "flydsl_bmm_mxfp8_32_wmma_t64x192x256_mw2_nw3_nb3_sk1_cm1_cn1_pl",
+        "flydsl_bmm_mxfp8_32_wmma_t64x96x256_mw2_nw1_nb4_sk1_cm1_cn1",
+        "flydsl_bmm_mxfp8_32_wmma_t64x32x1024_mw4_nw1_nb3_sk1_cm1_cn1",
+        # The gate/up gather does not use the GEMM prefetch layout.
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2_l2pf",
+        # persistent compute kernel not supported with fuse_quant_out
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn2_ps2",
         # the mxfp8_128 family
         "flydsl_bmm_mxfp8_128_wmma_t64x128x256_mw2_nw2_nb4_sk1_cm1_cn1",
-        # a table tile with the single-fence K loop
-        "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk1_cm1_cn1",
-        # table-like shapes the op test does not run (tile_k, m_warp)
-        "flydsl_bmm_mxfp8_32_wmma_t16x128x128_mw1_nw2_nb4_sk1_cm1_cn1_pl",
-        "flydsl_bmm_mxfp8_32_wmma_t256x256x512_mw4_nw4_nb3_sk1_cm1_cn1_pl",
     ],
 )
 def test_kernel_ok_rejects(name):
@@ -165,12 +185,9 @@ def test_kernel_ok_rejects(name):
         (0.0, 0.0),
         (1e-3, 1e-3),
         (math.inf, 0.0),
-        # positive doubles whose f32 value is 0: silu_and_mul gets 0.0f
         (1e-46, 0.0),
         (5e-324, 0.0),
-        # -0.0f: silu_and_mul runs it as no clamp
         (-1e-46, 0.0),
-        # inf as f32 (no overflow warning)
         (1e39, 0.0),
     ],
 )
@@ -186,26 +203,17 @@ def test_limit_rejects(limit):
         bmm.gate_up_silu_limit(limit)
 
 
-# CPU model of the clamp + SiLU*up + group-32 e8m0 step, to check the clamp
-# semantics without a gfx1250: a gate g past the limit and every bf16 up u in
-# (0, L] (one element per 32-column group, the rest zero), e8m0 of the bf16
-# activation.
-
-
 def _bf16(x):
     return x.to(torch.bfloat16).to(torch.float32)
 
 
 def _e8m0(amax):
-    # ceil pow2 of amax / 448 (amax floored at 1e-10), as an e8m0 exponent.
     q = torch.clamp(amax, min=1e-10) / 448.0
-    mant, exp = torch.frexp(q)  # q = mant * 2**exp, mant in [0.5, 1)
+    mant, exp = torch.frexp(q)
     return exp - 1 + (mant > 0.5).to(exp.dtype) + 127
 
 
 def _silu_and_mul_ref(g, u, limit):
-    # csrc/kernels/activation_kernels.cu, silu with a limit: the gate is
-    # clamped in f32 and cast back to bf16, the up clamped in f32 (fmed3).
     lim = torch.tensor(limit, dtype=torch.float32)
     gx = _bf16(torch.minimum(g, lim))
     uy = torch.clamp(u, -lim, lim)
@@ -213,9 +221,6 @@ def _silu_and_mul_ref(g, u, limit):
 
 
 def _epilogue_model(g, u, limit, round_gate):
-    # The fused epilogue's `_act`: min / fmed3 clamp, SiLU, times up. The SiLU
-    # is written as in the reference, so only the clamp differs (the exp / rcp
-    # rounding difference is the op test's one-step allowance).
     lim = torch.tensor(limit, dtype=torch.float32)
     g = torch.minimum(g, lim)
     if round_gate:
@@ -225,7 +230,6 @@ def _epilogue_model(g, u, limit, round_gate):
 
 
 def _saturated_rows(limit):
-    # every positive bf16 up to the limit as u, a gate well past the limit
     top = int(torch.tensor(limit).to(torch.bfloat16).view(torch.int16)) + 1
     u = torch.arange(1, top, dtype=torch.int16).view(torch.bfloat16).float()
     g = torch.full_like(u, 64.0)
@@ -234,11 +238,6 @@ def _saturated_rows(limit):
 
 @pytest.mark.parametrize("limit", [7.49, 5.02, 5.14])
 def test_clamped_gate_rounding_matches_silu_and_mul(limit):
-    """At limits bf16 cannot hold, an f32-clamped gate moves some groups' e8m0
-    scale against silu_and_mul (the old epilogue). The bf16-rounded model
-    performs the same operations as the silu_and_mul model, so the equality
-    below holds by construction and documents the semantics; the kernel itself
-    is checked by the gfx1250 op test."""
     assert float(torch.tensor(limit).to(torch.bfloat16)) != limit
     g, u = _saturated_rows(limit)
     ref = _silu_and_mul_ref(g, u, limit)
@@ -246,7 +245,6 @@ def test_clamped_gate_rounding_matches_silu_and_mul(limit):
     old = _epilogue_model(g, u, limit, round_gate=False)
     assert torch.equal(new, ref)
     assert torch.equal(_e8m0(new.abs()), _e8m0(ref.abs()))
-    # The f32 clamp the epilogue had reproduces the reported scale flips.
     assert bool((_e8m0(old.abs()) != _e8m0(ref.abs())).any())
 
 
@@ -293,8 +291,9 @@ def test_run_rejects_limit(other_arch, limit):
 @pytest.mark.parametrize(
     "kw,match",
     [
-        ({"k": K + 32}, "bad shapes"),  # K not a multiple of 128
-        ({"n2": N2 + 64}, "bad shapes"),  # 2*I not a multiple of 128
+        ({"k": K + 32}, "bad shapes"),
+        ({"k": 128}, "bad shapes"),
+        ({"n2": N2 + 64}, "bad shapes"),
         ({"out_shape": (8, INTER + 32)}, "Out must be"),
         ({"scale_shape": (8, INTER // 32 + 1)}, "Out must be"),
         ({"x_dtype": torch.bfloat16}, "XQ/WQ must be e4m3"),
@@ -329,10 +328,12 @@ def test_run_rejects_kernel(other_arch):
             bmm.run_gate_up_silu_mxfp8_32_gfx1250(
                 **_args(), swiglu_limit=10.0, kernel_name=bad
             )
-    # A valid fused tile that does not divide I.
+    k256 = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn2"
+    )
     with pytest.raises(RuntimeError, match="does not tile"):
         bmm.run_gate_up_silu_mxfp8_32_gfx1250(
-            **_args(n2=4480), swiglu_limit=10.0, kernel_name=_bucket(4096)
+            **_args(n2=4480), swiglu_limit=10.0, kernel_name=k256
         )
 
 
@@ -356,15 +357,13 @@ def test_run_rejects_other_arch(other_arch):
 
 
 @pytest.fixture
-def launches(monkeypatch):
-    """Run the launch path on CPU up to the kernel: record the tile of each
-    launch instead of compiling it."""
+def launches(on_gfx1250, monkeypatch):
     seen = []
 
     def run_compiled(exe, *args, specialization_key):
         seen.append(specialization_key)
 
-    monkeypatch.setattr(bmm, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(bmm, "_gate_up_silu_tuned_kernel", lambda m, n, k: None)
     monkeypatch.setattr(bmm, "_lazy_import", lambda: None)
     monkeypatch.setattr(bmm, "_check_e8m0", lambda *a, **k: None)
     monkeypatch.setattr(bmm, "_ptr_arg", lambda t: None)
@@ -375,35 +374,49 @@ def launches(monkeypatch):
 
 
 def _tile_of(spec):
-    _, _, tm, tn, tk, mw, nw, nb, pl, _ = spec
-    return (tm, tn, tk, mw, nw, nb, pl)
+    if spec[0] == "gate_up_silu_compute":
+        tm, tn, tk, mw, nw, _, nb, _, cn = spec[2:11]
+        return ("compute", tm, tn, tk, mw, nw, nb, cn)
+    _, _, tm, tn, tk, mw, nw, nb, k_pipe, b_nt, _ = spec
+    return ("bmm", tm, tn, tk, mw, nw, nb, k_pipe, b_nt)
 
 
 def _tile_of_name(name):
-    c = bmm.parse_bmm_mx32_kernel_name(name)
-    return tuple(
-        c[f]
-        for f in (
-            "tile_m",
-            "tile_n",
-            "tile_k",
-            "m_warp",
-            "n_warp",
-            "num_buffers",
-            "pipelined",
+    is_compute, c = bmm._parse_gate_up_silu_kernel(name)
+    if is_compute:
+        return (
+            "compute",
+            c["tile_m"],
+            c["tile_n"],
+            c["tile_k"],
+            c["m_warp"],
+            c["n_warp"],
+            c["num_buffers"],
+            c["cluster_n"],
         )
+    return (
+        "bmm",
+        c["tile_m"],
+        c["tile_n"],
+        c["tile_k"],
+        c["m_warp"],
+        c["n_warp"],
+        c["num_buffers"],
+        c["k_pipe"],
+        bool(c["b_nt"]),
     )
 
 
 def test_run_picks_tile_from_runtime_rows(launches):
     for m in (1, 500, 1345, 4096, 5000):
         bmm.run_gate_up_silu_mxfp8_32_gfx1250(**_args(m=m), swiglu_limit=10.0)
-        assert _tile_of(launches[-1]) == _tile_of_name(_bucket(m)), m
-    name = bmm._GATE_UP_SILU_TILES[0][1]
+        want = bmm.gate_up_silu_kernel_for(m, N2, K)
+        assert _tile_of(launches[-1]) == _tile_of_name(want), m
+    explicit = "flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1"
     bmm.run_gate_up_silu_mxfp8_32_gfx1250(
-        **_args(m=4096), swiglu_limit=10.0, kernel_name=name
+        **_args(m=4096), swiglu_limit=10.0, kernel_name=explicit
     )
-    assert _tile_of(launches[-1]) == _tile_of_name(name)
+    assert _tile_of(launches[-1]) == _tile_of_name(explicit)
 
 
 def test_registered_op_rejects_limit(other_arch):
@@ -415,10 +428,6 @@ def test_registered_op_rejects_limit(other_arch):
 
 
 def test_traced_op_picks_per_runtime_rows(launches):
-    """The functional op inside a fullgraph dynamic-shape compile: one graph
-    serves every row count, and each call still launches its own row count's
-    tile (the pick happens inside the op, not in the traced code)."""
-
     def fwd(xq, wq, xs, ws):
         act, act_scale = bop.gate_up_silu_mxfp8_32(xq, wq, xs, ws, 10.0)
         return act.view(torch.uint8).float().sum() + act_scale.view(torch.uint8).sum()
@@ -434,10 +443,7 @@ def test_traced_op_picks_per_runtime_rows(launches):
     for m in (5000, 7, 1345, 2048):
         a = _args(m=m, device="cpu")
         compiled(a["XQ"], a["WQ"], a["x_scale"], a["w_scale"])
-        assert _tile_of(launches[-1]) == _tile_of_name(_bucket(m)), m
+        want = bmm.gate_up_silu_kernel_for(m, N2, K)
+        assert _tile_of(launches[-1]) == _tile_of_name(want), m
     assert len(frames) == 1
     torch._dynamo.reset()
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))

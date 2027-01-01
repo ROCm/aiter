@@ -28,8 +28,10 @@ mxfp8_32 (``run_bmm_a8w8_mxfp8_32_gfx1250``): same XQ / WQ / Out, a row-major
 
 from __future__ import annotations
 
+import csv
 import functools
 import re
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -43,10 +45,11 @@ from aiter.jit.utils.chip_info import (
 )
 
 from .kernels.gemm_common_gfx1250 import (
+    COMPUTE_A8W8_PROFILES,
     cluster_dims_valid,
     compute_kernel_k_pair,
+    compute_l2_prefetch_cfg_valid,
     gemm_a8w8_k_pipe_valid,
-    gemm_a8w8_pipelined_valid,
 )
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
@@ -54,6 +57,7 @@ from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     compute_kernel_k_tiles_class,
     gemm_a8w8_launcher,
     is_compute_wmma_kernel_name,
+    n_grid_ok,
     parse_mxfp8_32_wmma_kernel_name,
     resolve_cluster_m,
     run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
@@ -74,12 +78,10 @@ _BMM_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}(?P<preload>_pre)?$"
 )
 # mxfp8_32 has no whole-K scale preload: its scale panels are 4x (A) and 32x
-# (n32k4 B) the mxfp8_128 ones. A trailing ``_pl`` selects the software-
-# pipelined K loop (see check_pipelined_k_loop); without it the kernel keeps
-# the single-fence loop. ``_pl`` takes no cluster, ``_pd`` or ``_bnt``.
+# (n32k4 B) the mxfp8_128 ones.
 _BMM_MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}"
-    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?(?P<pipelined>_pl)?$"
+    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?$"
 )
 
 _run_compiled = None
@@ -125,12 +127,10 @@ def _parse_bmm_mx32_kernel_name_cached(
     groups = match.groupdict()
     k_pipe = groups.pop("k_pipe")
     b_nt = groups.pop("b_nt")
-    pipelined = groups.pop("pipelined")
     cfg = {key: int(value) for key, value in groups.items()}
     cfg["preload"] = 0
     cfg["k_pipe"] = int(k_pipe) if k_pipe is not None else 0
     cfg["b_nt"] = int(b_nt is not None)
-    cfg["pipelined"] = int(pipelined is not None)
     if cfg["split_k"] != 1:
         return (
             cfg,
@@ -154,13 +154,24 @@ def _parse_bmm_mx32_kernel_name_cached(
             cfg["tile_k"],
             cfg["m_warp"],
             cfg["n_warp"],
+            cfg["num_buffers"],
         )
         <= 0
     ):
         return (
             cfg,
-            f"[FlyDSL gfx1250 bmm] non-positive tile/warp dimensions in {name!r}",
+            f"[FlyDSL gfx1250 bmm] non-positive tile, warp or buffer count in {name!r}",
         )
+    if (
+        cfg["tile_m"] % (cfg["m_warp"] * 16) != 0
+        or cfg["tile_n"] % (cfg["n_warp"] * 16) != 0
+    ):
+        return (
+            cfg,
+            f"[FlyDSL gfx1250 bmm] invalid tile/warp dimensions in {name!r}",
+        )
+    if cfg["tile_n"] % 32:
+        return cfg, f"[FlyDSL gfx1250 bmm] tile_n must be a multiple of 32 in {name!r}"
     if not gemm_a8w8_k_pipe_valid(
         cfg["tile_m"],
         cfg["tile_n"],
@@ -172,19 +183,6 @@ def _parse_bmm_mx32_kernel_name_cached(
         return (
             cfg,
             f"[FlyDSL gfx1250 bmm] invalid k_pipe={cfg['k_pipe']} for {name!r}",
-        )
-    if cfg["pipelined"] and not gemm_a8w8_pipelined_valid(
-        cfg["tile_k"],
-        cfg["cluster_m"] != 1 or cfg["cluster_n"] != 1,
-        cfg["k_pipe"],
-        cfg["b_nt"],
-    ):
-        return (
-            cfg,
-            (
-                "[FlyDSL gfx1250 bmm] the pipelined K loop (_pl) needs "
-                f"tile_k >= 256, no cluster and neither _pd nor _bnt, got {name!r}"
-            ),
         )
     return cfg, None
 
@@ -581,25 +579,65 @@ def _check_bmm_operands(
 
 
 @functools.lru_cache(maxsize=1024)
-def fused_quant_kernel_ok(name: str) -> bool:
+def fused_quant_kernel_ok(
+    name: str, n: int | None = None, *, w_scale_32x32: bool
+) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
-    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel, or an
-    mxfp8_32 compute kernel with split_k 1, valid cluster, no persistent tiles,
-    no A / A-scale preshuffle, no _xcd, and no _nm."""
+    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel with
+    whole cluster columns when ``n`` is given, or an mxfp8_32 compute kernel in
+    ``COMPUTE_A8W8_PROFILES`` with split_k 1, valid cluster, ``n_grid_ok``
+    (including ``cluster_n_pads`` for 32x32 ``w_scale``) when ``n`` is given,
+    no persistent tiles, power-of-two ``m_run_cap >= 1``, row-major A/A-scale,
+    no ``_cv``/``_rn``/``_xcd``/``_nm``, and valid ``_l2pf`` when requested."""
     if is_compute_wmma_kernel_name(name):
         cfg = parse_mxfp8_32_wmma_kernel_name(name)
         return (
             cfg is not None
+            and (
+                cfg["tile_m"],
+                cfg["tile_n"],
+                cfg["tile_k"],
+                cfg["m_warp"],
+                cfg["n_warp"],
+                cfg["num_buffers"],
+            )
+            in COMPUTE_A8W8_PROFILES
             and cfg["split_k"] == 1
             and cluster_dims_valid(cfg["cluster_m"], cfg["cluster_n"])
+            and (
+                n is None
+                or n_grid_ok(
+                    n,
+                    cfg["tile_n"],
+                    cfg["cluster_n"],
+                    cfg["split_k"],
+                    cfg["persistent_n_tiles"],
+                    w_scale_32x32,
+                )
+            )
             and cfg["persistent_n_tiles"] == 1
+            and cfg["m_run_cap"] >= 1
+            and (cfg["m_run_cap"] & (cfg["m_run_cap"] - 1)) == 0
             and not cfg["a_preshuffle"]
             and not cfg["a_scale_preshuffled"]
+            and not cfg["c_vmem_store"]
+            and not cfg["rotate_n"]
             and not cfg["xcd_swizzle"]
             and not cfg["n_major"]
+            and (
+                not cfg["l2_prefetch"]
+                or compute_l2_prefetch_cfg_valid(
+                    cfg["tile_m"],
+                    w_scale_32x32=w_scale_32x32,
+                    a_preshuffle=cfg["a_preshuffle"],
+                    persistent_n_tiles=cfg["persistent_n_tiles"],
+                    split_k=cfg["split_k"],
+                    n_major=cfg["n_major"],
+                )
+            )
         )
-    _, err = _parse_bmm_mx32_kernel_name_cached(name)
-    return err is None
+    cfg, err = _parse_bmm_mx32_kernel_name_cached(name)
+    return err is None and (n is None or n_grid_ok(n, cfg["tile_n"], cfg["cluster_n"]))
 
 
 def run_bmm_a8w8_mxfp8_32_gfx1250(
@@ -660,12 +698,13 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
     )
     if is_compute_wmma_kernel_name(name):
-        if fused and not fused_quant_kernel_ok(name):
+        if fused and not fused_quant_kernel_ok(name, w_scale_32x32=w_scale_32x32):
             raise ValueError(
                 f"[FlyDSL gfx1250 bmm] compute kernel {name!r} has no fused quant "
-                "epilogue (see fused_quant_kernel_ok: needs split_k 1, valid "
-                "cluster, no persistent tiles, row-major A/A-scale, and no "
-                "_xcd/_nm); drop y_scale_out or pick another kernel"
+                "epilogue (see fused_quant_kernel_ok: needs a supported profile, "
+                "split_k 1, valid cluster, no persistent tiles, power-of-two "
+                "_mr, row-major A/A-scale, no _cv/_rn/_xcd/_nm, and valid "
+                "_l2pf if enabled); drop y_scale_out or pick another kernel"
             )
         if m:
             from aiter.utility import dtypes
@@ -690,14 +729,15 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     if m > 0 and cm > 1:
         cm = resolve_cluster_m(m, tile_m, cm) or 1
     k_tail = k % tile_k != 0
-    if n % tile_n or tile_n % 32 or (k_tail and not w_scale_32x32):
+    if not n_grid_ok(n, tile_n, cn):
         raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] {name!r} needs N%{tile_n}==0, tile_n%32==0 and "
-            f"K%{tile_k}==0 (or a 32x32 w_scale for a ragged K), got N={n}, K={k}"
+            f"[FlyDSL gfx1250 bmm] {name!r} needs N={n} to be a multiple of "
+            f"tile_n*cluster_n={tile_n}*{cn}"
         )
-    if (n // tile_n) % cn != 0:
+    if k_tail and not w_scale_32x32:
         raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] {name!r} needs (N//{tile_n})%{cn}==0, got N={n}"
+            f"[FlyDSL gfx1250 bmm] {name!r} needs K%{tile_k}==0 or a 32x32 "
+            f"w_scale for a ragged K, got K={k}"
         )
     k_tiles = -(-k // tile_k)
     if k_tiles < cfg["num_buffers"]:
@@ -733,7 +773,6 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
-        cfg["pipelined"],
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
@@ -773,7 +812,6 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
-        cfg["pipelined"],
         specialization_key=bmm_spec,
     )
     return Out
@@ -886,135 +924,286 @@ def run_bmm_a8w8_mxfp8_128_gfx1250(
     return Out
 
 
-# The fused gate_up tiles were measured against GEMM + silu_and_mul +
-# quantize_fp8 only on a gfx1250 part with this many CUs and at these
-# (2*I, K) gate_up shapes (the DSV4.1 shared expert). gate_up_silu_supported
-# is False anywhere else, so an unmeasured shape keeps the caller's unfused
-# path.
-_GATE_UP_SILU_CU_NUM = 256
-_GATE_UP_SILU_SHAPES = ((4608, 5120),)
-# (largest M, kernelName) at those shapes. Each name pins its K loop with
-# ``_pl``, the loop the tile was timed with, instead of inheriting the default
-# pick. Past the last bound the fused path is not measured to win (the larger
-# prefill row counts that were timed showed little or no gain), so
-# gate_up_silu_kernel_for leaves those rows to the caller's unfused path;
-# the launch itself accepts any M (see run_gate_up_silu_mxfp8_32_gfx1250).
-_GATE_UP_SILU_TILES = (
-    (384, "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl"),
-    (512, "flydsl_bmm_mxfp8_32_wmma_t64x256x256_mw1_nw4_nb3_sk1_cm1_cn1_pl"),
-    (640, "flydsl_bmm_mxfp8_32_wmma_t192x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl"),
-    (768, "flydsl_bmm_mxfp8_32_wmma_t96x256x256_mw2_nw4_nb3_sk1_cm1_cn1_pl"),
-    (960, "flydsl_bmm_mxfp8_32_wmma_t192x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl"),
-    (1792, "flydsl_bmm_mxfp8_32_wmma_t128x256x256_mw2_nw4_nb3_sk1_cm1_cn1_pl"),
-    (2048, "flydsl_bmm_mxfp8_32_wmma_t192x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl"),
-    (4096, "flydsl_bmm_mxfp8_32_wmma_t128x256x256_mw2_nw4_nb3_sk1_cm1_cn1_pl"),
-)
-# Largest row count the fused path was measured to win at.
-GATE_UP_SILU_MAX_ROWS = _GATE_UP_SILU_TILES[-1][0]
-_GATE_UP_SILU_NAMES = frozenset(name for _, name in _GATE_UP_SILU_TILES)
 _GFX1250_ARCHS = ("gfx1250", "gfx1250-strict")
-# 1-byte storage the launch reads / writes: e4m3 codes and e8m0 scales, or
-# their raw bytes.
 _FP8_STORAGE = (torch.float8_e4m3fn, torch.uint8)
 _E8M0_STORAGE = (torch.float8_e8m0fnu, torch.uint8)
-
-
-def gate_up_silu_kernel_ok(name: str | None) -> bool:
-    """Whether a batched mxfp8_32 kernelName can run the fused SiLU epilogue:
-    only the table's tile names, the ones the gfx1250 op test runs (another
-    tile shape, warp layout or K loop takes gather / epilogue code that has
-    not run on gfx1250)."""
-    return name in _GATE_UP_SILU_NAMES
+_GATE_UP_COMPUTE_PROFILES = (
+    (256, 256, 128, 2, 2, 4),
+    (256, 256, 128, 2, 2, 2),
+    (256, 128, 128, 2, 2, 4),
+    (192, 128, 128, 2, 2, 3),
+    (128, 128, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 3),
+)
+_GATE_UP_COMPUTE_HEURISTIC_PROFILES = (
+    (128, 128, 128, 2, 2, 4),
+    (192, 128, 128, 2, 2, 3),
+    (128, 256, 128, 2, 2, 3),
+    (256, 256, 128, 2, 2, 4),
+)
 
 
 def _gate_up_silu_tiles_shape(cfg: dict[str, int], n2: int, k: int) -> bool:
     """Whether a fused-epilogue config tiles a [n2, k] gate_up weight."""
     return (
-        n2 % 128 == 0
+        n2 > 0
+        and n2 % 128 == 0
         and (n2 // 2) % (cfg["tile_n"] // 2) == 0
+        and k > 0
         and k % cfg["tile_k"] == 0
         and k // cfg["tile_k"] >= cfg["num_buffers"]
     )
 
 
-def _check_gate_up_silu_tiles() -> None:
-    # Every table name is checked once here, at import, so the per-call pick
-    # is a plain table walk: split-K / cluster 1, tile_n 128 or 256 with 64
-    # columns per wave, and the pipelined K loop.
-    for _, name in _GATE_UP_SILU_TILES:
-        cfg = parse_bmm_mx32_kernel_name(name)
-        if not (
+def _parse_gate_up_silu_kernel(name: str) -> tuple[bool, dict[str, int]] | None:
+    """Parse a bmm or compute_wmma mxfp8_32 kernel name eligible for fused gate_up."""
+    if is_compute_wmma_kernel_name(name):
+        cfg = parse_mxfp8_32_wmma_kernel_name(name)
+        if (
             cfg is not None
             and cfg["split_k"] == 1
-            and cfg["cluster_m"] == 1
-            and cfg["cluster_n"] == 1
-            and cfg["tile_n"] in (128, 256)
-            and cfg["tile_n"] // cfg["n_warp"] == 64
-            and cfg["pipelined"] == 1
+            and cfg.get("persistent_n_tiles", 1) == 1
+            and not cfg.get("a_preshuffle", False)
+            and not cfg["l2_prefetch"]
+            and cfg["tile_n"] % 64 == 0
+            and (
+                cfg["tile_m"],
+                cfg["tile_n"],
+                cfg["tile_k"],
+                cfg["m_warp"],
+                cfg["n_warp"],
+                cfg["num_buffers"],
+            )
+            in _GATE_UP_COMPUTE_PROFILES
         ):
-            raise AssertionError(f"bad fused gate_up tile {name!r}")
-        for n2, k in _GATE_UP_SILU_SHAPES:
-            if not _gate_up_silu_tiles_shape(cfg, n2, k):
-                raise AssertionError(f"{name!r} does not tile [{n2}, {k}]")
+            return True, cfg
+        return None
+    cfg = parse_bmm_mx32_kernel_name(name)
+    if (
+        cfg is not None
+        and cfg["split_k"] == 1
+        and cfg["cluster_m"] == 1
+        and cfg["cluster_n"] == 1
+        and cfg["tile_n"] % 64 == 0
+    ):
+        return False, cfg
+    return None
 
 
-_check_gate_up_silu_tiles()
+def gate_up_silu_kernel_ok(name: str | None) -> bool:
+    """Whether a bmm or compute_wmma mxfp8_32 kernelName can run the fused
+    gate_up SwiGLU + MXFP8 epilogue."""
+    if not isinstance(name, str) or not name:
+        return False
+    return _parse_gate_up_silu_kernel(name) is not None
 
 
 @torch.compiler.assume_constant_result
-def _gate_up_silu_device_measured() -> bool:
-    """Whether the running GPU is the gfx1250 part the fused tiles were
-    measured on; False when that cannot be determined (no GPU, an unknown arch,
-    mixed or unreadable CU counts)."""
+def _gate_up_silu_device_ok() -> bool:
     try:
-        return (
-            get_gfx_runtime() in _GFX1250_ARCHS and get_cu_num() == _GATE_UP_SILU_CU_NUM
-        )
+        return get_gfx_runtime() in _GFX1250_ARCHS
     except (RuntimeError, KeyError, AssertionError, ValueError):
         return False
 
 
 def gate_up_silu_supported(n2: int, k: int) -> bool:
-    """Whether the fused gate_up path applies to a [n2, k] gate_up weight on
-    this device: gfx1250 with the CU count and at a (n2, k) the tiles were
-    measured on. Independent of the row count, so a model can decide once,
-    when it is built, whether to route its gate_up through the fused op."""
-    if not _gate_up_silu_device_measured():
+    """Whether the fused gate_up + SwiGLU + MXFP8 quant op supports a [2*I, K]
+    weight on this device (gfx1250, 2*I % 128 == 0, K >= 256 and K % 128 == 0)."""
+    if not _gate_up_silu_device_ok():
         return False
-    return any(n2 == s_n2 and k == s_k for s_n2, s_k in _GATE_UP_SILU_SHAPES)
+    return n2 > 0 and n2 % 128 == 0 and k >= 2 * BLOCK_K and k % BLOCK_K == 0
 
 
-def _gate_up_silu_tile(m: int) -> str:
-    """The table's tile for ``m`` rows; past the table, its largest bucket's."""
-    for bound, name in _GATE_UP_SILU_TILES:
-        if m <= bound:
-            return name
-    return _GATE_UP_SILU_TILES[-1][1]
+def _pick_gate_up_compute_heuristic(m: int, n2: int, k: int, num_cu: int) -> str | None:
+    """Generic cluster-multicast compute_wmma heuristic for compute-bound M."""
+    if m < 384 or k < 512 or n2 < 256:
+        return None
+    best = None
+    for tm, tn, tk, mw, nw, nb in _GATE_UP_COMPUTE_HEURISTIC_PROFILES:
+        if m < tm or n2 % tn != 0 or k % tk != 0 or k // tk < nb:
+            continue
+        gx = -(-m // tm)
+        gy = n2 // tn
+        cn = 1
+        for cand_cn in (4, 3, 2, 1):
+            if gy >= cand_cn and gy % cand_cn == 0:
+                cn = cand_cn
+                break
+        else:
+            for cand_cn in (4, 3, 2, 1):
+                if gy >= cand_cn and (-(-gy // cand_cn) * cand_cn - gy) <= max(
+                    1, gy // 8
+                ):
+                    cn = cand_cn
+                    break
+        cm = 1
+        for cand_cm in (4, 2, 1):
+            if cand_cm * cn <= 8 and gx >= cand_cm and gx % cand_cm == 0:
+                cm = cand_cm
+                break
+        else:
+            if 2 * cn <= 8 and gx >= 2:
+                cm = 2
+        wgs = (-(-gx // cm) * cm) * (-(-gy // cn) * cn)
+        waves = -(-wgs // num_cu)
+        mcast = (cm * cn) ** 0.5
+        cost = waves * (tm * tn / 128.0 + (tm + tn) / mcast + 192.0)
+        key = (cost, -tm * tn, -cm * cn)
+        if best is None or key < best[0]:
+            name = (
+                f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{tm}x{tn}x{tk}"
+                f"_mw{mw}_nw{nw}_nb{nb}_sk1_cm{cm}_cn{cn}"
+            )
+            best = (key, name)
+    return None if best is None else best[1]
+
+
+@functools.lru_cache(maxsize=2048)
+def _pick_gate_up_silu_heuristic(m: int, n2: int, k: int, num_cu: int) -> str:
+    """Generic geometry heuristic for fused gate_up when no compatible tuned
+    CSV row exists: compute_wmma for compute-bound M, else main's bmm wave-cost
+    model restricted to tile_n % 64 == 0."""
+    comp = _pick_gate_up_compute_heuristic(m, n2, k, num_cu)
+    if comp is not None:
+        return comp
+    cands = [
+        c
+        for c in bmm_candidates(1, m, n2, k, n_block=64)
+        if c["tile_n"] % 64 == 0
+        and mx32_lds_bytes(c, True) <= _LDS_BYTES
+        and k % c["tile_k"] == 0
+        and k // c["tile_k"] >= c["num_buffers"]
+    ]
+    if not cands:
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 gate_up silu] no kernel fits M={m}, N2={n2}, K={k}"
+        )
+
+    def rank(c):
+        tm, tn = c["tile_m"], c["tile_n"]
+        wgs = -(-m // tm) * (n2 // tn)
+        cost = -(-wgs // num_cu) * (tm * tn / 128 + tm + tn + 256)
+        return (
+            cost,
+            -c["tile_k"] if m <= 128 else abs(c["tile_k"].bit_length() - 10),
+            abs(c["num_buffers"] - 3),
+            -c["m_warp"] if m >= 32 else c["m_warp"],
+        )
+
+    c = min(cands, key=rank)
+    return bmm_mx32_kernel_name(
+        c["tile_m"],
+        c["tile_n"],
+        c["tile_k"],
+        c["m_warp"],
+        c["n_warp"],
+        c["num_buffers"],
+    )
+
+
+_GATE_UP_SILU_CSV_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "configs"
+    / "gate_up_silu_mxfp8_tuned_gemm.csv"
+)
+
+
+@functools.cache
+def _load_gate_up_silu_tuned() -> tuple[dict, frozenset]:
+    """Load dedicated fused gate_up tuned rows as ``({(gfx, cu, M, N, K, blk): row}, nk_set)``."""
+    table: dict = {}
+    if not _GATE_UP_SILU_CSV_PATH.is_file():
+        return table, frozenset()
+    with _GATE_UP_SILU_CSV_PATH.open("r", newline="") as f:
+        for row in csv.DictReader(f):
+            key = (
+                row["gfx"].strip(),
+                int(row["cu_num"]),
+                int(row["M"]),
+                int(row["N"]),
+                int(row["K"]),
+                row["w_scale_block"].strip(),
+            )
+            us = float(row.get("us", "inf") or "inf")
+            prev = table.get(key)
+            if prev is None or us < float(prev.get("us", "inf") or "inf"):
+                table[key] = row
+    nk_set = frozenset((k[0], k[1], k[3], k[4], k[5]) for k in table)
+    return table, nk_set
+
+
+def _gate_up_silu_dedicated_tuned(m: int, n2: int, k: int) -> str | None:
+    """Look up a dedicated tuned row in ``gate_up_silu_mxfp8_tuned_gemm.csv``."""
+    from aiter.jit.utils.build_targets import base_gfx_arch
+
+    from ..gemm_op_common import find_padded_m_row
+
+    table, nk_set = _load_gate_up_silu_tuned()
+    if not table:
+        return None
+    gfx = get_gfx_runtime()
+    cu_num = get_cu_num()
+    if base_gfx_arch(gfx) != gfx and gfx not in {key[0] for key in nk_set}:
+        gfx = base_gfx_arch(gfx)
+    if (gfx, cu_num, n2, k, "32x32") not in nk_set:
+        return None
+    row, _ = find_padded_m_row(
+        table,
+        lambda pm: (gfx, cu_num, pm, n2, k, "32x32"),
+        m,
+        n2,
+        k,
+    )
+    if row is None or row.get("libtype") != "flydsl":
+        return None
+    name = str(row["kernelName"]).strip()
+    parsed = _parse_gate_up_silu_kernel(name)
+    if parsed is None:
+        return None
+    is_compute, cfg = parsed
+    if is_compute and m < cfg["tile_m"]:
+        return None
+    if not _gate_up_silu_tiles_shape(cfg, n2, k):
+        return None
+    return name
+
+
+def _gate_up_silu_tuned_kernel(m: int, n2: int, k: int) -> str | None:
+    """Pick a tuned fused gate_up kernel from the dedicated tuned CSV first,
+    then fall back to main's tuned mxscale bpreshuffle CSV when compatible."""
+    dedicated = _gate_up_silu_dedicated_tuned(m, n2, k)
+    if dedicated is not None:
+        return dedicated
+    from ..gemm_op_a8w8 import get_mxscale_bpreshuffle_config
+
+    row = get_mxscale_bpreshuffle_config(m, n2, k, "32x32")
+    if row is None or row.get("libtype") != "flydsl":
+        return None
+    name = str(row["kernelName"])
+    parsed = _parse_gate_up_silu_kernel(name)
+    if parsed is None:
+        return None
+    _, cfg = parsed
+    if not _gate_up_silu_tiles_shape(cfg, n2, k):
+        return None
+    return name
 
 
 def gate_up_silu_kernel_for(m: int, n2: int, k: int) -> str | None:
-    """kernelName for ``run_gate_up_silu_mxfp8_32_gfx1250`` at ``[m, k] x
-    [n2, k]``, or None where the fused path does not apply: not
-    ``gate_up_silu_supported(n2, k)``, or an M outside 1..GATE_UP_SILU_MAX_ROWS,
-    which the unfused path serves better.
-
-    A host-side helper for code that sees the real row count (eager code, or
-    the body of a custom op). Do not branch on it in a forward that
-    torch.compile traces: a compiled graph can be replayed for other row
-    counts without re-checking guards, which freezes the choice made for the
-    first one. The registered op ``gate_up_silu_mxfp8_32`` picks the tile from
-    the runtime row count itself."""
-    if not 1 <= m <= GATE_UP_SILU_MAX_ROWS or not gate_up_silu_supported(n2, k):
+    """Pick the fused gate_up kernelName for [m, k] x [n2, k]: reuses main's
+    tuned mxscale bpreshuffle CSV row when compatible, else falls back to the
+    generic geometry heuristic. Returns None if unsupported."""
+    if m < 1 or not gate_up_silu_supported(n2, k):
         return None
-    return _gate_up_silu_tile(m)
+    tuned = _gate_up_silu_tuned_kernel(m, n2, k)
+    if tuned is not None:
+        return tuned
+    num_cu = get_cu_num() or 256
+    return _pick_gate_up_silu_heuristic(m, n2, k, num_cu)
 
 
 def gate_up_silu_limit(swiglu_limit: float) -> float:
-    """``swiglu_limit`` as the fused kernel takes it, with the meaning aiter
-    ``silu_and_mul`` gives the f32 it receives: a finite positive f32 limit
-    clamps (gate from above at L, up to [-L, L]); 0, -0.0 (a tiny negative
-    double), +inf and a double that overflows f32 clamp nothing and run the
-    same kernel as 0; a negative or NaN limit is an error."""
     with np.errstate(over="ignore"):
         f = np.float32(swiglu_limit)
     if not f >= 0:
@@ -1027,6 +1216,194 @@ def gate_up_silu_limit(swiglu_limit: float) -> float:
     return float(swiglu_limit)
 
 
+def _launch_gate_up_silu_mxfp8_32_kernel(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    y_scale_out: Tensor,
+    limit: float,
+    name: str,
+) -> Tensor:
+    tag = "[FlyDSL gfx1250 gate_up silu]"
+    m, k = XQ.shape
+    n2 = WQ.shape[0]
+    inter = n2 // 2
+    parsed = _parse_gate_up_silu_kernel(name)
+    if parsed is None:
+        raise ValueError(f"{tag} unsupported kernel {name!r}")
+    is_compute, cfg = parsed
+    tile_n, tile_k = cfg["tile_n"], cfg["tile_k"]
+    if not _gate_up_silu_tiles_shape(cfg, n2, k):
+        raise RuntimeError(f"{tag} {name!r} does not tile I={inter}, K={k}")
+    tensors = (XQ, WQ, x_scale, w_scale, Out, y_scale_out)
+    if any(t.device != XQ.device for t in tensors):
+        raise RuntimeError(f"{tag} all operands must be on {XQ.device}")
+    if any(t.data_ptr() % 16 for t in tensors):
+        raise RuntimeError(f"{tag} operand base pointers must be 16-byte aligned")
+    gfx = get_gfx_runtime()
+    if gfx not in _GFX1250_ARCHS:
+        raise RuntimeError(f"{tag} requires gfx1250, got {gfx}")
+    _lazy_import()
+    k_blocks = k // MX32_BLOCK_K
+    _check_e8m0(x_scale, "x_scale", "FlyDSL gfx1250 gate_up silu", (m, k_blocks))
+    _check_e8m0(w_scale, "w_scale", "FlyDSL gfx1250 gate_up silu", (n2 // 32, k_blocks))
+    if m == 0:
+        return Out
+    stream = _fx.Stream(torch.cuda.current_stream(device=XQ.device))
+    if is_compute:
+        from .mxfp8_bpreshuffle_gemm_gfx1250 import (
+            _gemm_a8w8_compute_bound_launcher,
+            resolve_cluster_m,
+        )
+
+        tile_m = cfg["tile_m"]
+        cm_cfg = cfg["cluster_m"]
+        cn = cfg["cluster_n"]
+        cm = resolve_cluster_m(m, tile_m, cm_cfg) or cm_cfg
+        use_cluster = cm * cn > 1
+        k_tiles_class = compute_kernel_k_tiles_class(k // tile_k)
+        m_run_cap = cfg.get("m_run_cap", 32)
+        xcd_swizzle = cfg.get("xcd_swizzle", 0)
+        n_major = bool(cfg.get("n_major", False))
+        spec = (
+            "gate_up_silu_compute",
+            XQ.device.index,
+            tile_m,
+            tile_n,
+            tile_k,
+            cfg["m_warp"],
+            cfg["n_warp"],
+            0,  # out_is_f16
+            cfg["num_buffers"],
+            use_cluster,
+            cn,
+            MX32_BLOCK_K,
+            1,  # split_k
+            False,  # a_preshuffle
+            1,  # persistent_n_tiles
+            False,  # fused_splitk
+            False,  # a_scale_preshuffled
+            k_tiles_class,
+            True,  # b_scale_32x32
+            False,  # batched
+            True,  # fuse_quant_out
+            m_run_cap,
+            False,  # c_vmem_store
+            xcd_swizzle,
+            False,  # rotate_n
+            n_major,
+            True,  # fuse_act_mul
+            limit,
+            False,  # l2_prefetch
+        )
+        _run_compiled(
+            _gemm_a8w8_compute_bound_launcher.lazy(),
+            _ptr_arg(Out),
+            _ptr_arg(XQ),
+            _ptr_arg(WQ),
+            _ptr_arg(x_scale),
+            _ptr_arg(w_scale),
+            m,
+            stream,
+            n2,
+            k,
+            k_blocks,
+            k,  # lda
+            inter,  # ldc
+            _ptr_arg(y_scale_out),
+            cm,
+            tile_m,
+            tile_n,
+            tile_k,
+            cfg["m_warp"],
+            cfg["n_warp"],
+            0,  # out_is_f16
+            cfg["num_buffers"],
+            use_cluster,
+            cn,
+            MX32_BLOCK_K,
+            1,  # split_k
+            False,  # a_preshuffle
+            1,  # persistent_n_tiles
+            False,  # fused_splitk
+            False,  # a_scale_preshuffled
+            k_tiles_class,
+            True,  # b_scale_32x32
+            False,  # batched
+            1,  # batch
+            True,  # fuse_quant_out
+            m_run_cap,
+            False,  # c_vmem_store
+            xcd_swizzle,
+            False,  # rotate_n
+            n_major,
+            True,  # fuse_act_mul
+            limit,
+            False,  # l2_prefetch
+            specialization_key=spec,
+        )
+        return Out
+    k_pipe = cfg["k_pipe"]
+    b_nt = bool(cfg["b_nt"])
+    spec = (
+        "gate_up_silu",
+        XQ.device.index,
+        cfg["tile_m"],
+        tile_n,
+        tile_k,
+        cfg["m_warp"],
+        cfg["n_warp"],
+        cfg["num_buffers"],
+        k_pipe,
+        b_nt,
+        limit,
+    )
+    _run_compiled(
+        gemm_a8w8_launcher.lazy(),
+        _ptr_arg(Out),
+        _ptr_arg(XQ),
+        _ptr_arg(WQ),
+        _ptr_arg(x_scale),
+        _ptr_arg(w_scale),
+        m,
+        stream,
+        n2,
+        k,
+        k_blocks,
+        k,  # lda
+        inter,  # ldc
+        cfg["tile_m"],
+        tile_n,
+        tile_k,
+        cfg["m_warp"],
+        cfg["n_warp"],
+        0,  # out_is_f16
+        cfg["num_buffers"],
+        1,  # cluster_m
+        1,  # cluster_n
+        True,  # is_mxscale
+        MX32_BLOCK_K,
+        1,  # split_k
+        True,  # batched (B = 1)
+        0,  # preload_ks
+        1,  # batch
+        False,  # a_preshuffle
+        False,  # a_scale_preshuffled
+        True,  # b_scale_32x32
+        False,  # k_tail
+        _ptr_arg(y_scale_out),
+        True,  # fuse_quant_out
+        k_pipe,
+        b_nt,
+        True,  # fuse_act_mul
+        limit,
+        specialization_key=spec,
+    )
+    return Out
+
+
 def run_gate_up_silu_mxfp8_32_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -1037,31 +1414,7 @@ def run_gate_up_silu_mxfp8_32_gfx1250(
     swiglu_limit: float,
     kernel_name: str | None = None,
 ) -> Tensor:
-    """gate_up GEMM with the SwiGLU activation and its MXFP8 quant fused.
-
-    ``XQ`` [M, K] e4m3 (row-contiguous) with row-major ``x_scale`` [M, K//32]
-    e8m0; ``WQ`` the contiguous [2*I, K] gate_up weight ([gate; up] rows)
-    16x16-preshuffled, ``w_scale`` its raw [2*I//32, K//32] 32x32 e8m0 block
-    scale. Writes ``Out`` [M, I] e4m3 and ``y_scale_out`` [M, I//32] e8m0
-    (either may also be uint8 storage): ``quantize_fp8`` of aiter
-    ``silu_and_mul(gemm_out, swiglu_limit)`` on the bf16 GEMM output, with the
-    same clamp (the clamped gate rounded to bf16, as silu_and_mul does). The
-    epilogue's exp/rcp can round a bf16 activation to the neighbour of
-    silu_and_mul's. That moves its e4m3 code by one step where it crosses a
-    rounding midpoint; where the activation is its 32-column group's max and
-    sits on 448 * 2**k, it moves the group's e8m0 scale by one instead (448 vs
-    450: 127 vs 128), and with it all 32 codes. The op test requires the
-    scales to match and allows only isolated one-step codes on its data.
-    ``swiglu_limit`` follows
-    silu_and_mul (see ``gate_up_silu_limit``).
-
-    ``kernel_name`` None picks the tile from ``XQ``'s row count; past
-    GATE_UP_SILU_MAX_ROWS that is the largest bucket's tile (not measured
-    there).
-
-    This is the raw FlyDSL launch; a torch.compile region calls the registered
-    op ``aiter.ops.batched_gemm_op_a8w8.gate_up_silu_mxfp8_32`` instead.
-    """
+    """gate_up GEMM with fused SwiGLU activation and group-32 MXFP8 quant."""
     tag = "[FlyDSL gfx1250 gate_up silu]"
     limit = gate_up_silu_limit(swiglu_limit)
     if XQ.dim() != 2 or WQ.dim() != 2:
@@ -1071,16 +1424,14 @@ def run_gate_up_silu_mxfp8_32_gfx1250(
     m, k = XQ.shape
     n2, wk = WQ.shape
     inter = n2 // 2
-    if wk != k or n2 % 128 or k % BLOCK_K:
+    if wk != k or n2 <= 0 or n2 % 128 or k < 2 * BLOCK_K or k % BLOCK_K:
         raise RuntimeError(
             f"{tag} bad shapes XQ {tuple(XQ.shape)} WQ {tuple(WQ.shape)}"
         )
     if XQ.dtype not in _FP8_STORAGE or WQ.dtype not in _FP8_STORAGE:
         raise RuntimeError(
-            f"{tag} XQ/WQ must be e4m3 (or uint8 storage), got {XQ.dtype}, "
-            f"{WQ.dtype}"
+            f"{tag} XQ/WQ must be e4m3 (or uint8 storage), got {XQ.dtype}, {WQ.dtype}"
         )
-    # The launch passes raw pointers with lda = K.
     if XQ.stride() != (k, 1):
         raise RuntimeError(
             f"{tag} XQ must be row-contiguous [M, K], got strides {tuple(XQ.stride())}"
@@ -1100,87 +1451,30 @@ def run_gate_up_silu_mxfp8_32_gfx1250(
             f"e8m0 [{m}, {inter // 32}], got {Out.dtype} {tuple(Out.shape)}, "
             f"{y_scale_out.dtype} {tuple(y_scale_out.shape)}"
         )
-    name = _gate_up_silu_tile(m) if kernel_name is None else kernel_name
-    if not gate_up_silu_kernel_ok(name):
-        raise ValueError(f"{tag} unsupported kernel {name!r}")
-    cfg = parse_bmm_mx32_kernel_name(name)
-    tile_n, tile_k = cfg["tile_n"], cfg["tile_k"]
-    if not _gate_up_silu_tiles_shape(cfg, n2, k):
-        raise RuntimeError(f"{tag} {name!r} does not tile I={inter}, K={k}")
-    tensors = (XQ, WQ, x_scale, w_scale, Out, y_scale_out)
-    if any(t.device != XQ.device for t in tensors):
-        raise RuntimeError(f"{tag} all operands must be on {XQ.device}")
-    # TDM descriptors take 16-byte aligned bases.
-    if any(t.data_ptr() % 16 for t in tensors):
-        raise RuntimeError(f"{tag} operand base pointers must be 16-byte aligned")
-    gfx = get_gfx_runtime()
-    if gfx not in _GFX1250_ARCHS:
-        raise RuntimeError(f"{tag} requires gfx1250, got {gfx}")
-    _lazy_import()
-    k_blocks = k // MX32_BLOCK_K
-    _check_e8m0(x_scale, "x_scale", "FlyDSL gfx1250 gate_up silu", (m, k_blocks))
-    _check_e8m0(w_scale, "w_scale", "FlyDSL gfx1250 gate_up silu", (n2 // 32, k_blocks))
-    if m == 0:
-        return Out
-    spec = (
-        "gate_up_silu",
-        XQ.device.index,
-        cfg["tile_m"],
-        tile_n,
-        tile_k,
-        cfg["m_warp"],
-        cfg["n_warp"],
-        cfg["num_buffers"],
-        cfg["pipelined"],
-        limit,
+    if kernel_name is not None:
+        if not gate_up_silu_kernel_ok(kernel_name):
+            raise ValueError(f"{tag} unsupported kernel {kernel_name!r}")
+        name = kernel_name
+    else:
+        tensors = (XQ, WQ, x_scale, w_scale, Out, y_scale_out)
+        if any(t.device != XQ.device for t in tensors):
+            raise RuntimeError(f"{tag} all operands must be on {XQ.device}")
+        if any(t.data_ptr() % 16 for t in tensors):
+            raise RuntimeError(f"{tag} operand base pointers must be 16-byte aligned")
+        gfx = get_gfx_runtime()
+        if gfx not in _GFX1250_ARCHS:
+            raise RuntimeError(f"{tag} requires gfx1250, got {gfx}")
+        if m == 0:
+            return Out
+        name = gate_up_silu_kernel_for(m, n2, k)
+        if name is None:
+            raise RuntimeError(f"{tag} no kernel fits M={m}, N2={n2}, K={k}")
+    return _launch_gate_up_silu_mxfp8_32_kernel(
+        XQ, WQ, x_scale, w_scale, Out, y_scale_out, limit, name
     )
-    _run_compiled(
-        gemm_a8w8_launcher.lazy(),
-        _ptr_arg(Out),
-        _ptr_arg(XQ),
-        _ptr_arg(WQ),
-        _ptr_arg(x_scale),
-        _ptr_arg(w_scale),
-        m,
-        _fx.Stream(torch.cuda.current_stream(device=XQ.device)),
-        n2,
-        k,
-        k_blocks,  # stride_ascale_k: x_scale row stride, [M, K//32]
-        k,  # lda
-        inter,  # ldc: Out is [M, I]
-        cfg["tile_m"],
-        tile_n,
-        tile_k,
-        cfg["m_warp"],
-        cfg["n_warp"],
-        0,  # out_is_f16: bf16 C rounding before the activation
-        cfg["num_buffers"],
-        1,  # cluster_m
-        1,  # cluster_n
-        True,  # is_mxscale
-        MX32_BLOCK_K,
-        1,  # split_k
-        True,  # batched (B = 1)
-        0,  # preload_ks
-        1,  # batch
-        False,  # a_preshuffle
-        False,  # a_scale_preshuffled
-        True,  # b_scale_32x32
-        False,  # k_tail
-        _ptr_arg(y_scale_out),
-        True,  # fuse_quant_out
-        0,  # k_pipe
-        False,  # b_nt
-        cfg["pipelined"],
-        True,  # fuse_act_mul
-        limit,  # act_limit: 0 = no clamp
-        specialization_key=spec,
-    )
-    return Out
 
 
 __all__ = [
-    "GATE_UP_SILU_MAX_ROWS",
     "gate_up_silu_kernel_for",
     "gate_up_silu_kernel_ok",
     "gate_up_silu_limit",

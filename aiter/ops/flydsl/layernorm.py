@@ -15,6 +15,7 @@ import torch
 from torch import Tensor
 
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .kernels.tensor_shim import (
     _run_compiled,
@@ -28,10 +29,14 @@ _DTYPE_STR = {torch.float16: "f16", torch.bfloat16: "bf16"}
 
 @aot_factory("layernorm")
 @functools.cache
-def _layernorm_launcher(n: int, dtype_str: str, eps: float, x_bias: bool):
+def _layernorm_launcher(
+    n: int, dtype_str: str, eps: float, x_bias: bool, large_batch: bool
+):
     from .kernels.layernorm import build_layernorm_module
 
-    return build_layernorm_module(n, dtype_str, eps=eps, x_bias=x_bias)
+    return build_layernorm_module(
+        n, dtype_str, eps=eps, x_bias=x_bias, large_batch=large_batch
+    )
 
 
 def _check_operand(
@@ -134,7 +139,7 @@ def layernorm_rows(
     stride. ``weight``, ``bias`` and ``x_bias`` hold N elements; ``x_bias`` is
     added in fp32.
 
-    The kernel is compiled per ``(N, dtype, eps, has x_bias)``.
+    The kernel is compiled per ``(N, dtype, eps, has x_bias, large_batch)``.
     """
     _check_input(x)
     _check_rows("out", out, x, written=True)
@@ -150,9 +155,12 @@ def layernorm_rows(
     if x_bias is not None:
         operands.append(ptr_arg(x_bias, elem))
     device = x.device
+    large_batch = (
+        n == 4096 and m >= 1024 and x_bias is None and get_gfx_runtime() == "gfx950"
+    )
     _launch(
         _layernorm_launcher.lazy(
-            n, _DTYPE_STR[x.dtype], float(eps), x_bias is not None
+            n, _DTYPE_STR[x.dtype], float(eps), x_bias is not None, large_batch
         ),
         device,
         *operands,
