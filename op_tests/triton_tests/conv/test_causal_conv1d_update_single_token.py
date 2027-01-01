@@ -597,16 +597,23 @@ def test_causal_conv1d_update_single_token_config_per_arch(
     "batch,dim", [(32, 6144), (128, 8192), (256, 8192), (512, 8192)]
 )
 @pytest.mark.parametrize("state_layout", ["SD", "DS"])
-def test_causal_conv1d_update_single_token_bf16(batch, dim, state_layout):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_causal_conv1d_update_single_token_tuned(
+    batch, dim, state_layout, width, dtype
+):
     torch.manual_seed(0)
-    kwargs = {"device": "cuda", "dtype": torch.bfloat16}
+    kwargs = {"device": "cuda", "dtype": dtype}
     x = torch.randn(batch, dim, **kwargs)
-    weight = torch.randn(dim, 4, **kwargs)
-    state = _conv_state_in_layout(torch.randn(batch, dim, 3, **kwargs), state_layout)
+    weight = torch.randn(dim, width, **kwargs)
+    state = _conv_state_in_layout(
+        torch.randn(batch, dim, width - 1, **kwargs), state_layout
+    )
     window = torch.cat((state, x.unsqueeze(-1)), dim=-1)
     expected = torch.nn.functional.silu((window.float() * weight.float()).sum(-1))
 
     out = causal_conv1d_update_single_token(x, state, weight, activation="silu")
 
-    torch.testing.assert_close(out, expected.bfloat16(), rtol=1e-2, atol=6e-2)
+    rtol, atol = (1e-2, 6e-2) if dtype == torch.bfloat16 else (3e-3, 5e-3)
+    torch.testing.assert_close(out, expected.to(dtype), rtol=rtol, atol=atol)
     torch.testing.assert_close(state, window[..., 1:], rtol=0, atol=0)
