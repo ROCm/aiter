@@ -21,7 +21,9 @@ case runs in that process, largest TPR first:
   check      fused eager output vs MORI dispatch/combine with the same weights
              and activation quantization (A4: fused_moe; A8: PyTorch expert
              arithmetic), then CUDA-graph replays vs eager, with changed
-             inputs and swapped routing in between (--no-check skips all)
+             inputs and swapped routing in between, then --rotation-checks
+             eager forwards whose routes move to other experts of the same
+             rank (--no-check skips all)
   total      GPU events around the full graph replay, including quantization
              and communication; global minimum across all ranks and mean of
              each rank's mean, both over the last 20 timed replays.
@@ -184,6 +186,13 @@ def parse_args(argv=None):
         help="skip the eager reference and the replay checks",
     )
     p.add_argument("--rel-l2-threshold", type=float, default=5e-2)
+    p.add_argument(
+        "--rotation-checks",
+        type=int,
+        default=16,
+        help="fused check: eager forwards that each rotate every route's expert "
+        "within its rank by 1..N (per-rank loads unchanged, hot experts move)",
+    )
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--iters", type=int, default=40)
     p.add_argument(
@@ -704,9 +713,9 @@ def shared_inputs(shape, rank, device, *, route_pattern, seed, prepared_weights)
     """Activations and routes of one case; the weights are passed in."""
     import torch
 
-    # rank-balanced-hot is bench_mega_moe_v2.py's own generator.
+    # rank-balanced-hot is bench_mega_moe.py's own generator.
     from aiter.ops.quant import per_1x32_f4_quant
-    from op_tests.multigpu_tests.bench_mega_moe_v2 import make_inputs
+    from op_tests.multigpu_tests.bench_mega_moe import make_inputs
 
     if route_pattern not in ROUTE_PATTERNS:
         raise ValueError(f"unsupported route pattern {route_pattern!r}")
@@ -1057,17 +1066,27 @@ class PooledCommunicator:
         self._multiple_windows = multiple_windows
         self._memories = []
         self._next_allocation = 0
+        # What the operator being built asked of this communicator.
+        self.requested = []
+        self.dev_comms = 0
 
     def begin_allocations(self):
         # Operators register/deregister collectively in the same plan order.
         # Each simultaneous window needs its own allocation; reset only after
         # the previous operator has released its windows and graphs.
         self._next_allocation = 0
+        self.requested = []
+        self.dev_comms = 0
 
     def __getattr__(self, name):
         return getattr(self._comm, name)
 
+    def create_dev_comm(self, *args, **kwargs):
+        self.dev_comms += 1
+        return self._comm.create_dev_comm(*args, **kwargs)
+
     def alloc_mem(self, size):
+        self.requested.append(int(size))
         if self._multiple_windows:
             index = self._next_allocation
             self._next_allocation += 1
@@ -1816,32 +1835,33 @@ class Runner:
         return rec
 
     def run_fused(self, shape, shared, reference, fixture):
+        from aiter.ops.flydsl.kernels.mega_moe_gfx1250.arena import (
+            _CCO_VMM_GRANULARITY,
+            _cco_alloc_bytes,
+        )
         from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
 
         torch, dist, args, device = self.torch, self.dist, self.args, self.device
         tokens = shared.input_rows if shared.input_rows is not None else shape.tokens
         w = shared.prepared_weights
+        vmm_args = {
+            "world_size": EP_SIZE,
+            "gpus_per_node": GPUS_PER_NODE,
+            "model_dim": shape.hidden,
+            "inter_dim": shape.inter,
+            "experts": shape.experts,
+            "topk": shape.topk,
+            "quant": args.fused_quant,
+            "comm_quant": args.comm_quant,
+            "max_recv_routes_per_rank": args.max_recv_routes_per_rank,
+        }
         if self.comm is None:
-            from aiter.ops.flydsl.kernels.mega_moe_internode.mega_moe_internode import (
-                build_window_layout,
+            # The pool lives for the whole run and only grows, so it holds at
+            # most every TPR's operator at once.
+            vmm = sum(
+                MegaMoEInternode.required_vmm_bytes(**vmm_args, max_tok_per_rank=t)
+                for t in args.tprs
             )
-
-            # The pool lives for the whole run and TPRs run in descending
-            # order, so size it for this (largest) window: worst-case receive
-            # capacity (K3 EP32 TPR 4096 ~18 GiB) at the largest tile group.
-            need = build_window_layout(
-                model_dim=shape.hidden,
-                inter_dim=shape.inter,
-                experts=shape.experts,
-                topk=shape.topk,
-                max_tok_per_rank=shape.tokens,
-                max_recv_routes_per_rank=args.max_recv_routes_per_rank,
-                tile_group=4,
-                comm_quant=args.comm_quant,
-                quant=args.fused_quant,
-                world_size=EP_SIZE,
-            ).total_bytes
-            vmm = max(16 << 30, (need + need // 8 + (1 << 30) - 1) >> 30 << 30)
             # Above TPR 1024 the operator places rail regions in several windows.
             self.comm = PooledCommunicator(
                 self.rank,
@@ -1875,6 +1895,22 @@ class Runner:
                 communicator=self.comm,
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
             )
+            need = MegaMoEInternode.required_vmm_bytes(
+                **vmm_args, max_tok_per_rank=shape.tokens
+            )
+            took = (
+                sum(
+                    _cco_alloc_bytes(n, _CCO_VMM_GRANULARITY)
+                    for n in self.comm.requested
+                )
+                + self.comm.dev_comms * _CCO_VMM_GRANULARITY
+            )
+            if took > need:
+                raise AssertionError(
+                    f"TPR {shape.tokens}: operator took {took} B of per_rank_vmm, "
+                    f"required_vmm_bytes says {need} B"
+                )
+            self._vmm_bytes = (need, took)
         reuse_op = getattr(self, "reuse_route_operator", False)
         if reuse_op:
             if op.mtpr != shape.tokens or op.topk != shape.topk:
@@ -1882,6 +1918,8 @@ class Runner:
             self._route_fused_op = op
         res = {
             "quant": args.fused_quant,
+            "required_vmm_bytes": self._vmm_bytes[0],
+            "allocated_vmm_bytes": self._vmm_bytes[1],
             "cco_buffer_layout": op.buffer_layout,
             "gda_context_count": op._gda_context_count,
             "stage2_context_base": op._stage2_context_base,
@@ -1976,6 +2014,27 @@ class Runner:
                 replay_vs("swapped_routing", ref_forward(), thr)
                 shared.topk_ids.copy_(original_ids)
                 replay_vs("restored_routing", eager, 1e-2)
+                # Eager forwards whose hot experts change from one forward to the
+                # next: each forward assigns the expert groups anew, so a group base
+                # read from an earlier forward's map shows up as a wrong output.
+                epr = shape.local_experts
+                for shift in range(1, args.rotation_checks + 1):
+                    shared.topk_ids.copy_(
+                        torch.where(
+                            original_ids >= 0,
+                            original_ids // epr * epr + (original_ids + shift) % epr,
+                            original_ids,
+                        )
+                    )
+                    expected_rot = ref_forward()
+                    actual_rot = call().clone()
+                    torch.cuda.synchronize(device)
+                    checks.append(
+                        self.rel_l2(
+                            f"rotated_experts_{shift}", expected_rot, actual_rot, thr
+                        )
+                    )
+                shared.topk_ids.copy_(original_ids)
             ok = all(c["ok"] for c in checks)
             if ok:
                 self.log("[FUSED_CHECK] initial checks passed; timing begin")

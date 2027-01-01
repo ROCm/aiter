@@ -411,6 +411,7 @@ _mhc_fused_split_kernel_repr = make_kernel_repr(
         "BLOCK_K",
         "N_TOTAL_POW2",
         "SPLITK_BLOCK_SIZE",
+        "FP32_PHI",
     ],
 )
 
@@ -421,7 +422,7 @@ def _mhc_fused_split_kernel(
     phi_ptr,  # Unified phi: (K, n + n + n_squared)
     acc_ptr,  # Single unified output: (NUM_KSPLIT, M, n + n + n_squared)
     acc_sq_ptr,
-    M: tl.constexpr,
+    M: tl.constexpr,  # Row count, or None to read it from num_rows
     K: tl.constexpr,
     N: tl.constexpr,  # = 2*n + n_squared (logical width of unified phi)
     n: tl.constexpr,
@@ -439,6 +440,8 @@ def _mhc_fused_split_kernel(
     N_TOTAL_POW2: tl.constexpr,  # = next_pow2(N), full N-tile per program
     BLOCK_K: tl.constexpr,
     SPLITK_BLOCK_SIZE: tl.constexpr,
+    FP32_PHI: tl.constexpr = False,
+    num_rows=None,
 ):
     """
     Split-K kernel for mHC - computes partial results for equations 14-15.
@@ -454,7 +457,15 @@ def _mhc_fused_split_kernel(
     Memory layout: [pre_0..pre_{n-1}, post_0..post_{n-1}, res_0..res_{n_squared-1}]
 
     Grid structure: (M_blocks, NUM_KSPLIT).
+
+    ``FP32_PHI`` keeps fp32 ``phi`` in fp32 and does not round it to x's dtype.
+    ``num_rows`` is a run-time row count: a new one does not compile again.
     """
+    if num_rows is None:
+        rows: tl.constexpr = M
+    else:
+        rows = num_rows
+
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
 
@@ -479,16 +490,21 @@ def _mhc_fused_split_kernel(
 
         x_tile = tl.load(
             x_ptr + rm[:, None] * stride_xm + rk[None, :] * stride_xk,
-            mask=(rm[:, None] < M) & (rk[None, :] < split_k_end),
+            mask=(rm[:, None] < rows) & (rk[None, :] < split_k_end),
             other=0.0,
         )
         phi_tile = tl.load(
             phi_ptr + rk[:, None] * stride_phi_k + rn[None, :] * stride_phi_n,
             mask=(rk[:, None] < split_k_end) & (rn[None, :] < N),
             other=0.0,
-        ).to(x_ptr.dtype.element_ty)
+        )
 
-        acc = tl.dot(x_tile, phi_tile, acc=acc)
+        if FP32_PHI:
+            acc = tl.dot(
+                x_tile.to(tl.float32), phi_tile, acc=acc, input_precision="ieee"
+            )
+        else:
+            acc = tl.dot(x_tile, phi_tile.to(x_ptr.dtype.element_ty), acc=acc)
         x_tile_f32 = x_tile.to(tl.float32)
         acc_sq += tl.sum(x_tile_f32 * x_tile_f32, axis=1)
 
@@ -498,12 +514,12 @@ def _mhc_fused_split_kernel(
         + rm[:, None] * stride_acc_m
         + rn[None, :] * stride_acc_n,
         acc,
-        mask=(rm[:, None] < M) & (rn[None, :] < N),
+        mask=(rm[:, None] < rows) & (rn[None, :] < N),
     )
     tl.store(
         acc_sq_ptr + pid_k * stride_acc_sq_k + rm * stride_acc_sq_m,
         acc_sq,
-        mask=rm < M,
+        mask=rm < rows,
     )
 
 
@@ -576,6 +592,54 @@ def _mhc_reduce_apply_res_block(
     )
 
 
+@triton.jit
+def _mhc_save_projection(
+    acc_ptr,
+    pre_mix_2d,  # (BLOCK_M, N_POW2) fp32
+    rsigma,  # (BLOCK_M,) fp32
+    rm,
+    pre_ptr,
+    mixes_ptr,
+    rsigma_ptr,
+    M,
+    n: tl.constexpr,
+    n_squared: tl.constexpr,
+    stride_acc_k,
+    stride_acc_m,
+    stride_acc_n,
+    BLOCK_M: tl.constexpr,
+    N_POW2: tl.constexpr,
+    N_TOTAL_POW2: tl.constexpr,
+    ACTUAL_KSPLIT: tl.constexpr,
+):
+    """Store what the backward needs: the pre-mix, rsigma and rsigma * acc."""
+    N: tl.constexpr = 2 * n + n_squared
+    m_mask = rm < M
+    rn_pre = tl.arange(0, N_POW2)
+    tl.store(
+        pre_ptr + rm[:, None] * n + rn_pre[None, :],
+        pre_mix_2d,
+        mask=m_mask[:, None] & (rn_pre[None, :] < n),
+    )
+    tl.store(rsigma_ptr + rm, rsigma, mask=m_mask)
+
+    rn = tl.arange(0, N_TOTAL_POW2)
+    mask = m_mask[:, None] & (rn[None, :] < N)
+    acc = tl.zeros([BLOCK_M, N_TOTAL_POW2], dtype=tl.float32)
+    for ks in range(ACTUAL_KSPLIT):
+        acc += tl.load(
+            acc_ptr
+            + ks * stride_acc_k
+            + rm[:, None] * stride_acc_m
+            + rn[None, :] * stride_acc_n,
+            mask=mask,
+            other=0.0,
+        )
+    tl.store(
+        mixes_ptr + rm[:, None] * N + rn[None, :], acc * rsigma[:, None], mask=mask
+    )
+
+
 _mhc_reduce_apply_kernel_repr = make_kernel_repr(
     "_mhc_reduce_apply_kernel",
     [
@@ -590,6 +654,9 @@ _mhc_reduce_apply_kernel_repr = make_kernel_repr(
         "NUM_SINKHORN_ITERS",
         "RES_PID_C",
         "ALPHAS_ARE_POINTER",
+        "SAVE_PROJECTION",
+        "EXTERNAL_PRE_MIX",
+        "HAS_OUTPUTS",
     ],
 )
 
@@ -633,6 +700,14 @@ def _mhc_reduce_apply_kernel(
     NUM_SINKHORN_ITERS: tl.constexpr,
     RES_PID_C: tl.constexpr,
     ALPHAS_ARE_POINTER: tl.constexpr,
+    SAVE_PROJECTION: tl.constexpr = False,
+    EXTERNAL_PRE_MIX: tl.constexpr = False,
+    HAS_OUTPUTS: tl.constexpr = True,
+    N_TOTAL_POW2: tl.constexpr = None,  # SAVE_PROJECTION: = next_pow2(N)
+    pre_mix_ptr=None,  # EXTERNAL_PRE_MIX: (M, n) fp32
+    pre_ptr=None,  # SAVE_PROJECTION: (M, n) fp32, written: the pre-mix of x
+    mixes_ptr=None,  # SAVE_PROJECTION: (M, n + n + n_squared) fp32, written: rsigma * acc
+    rsigma_ptr=None,  # SAVE_PROJECTION: (M,) fp32, written
 ):
     """
     Reduce-and-apply kernel for the split-K mHC pipeline (Eq 15-19 + apply).
@@ -652,6 +727,14 @@ def _mhc_reduce_apply_kernel(
 
     Sinkhorn requires ``n_squared is`` a power of two; the wrapper enforces
      this when ``NUM_SINKHORN_ITERS > 0``.
+
+    Training modes, all off by default:
+
+    - ``SAVE_PROJECTION``: ``pid_c == 0`` also stores what the backward needs.
+    - ``EXTERNAL_PRE_MIX``: the apply step uses ``pre_mix_ptr``, not the pre
+      stream of this x.
+    - ``HAS_OUTPUTS = False``: only the saved projection is written, with a
+      grid of one C-tile.
     """
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -695,22 +778,51 @@ def _mhc_reduce_apply_kernel(
     h_pre = rsigma[:, None] * alpha_pre_val * acc_pre + bias_pre[None, :]
     pre_mix_2d = tl.sigmoid(h_pre) + hc_pre_eps
 
+    if SAVE_PROJECTION:  # noqa: SIM102
+        if pid_c == 0:
+            _mhc_save_projection(
+                acc_ptr,
+                pre_mix_2d,
+                rsigma,
+                rm,
+                pre_ptr,
+                mixes_ptr,
+                rsigma_ptr,
+                M,
+                n,
+                n_squared,
+                stride_acc_k,
+                stride_acc_m,
+                stride_acc_n,
+                BLOCK_M,
+                N_POW2,
+                N_TOTAL_POW2,
+                ACTUAL_KSPLIT,
+            )
+    if EXTERNAL_PRE_MIX:
+        pre_mix_2d = tl.load(
+            pre_mix_ptr + rm[:, None] * n + rn_pre[None, :],
+            mask=(rm[:, None] < M) & (rn_pre[None, :] < n),
+            other=0.0,
+        )
+
     # --- 4) Apply step for this pid's BLOCK_C slice ---
-    _mhc_apply_pre_mix_tile(
-        x_ptr,
-        layer_input_ptr,
-        pre_mix_2d,
-        rm,
-        rc,
-        rn_pre,
-        M,
-        C,
-        n,
-        stride_xm,
-        stride_xk,
-        stride_li_m,
-        stride_li_c,
-    )
+    if HAS_OUTPUTS:
+        _mhc_apply_pre_mix_tile(
+            x_ptr,
+            layer_input_ptr,
+            pre_mix_2d,
+            rm,
+            rc,
+            rn_pre,
+            M,
+            C,
+            n,
+            stride_xm,
+            stride_xk,
+            stride_li_m,
+            stride_li_c,
+        )
 
     # --- 5) Post stream on pid_c == 0; Res stream on pid_c == RES_PID_C ---
     # Two compile-time layouts:
@@ -719,7 +831,9 @@ def _mhc_reduce_apply_kernel(
     #   RES_PID_C != 0 (multi C-tile, separate CTAs): each CTA runs its own
     #     for-ks loop. The res body is factored into _mhc_reduce_apply_res_block
     #     to avoid duplication with the shared-CTA branch.
-    if RES_PID_C == 0:
+    if not HAS_OUTPUTS:
+        pass
+    elif RES_PID_C == 0:
         if pid_c == 0:
             rn_post_local = tl.arange(0, N_POW2)
             rn_post_global = n + rn_post_local
@@ -1503,3 +1617,352 @@ def _mhc_post_pre_reduce_apply_kernel(
             ASYMMETRIC_EXP_DOMAIN,
             hc_sinkhorn_eps,
         )
+
+
+# ---- DSv4 training: the backward kernels ----
+
+
+@triton.jit
+def _mhc_dsv4_stream(rn, n: tl.constexpr):
+    """Stream of each mix column, layout [pre | post | comb]: 0, 1 or 2."""
+    return tl.where(rn < n, 0, tl.where(rn < 2 * n, 1, 2))
+
+
+@triton.jit
+def _mhc_asymmetric_sinkhorn_grad(logits, grad, NUM_ITERS: tl.constexpr, eps):
+    """Gradient of ``_mhc_asymmetric_sinkhorn_kernel`` for (BLOCK_M, n, n) logits.
+
+    Each normalization's input is computed again from the softmax, so that the
+    program keeps one tile and not one per step.
+    """
+    soft = tl.exp(logits - tl.max(logits, axis=2)[:, :, None])
+    soft = soft / tl.sum(soft, axis=2)[:, :, None]
+    # Even steps normalize the columns and odd steps the rows.
+    for back in range(2 * NUM_ITERS - 1):
+        step = 2 * NUM_ITERS - 2 - back
+        comb = soft + eps
+        for t in range(step):
+            if t % 2 == 0:
+                comb = comb / (tl.sum(comb, axis=1)[:, None, :] + eps)
+            else:
+                comb = comb / (tl.sum(comb, axis=2)[:, :, None] + eps)
+        if step % 2 == 0:
+            col = tl.sum(comb, axis=1)[:, None, :] + eps
+            grad = grad / col - tl.sum(grad * comb, axis=1)[:, None, :] / (col * col)
+        else:
+            row = tl.sum(comb, axis=2)[:, :, None] + eps
+            grad = grad / row - tl.sum(grad * comb, axis=2)[:, :, None] / (row * row)
+    return soft * (grad - tl.sum(grad * soft, axis=2)[:, :, None])
+
+
+_mhc_dsv4_mix_bwd_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_mix_bwd_kernel", ["n", "BLOCK_M", "NUM_SINKHORN_ITERS"]
+)
+
+
+@triton.jit(repr=_mhc_dsv4_mix_bwd_kernel_repr)
+def _mhc_dsv4_mix_bwd_kernel(
+    mixes_ptr,  # (M, N) fp32
+    scale_ptr,  # (3,) fp32
+    base_ptr,  # (N,) fp32
+    dpre_ptr,  # (M, n) fp32
+    dpost_ptr,  # (M, n) fp32
+    dcomb_ptr,  # (M, n, n) fp32
+    dlogits_ptr,  # (M, N) fp32, written
+    M,
+    post_mult,
+    sinkhorn_eps,
+    stride_dpre_m,
+    stride_dpre_n,
+    stride_dpost_m,
+    stride_dpost_n,
+    stride_dcomb_m,
+    stride_dcomb_src,
+    stride_dcomb_dst,
+    n: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    NUM_SINKHORN_ITERS: tl.constexpr,
+):
+    """Gradient of the logits from the gradients of the pre, post and comb mixes."""
+    rm = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    i_n = tl.arange(0, n)
+    m_mask = rm < M
+    grad_ptrs = (
+        dpre_ptr + rm[:, None] * stride_dpre_m + i_n[None, :] * stride_dpre_n,
+        dpost_ptr + rm[:, None] * stride_dpost_m + i_n[None, :] * stride_dpost_n,
+    )
+    for s in tl.static_range(2):
+        cols = rm[:, None] * N + s * n + i_n[None, :]
+        z = tl.load(mixes_ptr + cols, mask=m_mask[:, None], other=0.0)
+        z = z * tl.load(scale_ptr + s) + tl.load(base_ptr + s * n + i_n)[None, :]
+        act = tl.sigmoid(z)
+        grad = tl.load(grad_ptrs[s], mask=m_mask[:, None], other=0.0)
+        if s == 1:
+            grad = grad * post_mult
+        tl.store(dlogits_ptr + cols, grad * act * (1 - act), mask=m_mask[:, None])
+
+    ij = i_n[:, None] * n + i_n[None, :]
+    mask = m_mask[:, None, None]
+    cols = rm[:, None, None] * N + 2 * n + ij[None, :, :]
+    grad = tl.load(
+        dcomb_ptr
+        + rm[:, None, None] * stride_dcomb_m
+        + i_n[None, :, None] * stride_dcomb_src
+        + i_n[None, None, :] * stride_dcomb_dst,
+        mask=mask,
+        other=0.0,
+    )
+    if NUM_SINKHORN_ITERS > 0:
+        z = tl.load(mixes_ptr + cols, mask=mask, other=0.0) * tl.load(scale_ptr + 2)
+        z = z + tl.load(base_ptr + 2 * n + ij)[None, :, :]
+        grad = _mhc_asymmetric_sinkhorn_grad(z, grad, NUM_SINKHORN_ITERS, sinkhorn_eps)
+    tl.store(dlogits_ptr + cols, grad, mask=mask)
+
+
+_mhc_dsv4_pre_bwd_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_pre_bwd_kernel",
+    ["n", "C", "BLOCK_M", "BLOCK_C", "SPLIT_C", "FP32_PHI"],
+)
+
+
+@triton.jit(repr=_mhc_dsv4_pre_bwd_kernel_repr)
+def _mhc_dsv4_pre_bwd_kernel(
+    x_ptr,  # (M, n, C)
+    fn_ptr,  # (N, n * C) fp32
+    scale_ptr,  # (3,) fp32
+    pre_ptr,  # (M, n) fp32: the pre-mix that made layer_input
+    mixes_ptr,  # (M, N) fp32
+    rsigma_ptr,  # (M,) fp32
+    dlogits_ptr,  # (M, N) fp32
+    dlayer_ptr,  # (M, C)
+    dx_ptr,  # (M, n, C), written
+    M,
+    stride_dlayer_m,
+    stride_dlayer_c,
+    C: tl.constexpr,
+    n: tl.constexpr,
+    N: tl.constexpr,
+    N_POW2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    SPLIT_C: tl.constexpr,
+    FP32_PHI: tl.constexpr,
+):
+    """Gradient of the residual, rounded once."""
+    rm = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    split = tl.program_id(1)
+    rn = tl.arange(0, N_POW2)
+    m_mask = rm < M
+    n_mask = rn < N
+    mix_ptrs = rm[:, None] * N + rn[None, :]
+    mix_mask = m_mask[:, None] & n_mask[None, :]
+    dmix = tl.load(dlogits_ptr + mix_ptrs, mask=mix_mask, other=0.0)
+    dmix = dmix * tl.load(scale_ptr + _mhc_dsv4_stream(rn, n))[None, :]
+    mixes = tl.load(mixes_ptr + mix_ptrs, mask=mix_mask, other=0.0)
+    rsigma = tl.load(rsigma_ptr + rm, mask=m_mask, other=0.0)
+    # mixes = (x @ fn.T) * rsigma, and d(rsigma)/dx = -rsigma^3 * x / (n * C).
+    radial = rsigma * rsigma / (n * C) * tl.sum(dmix * mixes, axis=1)
+    dproj = dmix * rsigma[:, None]
+    c_start = split * SPLIT_C
+    for c0 in range(c_start, tl.minimum(c_start + SPLIT_C, C), BLOCK_C):
+        rc = c0 + tl.arange(0, BLOCK_C)
+        c_mask = rc < C
+        tile_mask = m_mask[:, None] & c_mask[None, :]
+        dlayer = tl.load(
+            dlayer_ptr + rm[:, None] * stride_dlayer_m + rc[None, :] * stride_dlayer_c,
+            mask=tile_mask,
+            other=0.0,
+        ).to(tl.float32)
+        for h in tl.static_range(n):
+            rk = h * C + rc
+            x_offs = rm[:, None] * (n * C) + rk[None, :]
+            x = tl.load(x_ptr + x_offs, mask=tile_mask, other=0.0).to(tl.float32)
+            fn = tl.load(
+                fn_ptr + rn[:, None] * (n * C) + rk[None, :],
+                mask=n_mask[:, None] & c_mask[None, :],
+                other=0.0,
+            )
+            if not FP32_PHI:
+                fn = fn.to(x_ptr.dtype.element_ty).to(tl.float32)
+            pre_h = tl.load(pre_ptr + rm * n + h, mask=m_mask, other=0.0)
+            dx = (
+                tl.dot(dproj, fn, input_precision="ieee")
+                - radial[:, None] * x
+                + pre_h[:, None] * dlayer
+            )
+            tl.store(dx_ptr + x_offs, dx.to(dx_ptr.dtype.element_ty), mask=tile_mask)
+
+
+_mhc_dsv4_fn_grad_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_fn_grad_kernel", ["n", "K", "BLOCK_M", "BLOCK_K"]
+)
+
+
+@triton.jit(repr=_mhc_dsv4_fn_grad_kernel_repr)
+def _mhc_dsv4_fn_grad_kernel(
+    x_ptr,  # (M, K)
+    scale_ptr,  # (3,) fp32
+    rsigma_ptr,  # (M,) fp32
+    dlogits_ptr,  # (M, N) fp32
+    dfn_ptr,  # (N, K) fp32, written
+    M,
+    K: tl.constexpr,
+    n: tl.constexpr,
+    N: tl.constexpr,
+    N_POW2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Gradient of fn. One program sums a column tile over all the rows, in order."""
+    rk = tl.program_id(0) * BLOCK_K + tl.arange(0, BLOCK_K)
+    rn = tl.arange(0, N_POW2)
+    n_mask = rn < N
+    k_mask = rk < K
+    scale = tl.load(scale_ptr + _mhc_dsv4_stream(rn, n))
+    dfn = tl.zeros([N_POW2, BLOCK_K], dtype=tl.float32)
+    for m0 in range(0, M, BLOCK_M):
+        rm = (m0 + tl.arange(0, BLOCK_M)).to(tl.int64)
+        m_mask = rm < M
+        dlogits = tl.load(
+            dlogits_ptr + rm[None, :] * N + rn[:, None],
+            mask=m_mask[None, :] & n_mask[:, None],
+            other=0.0,
+        )
+        rsigma = tl.load(rsigma_ptr + rm, mask=m_mask, other=0.0)
+        x = tl.load(
+            x_ptr + rm[:, None] * K + rk[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        dproj = dlogits * scale[:, None] * rsigma[None, :]
+        dfn = tl.dot(dproj, x, acc=dfn, input_precision="ieee")
+    tl.store(
+        dfn_ptr + rn[:, None] * K + rk[None, :],
+        dfn,
+        mask=n_mask[:, None] & k_mask[None, :],
+    )
+
+
+_mhc_dsv4_scale_base_grad_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_scale_base_grad_kernel", ["n", "BLOCK_M"]
+)
+
+
+@triton.jit(repr=_mhc_dsv4_scale_base_grad_kernel_repr)
+def _mhc_dsv4_scale_base_grad_kernel(
+    mixes_ptr,  # (M, N) fp32
+    dlogits_ptr,  # (M, N) fp32
+    dscale_ptr,  # (3,) fp32, written
+    dbase_ptr,  # (N,) fp32, written
+    M,
+    n: tl.constexpr,
+    N: tl.constexpr,
+    N_POW2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Gradients of scale and base. One program sums all the rows, in order."""
+    rn = tl.arange(0, N_POW2)
+    dbase = tl.zeros([N_POW2], dtype=tl.float32)
+    dscale = tl.zeros([N_POW2], dtype=tl.float32)
+    for m0 in range(0, M, BLOCK_M):
+        rm = (m0 + tl.arange(0, BLOCK_M)).to(tl.int64)
+        offs = rm[:, None] * N + rn[None, :]
+        mask = (rm[:, None] < M) & (rn[None, :] < N)
+        dlogits = tl.load(dlogits_ptr + offs, mask=mask, other=0.0)
+        mixes = tl.load(mixes_ptr + offs, mask=mask, other=0.0)
+        dbase += tl.sum(dlogits, axis=0)
+        dscale += tl.sum(dlogits * mixes, axis=0)
+    tl.store(dbase_ptr + rn, dbase, mask=rn < N)
+    stream = _mhc_dsv4_stream(rn, n)
+    for s in tl.static_range(3):
+        tl.store(dscale_ptr + s, tl.sum(tl.where(stream == s, dscale, 0.0), axis=0))
+
+
+_mhc_dsv4_post_bwd_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_post_bwd_kernel", ["n", "C", "BLOCK_C", "ONLY_DPOST"]
+)
+
+
+@triton.jit(repr=_mhc_dsv4_post_bwd_kernel_repr)
+def _mhc_dsv4_post_bwd_kernel(
+    x_ptr,  # (M, C)
+    res_ptr,  # (M, n, C)
+    post_ptr,  # (M, n)
+    comb_ptr,  # (M, n, n)  [src, dst]
+    dout_ptr,  # (M, n, C)
+    dx_ptr,  # (M, C), written
+    dres_ptr,  # (M, n, C), written
+    dpost_ptr,  # (M, n), written
+    dcomb_ptr,  # (M, n, n), written
+    stride_x_m,
+    stride_x_c,
+    stride_res_m,
+    stride_res_n,
+    stride_res_c,
+    stride_post_m,
+    stride_post_n,
+    stride_comb_m,
+    stride_comb_src,
+    stride_comb_dst,
+    stride_dout_m,
+    stride_dout_n,
+    stride_dout_c,
+    C: tl.constexpr,
+    n: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    ONLY_DPOST: tl.constexpr = False,
+):
+    """Backward of ``_mhc_post_kernel``, one row a program.
+
+    The inputs have strides and the outputs are contiguous. ``ONLY_DPOST`` writes
+    only ``dpost[j] = sum_c dout[j, c] * x[c]``. The pre step uses it for
+    ``d(pre)[j] = sum_c residual[j, c] * d(layer_input)[c]``.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    i_n = tl.arange(0, n)
+    dpost = tl.zeros([n], dtype=tl.float32)
+    if not ONLY_DPOST:
+        post = tl.load(post_ptr + row * stride_post_m + i_n * stride_post_n)
+        dcomb = tl.zeros([n, n], dtype=tl.float32)
+    for c0 in range(0, C, BLOCK_C):
+        rc = c0 + tl.arange(0, BLOCK_C)
+        c_mask = rc < C
+        dout = tl.load(
+            dout_ptr
+            + row * stride_dout_m
+            + i_n[:, None] * stride_dout_n
+            + rc[None, :] * stride_dout_c,
+            mask=c_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        x = tl.load(
+            x_ptr + row * stride_x_m + rc * stride_x_c, mask=c_mask, other=0.0
+        ).to(tl.float32)
+        dpost += tl.sum(dout * x[None, :], axis=1)
+        if not ONLY_DPOST:
+            dx = tl.sum(post[:, None] * dout, axis=0)
+            tl.store(dx_ptr + row * C + rc, dx.to(dx_ptr.dtype.element_ty), mask=c_mask)
+            for h in tl.static_range(n):
+                res_h = tl.load(
+                    res_ptr + row * stride_res_m + h * stride_res_n + rc * stride_res_c,
+                    mask=c_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                dcomb_h = tl.sum(dout * res_h[None, :], axis=1)
+                dcomb += tl.where(i_n[:, None] == h, dcomb_h[None, :], 0.0)
+                comb_h = tl.load(
+                    comb_ptr
+                    + row * stride_comb_m
+                    + h * stride_comb_src
+                    + i_n * stride_comb_dst
+                )
+                dres = tl.sum(comb_h[:, None] * dout, axis=0)
+                tl.store(
+                    dres_ptr + (row * n + h) * C + rc,
+                    dres.to(dres_ptr.dtype.element_ty),
+                    mask=c_mask,
+                )
+    tl.store(dpost_ptr + row * n + i_n, dpost)
+    if not ONLY_DPOST:
+        tl.store(dcomb_ptr + (row * n + i_n[:, None]) * n + i_n[None, :], dcomb)

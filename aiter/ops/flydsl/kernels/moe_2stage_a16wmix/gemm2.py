@@ -9,8 +9,10 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.jit.utils.chip_info import get_cu_num
 from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
+    _global_f32_at,
     global_typed_ptr,
     lds_typed_ptr,
     lds_vec_load,
@@ -24,11 +26,12 @@ from .utils import (
     _umod,
     make_a_loader,
     make_b_loader,
+    rows_in_tile,
 )
 
-# gfx950 CU count; caps the persistent gemm2 grid so high-expert launches (E896) do
+# Fallback CU count; caps the persistent gemm2 grid so high-expert launches (E896) do
 # not over-launch ~max_m_blocks empty CTAs.
-NUM_CU = 256
+DEFAULT_NUM_CU = 256
 
 
 # @flyc.jit is LOAD-BEARING: it AST-rewrites ``if token_id < i32_M`` into an scf.if.
@@ -235,7 +238,8 @@ def _reduce_bf16_epilog(
     for mr in range_constexpr(M_REPS):
         row_in_block = fx.Int32(mr * 8) + m_lane
         token_id = packed[mr] & fx.Int32(0x00FFFFFF)
-        slot = packed[mr] >> fx.Int32(24)
+        # Unsigned: an arithmetic shift makes slots 128..255 negative.
+        slot = (packed[mr] >> fx.Int32(24)) & fx.Int32(0xFF)
         if (token_id < i32_M) & (slot < fx.Int32(TOPK)):
             row_base_addr = (
                 (token_id * fx.Int32(TOPK) + slot) * fx.Int32(N_OUT)
@@ -286,15 +290,20 @@ def _gemm2_body_a16w4(
     topk=1,
     dense=False,
     a_rows=None,
+    arg_bias=None,
 ):
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
     A = bf16 stage1 intermediate by SORTED position. W2 = mxfp4/int4/bf16 (see gemm1).
-    Output = bf16 atomic-fadd (routing-weighted) scatter to [tokens, model_dim].
+    Output = routing-weighted bf16: atomic-fadd scatter to [tokens, model_dim], or
+    with the reduce epilogue one row per route, [tokens * topk, model_dim].
 
     ``dense=True`` is the shared-expert prologue. A is the shared bf16
     ``[a_rows, inter_dim]`` intermediate by token (a row past ``a_rows`` reads 0).
     ``arg_bq`` is the W2 of that expert. Each row adds into its token at weight 1.0.
+
+    ``arg_bias`` (optional) is the per-expert f32 bias ``[NE, N_OUT]``. It is added to
+    the GEMM result before the routing weight is applied.
     """
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
     elem_bytes = 2
@@ -346,8 +355,15 @@ def _gemm2_body_a16w4(
     # ---- A path (shared with gemm1, see utils.make_a_loader) -------------------
     # A row = SORTED position m_row + row_local; the whole block (256 threads) stages one
     # BM x TILE_K tile. stage2 has a single unslotted A region and XOR-swizzles it to
-    # kill LDS bank conflicts.
+    # kill LDS bank conflicts. Rebase the buffer resource to m_row (64-bit) so 32-bit
+    # load offsets do not wrap when sorted_size * K * 2 exceeds 4 GiB.
     c_k_div4 = (K * elem_bytes) // 4
+    if const_expr(dense):
+        _a_num_bytes = fx.Int64(rows_in_tile(a_rows, m_row, BM)) * fx.Int64(
+            c_k_div4 * 4
+        )
+    else:
+        _a_num_bytes = fx.Int64(BM * c_k_div4 * 4)
     a_loader = make_a_loader(
         lds_raw_ptr,
         num_i32=BM * LDS_STRIDE // 2,
@@ -358,14 +374,10 @@ def _gemm2_body_a16w4(
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
         swizzle=True,
-        a_ptr=arg_a,
-        a_num_bytes=(
-            fx.Int64(a_rows) * fx.Int64(c_k_div4) * 4
-            if const_expr(dense)
-            else fx.Int64(0xFFFFFFFF)
-        ),
+        a_ptr=arg_a + fx.Int64(m_row) * fx.Int64(c_k_div4 * 4),
+        a_num_bytes=_a_num_bytes,
         a_load_threads=256,
-        row_base_dwords=lambda row_local: (m_row + row_local) * fx.Int32(c_k_div4),
+        row_base_dwords=lambda row_local: row_local * fx.Int32(c_k_div4),
         dma_cache_mod=b_cache_mod,
         dma_via_vgpr=_is_gfx942,
     )
@@ -397,19 +409,50 @@ def _gemm2_body_a16w4(
 
     _mma = functools.partial(_mma_bf16, mma_atom, _is_gfx942)
 
-    for kt in range_constexpr(K_TILES_TOTAL):
-        base_k = fx.Int32(kt * TILE_K)
-        a_loader.store_tile(base_k)
-        b_raw = [b_loader.load_raw(base_k, c) for c in cols]
-        b_sc = [b_loader.load_scale(base_k, c) for c in cols]
-        gpu.barrier()
-        for ni in range_constexpr(num_acc_n):
+    if const_expr(_is_gfx942 and K_TILES_TOTAL > 1):
+        # Load the next A tile while this one runs its MFMAs, K outermost.
+        a_loader.store_tile(fx.Int32(0))
+        for kt in range_constexpr(K_TILES_TOTAL):
+            base_k = fx.Int32(kt * TILE_K)
+            b_raw = [b_loader.load_raw(base_k, c) for c in cols]
+            b_sc = [b_loader.load_scale(base_k, c) for c in cols]
+            rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                a_nxt = a_loader.issue_tile(fx.Int32((kt + 1) * TILE_K))
             for ku in range_constexpr(k_unroll):
-                bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
-                for mi in range_constexpr(m_repeat):
-                    a8 = a_loader.load(mi, ku)
-                    _mma(accm[mi][ni], a8, bb)
-        gpu.barrier()
+                a_ku = [a_loader.load(mi, ku) for mi in range_constexpr(m_repeat)]
+                for ni in range_constexpr(num_acc_n):
+                    bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        _mma(accm[mi][ni], a_ku[mi], bb)
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                gpu.barrier()
+                a_loader.commit_tile(a_nxt)
+    else:
+        for kt in range_constexpr(K_TILES_TOTAL):
+            base_k = fx.Int32(kt * TILE_K)
+            a_loader.store_tile(base_k)
+            b_raw = [b_loader.load_raw(base_k, c) for c in cols]
+            b_sc = [b_loader.load_scale(base_k, c) for c in cols]
+            gpu.barrier()
+            for ni in range_constexpr(num_acc_n):
+                for ku in range_constexpr(k_unroll):
+                    bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        a8 = a_loader.load(mi, ku)
+                        _mma(accm[mi][ni], a8, bb)
+            gpu.barrier()
+
+    if const_expr(arg_bias is not None):
+        # One bias per lane and 16-column group: every row of the tile belongs to
+        # expert e, and both epilogs apply the routing weight after this.
+        _bias_col = e * fx.Int32(N_OUT) + by_n + n_tile_base + lane_mod_16
+        for ni in range_constexpr(num_acc_n):
+            _b = fx.Float32(_global_f32_at(arg_bias, _bias_col + fx.Int32(ni * 16)))
+            _b4 = Vec.from_elements([_b] * 4, fx.Float32)
+            for mi in range_constexpr(m_repeat):
+                accm[mi][ni].store(Vec(accm[mi][ni].load()) + _b4)
 
     gpu.barrier()
     lds_acc_base_i32 = fx.Int32(fx.ptrtoint(lds_raw_ptr))
@@ -454,17 +497,26 @@ def _gemm2_body_a16w4(
         )
 
 
-def gemm2_a16w4_grid(BM, *, N_OUT, TILE_N, max_m_blocks, persist=False, shared_tiles=0):
+def gemm2_a16w4_grid(
+    BM, *, N_OUT, TILE_N, max_m_blocks, persist=False, shared_tiles=0, num_cu=None
+):
     """Flattened launch grid for a16w4 gemm2.
 
     Non-persistent (default): one CTA per (m-block x n-block) tile over padded
-    ``max_m_blocks``. Persistent: cap to ``min(total_work, NUM_CU)`` CTAs (only when
-    padded work > ``NUM_CU*4``); each CTA loops over its real work-tiles.
+    ``max_m_blocks``. Persistent: cap to ``min(total_work, num_cu)`` CTAs (only when
+    padded work > ``num_cu*4``); each CTA loops over its real work-tiles.
     ``shared_tiles`` adds the shared-expert tiles (``a16w4_shared_tiles``).
+
+    The CU cap is set at launch and does not affect the kernel cache key.
     """
     total_work = int(max_m_blocks) * (N_OUT // TILE_N) + int(shared_tiles)
-    if persist and total_work > NUM_CU * 4:
-        return min(total_work, NUM_CU)
+    if persist and num_cu is None:
+        try:
+            num_cu = get_cu_num()
+        except Exception:  # noqa: BLE001
+            num_cu = DEFAULT_NUM_CU
+    if persist and total_work > num_cu * 4:
+        return min(total_work, num_cu)
     return total_work
 
 
@@ -479,6 +531,7 @@ def compile_gemm2_a16w4_port(
     TILE_N=256,
     TILE_K=256,
     xcd_swizzle=1,
+    num_xcds: int = 8,
     b_cache_mod=2,
     waves_per_eu=None,
     w_dtype="fp4",
@@ -486,12 +539,15 @@ def compile_gemm2_a16w4_port(
     rocm_arch,
     epilog="atomic",
     topk=1,
-    reuse_lds=False,
+    reuse_lds=None,
     use_valid_token_count=False,
     shared_tile_n=None,
     shared_tile_m=None,
     shared_tile_k=None,
     shared_w_dtype="bf16",
+    enable_bias=False,
+    # Each JIT launcher caches compiled HIP handles on its own device.
+    device=None,
 ):
     """a16w4/a16wi4/a16w16 (bf16 intermediate A x mxfp4/int4/bf16 W2) stage2 builder.
 
@@ -502,9 +558,15 @@ def compile_gemm2_a16w4_port(
     min(cumsum[1], M) -- a LocalToken sort pads with token id = real count, which
     is still < M when M is a padded (cudagraph) row count.
 
-    ``xcd_swizzle`` (>0) bijectively round-robins the launch index across the 8 XCDs to
-    balance per-XCD/HBM traffic (gemm2 is HBM-bound), + optional M-group swizzle for
-    per-XCD L2 locality (group = xcd_swizzle m-blocks).
+    The epilog stages its f32 scratch at LDS offset 0, over the A tile, after the
+    K-loop barrier. ``reuse_lds`` sizes the atomic-epilog LDS to that overlap,
+    max(A tile, f32 scratch), instead of their sum; the code and the result are the
+    same, only the occupancy changes. ``None`` (the default) does so on gfx942 for
+    fp4 W2 with the atomic epilog and no shared expert, when it fits the LDS;
+    ``True`` requires it (gfx942 fp4 atomic only); ``False`` keeps the sum.
+
+    The launch index always round-robins across ``num_xcds`` XCDs.
+    ``xcd_swizzle`` (>0) also groups M blocks for L2 locality.
 
     ``shared_tile_n`` adds the optional shared-expert prologue (atomic epilog only).
     ``None`` (the default) keeps the kernel, its name and its launch signature. With a
@@ -518,6 +580,12 @@ def compile_gemm2_a16w4_port(
     output into every token at weight 1.0. The routed tiles follow in their usual
     order. The shared tile is ``shared_tile_m x shared_tile_n x shared_tile_k``; an
     unset value uses the routed BM or TILE_K. The LDS size is the larger of the two.
+
+    ``enable_bias=True`` adds per-expert bias for FP4 weights. The default keeps
+    the kernel, its name and its launch signature. The bias variant takes one more
+    pointer after ``arg_out``: ``arg_bias`` is f32 ``[NE, N_OUT]``, added to the GEMM
+    result before the routing weight. It is not available with the shared-expert
+    prologue.
     """
     assert w_dtype in (
         "fp4",
@@ -530,14 +598,19 @@ def compile_gemm2_a16w4_port(
         )
     if epilog not in ("atomic", "reduce"):
         raise ValueError(f"epilog must be 'atomic' or 'reduce', got {epilog!r}")
-    if reuse_lds and (
-        str(rocm_arch).split(":", 1)[0] != "gfx942"
-        or w_dtype != "fp4"
-        or epilog != "atomic"
-    ):
+    _reuse_qualified = (
+        str(rocm_arch).split(":", 1)[0] == "gfx942"
+        and w_dtype == "fp4"
+        and epilog == "atomic"
+    )
+    if reuse_lds and not _reuse_qualified:
         raise NotImplementedError(
             "LDS reuse is validated only for gfx942 fp4 atomic stage2"
         )
+    if enable_bias and w_dtype != "fp4":
+        raise ValueError("per-expert bias requires FP4 weights")
+    if enable_bias and shared_tile_n is not None:
+        raise NotImplementedError("the shared-expert prologue takes no bias")
     _use_reduce = epilog == "reduce"
     use_valid_token_count = bool(use_valid_token_count and not _use_reduce)
     _topk = int(topk) if _use_reduce else 1
@@ -564,22 +637,25 @@ def compile_gemm2_a16w4_port(
     KH_TILE_BYTES = TILE_K * 2
 
     _a_bytes = BM * KH_TILE_BYTES
-    if _use_reduce:
-        _lds_bytes = max(_a_bytes, BM * TILE_N * 2)
-    elif reuse_lds:
-        _lds_bytes = max(_a_bytes, BM * TILE_N * 4)
-    else:
-        _lds_bytes = _a_bytes + BM * TILE_N * 4
-
-    if reuse_lds:
+    _reuse_bytes = max(_a_bytes, BM * TILE_N * 4)
+    if reuse_lds or (reuse_lds is None and _reuse_qualified and shared_tile_n is None):
         from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
         lds_capacity = get_lds_capacity_bytes(str(rocm_arch))
-        if _lds_bytes > lds_capacity:
+        if reuse_lds is None:
+            reuse_lds = _reuse_bytes <= lds_capacity
+        elif _reuse_bytes > lds_capacity:
             raise NotImplementedError(
-                f"a16w4 gemm2 requires {_lds_bytes} LDS bytes, "
+                f"a16w4 gemm2 requires {_reuse_bytes} LDS bytes, "
                 f"exceeding {rocm_arch} capacity {lds_capacity}"
             )
+    reuse_lds = bool(reuse_lds)
+    if _use_reduce:
+        _lds_bytes = max(_a_bytes, BM * TILE_N * 2)
+    elif reuse_lds:
+        _lds_bytes = _reuse_bytes
+    else:
+        _lds_bytes = _a_bytes + BM * TILE_N * 4
 
     if shared_tile_n is not None:
         assert not _use_reduce, "the shared-expert prologue needs epilog='atomic'"
@@ -613,6 +689,9 @@ def compile_gemm2_a16w4_port(
         _name += f"_bcm{b_cache_mod}"
     if xcd_swizzle > 0:
         _name += f"_xcd{xcd_swizzle}"
+    # Round-robin uses num_xcds even when xcd_swizzle is zero.
+    if num_xcds != 8:
+        _name += f"_nxcd{num_xcds}"
     if waves_per_eu:
         _name += f"_w{waves_per_eu}"
     if persist:
@@ -662,7 +741,7 @@ def compile_gemm2_a16w4_port(
 
         # Bijective XCD round-robin over valid tiles [0, bound) to balance per-XCD/HBM
         # traffic; xcd_swizzle>0 also M-group-swizzles for per-XCD L2 locality.
-        _NXCD = 8
+        _NXCD = num_xcds
         _xq = _udiv(bound, _NXCD)
         _xr = _umod(bound, _NXCD)
         _SW = xcd_swizzle
@@ -710,7 +789,7 @@ def compile_gemm2_a16w4_port(
             )
 
         if const_expr(persist):
-            # Persistent CU-limited grid (~NUM_CU CTAs): each CTA does tile bx_i32 then
+            # Persistent CU-limited grid: each CTA does tile bx_i32 then
             # strides by grid size over [0, bound); _xcd_np maps every visited index, so
             # each tile runs once (same mapping as non-persistent). Loop-top barrier
             # separates the prev tile's epilog LDS from the next tile's A-DMA.
@@ -753,6 +832,148 @@ def compile_gemm2_a16w4_port(
             arg_out,
             value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+    if enable_bias:
+
+        @flyc.kernel(name=f"{_name}_bias", known_block_size=[256, 1, 1])
+        def gemm2_kernel_bias(
+            arg_a: fx.Int64,
+            arg_bq: fx.Int64,
+            arg_bscale: fx.Int64,
+            arg_eids: fx.Int64,
+            arg_cumsum: fx.Int64,
+            arg_stids: fx.Int64,
+            arg_sweights: fx.Int64,
+            i32_M: fx.Int32,
+            i32_max_m_blocks: fx.Int32,
+            arg_out: fx.Int64,
+            arg_bias: fx.Int64,
+        ):
+            if const_expr(reuse_lds):
+                lds_raw_ptr = (
+                    fx.SharedAllocator()
+                    .allocate(fx.Array[fx.Uint8, _lds_bytes, 16])
+                    .peek()
+                    .ptr
+                )
+            else:
+                lds_raw_ptr = (
+                    fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
+                )
+            tx_i32 = fx.Int32(gpu.thread_id("x"))
+            bx_i32 = fx.Int32(gpu.block_id("x"))
+            lane = tx_i32 % 64
+            # v_readfirstlane keeps the wave ID scalar. FlyDSL 0.6 has no
+            # public equivalent in rocdl.__all__.
+            wave = rocdl.readfirstlane(T.i32, tx_i32 // 64)
+            cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
+            total_m_blocks = cumsum0 // fx.Int32(BM)
+            bound = total_m_blocks * fx.Int32(_num_n_blocks)
+            row_limit = i32_M
+            if const_expr(use_valid_token_count):
+                valid_tokens = _global_i32_at(arg_cumsum, fx.Int32(1))
+                row_limit = (valid_tokens < i32_M).select(valid_tokens, i32_M)
+
+            # Bijective XCD round-robin over valid tiles [0, bound) to balance per-XCD/HBM
+            # traffic; xcd_swizzle>0 also M-group-swizzles for per-XCD L2 locality.
+            _NXCD = num_xcds
+            _xq = _udiv(bound, _NXCD)
+            _xr = _umod(bound, _NXCD)
+            _SW = xcd_swizzle
+
+            def _xcd_np(pid):
+                xc = _umod(pid, _NXCD)
+                wgid = xc * _xq + fx.min(xc, _xr) + _udiv(pid, _NXCD)
+                if const_expr(_SW > 0):
+                    _ng = fx.Int32(_SW * _num_n_blocks)
+                    group_id = wgid // _ng
+                    first_pid_m = group_id * fx.Int32(_SW)
+                    remaining_m = total_m_blocks - first_pid_m
+                    group_size_m = fx.min(remaining_m, fx.Int32(_SW))
+                    wig = wgid % _ng
+                    m_block = first_pid_m + (wig % group_size_m)
+                    n_block = wig // group_size_m
+                    wgid = m_block * fx.Int32(_num_n_blocks) + n_block
+                return wgid
+
+            def _run_tile(tile):
+                _gemm2_body_a16w4(
+                    lds_raw_ptr,
+                    arg_a,
+                    arg_bq,
+                    arg_bscale,
+                    arg_eids,
+                    arg_stids,
+                    arg_sweights,
+                    arg_out,
+                    tile,
+                    lane,
+                    wave,
+                    row_limit,
+                    BM=BM,
+                    TILE_N=TILE_N,
+                    TILE_K=TILE_K,
+                    N_OUT=N_OUT,
+                    INTER=_K,
+                    NE=NE,
+                    b_cache_mod=b_cache_mod,
+                    w_dtype=w_dtype,
+                    rocm_arch=rocm_arch,
+                    use_reduce=_use_reduce,
+                    topk=_topk,
+                    arg_bias=arg_bias,
+                )
+
+            if const_expr(persist):
+                # Persistent CU-limited grid (~NUM_CU CTAs): each CTA does tile bx_i32 then
+                # strides by grid size over [0, bound); _xcd_np maps every visited index, so
+                # each tile runs once (same mapping as non-persistent). Loop-top barrier
+                # separates the prev tile's epilog LDS from the next tile's A-DMA.
+                grid_nb = fx.Int32(gpu.grid_dim.x)
+                if bx_i32 < bound:
+                    _run_tile(_xcd_np(bx_i32))
+                for iv in range(bx_i32 + grid_nb, bound, gpu.grid_dim.x):
+                    gpu.barrier()
+                    _run_tile(_xcd_np(fx.Int32(iv)))
+            else:
+                if bx_i32 < bound:
+                    _run_tile(_xcd_np(bx_i32))
+
+        @flyc.jit
+        def launch_gemm2_bias(
+            arg_a: fx.Int64,
+            arg_bq: fx.Int64,
+            arg_bscale: fx.Int64,
+            arg_eids: fx.Int64,
+            arg_cumsum: fx.Int64,
+            arg_stids: fx.Int64,
+            arg_sweights: fx.Int64,
+            i32_M: fx.Int32,
+            i32_max_m_blocks: fx.Int32,
+            i32_grid: fx.Int32,
+            arg_out: fx.Int64,
+            arg_bias: fx.Int64,
+            stream: fx.Stream,
+        ):
+            grid_x = fx.Int64(i32_grid)
+            gemm2_kernel_bias(
+                arg_a,
+                arg_bq,
+                arg_bscale,
+                arg_eids,
+                arg_cumsum,
+                arg_stids,
+                arg_sweights,
+                i32_M,
+                i32_max_m_blocks,
+                arg_out,
+                arg_bias,
+                value_attrs=(
+                    {"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None
+                ),
+            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+        return launch_gemm2_bias
 
     if shared_tile_n is None:
         return launch_gemm2
@@ -809,7 +1030,7 @@ def compile_gemm2_a16w4_port(
         sh_tiles = ((i32_M + fx.Int32(SH_BM - 1)) // fx.Int32(SH_BM)) * fx.Int32(SH_NB)
         total = sh_tiles + bound
 
-        _NXCD = 8
+        _NXCD = num_xcds
         _xq = _udiv(bound, _NXCD)
         _xr = _umod(bound, _NXCD)
         _SW = xcd_swizzle
