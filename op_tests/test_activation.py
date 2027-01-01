@@ -786,7 +786,8 @@ quant_cols = [
 df = []
 for dtype in args.dtype:
     for m in args.m:
-        for n in args.n:
+        # 9216: d = 4608 is not a power of two and needs 32-element threads.
+        for n in [*args.n, 9216]:
             for gs in [64, 128]:
                 d = n // 2
                 if d >= gs and d % gs == 0:
