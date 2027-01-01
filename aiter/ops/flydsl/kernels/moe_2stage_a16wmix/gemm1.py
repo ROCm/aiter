@@ -9,7 +9,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.act import (
     clamp_gate_up,
@@ -17,7 +17,11 @@ from aiter.ops.flydsl.kernels.act import (
     silu_mul_batch,
     situ_params,
 )
-from aiter.ops.flydsl.kernels.mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
+from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
+    _global_f32_at,
+    lds_typed_ptr,
+    lds_vec_load,
+)
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
 
 from .utils import (
@@ -28,6 +32,8 @@ from .utils import (
     _umod,
     make_a_loader,
     make_b_loader,
+    rows_in_tile,
+    xcd_tile_map,
 )
 
 # =============================================================================
@@ -66,6 +72,7 @@ def _gemm1_body_a16w4(
     rocm_arch="",
     prefetch=1,
     dense=False,
+    arg_bias=None,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W) fused stage1 gemm1 body.
 
@@ -77,6 +84,10 @@ def _gemm1_body_a16w4(
     and the output row are the token (rows 0 .. i32_ntok - 1). ``arg_bq`` is the W1 of
     that expert and ``arg_out`` is its bf16 ``[i32_ntok, inter_dim]`` intermediate. The
     body does not read ``arg_eids``, ``arg_mind`` or ``arg_cumsum``.
+
+    ``arg_bias`` (optional) is the per-expert f32 bias ``[NE, 2*inter_dim]`` in logical
+    order (gate columns, then up columns) for either ``w_layout``. It is added to the
+    gate and up sums before the activation.
     """
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
     N_OUT = 2 * INTER
@@ -105,7 +116,8 @@ def _gemm1_body_a16w4(
     a_load_threads = num_n_waves * 64
     k_blocks16 = KH_TILE_BYTES // 16
     # Software pipeline (aiter-aligned): A-LDS double-buffered (tile K+1 DMA -> pong while
-    # K reads ping); B + B-scale for K+1 issued before K's MFMA to stay in flight. A-DMA
+    # K reads ping); B + B-scale for K+1 issued before K's MFMA to stay in flight. gfx942
+    # loads A for K+1 into registers instead and writes it to pong after K's MFMAs. A-DMA
     # completes on lgkmcnt, so only rocdl.s_waitcnt(lgkmcnt=0) + one barrier gate the ds_read.
     _PIPE = K_TILES_TOTAL > 1
     A_LDS_STAGES = 2 if _PIPE else 1
@@ -145,23 +157,27 @@ def _gemm1_body_a16w4(
         b_cache_mod=b_cache_mod,
         rocm_arch=rocm_arch,
     )
-    # Intermediate [sorted_size, inter] bf16: num_records = cumsum0*inter*2, so masked
-    # (clamped) stores land OOB. KEPT RAW: the output resource + masked buffer_store need a
-    # dynamic (runtime cumsum0) num_records and per-store predication; the fx.copy layout
-    # API does not express the masked scalar scatter this epilogue relies on.
+    # Intermediate [sorted_size, inter] bf16. The resource starts at this m-block's first
+    # row (64-bit base) and covers its rows below cumsum0, so store offsets stay below
+    # BM*inter*2 bytes and masked stores (offset 0x7FFFFFFF) land OOB. A resource at the
+    # buffer start overflows the 32-bit offset and truncates num_records past 4 GiB.
+    # KEPT RAW: buffer_store predicates each scalar store with an out-of-range offset
+    # (mask=), without a branch. _reduce_bf16_epilog in gemm2 stores with fx.copy under a
+    # runtime ``if`` instead; the two forms have not been compared for this kernel.
     if const_expr(dense):
         _out_rows = i32_ntok
     else:
         _out_rows = _global_i32_at(arg_cumsum, fx.Int32(0))
+    _tile_rows = rows_in_tile(_out_rows, bx_m, BM)
     out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-        _raw(fx.Int64(arg_out)),
-        num_records_bytes=_raw(fx.Int64(_out_rows) * fx.Int64(INTER * 2)),
+        _raw(arg_out + fx.Int64(bx_m) * fx.Int64(INTER * 2)),
+        num_records_bytes=_raw(fx.Int64(_tile_rows) * fx.Int64(INTER * 2)),
     )
 
     # ---- A path (shared with gemm2, see utils.make_a_loader) -------------------
     # a_load_threads (256 at k_wave=1) cooperatively stage one k-group's BM x TILE_K bf16
-    # tile into LDS; stage1's A-LDS is carved into k_wave groups x 2 pipeline slots, and
-    # is NOT XOR-swizzled (its DMA source is already conflict-free).
+    # tile into LDS; stage1's A-LDS is carved into k_wave groups x 2 pipeline slots. It is
+    # XOR-swizzled on gfx942 when k_blocks16 is a power of two, and linear otherwise.
     c_k_div4 = (K * elem_bytes) // 4
 
     def _a_row_base_dwords(row_local):
@@ -190,7 +206,7 @@ def _gemm1_body_a16w4(
         k_blocks16=k_blocks16,
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
-        swizzle=False,
+        swizzle=_is_gfx942 and (k_blocks16 & (k_blocks16 - 1)) == 0,
         a_ptr=arg_x,
         a_num_bytes=fx.Int64(i32_ntok) * fx.Int64(c_k_div4) * 4,
         a_load_threads=a_load_threads,
@@ -219,7 +235,10 @@ def _gemm1_body_a16w4(
             # a SHARED dword (np = 0 gate / 1 up). K indexing is unchanged vs standard
             # (verified byte-identical; only the N term differs). mxfp4 only.
             n0_local = col_blk // fx.Int32(16)
-            blk_gate = e * fx.Int32(N_OUT // 16) + n0_local * fx.Int32(2)
+            if const_expr(b_loader.w_per_expert_base):
+                blk_gate = n0_local * fx.Int32(2)
+            else:
+                blk_gate = e * fx.Int32(N_OUT // 16) + n0_local * fx.Int32(2)
             scale_mni = e * fx.Int32(N_OUT // 32) + n0_local
             cols_gate.append(
                 _BCol(blk_gate, lane_mod_16, sc_blk=scale_mni, sc_pack=fx.Int32(0))
@@ -293,6 +312,21 @@ def _gemm1_body_a16w4(
                     _mma(acc_gate[mi][ni], a8, gb)
                     _mma(acc_up[mi][ni], a8, ub)
 
+    def compute_tile_lds(b_tile, read_slot):
+        # gfx942: K outermost, each A fragment read from LDS right before its MFMAs.
+        g_raw, u_raw, g_sc, u_sc = b_tile
+        for ku in range_constexpr(k_unroll):
+            a_ku = [
+                a_loader.load(mi, ku, slot=read_slot)
+                for mi in range_constexpr(m_repeat)
+            ]
+            for ni in range_constexpr(num_acc_n):
+                gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
+                ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
+                for mi in range_constexpr(m_repeat):
+                    _mma(acc_gate[mi][ni], a_ku[mi], gb)
+                    _mma(acc_up[mi][ni], a_ku[mi], ub)
+
     # ---- main K loop (ISA-aligned software pipeline) --------------------------
     # k-group global K base = wave_k_id * klen (0 at k_wave=1). Loop runs K_TILES_TOTAL.
     if const_expr(k_wave > 1):
@@ -316,15 +350,24 @@ def _gemm1_body_a16w4(
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()  # single barrier: A(kt) visible before ds_read
             # Phase-separated: read resident A-LDS, THEN issue kt+1's A-DMA + B/B-scale
-            # so they overlap the MFMA cluster.
-            a_frags = preload_a(cur_slot)
+            # so they overlap the MFMA cluster. gfx942 reads A inside the cluster and
+            # writes kt+1 to LDS after it.
+            if const_expr(not _is_gfx942):
+                a_frags = preload_a(cur_slot)
             if const_expr(kt + 1 < K_TILES_TOTAL):
-                a_loader.store_tile(
-                    k_base + fx.Int32((kt + 1) * TILE_K), slot=(kt + 1) % A_LDS_STAGES
-                )
-                b_nxt = load_b_tile(k_base + fx.Int32((kt + 1) * TILE_K))
-            compute_tile(b_cur, a_frags)
+                _k_nxt = k_base + fx.Int32((kt + 1) * TILE_K)
+                if const_expr(_is_gfx942):
+                    a_nxt = a_loader.issue_tile(_k_nxt)
+                else:
+                    a_loader.store_tile(_k_nxt, slot=(kt + 1) % A_LDS_STAGES)
+                b_nxt = load_b_tile(_k_nxt)
+            if const_expr(_is_gfx942):
+                compute_tile_lds(b_cur, cur_slot)
+            else:
+                compute_tile(b_cur, a_frags)
             if const_expr(kt + 1 < K_TILES_TOTAL):
+                if const_expr(_is_gfx942):
+                    a_loader.commit_tile(a_nxt, slot=(kt + 1) % A_LDS_STAGES)
                 b_cur = b_nxt
     else:
         # gfx942 MXFP4 deep pipeline (prefetch=P>1). store_tile's VGPR staging waits
@@ -423,6 +466,18 @@ def _gemm1_body_a16w4(
     # tokens) masked out; for k_wave>1 only the primary k-group (wave_k_id==0) writes.
     if const_expr(k_wave > 1):
         _is_primary = wave_k_id == fx.Int32(0)
+    if const_expr(arg_bias is not None):
+        # One gate and one up bias per lane and 16-column group: every row of the
+        # tile belongs to expert e.
+        _bias_row = e * fx.Int32(N_OUT)
+        bias_gate = [
+            fx.Float32(_global_f32_at(arg_bias, _bias_row + col_g_list[ni]))
+            for ni in range_constexpr(num_acc_n)
+        ]
+        bias_up = [
+            fx.Float32(_global_f32_at(arg_bias, _bias_row + inter_i32 + col_g_list[ni]))
+            for ni in range_constexpr(num_acc_n)
+        ]
     for mi in range_constexpr(m_repeat):
         for ii in range_constexpr(4):
             row_in_tile = fx.Int32(mi * 16) + lane_div_16 * fx.Int32(4) + fx.Int32(ii)
@@ -438,6 +493,9 @@ def _gemm1_body_a16w4(
             for ni in range_constexpr(num_acc_n):
                 g = fx.Float32(fx.Vector(fx.memref_load_vec(acc_gate[mi][ni]))[ii])
                 u = fx.Float32(fx.Vector(fx.memref_load_vec(acc_up[mi][ni]))[ii])
+                if const_expr(arg_bias is not None):
+                    g = g + bias_gate[ni]
+                    u = u + bias_up[ni]
                 if const_expr(activation_bf16):
                     g = g.to(fx.BFloat16).to(fx.Float32)
                     u = u.to(fx.BFloat16).to(fx.Float32)
@@ -449,7 +507,7 @@ def _gemm1_body_a16w4(
                 else:
                     y = gate_up_act(act, [g], [u], situ)[0]
                 yb = y.to(fx.BFloat16)
-                out_idx = sorted_row * inter_i32 + col_g_list[ni]
+                out_idx = row_in_tile * inter_i32 + col_g_list[ni]
                 buffer_ops.buffer_store(yb, _raw(out_rsrc), _raw(out_idx), mask=valid)
 
 
@@ -500,6 +558,7 @@ def compile_gemm1_a16w4_port(
     act="silu",
     b_cache_mod=2,
     xcd_swizzle=0,
+    num_xcds: int = 8,
     waves_per_eu=None,
     w_dtype="fp4",
     w_layout="standard",
@@ -512,6 +571,9 @@ def compile_gemm1_a16w4_port(
     shared_tile_k=None,
     shared_k_wave=None,
     shared_w_dtype="bf16",
+    enable_bias=False,
+    # Each JIT launcher caches compiled HIP handles on its own device.
+    device=None,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W1) fused stage1 builder.
 
@@ -550,6 +612,13 @@ def compile_gemm1_a16w4_port(
     unset value uses the routed BM, TILE_K or k_wave. The routed tiles follow in their
     usual order. The LDS size is the larger of the two bodies. The grid is
     ``gemm1_a16w4_grid(..., shared_tiles=...)``.
+
+    ``enable_bias=True`` adds per-expert bias for FP4 weights. The default keeps
+    the kernel, its name and its launch signature. The bias variant takes one more
+    pointer after ``arg_out``: ``arg_bias`` is f32 ``[NE, 2*D_INTER]`` in logical order
+    (gate columns, then up columns) for either ``w_layout``, added to the gate and up
+    sums before the activation. It is not available with ``silu_clamped`` or with the
+    shared-expert prologue.
     """
     assert w_dtype in (
         "fp4",
@@ -623,11 +692,19 @@ def compile_gemm1_a16w4_port(
     ), f"unsupported a16w4 gemm1 activation: {act!r}"
     if activation_bf16 and act != "silu_clamped":
         raise ValueError("activation_bf16 requires act='silu_clamped'")
+    if enable_bias and w_dtype != "fp4":
+        raise ValueError("per-expert bias requires FP4 weights")
+    if enable_bias and act == "silu_clamped":
+        raise ValueError("silu_clamped takes no bias")
+    if enable_bias and shared_tile_n is not None:
+        raise NotImplementedError("the shared-expert prologue takes no bias")
     _act_tag = "" if act == "silu" else f"_{act}"
     if activation_bf16:
         _act_tag += "_abf16"
     _bcm_tag = "" if b_cache_mod == 2 else f"_bcm{b_cache_mod}"
     _xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
+    if xcd_swizzle > 0 and num_xcds != 8:
+        _xcd_tag += f"_nxcd{num_xcds}"
     _wpe_tag = f"_w{waves_per_eu}" if waves_per_eu else ""
     _wd_tag = "" if w_dtype == "fp4" else f"_{w_dtype}"
     _wl_tag = "" if w_layout == "standard" else f"_{w_layout}"
@@ -702,23 +779,8 @@ def compile_gemm1_a16w4_port(
         # Bijective XCD round-robin over valid tiles [0, bound) to balance per-XCD/HBM
         # weight-load traffic; xcd_swizzle>0 also M-group-swizzles for per-XCD L2
         # locality (group = xcd_swizzle m-blocks). No-op at 0.
-        _NXCD = 8
-        _xq = _udiv(bound, _NXCD)
-        _xr = _umod(bound, _NXCD)
         _SW = xcd_swizzle
-
-        def _xcd(pid):
-            xc = _umod(pid, _NXCD)
-            wgid = xc * _xq + fx.min(xc, _xr) + _udiv(pid, _NXCD)
-            _ng = fx.Int32(_SW * NUM_N_BLOCKS)
-            group_id = wgid // _ng
-            first_pid_m = group_id * fx.Int32(_SW)
-            remaining_m = total_m_blocks - first_pid_m
-            group_size_m = fx.min(remaining_m, fx.Int32(_SW))
-            wig = wgid % _ng
-            m_block = first_pid_m + (wig % group_size_m)
-            n_block = wig // group_size_m
-            return m_block * fx.Int32(NUM_N_BLOCKS) + n_block
+        _xcd = xcd_tile_map(bound, total_m_blocks, NUM_N_BLOCKS, _SW, num_xcds)
 
         if bx_i32 < bound:
             if const_expr(_SW > 0):
@@ -801,6 +863,139 @@ def compile_gemm1_a16w4_port(
             value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    # FlyDSL >= 0.5.5 (new LLVM) regresses this kernel ~6%; the reverse local
+    # assignment order in the greedy allocator recovers it.
+    launch_gemm1.compile_hints = {
+        "llvm_options": {"greedy-reverse-local-assignment": True},
+    }
+
+    if enable_bias:
+
+        @flyc.kernel(
+            name=f"gemm1_a16w4_port_{name_suffix}_bias", known_block_size=[256, 1, 1]
+        )
+        def gemm1_kernel_bias(
+            arg_x: fx.Int64,
+            arg_bq: fx.Int64,
+            arg_bscale: fx.Int64,
+            arg_eids: fx.Int64,
+            arg_cumsum: fx.Int64,
+            arg_mind: fx.Int64,
+            i32_ntok: fx.Int32,
+            f32_situ_beta: fx.Float32,
+            f32_situ_beta_rcp: fx.Float32,
+            f32_situ_linbeta: fx.Float32,
+            f32_situ_linbeta_rcp: fx.Float32,
+            f32_swiglu_limit: fx.Float32,
+            arg_out: fx.Int64,
+            arg_bias: fx.Int64,
+        ):
+            lds_raw_ptr = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
+            tx_i32 = fx.Int32(gpu.thread_id("x"))
+            bx_i32 = fx.Int32(gpu.block_id("x"))
+            lane = tx_i32 % 64
+            # v_readfirstlane keeps the wave ID scalar. FlyDSL 0.6 has no
+            # public equivalent in rocdl.__all__.
+            wave = rocdl.readfirstlane(T.i32, tx_i32 // 64)
+            cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
+            total_m_blocks = cumsum0 // fx.Int32(BM)
+            bound = total_m_blocks * fx.Int32(NUM_N_BLOCKS)
+
+            # Bijective XCD round-robin over valid tiles [0, bound) to balance per-XCD/HBM
+            # weight-load traffic; xcd_swizzle>0 also M-group-swizzles for per-XCD L2
+            # locality (group = xcd_swizzle m-blocks). No-op at 0.
+            _SW = xcd_swizzle
+            _xcd = xcd_tile_map(bound, total_m_blocks, NUM_N_BLOCKS, _SW, num_xcds)
+
+            if bx_i32 < bound:
+                if const_expr(_SW > 0):
+                    _tile = _xcd(bx_i32)
+                else:
+                    _tile = bx_i32
+                # Runtime activation scalars. SiLU uses only neg_clamp_limit
+                # (+inf is a no-op, matching runtime_swiglu_limit).
+                _situ = situ_params(
+                    f32_situ_beta,
+                    f32_situ_beta_rcp,
+                    f32_situ_linbeta,
+                    f32_situ_linbeta_rcp,
+                    f32_swiglu_limit,
+                )
+                _gemm1_body_a16w4(
+                    lds_raw_ptr,
+                    arg_x,
+                    arg_bq,
+                    arg_bscale,
+                    arg_eids,
+                    arg_mind,
+                    arg_cumsum,
+                    arg_out,
+                    _tile,
+                    lane,
+                    wave,
+                    i32_ntok,
+                    _situ,
+                    BM=BM,
+                    TILE_N=TILE_N,
+                    TILE_K=TILE_K,
+                    K=_K,
+                    INTER=_INTER,
+                    NE=NE,
+                    TOPK=TOPK,
+                    act=act,
+                    b_cache_mod=b_cache_mod,
+                    w_dtype=w_dtype,
+                    w_layout=w_layout,
+                    k_wave=k_wave,
+                    activation_bf16=activation_bf16,
+                    rocm_arch=rocm_arch,
+                    prefetch=prefetch,
+                    arg_bias=arg_bias,
+                )
+
+        @flyc.jit
+        def launch_gemm1_bias(
+            arg_x: fx.Int64,
+            arg_bq: fx.Int64,
+            arg_bscale: fx.Int64,
+            arg_eids: fx.Int64,
+            arg_cumsum: fx.Int64,
+            arg_mind: fx.Int64,
+            i32_ntok: fx.Int32,
+            i32_grid: fx.Int32,
+            f32_situ_beta: fx.Float32,
+            f32_situ_beta_rcp: fx.Float32,
+            f32_situ_linbeta: fx.Float32,
+            f32_situ_linbeta_rcp: fx.Float32,
+            f32_swiglu_limit: fx.Float32,
+            arg_out: fx.Int64,
+            arg_bias: fx.Int64,
+            stream: fx.Stream,
+        ):
+            grid_x = fx.Int64(i32_grid)
+            gemm1_kernel_bias(
+                arg_x,
+                arg_bq,
+                arg_bscale,
+                arg_eids,
+                arg_cumsum,
+                arg_mind,
+                i32_ntok,
+                f32_situ_beta,
+                f32_situ_beta_rcp,
+                f32_situ_linbeta,
+                f32_situ_linbeta_rcp,
+                f32_swiglu_limit,
+                arg_out,
+                arg_bias,
+                value_attrs=(
+                    {"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None
+                ),
+            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+        launch_gemm1_bias.compile_hints = launch_gemm1.compile_hints
+        return launch_gemm1_bias
+
     if shared_tile_n is None:
         return launch_gemm1
 
@@ -855,7 +1050,7 @@ def compile_gemm1_a16w4_port(
         cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
         total_m_blocks = cumsum0 // fx.Int32(BM)
         bound = total_m_blocks * fx.Int32(NUM_N_BLOCKS)
-        _NXCD = 8
+        _NXCD = num_xcds
         _xq = _udiv(bound, _NXCD)
         _xr = _umod(bound, _NXCD)
         _SW = xcd_swizzle

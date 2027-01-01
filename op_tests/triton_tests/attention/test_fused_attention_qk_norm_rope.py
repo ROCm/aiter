@@ -26,7 +26,7 @@ requires_gfx950 = pytest.mark.skipif(
 ROWS = [1, 64, 1024, 12288, 14336, 16384, 24576, 28672, 32768]
 
 
-def _make_inputs(rows: int):
+def generate_inputs(rows: int):
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(rows)
     packed = (
@@ -93,7 +93,7 @@ def _reference(packed, q_norm, k_norm, positions, cos_sin_cache):
 @pytest.mark.parametrize("rows", ROWS)
 @requires_gfx950
 def test_matches_reference(rows):
-    inputs = _make_inputs(rows)
+    inputs = generate_inputs(rows)
     ok, reason = fused_attention_qk_norm_rope_supported(*inputs)
     if not ok:
         # Fail closed: an unsupported call means the native path runs instead.

@@ -10,7 +10,8 @@
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
-        "TILE_MAJOR": true
+        "TILE_MAJOR": true,
+        "TILE_MAJOR_INTERLEAVED": true
     },
     "any": {
         "BLOCK_SIZE_M": 64,

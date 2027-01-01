@@ -106,7 +106,8 @@ def _batched_gemm_bf16_kernel(
     TILE_MAJOR: the grid is (tiles, B) instead of (B, tiles), so that
     neighbouring programs write neighbouring tiles of one batch. The batch
     offset goes into the base pointers and the tile offsets are int32 (the
-    wrapper checks that they fit), and an even M and N use an unmasked store.
+    wrapper checks that they fit). The tile-major store is unmasked only when
+    M is divisible by BLOCK_SIZE_M and N is divisible by BLOCK_SIZE_N.
     """
 
     tl.assume(stride_ab > 0)
