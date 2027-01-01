@@ -86,7 +86,8 @@ def compile_gemm_fp8_blockscale_gfx942(
     The interface is the gfx950 8-wave kernel's: ``launch_gemm(A, B, C, scaleA,
     scaleB, M, stream)`` takes A[M, K] and B (plain [N, K] or
     shuffle_weight(B, (16, 16))) as FP8 bytes, C[M, N] in BF16 or FP16, and
-    FP32 ScaleA[K/128, M] and ScaleB[ceil(N/128), K/128], all contiguous. The
+    FP32 ScaleA[K/128, M] and ScaleB[ceil(N/128), K/128], all contiguous but a
+    plain B, whose row stride is read at run time and may exceed K. The
     kernel rebases A, B and C per tile in i64; C's dtype selects the epilogue.
     """
     assert (TILE_M, TILE_N, TILE_K) == (256, 256, 128)
@@ -153,6 +154,7 @@ def compile_gemm_fp8_blockscale_gfx942(
         argScaleA: fx.Tensor,
         argScaleB: fx.Tensor,
         M: fx.Int32,
+        b_row_stride: fx.Int32,
     ):
         tid = fx.thread_idx.x
         lane_id = tid % 64
@@ -178,10 +180,12 @@ def compile_gemm_fp8_blockscale_gfx942(
             fx.make_view(a_iter, fx.make_layout(TILE_M * K, 1)),
             num_records_bytes=a_rows * K,
         )
-        b_iter = fx.add_offset(fx.get_iter(argB), fx.Int64(col_base) * K)
+        if const_expr(preshuffle_b):
+            b_row_stride = K
+        b_iter = fx.add_offset(fx.get_iter(argB), fx.Int64(col_base) * b_row_stride)
         b_rsrc = _buffer_resource(
-            fx.make_view(b_iter, fx.make_layout(TILE_N * K, 1)),
-            num_records_bytes=b_rows * K,
+            fx.make_view(b_iter, fx.make_layout(TILE_N * b_row_stride, 1)),
+            num_records_bytes=(b_rows - 1) * b_row_stride + K,
         )
         c_iter = fx.add_offset(fx.get_iter(argC), fx.Int64(row_base) * N)
         c_store_rsrc = _buffer_resource(
@@ -219,7 +223,10 @@ def compile_gemm_fp8_blockscale_gfx942(
                 wave_id // 2 * 16 + lane_id % 16, wave_id % 2 * 4 + lane_id // 16
             )
         else:
-            b_src_offsets = a_src_offsets
+            b_src_offsets = [
+                (a_lane_row + packet * PACKET_ROWS) * b_row_stride + a_lane_chunk * 16
+                for packet in range_constexpr(NUM_PACKETS)
+            ]
             ldsB_wr = ldsA_wr
         # MFMA operand rows: lane_id % 16 selects the row, lane_id // 16 the
         # 16-byte chunk of each 64-byte K half. A and B share this K order,
@@ -637,7 +644,11 @@ def compile_gemm_fp8_blockscale_gfx942(
         # Keep the dequant FMAs scalar: v_pk_fma_f32 pairs would break the
         # one-FMA-per-MFMA interleave.
         value_attrs = {"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]}
-        gemm_kernel(A, B, C, scaleA, scaleB, M, value_attrs=value_attrs).launch(
+        # Next to M in the kernarg segment, so that reading it adds no load.
+        b_row_stride = fx.Int32(fx.get_scalar(B.stride[0]))
+        gemm_kernel(
+            A, B, C, scaleA, scaleB, M, b_row_stride, value_attrs=value_attrs
+        ).launch(
             grid=(ceildiv(M, TILE_M) * ceildiv(N, TILE_N), 1, 1),
             block=(512, 1, 1),
             stream=stream,
