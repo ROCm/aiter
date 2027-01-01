@@ -185,6 +185,57 @@ def hipb_findallsols(
     )
 
 
+@compile_ops("module_hipbsolgemm", fc_name="hipb_heuristic_sol", develop=True)
+def _hipb_heuristic_sol(
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    result: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    scaleA: torch.Tensor | None = None,
+    scaleB: torch.Tensor | None = None,
+    scaleC: torch.Tensor | None = None,
+    bpreshuffle: bool = False,
+    use_gelu: bool = False,
+    scaleA_mode: int | None = None,
+    scaleB_mode: int | None = None,
+) -> list[int]: ...
+
+
+def hipb_heuristic_sol(
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    scaleA: torch.Tensor | None = None,
+    scaleB: torch.Tensor | None = None,
+    scaleC: torch.Tensor | None = None,
+    bpreshuffle: bool = False,
+    use_gelu: bool = False,
+    scaleA_mode: int | None = None,
+    scaleB_mode: int | None = None,
+) -> int | None:
+    """hipBLASLt's own pick (what ``hipb_mm(solution_index=-1)`` runs) as a solution
+    index, for the same arguments as ``hipb_findallsols``; None if it has none."""
+    out_dtype = out_dtype if out_dtype is not None else mat1.dtype
+    result = torch.empty(
+        (mat1.size(0), mat2.size(1)), dtype=out_dtype, device=mat1.device
+    )
+    sols = _hipb_heuristic_sol(
+        mat1,
+        mat2,
+        result,
+        bias,
+        scaleA,
+        scaleB,
+        scaleC,
+        bpreshuffle,
+        use_gelu,
+        scaleA_mode,
+        scaleB_mode,
+    )
+    return sols[0] if sols else None
+
+
 @compile_ops("module_hipbsolgemm")
 def getHipblasltKernelName() -> None: ...
 

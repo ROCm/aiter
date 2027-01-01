@@ -181,7 +181,8 @@ std::vector<int> hipblasLtMatmul_findallsols_wrapper(hipblasLtHandle_t handle,
                                                      bool bpreshuffle,
                                                      bool use_gelu,
                                                      hipblasLtMatmulMatrixScale_t scaleA_mode,
-                                                     hipblasLtMatmulMatrixScale_t scaleB_mode)
+                                                     hipblasLtMatmulMatrixScale_t scaleB_mode,
+                                                     bool heuristic_only = false)
 {
     int flag{0};
     hipblasLtMatrixLayout_t matA, matB, matC;
@@ -273,19 +274,35 @@ std::vector<int> hipblasLtMatmul_findallsols_wrapper(hipblasLtHandle_t handle,
     // CHECK_HIPBLAS_ERROR(hipblasLtMatmulAlgoGetHeuristic(
     //     handle, matmul, matA, matB, matC, matC,
     //     preference, 10, heuristicResult.data(), &returnedAlgoCount));
-    std::vector<hipblasLtMatmulHeuristicResult_t> heuristicResult;
-    CHECK_HIPBLAS_ERROR(hipblaslt_ext::getAllAlgos(handle,
-                                                   hipblaslt_ext::GemmType::HIPBLASLT_GEMM,
-                                                   op_A,
-                                                   op_B,
-                                                   intype,
-                                                   intype,
-                                                   outtype,
-                                                   outtype,
-                                                   HIPBLAS_COMPUTE_32F,
-                                                   heuristicResult));
-
     std::vector<int> algoIndex;
+    if(heuristic_only)
+    {
+        // hipBLASLt's own pick: what hipb_mm(solution_index=-1) runs, as a solution index.
+        // A failed query (e.g. no kernel for this problem type) returns no index, not an exit.
+        hipblasLtMatmulHeuristicResult_t pick;
+        int returned = 0;
+        if(hipblasLtMatmulAlgoGetHeuristic(
+               handle, matmul, matA, matB, matC, matC, preference, 1, &pick, &returned) ==
+               HIPBLAS_STATUS_SUCCESS &&
+           returned > 0)
+            algoIndex.push_back(hipblaslt_ext::getIndexFromAlgo(pick.algo));
+    }
+    std::vector<hipblasLtMatmulHeuristicResult_t> heuristicResult;
+    // With heuristic_only the list stays empty, so the loop below adds nothing.
+    if(!heuristic_only)
+    {
+        CHECK_HIPBLAS_ERROR(hipblaslt_ext::getAllAlgos(handle,
+                                                       hipblaslt_ext::GemmType::HIPBLASLT_GEMM,
+                                                       op_A,
+                                                       op_B,
+                                                       intype,
+                                                       intype,
+                                                       outtype,
+                                                       outtype,
+                                                       HIPBLAS_COMPUTE_32F,
+                                                       heuristicResult));
+    }
+
     int returned_algo_count = heuristicResult.size();
     // for (int i = 0; i < returnedAlgoCount; i++) {
     for(int i = 0; i < returned_algo_count; i++)
@@ -1584,17 +1601,19 @@ void hipb_mm(const aiter_tensor_t& mat1,
 // find all hipblas solutions and return them to python land
 // Torch-free: `result` is a caller-allocated scratch matrix (aiter/ops/gradlib.py)
 // used only to shape the heuristic search; its dtype carries the requested out type.
-std::vector<int> hipb_findallsols(const aiter_tensor_t& mat1,
-                                  const aiter_tensor_t& mat2,
-                                  aiter_tensor_t& result,
-                                  std::optional<aiter_tensor_t> bias,
-                                  std::optional<aiter_tensor_t> scaleA,
-                                  std::optional<aiter_tensor_t> scaleB,
-                                  std::optional<aiter_tensor_t> scaleC,
-                                  bool bpreshuffle,
-                                  bool use_gelu,
-                                  std::optional<int64_t> scaleA_mode,
-                                  std::optional<int64_t> scaleB_mode)
+// heuristic_only: hipBLASLt's own pick only (hipb_heuristic_sol), else every solution.
+static std::vector<int> hipb_findsols(const aiter_tensor_t& mat1,
+                                      const aiter_tensor_t& mat2,
+                                      aiter_tensor_t& result,
+                                      std::optional<aiter_tensor_t> bias,
+                                      std::optional<aiter_tensor_t> scaleA,
+                                      std::optional<aiter_tensor_t> scaleB,
+                                      std::optional<aiter_tensor_t> scaleC,
+                                      bool bpreshuffle,
+                                      bool use_gelu,
+                                      std::optional<int64_t> scaleA_mode,
+                                      std::optional<int64_t> scaleB_mode,
+                                      bool heuristic_only)
 {
     aiter_detail::g_aiter_can_throw = true;  // throw (not abort) on AITER_CHECK; see hipb_mm
     std::array<int64_t, 2> mat1_strides{mat1.stride(0), mat1.stride(1)};
@@ -1730,7 +1749,61 @@ std::vector<int> hipb_findallsols(const aiter_tensor_t& mat1,
                                                bpreshuffle,
                                                use_gelu,
                                                modeA,
-                                               modeB);
+                                               modeB,
+                                               heuristic_only);
+}
+
+std::vector<int> hipb_findallsols(const aiter_tensor_t& mat1,
+                                  const aiter_tensor_t& mat2,
+                                  aiter_tensor_t& result,
+                                  std::optional<aiter_tensor_t> bias,
+                                  std::optional<aiter_tensor_t> scaleA,
+                                  std::optional<aiter_tensor_t> scaleB,
+                                  std::optional<aiter_tensor_t> scaleC,
+                                  bool bpreshuffle,
+                                  bool use_gelu,
+                                  std::optional<int64_t> scaleA_mode,
+                                  std::optional<int64_t> scaleB_mode)
+{
+    return hipb_findsols(mat1,
+                         mat2,
+                         result,
+                         bias,
+                         scaleA,
+                         scaleB,
+                         scaleC,
+                         bpreshuffle,
+                         use_gelu,
+                         scaleA_mode,
+                         scaleB_mode,
+                         false);
+}
+
+// The solution index hipb_mm(solution_index=-1) would run: [] if hipBLASLt has none, else [index].
+std::vector<int> hipb_heuristic_sol(const aiter_tensor_t& mat1,
+                                    const aiter_tensor_t& mat2,
+                                    aiter_tensor_t& result,
+                                    std::optional<aiter_tensor_t> bias,
+                                    std::optional<aiter_tensor_t> scaleA,
+                                    std::optional<aiter_tensor_t> scaleB,
+                                    std::optional<aiter_tensor_t> scaleC,
+                                    bool bpreshuffle,
+                                    bool use_gelu,
+                                    std::optional<int64_t> scaleA_mode,
+                                    std::optional<int64_t> scaleB_mode)
+{
+    return hipb_findsols(mat1,
+                         mat2,
+                         result,
+                         bias,
+                         scaleA,
+                         scaleB,
+                         scaleC,
+                         bpreshuffle,
+                         use_gelu,
+                         scaleA_mode,
+                         scaleB_mode,
+                         true);
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -2356,6 +2429,20 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
     m.def("hipb_findallsols",
           &hipb_findallsols,
           "hipb_findallsols",
+          py::arg("mat1"),
+          py::arg("mat2"),
+          py::arg("result"),
+          py::arg("bias")        = std::nullopt,
+          py::arg("scaleA")      = std::nullopt,
+          py::arg("scaleB")      = std::nullopt,
+          py::arg("scaleC")      = std::nullopt,
+          py::arg("bpreshuffle") = false,
+          py::arg("use_gelu")    = false,
+          py::arg("scaleA_mode") = std::nullopt,
+          py::arg("scaleB_mode") = std::nullopt);
+    m.def("hipb_heuristic_sol",
+          &hipb_heuristic_sol,
+          "hipb_heuristic_sol",
           py::arg("mat1"),
           py::arg("mat2"),
           py::arg("result"),

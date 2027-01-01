@@ -168,6 +168,7 @@ class Gemm:
         err_ratio=0.01,
         profile_file="",
         num_warmup=10,
+        num_iters=50,
         timeout=None,
         verbose=False,
         rtol=None,
@@ -208,6 +209,7 @@ class Gemm:
         self.timeout = timeout
         self.verbose = verbose
         self.num_warmup = num_warmup
+        self.num_iters = num_iters
 
     def find_hipblas_sols(self):
         init_hipblas()
@@ -221,6 +223,19 @@ class Gemm:
             scaleA = None
             scaleB = None
         sols = aiter.hipb_findallsols(
+            self.inp,
+            self.weights.t(),
+            bias=self.bias,
+            out_dtype=self.outdtype,
+            scaleA=scaleA,
+            scaleB=scaleB,
+            bpreshuffle=self.is_shuffle,
+        )
+        # hipBLASLt's own pick for the same call (what solution_index=-1 runs);
+        # timed in the accurate pass whether or not the fast screen keeps it.
+        from aiter.ops.gradlib import hipb_heuristic_sol
+
+        self.hipb_own_pick = hipb_heuristic_sol(
             self.inp,
             self.weights.t(),
             bias=self.bias,
@@ -245,7 +260,7 @@ class Gemm:
         self.hipb_sols = sols
 
     def hipb_time_all_sols(self, fast_mode=0, top_sols=0):
-        coldi = 50
+        coldi = self.num_iters
         warmi = self.num_warmup
         if fast_mode:
             coldi = 2
@@ -253,8 +268,16 @@ class Gemm:
         solutions = self.hipb_sols
         if top_sols:
             solutions = self.hipb_top_sols
+        entries = [(solidx, "") for solidx in solutions]
+        own = getattr(self, "hipb_own_pick", None)
+        if fast_mode == 0 and own is not None:
+            try:
+                name = aiter.getHipblasltKernelName(int(own))
+            except Exception:  # noqa: BLE001 - the name is informational
+                name = f"hipblaslt_sol{own}"
+            entries.append((own, f"{name} [own-pick]"))
         task = []
-        for solidx in solutions:
+        for solidx, kernel_name in entries:
             info = (
                 (
                     self.m,
@@ -268,7 +291,7 @@ class Gemm:
                 ),
                 solidx,
                 0,  # splitK
-                "",  # kernelName
+                kernel_name,  # "" = resolved from solidx by the caller
                 "hipblaslt",
                 self.is_shuffle,
             )
@@ -312,7 +335,7 @@ class Gemm:
             )
         in_data = [
             (
-                len(solutions),
+                len(entries),
                 (),
             )
         ]
