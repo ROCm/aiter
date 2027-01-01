@@ -1328,6 +1328,24 @@ df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("moeTopkSoftmax_reg_grouped_topk summary (markdown):\n%s", df_md)
 
+# moe_fused_gate reduces over num_expert_group lanes: other than a power of two is refused
+try:
+    aiter.moe_fused_gate(
+        torch.randn((5, 96), dtype=dtypes.fp32, device="cuda"),
+        torch.zeros(96, dtype=dtypes.fp32, device="cuda"),
+        torch.empty((5, 2), dtype=dtypes.fp32, device="cuda"),
+        torch.empty((5, 2), dtype=dtypes.i32, device="cuda"),
+        12,
+        6,
+        2,
+        0,
+        1.0,
+    )
+except RuntimeError as e:
+    assert "power of 2" in str(e), str(e)
+else:
+    raise AssertionError("moe_fused_gate accepted 12 expert groups")
+
 # Test shared expert sigmoid scoring
 aiter.logger.info("\n" + "=" * 70)
 aiter.logger.info("Testing topk_softmax with shared expert sigmoid scoring")
