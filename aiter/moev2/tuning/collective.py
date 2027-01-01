@@ -51,7 +51,7 @@ from ..segments.base import Params
 from . import inputs as tuning_inputs
 from . import measure
 from .pool import Restart
-from .task import _device_usable, plan_of
+from .task import device_usable, plan_of
 
 COMMS = ("ar", "rs")
 # Runner sets kept per rank (each holds a communicator and its arena).
@@ -616,7 +616,7 @@ def run(task):
         except _Diverged as error:
             results = [measure.Result(str(error))] * len(plans_of)
             raise Restart(results if rivals else results[0]) from error
-    if not all(r.ok for r in results) and not _device_usable():
+    if not all(r.ok for r in results) and not device_usable():
         results = [
             r if r.ok else measure.Result(f"{r.reason} (device unusable)")
             for r in results

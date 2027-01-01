@@ -6,7 +6,9 @@ The legacy code is driven by assigning module globals (`kernel_bench_callable`,
 `cfg_2stages` and `_fused_decode_sort_quant_disabled` in aiter.fused_moe,
 `_moe_sorting_impl` in aiter.moev2.segments.sort, which legacy and v2 share). These
 context managers replace that: they restore the previous state on exit, so a failing
-test cannot leak its override into the next.
+test cannot leak its override into the next. Other legacy module globals (tuned tables,
+legacy helpers) are read by the legacy code only: a test that assigns one runs its calls
+in `legacy_only`.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -15,6 +17,9 @@ aiter/moev2/README.md.
 
 import contextlib
 import contextvars
+import os
+
+from . import envs
 
 _kernel_calls: list | None = None
 _sort_impl = None
@@ -65,13 +70,32 @@ def _legacy_globals(kernel_calls, fused_decode_sort_quant_off):
         yield
 
 
+@contextlib.contextmanager
+def legacy_only():
+    """Run the MoE calls in the block on the legacy code, as `AITER_MOEV2=off` does,
+    then restore the previous selection, also on error. For tests of legacy internals,
+    which a call v2 runs never reads. Process-wide, as the variable is."""
+    previous = os.environ.get(envs.AITER_MOEV2)
+    os.environ[envs.AITER_MOEV2] = "off"
+    envs.reload()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(envs.AITER_MOEV2, None)
+        else:
+            os.environ[envs.AITER_MOEV2] = previous
+        envs.reload()
+
+
 _on_v2 = contextvars.ContextVar("aiter_moev2_on_v2", default=False)
 
 
 def run_on_v2(fn, *args, **kwargs):
     """`fn(*args, **kwargs)` as part of a v2 call. Backends that legacy also calls (the
-    whole-graph implementations) reach legacy entry points such as
-    `aiter.fused_moe.moe_sorting`, which tell the two apart with `on_v2()`."""
+    whole-graph implementations, the gfx942 FlyDSL backend's stages) reach legacy entry
+    points such as `aiter.fused_moe.moe_sorting`, which tell the two apart with
+    `on_v2()`."""
     token = _on_v2.set(True)
     try:
         return fn(*args, **kwargs)

@@ -4,7 +4,8 @@
 
 Static: entries and regions are disjoint, no region contradicts itself, every structure
 names known, adjacent segments, and the last structure of every list is always feasible.
-Over the dispatch snapshot key grid, on every simulated arch: every key some registered
+Over the dispatch snapshot key grid, on every simulated arch (on the call-only archs,
+gfx1250, the keys their calls reach past the grouped branch): every key some registered
 path takes and can rank lands in exactly one entry and one region whose last structure
 is feasible (or that hands it to the legacy code), and every region is reached by some
 key; without a tuned row, `resolver.default_plan` of the structure the ranking picks
@@ -42,15 +43,20 @@ def ranked_paths():
 
 
 def grid_problems(arch):
-    """`(label, MoeProblem)` for every snapshot key of `arch`, and for the key as `fhmoe_`
-    dispatches it (the shared expert added, label ending in `|fhmoe`); call in its
-    simulation."""
+    """`(label, MoeProblem)` for every snapshot key of `arch` (of a call-only arch: its
+    `keys.call_only_keys`), and for the key as `fhmoe_` dispatches it (the shared expert
+    added, label ending in `|fhmoe`); call in its simulation."""
+    from aiter import dtypes
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
     from aiter.moev2 import api
-    from moe_dispatch import snapshot
+    from moe_dispatch import arch_sim, keys, snapshot
 
     gfx, cu_num = get_gfx_runtime(), get_cu_num()
-    for key in snapshot.dispatch_keys(gfx, cu_num):
+    if arch in arch_sim.CALL_ONLY_ARCHS:
+        grid = keys.call_only_keys(dtypes.fp8)
+    else:
+        grid = snapshot.dispatch_keys(gfx, cu_num)
+    for key in grid:
         try:
             problem = api.problem_from_key(key.args, key.call_kwargs())
         except Exception:  # noqa: BLE001, S112 - key_checks.py reports these
@@ -149,7 +155,7 @@ def main(argv=None):
     parser.add_argument("--arch", action="append", help="simulated arch (default: all)")
     parser.add_argument("--jobs", type=int, help=JOBS_CLI_HELP)
     args = parser.parse_args(argv)
-    arches = args.arch or list(arch_sim.ARCHS)
+    arches = args.arch or [*arch_sim.ARCHS, *arch_sim.CALL_ONLY_ARCHS]
     jobs = get_worker_count_for(len(arches), args.jobs)
 
     snapshot._setup()

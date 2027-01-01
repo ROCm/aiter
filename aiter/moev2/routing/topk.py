@@ -14,6 +14,8 @@ import aiter
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.utility import dtypes
 
+from ..archs import GFX942, GFX950
+
 
 def fused_topk(
     hidden_states: torch.Tensor,
@@ -36,7 +38,7 @@ def fused_topk(
     # The asm kernel takes no pad-row count.
     if (
         num_valid_rows is None
-        and get_gfx() in ["gfx942", "gfx950"]
+        and get_gfx() in [GFX942, GFX950]
         and (expert, topk)
         in [
             (128, 4),

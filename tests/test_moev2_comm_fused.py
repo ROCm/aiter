@@ -5,8 +5,10 @@
 The legacy `CommFusedMoeRuntime.run` runs with `_fused_moe_impl` replaced by a stub that
 calls its `_stage2_override` on fixed stage 2 arguments; v2's `prepare_call`, `launch`
 and `finish` run on the same ones. Both must pad the same call, hand the runner the same
-arguments in the same order, return the same rows and raise the same errors. The kernels
-and the TP8 runs are in tests/moe_dispatch/comm_fused_differential.py.
+arguments in the same order, return the same rows and raise the same errors. On a GPU,
+a Direct runner and a Megakernel or Window one, stubbed on one rank, run the real
+kernels of formats other than a8w4.
+The TP8 runs are in tests/moe_dispatch/comm_fused_differential.py.
 """
 
 import dataclasses
@@ -396,41 +398,44 @@ def test_claims_test_the_a8w4_claim_at_the_padded_count(monkeypatch):
     for extra in ({"block_size_M": 0}, {"block_size_M": -1}, {"splitk": 2}):
         assert comm_fused.claims(_runtime_call(runtime, _moe_args(4, **extra)))
     assert len(seen) == 5
-    assert asked == [(4, 4), (128, 128), (4, 4), (4, 4), (4, 4)]
+    assert asked == []  # `run` looks the row up
 
 
-def test_claims_need_a_comm_fused_row_with_the_runtime_s_runner(monkeypatch):
+def test_claims_need_no_comm_fused_row(monkeypatch):
     monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
     asked = _comm_rows_match(monkeypatch, cells=None)
     runtime = CommFusedMoeRuntime(runners=_runners([]))
+    assert comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
+    for path in (comm_fused.a8w4, *comm_fused.LOCAL_PATHS):
+        monkeypatch.setattr(path, "claims", lambda op: False)
     assert not comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
-    assert asked == [(4, 4)]
-    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: False)
-    assert not comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
-    assert asked == [(4, 4)]  # the a8w4 claim first
+    assert asked == []
 
 
-def test_a_call_without_its_comm_fused_row_runs_on_legacy(monkeypatch):
+def test_a_call_without_its_comm_fused_row_runs_its_own_plan(monkeypatch):
+    # The runtime runs `_fused_moe_impl`'s plan of the padded call: its tuned row or
+    # the default, as `a8w4.LOCAL` resolves it without a comm_fused row's cells.
     monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
     fake = _FakeLocal()
     monkeypatch.setattr(comm_fused.a8w4, "LOCAL", fake)
-    _comm_rows_match(monkeypatch, cells=None)
+    monkeypatch.setattr(comm_fused, "_ADOPTED", {})
+    asked = _comm_rows_match(monkeypatch, cells=None)
     kw = {"shared_partial": _shared(4)}
-    _, expected = _legacy(monkeypatch, _runners([]), _moe_args(3), **kw)
+    legacy_log, v2_log = [], []
+    _, expected = _legacy(monkeypatch, _runners(legacy_log), _moe_args(3), **kw)
     with moev2_mode("comm_fused"):
-        _, out = _legacy(monkeypatch, _runners([]), _moe_args(3), **kw)
-    assert torch.equal(out, expected) and fake.ran == []
+        _, out = _legacy(monkeypatch, _runners(v2_log), _moe_args(3), **kw)
+    assert torch.equal(out, expected) and legacy_log == v2_log
+    assert asked == [(4, 4)]
+    assert [(shape, cells) for shape, _, cells in fake.ran] == [((4, TOPK), None)]
+    assert fake.resolved == [None]
 
 
-def test_the_hook_raises_while_legacys_variables_are_set(monkeypatch, caplog):
-    import logging
-
+def test_the_hook_raises_while_legacys_variables_are_set(monkeypatch):
     from aiter.moev2 import envs, paths
 
     reread = envs.reload
 
-    # caplog listens on the root logger; aiter's logger does not propagate.
-    monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
     monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
     asked = _comm_rows_match(monkeypatch)
     monkeypatch.setattr(paths, "active", lambda: (comm_fused.PATH,))
@@ -449,48 +454,62 @@ def test_the_hook_raises_while_legacys_variables_are_set(monkeypatch, caplog):
         with pytest.raises(ValueError, match="are both set"):
             paths.route_to_v2(call, "comm_fused")
         monkeypatch.delenv("AITER_CONFIG_FMOE")
-        # A stale converted table: handed back before the row is looked up (reading
-        # the table would raise); raises with a user's table set.
+        # A stale converted table raises before the row is looked up, with or
+        # without a user's table.
         stale = comm_fused.tuned_table.stale
-        monkeypatch.setattr(paths, "_warned_stale", set())
         monkeypatch.setattr(
             comm_fused.tuned_table, "stale", lambda **_: ("tuned_fmoe.csv (changed)",)
         )
-        reread()
-        with pytest.raises(ValueError, match=r"\(changed\).*TABLE is set"):
-            paths.route_to_v2(call, "comm_fused")
-        monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE)
-        monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE)
-        reread()
-        with caplog.at_level(logging.WARNING, logger="aiter"):
-            assert paths.route_to_v2(call, "comm_fused") is None
-        assert "tuned_fmoe.csv (changed)" in caplog.text and asked == []
+        for user in (True, False):
+            if not user:
+                monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE)
+                monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE)
+            reread()
+            with pytest.raises(ValueError, match=r"fmoe.csv \(changed\); regenerate"):
+                paths.route_to_v2(call, "comm_fused")
+        assert asked == []
         monkeypatch.setattr(comm_fused.tuned_table, "stale", stale)
         reread()
         assert paths.route_to_v2(call, "comm_fused") is comm_fused.PATH
-        assert asked == [(4, 4)]
+        assert asked == []
     finally:
         monkeypatch.undo()
         reread()
 
 
-def test_a_runner_set_without_a_shape_is_not_claimed(monkeypatch):
+def test_a_runner_set_without_a_shape_runs_the_padded_call_s_own_plan(monkeypatch):
+    # A runner set not built from the tuned table (no `shape`) has no comm_fused row.
     monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
     monkeypatch.setattr(
         comm_fused, "_local_problem", lambda op: pytest.fail("not looked up")
     )
-    runtime = CommFusedMoeRuntime(runners=_runners([]))
-    assert not hasattr(runtime.runners, "shape")
-    assert not comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
-
-
-def test_run_declines_a_call_without_its_comm_fused_row(monkeypatch):
-    _comm_rows_match(monkeypatch, cells=None)
+    fake = _FakeLocal()
+    monkeypatch.setattr(comm_fused.a8w4, "LOCAL", fake)
+    monkeypatch.setattr(comm_fused, "_ADOPTED", {})
     log = []
-    call = _runtime_call(CommFusedMoeRuntime(runners=_runners(log)), _moe_args(3))
+    runtime = CommFusedMoeRuntime(runners=_runners(log))
+    assert not hasattr(runtime.runners, "shape")
+    call = _runtime_call(runtime, _moe_args(3))
+    assert comm_fused.claims(call)
     call["shared_partial"] = _shared(4)
-    assert comm_fused.run(call) is comm_fused.paths.DECLINED
-    assert not [entry for entry in log if entry[0] in ("runner", "reuse_wait")]
+    assert comm_fused.run(call).shape == (3, MODEL_DIM)
+    assert [cells for *_, cells in fake.ran] == [None]
+    assert [entry[0] for entry in log] == ["shared", "runner"]
+
+
+def test_run_declines_a_call_its_own_plan_declines(monkeypatch):
+    _comm_rows_match(monkeypatch, cells=None)
+    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    # Declined, or a whole-graph plan: legacy looks its row up again for the staged
+    # call (logging it again) and raises.
+    for fake in (_FakeLocal(resolves=False), _FakeLocal(full_impl=object())):
+        monkeypatch.setattr(comm_fused.a8w4, "LOCAL", fake)
+        log = []
+        call = _runtime_call(CommFusedMoeRuntime(runners=_runners(log)), _moe_args(3))
+        call["shared_partial"] = _shared(4)
+        assert comm_fused.run(call) is comm_fused.paths.DECLINED
+        assert not [entry for entry in log if entry[0] in ("runner", "reuse_wait")]
+        assert fake.ran == []
 
 
 def test_not_impl_args_are_the_signature_difference():
@@ -523,13 +542,18 @@ class _FakeLocal:
     """`a8w4.LOCAL`: resolves unless told not to; `run` launches the replaced stage 2
     as the executor does."""
 
-    def __init__(self, resolves=True):
-        self.resolves = resolves
+    def __init__(self, resolves=True, full_impl=None):
+        self.resolves, self.full_impl = resolves, full_impl
         self.ran, self.resolved = [], []
 
-    def resolve_call(self, op, cells=None):
+    def peek_call(self, op, cells=None):
         self.resolved.append(cells)
-        return object() if self.resolves else None
+        if not self.resolves:
+            return None
+        return SimpleNamespace(
+            metadata=SimpleNamespace(full_impl=self.full_impl),
+            plan=SimpleNamespace(segments=()),
+        )
 
     def run(self, op, stage2=None, cells=None):
         self.ran.append((tuple(op["topk_ids"].shape), str(stage2), cells))
@@ -574,6 +598,44 @@ def test_a_declined_call_runs_on_legacy_before_any_barrier(monkeypatch):
         _, out = _legacy(monkeypatch, _runners(log, **runner_kw), _moe_args(64), **kw)
     # One barrier, legacy's: v2 declined before its own.
     assert log.count(("reuse_wait",)) == 1 and torch.equal(out, expected)
+
+
+def test_every_runner_runs_the_plan_of_any_local_path(monkeypatch):
+    """The call's local path runs it whatever its format, with no comm_fused row, on
+    every runner, as the runtime does: the Direct runner (a stage 2 destination)
+    launches the call's own stage 2, the Mega and Window runners read its arguments as
+    a8w4's."""
+    claiming = comm_fused.LOCAL_PATHS[1]
+    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: False)
+    for path in comm_fused.LOCAL_PATHS:
+        monkeypatch.setattr(path, "claims", lambda op, path=path: path is claiming)
+    monkeypatch.setattr(comm_fused, "_ADOPTED", {})
+    asked = _comm_rows_match(monkeypatch)
+    for runner_kw, rows, shared_rows in (
+        ({"bucket": 64, "direct": True}, 64, 16),
+        ({}, 4, 4),
+        ({}, 3, 3),
+    ):
+        fake = _FakeLocal()
+        monkeypatch.setattr(claiming, "LOCAL", fake)
+        kw = {"shared_partial": _shared(shared_rows)}
+        runtime = CommFusedMoeRuntime(runners=_runners([], **runner_kw))
+        assert comm_fused.claims(_runtime_call(runtime, _moe_args(rows), **kw))
+        legacy_log, v2_log = [], []
+        _, expected = _legacy(
+            monkeypatch, _runners(legacy_log, **runner_kw), _moe_args(rows), **kw
+        )
+        with moev2_mode("comm_fused"):
+            _, out = _legacy(
+                monkeypatch, _runners(v2_log, **runner_kw), _moe_args(rows), **kw
+            )
+        assert torch.equal(out, expected) and legacy_log == v2_log
+        bucket = runtime.bucket_for(rows)
+        assert [(s, cells) for s, _, cells in fake.ran] == [((bucket, TOPK), None)]
+        assert fake.resolved == [None]
+    assert asked == []
+    monkeypatch.setattr(claiming, "claims", lambda op: False)
+    assert not comm_fused.claims(_runtime_call(runtime, _moe_args(4), **kw))
 
 
 class _Named(Segment):
@@ -945,9 +1007,7 @@ def test_ragged_calls_need_only_a_runner_bucket(monkeypatch):
 def test_padded_and_tuned_runs_decline_before_the_reuse_wait(monkeypatch):
     waits = []
     monkeypatch.setattr(comm_fused.api, "op_call", lambda padded: {})
-    monkeypatch.setattr(
-        comm_fused.a8w4.LOCAL, "resolve_call", lambda op, cells=None: None
-    )
+    monkeypatch.setattr(comm_fused.a8w4.LOCAL, "peek_call", lambda op, cells=None: None)
     monkeypatch.setattr(
         comm_fused.a8w4.LOCAL, "call_declines", lambda op, resolution: "no"
     )
@@ -955,3 +1015,209 @@ def test_padded_and_tuned_runs_decline_before_the_reuse_wait(monkeypatch):
     assert comm_fused.run_padded(None, {}, "fused", {}) is comm_fused.paths.DECLINED
     assert comm_fused.run_tuned(None, {}, "fused", None) is comm_fused.paths.DECLINED
     assert waits == []
+
+
+class _DirectRunner:
+    """A Direct runner on one GPU (TP1): the call's own stage 2 into its partial, then
+    the partial plus the shared one (`reduce_scatter_add` of a single rank)."""
+
+    supports_ragged_m = False
+    supports_external_reuse_sync = True
+    requires_reuse_wait_before_stage2_write = True
+
+    def __init__(self, m, model_dim, sort_block_m):
+        shape = SimpleNamespace(tp_size=1, add_shared=True)
+        self.config = _Config(m, m, requires_exact_m=True, shape=shape)
+        self.sort_block_m, self.rank = sort_block_m, 0
+        self.partial = torch.zeros(m, model_dim, dtype=torch.bfloat16, device="cuda")
+        self.output = torch.empty_like(self.partial)
+        self.waits = 0
+
+    @property
+    def stage2_destination(self):
+        return self.partial
+
+    def wait_for_stage2_destination_reuse(self):
+        self.waits += 1
+
+    def prepare_shared_partial(self, shared):
+        return shared
+
+    def __call__(
+        self,
+        *,
+        stage2_args,
+        stage2_kwargs,
+        shared_partial,
+        ordinary_stage2,
+        before_shared_add=None,
+        reuse_waited_before_stage2_write=False,
+    ):
+        if int(stage2_kwargs["block_m"]) != self.sort_block_m:
+            raise RuntimeError("Stage2 sort block does not match direct collective")
+        ordinary_stage2(
+            *stage2_args[:6], self.partial, *stage2_args[7:], **stage2_kwargs
+        )
+        torch.add(self.partial, shared_partial, out=self.output)
+        return self.output
+
+
+@dataclasses.dataclass(frozen=True)
+class _MegaConfig:
+    """What `comm_fused_moe_host._bind_inter_layout` and `_stage2_args` read."""
+
+    m: int
+    output_rows: int
+    sort_block_m: int
+    shape: object
+    tile_m: int = 32
+    sorted_input: bool = False
+    requires_exact_m: bool = False
+
+
+class _MegaRunner:
+    """A Megakernel or Window runner on one GPU (TP1, no stage 2 destination) up to
+    its kernels: it binds the intermediate layout and reads the stage 2 arguments as
+    they do (`_stage2_args`: an MXFP8 intermediate into MXFP4 w2), then returns the
+    shared partial."""
+
+    supports_ragged_m = False
+    supports_external_reuse_sync = False
+    requires_reuse_wait_before_stage2_write = False
+    stage2_destination = None
+
+    def __init__(self, m, model_dim, inter_dim, sort_block_m):
+        shape = SimpleNamespace(
+            tp_size=1, add_shared=True, model_dim=model_dim, inter_dim=inter_dim
+        )
+        self.config = _MegaConfig(m, m, sort_block_m, shape)
+        self.rank, self.waits = 0, 0
+
+    def prepare_shared_partial(self, shared):
+        return shared
+
+    def __call__(
+        self, *, stage2_args, stage2_kwargs, shared_partial, ordinary_stage2, **kw
+    ):
+        from aiter.ops.flydsl import comm_fused_moe_host as host
+
+        host._bind_inter_layout(self, ordinary_stage2)
+        host._stage2_args(stage2_args, stage2_kwargs, self.config)
+        return shared_partial.clone()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("kind", ["direct", "mega"])
+@pytest.mark.parametrize("quant", [QuantType.No, QuantType.per_Token])
+def test_every_runner_runs_other_formats_as_legacy(monkeypatch, quant, kind):
+    """A Direct runner and a Megakernel or Window one (stubbed on one GPU around the
+    real kernels) on bf16 and per-token fp8 calls: v2 runs the a16w16 or a8w8_ptok plan
+    with the runner as its stage 2, launching what legacy launches, with legacy's
+    output and log lines, or legacy's error. The Direct runner's CK stage 2 accumulates
+    into its partial (a TP2 run on gfx950 put legacy's reduce-scattered result 0.0018
+    and 0.0066 from the torch reference); the other runners read a bf16 intermediate's
+    `a2_scale` (None: AttributeError) and a per-token one's as a8w4's."""
+    from moe_dispatch.comm_fused_differential import _ordinary_stage2_launches
+    from moe_dispatch.differential import (
+        _check_output,
+        captured_logs,
+        compare_launches,
+    )
+    from moe_dispatch.gpu_differential import (
+        _clear_dispatch_caches,
+        _without_build_output,
+    )
+
+    from aiter import ActivationType, dtypes, get_torch_quant
+    from aiter.ops.shuffle import shuffle_weight
+
+    model_dim, inter_dim, experts, topk = 1024, 256, 16, 4
+    tokens = 64 if quant == QuantType.No else 16  # 2-stage CK for both
+    g = torch.Generator().manual_seed(7)
+    w1 = (torch.randn(experts, 2 * inter_dim, model_dim, generator=g) * 0.03).bfloat16()
+    w2 = (torch.randn(experts, model_dim, inter_dim, generator=g) * 0.06).bfloat16()
+    scales = {}
+    if quant == QuantType.per_Token:
+        to_fp8 = get_torch_quant(QuantType.per_Token)
+        for name, w in (("w1", w1), ("w2", w2)):
+            q, s = to_fp8(w.view(-1, w.shape[-1]), quant_dtype=dtypes.fp8)
+            scales[f"{name}_scale"] = s.view(*w.shape[:-1], 1).cuda()
+            if name == "w1":
+                w1 = q.view(w.shape)
+            else:
+                w2 = q.view(w.shape)
+    weights = {}
+    for name, w in (("w1", w1), ("w2", w2)):
+        weights[name] = shuffle_weight(w.cuda(), layout=(16, 16))
+        weights[name].is_shuffled = True
+    moe_args = {
+        "hidden_states": (torch.randn(tokens, model_dim, generator=g) * 0.2)
+        .bfloat16()
+        .cuda(),
+        "topk_weight": torch.softmax(torch.randn(tokens, topk, generator=g), -1).cuda(),
+        "topk_ids": torch.stack(
+            [torch.randperm(experts, generator=g)[:topk] for _ in range(tokens)]
+        )
+        .int()
+        .cuda(),
+        "activation": ActivationType.Silu,
+        "quant_type": quant,
+        **weights,
+        **scales,
+    }
+    shared = (torch.randn(tokens, model_dim, generator=g) * 0.1).bfloat16().cuda()
+    probe = {}
+
+    def capture(*, ordinary_stage2, stage2_args, stage2_kwargs):
+        probe["block_m"] = int(stage2_kwargs["block_m"])
+        ordinary_stage2(*stage2_args, **stage2_kwargs)  # loads its module
+        return stage2_args[6]
+
+    with moev2_mode("off"):
+        legacy_fused_moe._fused_moe_impl(**moe_args, _stage2_override=capture)
+
+    def run(mode):
+        _clear_dispatch_caches()
+        if kind == "direct":
+            runner = _DirectRunner(tokens, model_dim, probe["block_m"])
+        else:
+            runner = _MegaRunner(tokens, model_dim, inter_dim, probe["block_m"])
+        runners = _Runners({tokens: runner.config}, [])
+        runners.instances[tokens] = runner
+        bench = []
+        monkeypatch.setattr(legacy_fused_moe, "kernel_bench_callable", bench)
+        with moev2_mode(mode), captured_logs() as logs:
+            try:
+                out = (
+                    CommFusedMoeRuntime(runners=runners)
+                    .run(shared_partial=shared, **moe_args)
+                    .clone()
+                )
+            except AttributeError as exc:
+                out = f"{type(exc).__name__}: {exc}"
+            torch.cuda.synchronize()
+        return out, bench, logs, runner.waits
+
+    ran = []
+    run_padded = comm_fused.run_padded
+    monkeypatch.setattr(
+        comm_fused,
+        "run_padded",
+        lambda *a, **k: ran.append(a[-1]) or run_padded(*a, **k),
+    )
+    ref, legacy_bench, legacy_logs, legacy_waits = run("off")
+    ref2, _, _, _ = run("off")
+    out, v2_bench, v2_logs, v2_waits = run("comm_fused")
+    owner = {QuantType.No: "a16w16", QuantType.per_Token: "a8w8_ptok"}[quant]
+    assert ran == [getattr(comm_fused, owner).LOCAL]
+    assert _without_build_output(v2_logs) == _without_build_output(legacy_logs)
+    assert v2_waits == legacy_waits == int(kind == "direct")
+    if quant == QuantType.No and kind == "mega":
+        assert ref == ref2 == out
+        assert out.startswith("AttributeError: 'NoneType' object has no attribute")
+        return
+    old, _ = _ordinary_stage2_launches(legacy_bench)
+    new, fused = _ordinary_stage2_launches(v2_bench)
+    assert fused is not None and [n for n, _ in new] == ["stage1", "stage2"]
+    assert not compare_launches(old, new, moe_args, ref, out)
+    _check_output(owner, ref, ref2, out)

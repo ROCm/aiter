@@ -402,8 +402,13 @@ def test_rows_without_a_plan_row_say_why(tmp_path):
     ]
 
 
-def test_a_row_whose_cells_do_not_come_back_is_held_as_its_cells(tmp_path):
+def test_a_gfx942_whole_graph_row_is_held_as_its_stage_kernels(tmp_path):
+    """A legacy `impl__flydsl_gfx942__<config>` row is held as the two stage kernels
+    of its config on its pipeline's structure, whatever its kernelName2 (legacy runs
+    the whole graph and reads none)."""
     from moe_dispatch import arch_sim
+
+    from aiter.moev2.segments.flydsl_gfx942 import kernels_of
 
     with arch_sim.simulated_arch("gfx942_cu80"):
         tuned.clear_cache()
@@ -413,15 +418,48 @@ def test_a_row_whose_cells_do_not_come_back_is_held_as_its_cells(tmp_path):
             [_IMPL.format(m=1, k2=""), _IMPL.format(m=2, k2="stage2")],
         )
         rows, skipped = convert.convert_table(table, "gfx942", 80)
+    assert skipped == []
+    kernel1, kernel2 = kernels_of("16_16_16_False:default:0")
+    for row in rows:
+        assert row["structure"] == (
+            "flydsl942.sort_decode | flydsl942.gemm1_decode | flydsl942.gemm2_decode"
+        )
+        candidates = tuned_plans.decode_candidates(row["candidates"])
+        assert candidates["flydsl942.gemm1_decode"]["kernel"] == kernel1
+        assert candidates["flydsl942.gemm2_decode"]["kernel"] == kernel2
+
+
+def test_a_row_whose_cells_do_not_come_back_is_held_as_its_cells(tmp_path, monkeypatch):
+    """Where the candidates of the structure a row runs on do not give its cells back
+    (here a structure made to lose one stage-2 kernel), the row is held as its cells,
+    and the reason names the cell."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.segments.flydsl_gfx942 import kernels_of
+
+    lost = kernels_of("64_128_128_True:default:0")[1]
+    real = resolver.candidate_row
+
+    def candidate_row(structure, candidates):
+        row = real(structure, candidates)
+        return {**row, "kernelName2": ""} if row["kernelName2"] == lost else row
+
+    monkeypatch.setattr(resolver, "candidate_row", candidate_row)
+    other = _IMPL.replace("16_16_16_False:default:0", "64_128_128_True:default:0")
+    with arch_sim.simulated_arch("gfx942_cu80"):
+        tuned.clear_cache()
+        _, table = _table(
+            tmp_path, _MAIN_HEADER, [_IMPL.format(m=1, k2=""), other.format(m=2, k2="")]
+        )
+        rows, skipped = convert.convert_table(table, "gfx942", 80)
     assert [r["token"] for r in rows] == ["1", "2"]
     assert rows[0]["structure"] and not rows[0].get(tuned_plans.CELLS)
-    assert (
-        tuned_plans.decode_cells(rows[1][tuned_plans.CELLS])["kernelName2"] == "stage2"
-    )
+    held = tuned_plans.decode_cells(rows[1][tuned_plans.CELLS])
+    assert held["kernelName1"] == "impl__flydsl_gfx942__64_128_128_True:default:0"
     ((key, reason),) = skipped
     assert key[2] == 2
     assert reason.endswith(
-        ": the cells do not come back: kernelName2 'stage2' vs '' (cells kept)"
+        f": the cells do not come back: kernelName2 {lost!r} vs '' (cells kept)"
     )
 
 

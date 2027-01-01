@@ -174,27 +174,27 @@ def test_a_stale_power_copy_makes_v2_raise(monkeypatch):
 
     def raises(why):
         with pytest.raises(ValueError, match=f"{why}.*{power.COMMAND}"):
-            paths._unless_handed_back(path)
+            paths._checked_tables(path)
 
     rows = _rows()
     legacy_file = _write(
         power.POWER / "m_tuned_fmoe.csv", [_power_row(rows["blank"][1])]
     )
-    assert tuned_table.stale() == () and paths._unless_handed_back(path) is path
+    assert tuned_table.stale() == () and paths._checked_tables(path) is path
     monkeypatch.setenv("AITER_SELECT", "power")
     tuned.clear_cache()
     assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (no v2 copy)",)
     raises(r"m_tuned_fmoe.csv \(no v2 copy\)")
-    # The engine, which runs v2 without `route_to_v2`, reads the files the legacy code
-    # reads.
-    assert tuned_table._live(tuned_table.MAIN) == tuned_table.stale()
-    assert tuned_table._default() is tuned_table._live_tables(tuned_table.MAIN)[0]
+    # The engine, which runs v2 without `route_to_v2`, raises as well.
+    assert tuned_table._unreadable(tuned_table.MAIN) == tuned_table.stale()
+    with pytest.raises(ValueError, match=f"no v2 copy.*{power.COMMAND}"):
+        tuned_table._default()
     plain = tuned_table._shipped()[0]
     monkeypatch.delenv("AITER_SELECT")
     tuned.clear_cache()
     latency_digest = tuned_table.digest()
     _v2(monkeypatch)
-    assert tuned_table.stale() == () and paths._unless_handed_back(path) is path
+    assert tuned_table.stale() == () and paths._checked_tables(path) is path
     assert tuned_table.digest() != latency_digest
     assert tuned_table._default() != plain
     legacy_file.write_text(legacy_file.read_text() + "\n")

@@ -1055,7 +1055,7 @@ def test_a_whole_graph_moe_without_tokens_answers_the_caller_s_output(given):
 
     import torch
 
-    from aiter.moev2.segments.whole_graph import WholeGraph
+    from aiter.moev2.segments.full_impl import FullImpl
 
     class Call(dict):
         model_dim = 8
@@ -1068,7 +1068,7 @@ def test_a_whole_graph_moe_without_tokens_answers_the_caller_s_output(given):
         dtype=torch.bfloat16,
         device="cpu",
     )
-    WholeGraph.execute(SimpleNamespace(name="whole_graph"), run, None)
+    FullImpl.execute(SimpleNamespace(name="whole_graph"), run, None)
     out = run.values["out"]
     assert out.shape == (0, 8) and out.dtype == torch.bfloat16
     assert (out is output) == given
@@ -1209,13 +1209,14 @@ def test_a_fused_moe_call_warms_up_once_eager_or_compiled(
     away and only the custom op's body runs: its entry (fused_moe_op, or
     fhmoe_op for shared experts) warms the call up there, with no graph
     break and no recompile once the first call activated the warm-up (CPU,
-    the first launch stubbed as a miss)."""
+    the legacy code's first launch stubbed as a miss)."""
     import torch
     from torch._dynamo.testing import CompileCounterWithBackend
 
     from aiter import fhmoe
     from aiter import fused_moe as fm
     from aiter.aot.flydsl import call_warm_up
+    from aiter.moev2 import hooks as moev2_hooks
 
     class Launched(Exception):
         pass
@@ -1255,9 +1256,10 @@ def test_a_fused_moe_call_warms_up_once_eager_or_compiled(
         counter = CompileCounterWithBackend(backend)
         moe = torch.compile(moe, backend=counter, fullgraph=True)
     try:
-        for _ in range(2):
-            with pytest.raises(Launched):
-                moe(*call)
+        with moev2_hooks.legacy_only():
+            for _ in range(2):
+                with pytest.raises(Launched):
+                    moe(*call)
     finally:
         if backend is not None:
             torch._dynamo.reset()

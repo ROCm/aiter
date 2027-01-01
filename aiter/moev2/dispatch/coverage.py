@@ -16,9 +16,9 @@ tests/moe_dispatch/coverage_checks.py):
   are a tuner candidate (`Segment.params_reason`; in CI over the shipped rows:
   tests/moe_dispatch/row_params_checks.py).
 - `segment_errors`: segments whose `reach` does not hold: "ranked" in no ranking entry,
-  "tuned" or "hibernating" in one, "tuned" run by no shipped tuned row, "hibernating"
-  run by one or without a GPU test, "ahead" in one or not `ahead_of_dispatch` (and
-  only it).
+  "tuned", "hibernating" or "deterministic" in one, "tuned" run by no shipped tuned
+  row, "hibernating" or "deterministic" run by one, "hibernating" without a GPU test,
+  "ahead" in one or not `ahead_of_dispatch` (and only it).
 - `boundary_errors`: segments whose boundaries break the op chain's dependencies
   (`ops.span_errors`).
 - `fact_variants`: the call facts under which a problem may resolve otherwise, for
@@ -141,6 +141,11 @@ def segment_errors(paths, table=None, used=None, tested=frozenset()) -> list:
                 errors.append(
                     f'{name}: reach "tuned", but no shipped tuned row runs it; '
                     'set reach to "hibernating" or remove it'
+                )
+        elif s.reach == "deterministic":
+            if used is not None and name in used:
+                errors.append(
+                    f'{name}: reach "deterministic", but a shipped tuned row runs it'
                 )
         else:
             if used is not None and name in used:

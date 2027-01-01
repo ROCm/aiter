@@ -26,6 +26,7 @@ import torch
 import aiter.fused_moe as legacy
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fhmoe import fhmoe_
+from aiter.jit.core import AITER_CONFIGS
 from aiter.moev2 import envs, paths
 from aiter.moev2.dispatch import call_cache, tuned
 from aiter.moev2.execute import executor
@@ -151,23 +152,23 @@ def test_an_fhmoe_call_raises_over_the_legacy_table_it_reads(monkeypatch):
     for name in envs.LEGACY_TUNED_TABLES:
         monkeypatch.delenv(name, raising=False)
     envs.reload()
-    assert paths._unless_handed_back(path, main) is path
-    assert paths._unless_handed_back(path, dedicated) is path
+    assert paths._checked_tables(path, main) is path
+    assert paths._checked_tables(path, dedicated) is path
     for name, read, unread in (
         ("AITER_CONFIG_FHMOE", dedicated, main),
         ("AITER_CONFIG_FMOE", main, dedicated),
     ):
         monkeypatch.setenv(name, "/legacy.csv")
         envs.reload()
-        assert paths._unless_handed_back(path, unread) is path
+        assert paths._checked_tables(path, unread) is path
         with pytest.raises(ValueError, match=f"{name} set: .*AITER_MOEV2_TUNED_TABLE"):
-            paths._unless_handed_back(path, read)
+            paths._checked_tables(path, read)
         monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, "/user.csv")
         monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "override")
         envs.reload()
-        assert paths._unless_handed_back(path, unread) is path
+        assert paths._checked_tables(path, unread) is path
         with pytest.raises(ValueError, match="are both set"):
-            paths._unless_handed_back(path, read)
+            paths._checked_tables(path, read)
         for variable in (name, envs.AITER_MOEV2_TUNED_TABLE):
             monkeypatch.delenv(variable)
         monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE)
@@ -453,15 +454,25 @@ def test_state_the_decision_reads_is_in_the_signature(monkeypatch):
             assert call_cache.signature(call, entry) != key, name
         call_cache.clear()
         assert call_cache.signature(call, entry) == key
+    # A registered presort is not: only the execution reads it.
     register_presorted_moe({"M": 2})
     try:
-        assert call_cache.signature(call, entry) != key
-        assert paths.route_to_v2(dict(call), entry) is None
+        assert call_cache.signature(call, entry) == key
+        assert paths.route_to_v2(dict(call), entry).name == "a8w8_pt"
     finally:
         register_presorted_moe(None)
     assert paths.route_to_v2(dict(call), entry).name == "a8w8_pt"
     with arch_sim.simulated_arch("gfx942"):
         assert call_cache.signature(call, entry) != key
+    # The model whose overlay the tuned tables read; setting it also empties the cache.
+    try:
+        assert AITER_CONFIGS.set_model_key("muse_spark_open")
+        assert paths._ROUTES.values() == []
+        assert call_cache.signature(call, entry) != key
+        assert paths.route_to_v2(dict(call), entry).name == "a8w8_pt"
+    finally:
+        AITER_CONFIGS.set_model_key(None)
+    assert call_cache.signature(call, entry) == key
     # Weights relaid for the gfx942 a8w4 ASM kernel: legacy raises unless it runs.
     for name in ("w1", "w1_scale"):
         relaid = call[name].clone()
@@ -547,9 +558,9 @@ def test_a_hit_skips_only_the_decision(monkeypatch, mode):
     monkeypatch.setattr(executor, "prologue", counting_prologue)
     dispatch = a8w8_pt.LOCAL.dispatch
 
-    def counting_dispatch(*args, emit=True, cells=None):
+    def counting_dispatch(*args, emit=True, cells=None, staged=None):
         counts["emitted"] += emit
-        return dispatch(*args, emit=emit, cells=cells)
+        return dispatch(*args, emit=emit, cells=cells, staged=staged)
 
     monkeypatch.setattr(a8w8_pt.LOCAL, "dispatch", counting_dispatch)
     for _ in range(3):

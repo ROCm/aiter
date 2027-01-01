@@ -24,6 +24,10 @@ CKTILE = "cktile"  # cktile_... and the swiglu_mxfp4_bf16_cktile alias
 FLYDSL = "flydsl"  # flydsl_moe{1,2}_a.._w.._<out>_tMxNxK[_opts]
 FLYDSL_LAYOUT = "flydsl_layout"  # flydsl_moe2_layout_a.._w.._<out>_tMxNxK[_opts]
 MXMOE = "mxmoe"  # flydsl_mxmoe_g{1,2}_aXwY_MxNxK[_opts]
+# flydsl942_moe{1,2}_{prefill,decode}_m<M>[n<N>k<K>][_opts]: the gfx942 FlyDSL pipelines
+FLYDSL942 = "flydsl942"
+# flydsl942bs_moe{1,2}_m<M>[_opts]: the gfx942 FlyDSL FP8 block-scale pipeline
+FLYDSL942BS = "flydsl942bs"
 OPUS = "opus"  # opus_moe{1,2}[_layout]_...
 IMPL = "impl"  # impl__<name>__<config>: a whole-graph implementation
 GROUPED_GEMM = "grouped_gemm"  # grouped_gemm{1,2}_...
@@ -37,6 +41,8 @@ FAMILIES = (
     FLYDSL,
     FLYDSL_LAYOUT,
     MXMOE,
+    FLYDSL942,
+    FLYDSL942BS,
     OPUS,
     IMPL,
     GROUPED_GEMM,
@@ -96,6 +102,13 @@ _FLYDSL = re.compile(
 _MXMOE = re.compile(
     r"flydsl_mxmoe_g(?P<stage>[12])_a(?P<a>\d+)w(?P<w>\d+)_"
     r"(?P<tile_m>\d+)x(?P<tile_n>\d+)x(?P<tile_k>\d+)(?P<opts>(?:_[A-Za-z0-9]+)*)"
+)
+_FLYDSL942 = re.compile(
+    r"flydsl942_moe(?P<stage>[12])_(?P<pipeline>prefill|decode)_m(?P<tile_m>\d+)"
+    r"(?:n(?P<tile_n>\d+)k(?P<tile_k>\d+))?(?P<opts>(?:_[A-Za-z0-9]+)*)"
+)
+_FLYDSL942BS = re.compile(
+    r"flydsl942bs_moe(?P<stage>[12])_m(?P<tile_m>\d+)(?P<opts>(?:_[A-Za-z0-9]+)*)"
 )
 _OPUS = re.compile(
     r"opus_moe(?P<stage>[12])(?P<layout>_layout)?(?P<opts>(?:_[A-Za-z0-9]+)+)"
@@ -193,6 +206,35 @@ def _format_mxmoe(k):
     )
 
 
+def _parse_flydsl942(m):
+    fields = {
+        "pipeline": m["pipeline"],
+        "tile_m": int(m["tile_m"]),
+        "tile_n": None if m["tile_n"] is None else int(m["tile_n"]),
+        "tile_k": None if m["tile_k"] is None else int(m["tile_k"]),
+        "opts": _opts(m["opts"]),
+    }
+    return int(m["stage"]), fields
+
+
+def _format_flydsl942(k):
+    f = k.fields
+    tile = "" if f["tile_n"] is None else f"n{f['tile_n']}k{f['tile_k']}"
+    return (
+        f"flydsl942_moe{k.stage}_{f['pipeline']}_m{f['tile_m']}{tile}"
+        f"{_join_opts(f['opts'])}"
+    )
+
+
+def _parse_flydsl942bs(m):
+    return int(m["stage"]), {"tile_m": int(m["tile_m"]), "opts": _opts(m["opts"])}
+
+
+def _format_flydsl942bs(k):
+    f = k.fields
+    return f"flydsl942bs_moe{k.stage}_m{f['tile_m']}{_join_opts(f['opts'])}"
+
+
 def _format_opus(k):
     layout = "_layout" if k.fields["layout"] else ""
     return f"opus_moe{k.stage}{layout}{_join_opts(k.fields['opts'])}"
@@ -219,6 +261,8 @@ _FORMATTERS = {
     FLYDSL: _format_flydsl,
     FLYDSL_LAYOUT: _format_flydsl,
     MXMOE: _format_mxmoe,
+    FLYDSL942: _format_flydsl942,
+    FLYDSL942BS: _format_flydsl942bs,
     OPUS: _format_opus,
     IMPL: _format_impl,
     GROUPED_GEMM: _format_grouped,
@@ -254,6 +298,8 @@ def parse(name) -> KernelName | None:
         (CK2STAGES, _CK, _parse_ck),
         (ASM, _ASM, _parse_asm),
         (MXMOE, _MXMOE, _parse_mxmoe),
+        (FLYDSL942, _FLYDSL942, _parse_flydsl942),
+        (FLYDSL942BS, _FLYDSL942BS, _parse_flydsl942bs),
     ):
         m = pattern.fullmatch(name)
         if m:

@@ -6,9 +6,10 @@ The branch runs before `get_2stage_cfgs`, so the dispatch snapshot cannot see it
 CPU, as gfx1250 (`arch_sim`), each call runs through legacy `fused_moe` and through v2
 with the TDM kernel entry (`_grouped_a8w4_tdm_moe`) stubbed and `get_2stage_cfgs`
 raising: the same outcome (output, exception, or the fall-through to the 2-stage
-dispatch), the same kernel-entry arguments and log lines, and v2 runs exactly the
-calls legacy's `grouped_gemm_gfx1250_a8w4` serves (except the ones it leaves to
-legacy: `stage2_scatter`, a FlyDSL dispatch context, a device other than gfx1250).
+dispatch), the same kernel-entry arguments (the stage-2 scatter included) and log
+lines, and v2 runs exactly the calls legacy's `grouped_gemm_gfx1250_a8w4` serves (except
+the ones it leaves to legacy: a registered presort, a FlyDSL dispatch context, a device
+other than gfx1250).
 """
 
 import dataclasses
@@ -125,7 +126,7 @@ def _call(m=5, g1u1=True, weights="fp4x2", scales=True, **kw):
     return call
 
 
-def _scatter(call):
+def _scatter(call, combine_quant_bits=0):
     m = call["topk_ids"].shape[0]
     return Stage2ScatterContext(
         arena_handle=0,
@@ -134,6 +135,7 @@ def _scatter(call):
         max_tokens_per_rank=max(m, 1),
         world_size=1,
         source_token_map=torch.zeros(m, TOPK, dtype=torch.int32),
+        combine_quant_bits=combine_quant_bits,
     )
 
 
@@ -230,11 +232,33 @@ CASES = {
     "bad output buffer": ({"output": "bad output"}, {}, None),
     "quant_dtype_a2": ({"quant_dtype_a2": fp8}, {}, True),
     "global scales": ({"w1_global_scale": "gs", "w2_global_scale": "gs"}, {}, None),
+    # Consumed and ignored, as by legacy's grouped branch.
+    "registered presort": ({"presort": True}, {}, True),
+    "stage2_scatter": ({"stage2_scatter": "scatter"}, {}, True),
+    "stage2_scatter, quantized combine": ({"stage2_scatter": "fp8 scatter"}, {}, True),
+    "stage2_scatter + expert_mask": (
+        {"stage2_scatter": "scatter", "expert_mask": "mask"},
+        {},
+        True,
+    ),
+    "stage2_scatter + expert_mask + doweight_stage1": (
+        {"stage2_scatter": "scatter", "expert_mask": "mask", "doweight_stage1": True},
+        {},
+        False,
+    ),
+    "stage2_scatter + output buffer": (
+        {"stage2_scatter": "scatter", "output": "output"},
+        {},
+        None,
+    ),
+    "stage2_scatter + herd_topk": (
+        {"stage2_scatter": "scatter", "herd_topk": TOPK - 1},
+        {},
+        None,
+    ),
     # Left to legacy.
     "deterministic": ({"deterministic": True, "quant_dtype_a": fp8}, {}, None),
     "deterministic, no quant_dtype_a": ({"deterministic": True}, {}, None),
-    "registered presort": ({"presort": True}, {}, True),
-    "stage2_scatter": ({"stage2_scatter": "scatter"}, {}, True),
     "dispatch context": ({"context": True}, {}, True),
     "gfx950, GPU_ARCHS names gfx1250": (
         {"arch": "gfx950", "quant_dtype_a": fp8},
@@ -243,8 +267,6 @@ CASES = {
     ),
 }
 LEGACY_ONLY = {
-    "registered presort",
-    "stage2_scatter",
     "dispatch context",
     "gfx950, GPU_ARCHS names gfx1250",
 }
@@ -268,6 +290,7 @@ def _materialize(kw):
         "gs": torch.ones(E),
         "bad output": torch.empty(m, MODEL + 1, dtype=torch.bfloat16),
         "scatter": _scatter(call),
+        "fp8 scatter": _scatter(call, combine_quant_bits=8),
     }
     for name, value in kw.items():
         call[name] = tensors.get(value, value) if isinstance(value, str) else value
@@ -391,6 +414,7 @@ WARM_CACHE_CASES = {
         {"herd_topk": TOPK - 1},
         {"topk_weight": torch.rand(5, TOPK + 1)},
     ),
+    "stage2_scatter with output": ({"stage2_scatter": "scatter"}, {"output": "output"}),
 }
 
 

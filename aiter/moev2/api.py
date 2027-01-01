@@ -29,6 +29,7 @@ from aiter.presorted_moe import drop_presort_after
 from . import paths
 from .policy import _normalize_mxfp4_activation_params, resolve_activation_dtype
 from .problem import MoeProblem, SharedExpertSpec, scale_spec
+from .segments import staged
 from .shapes import get_padded_M
 
 if TYPE_CHECKING:
@@ -37,14 +38,17 @@ if TYPE_CHECKING:
     from .execute.executor import Call
 
 
-def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
+def dispatch_key(c: Call, q_dtype_a=None, config_file=None, config_shape=None):
     """`(args, kwargs, q_dtype_a)`: the legacy `get_2stage_cfgs` arguments for a call.
 
     Built exactly as `_fused_moe_impl` builds them, from the prologue's derived values.
     `q_dtype_a` and `config_file` are its `_q_dtype_a` and `_metadata_config_file`
     (FHMoE): the activation format unless the call names one, and a dedicated table.
+    `config_shape` is its `_config_shape` (`fused_moe_prepare_stage2`'s): the token
+    count and topk the activation format and the key take in place of the call's.
     """
     forced_q_dtype_a = q_dtype_a
+    M, topk = (c.M, c.topk) if config_shape is None else config_shape
     hidden_states, w1, w2 = c["hidden_states"], c["w1"], c["w2"]
     q_dtype_w = w1.dtype
     q_dtype_a = resolve_activation_dtype(
@@ -52,7 +56,7 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         q_dtype_w,
         activation=c.activation,
         gate_mode=c.gate_mode,
-        M=c.M,
+        M=M,
         hidden_dtype=hidden_states.dtype,
         has_a1_scale=c["a1_scale"] is not None,
         gfx=get_gfx_runtime(),
@@ -66,11 +70,11 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         c.activation, c["beta"], c["linear_beta"], c["swiglu_limit"]
     )
     args = (
-        get_padded_M(c.M),
+        get_padded_M(M),
         c.model_dim,
         c.inter_dim,
         c.E,
-        c.topk,
+        topk,
         c.dtype,
         q_dtype_a,
         q_dtype_w,
@@ -416,3 +420,61 @@ def claiming_paths(call):
             continue
         if path_call is not None and path.claims(path_call):
             yield path, path_call
+
+
+@replayed_entry(
+    "moev2_fused_moe_prepare_stage2",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("a1_scale", "a2_scale"),
+    scaled=(("config_shape", 0),),  # (topk * M, 1)
+    # The replay runs the call's own stage 2 in place of handing it back, so that it
+    # builds that stage's kernels too.
+    normalize=(("_capture", False),),
+    **MOE_REPLAY,
+)
+def prepare_stage2(
+    hidden_states,
+    w1,
+    w2,
+    topk_weight,
+    topk_ids,
+    expert_mask: torch.Tensor | None = None,
+    activation=ActivationType.Silu,
+    quant_type=QuantType.No,
+    doweight_stage1=False,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    a1_scale: torch.Tensor | None = None,
+    a2_scale: torch.Tensor | None = None,
+    block_size_M=None,
+    num_local_tokens: torch.Tensor | None = None,
+    moe_sorting_dispatch_policy=0,
+    dtype=None,
+    hidden_pad=0,
+    intermediate_pad=0,
+    bias1=None,
+    bias2=None,
+    splitk=0,
+    swiglu_limit=None,
+    beta=None,
+    linear_beta=None,
+    gate_mode: str | None = "separated",
+    *,
+    quant_type_a: QuantType | None = None,
+    quant_dtype_a: torch.dtype | None = None,
+    quant_dtype_a2: torch.dtype | None = None,
+    deterministic: bool = False,
+    config_shape: tuple[int, int] | None = None,
+    _capture: bool = True,
+):
+    """`aiter.fused_moe.fused_moe_prepare_stage2` (same arguments) on aiter.moev2, for
+    that function (entry "stage2"): the active path that claims the call
+    (`staged.staged_call`) runs it (`paths.Path.staged`) and returns its
+    `MoeStage2Inputs`; DECLINED where none does, and the legacy code runs it.
+    `_capture` False, in a warm-up's replay, runs the call's own stage 2 in place of
+    handing it back."""
+    call = staged.staged_call(dict(locals()))
+    path = paths.route_to_v2(call, "stage2")
+    if path is None:
+        return paths.DECLINED
+    return path.staged(call, _capture)

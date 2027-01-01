@@ -43,11 +43,10 @@ new kernel:
   (`aiter/configs/tuned_fmoe.csv`, `aiter/configs/model_configs/*tuned_fmoe*.csv`,
   `tuned_fhmoe.csv`) are legacy's, and v2 reads a converted copy of them under
   `aiter/configs/moev2/`, which must equal a fresh conversion
-  (`tests/moe_dispatch/convert_tables.py --check`; on a stale copy the legacy code
-  takes back the calls v2 would serve, with a warning naming the files, or the call
-  raises while `AITER_MOEV2_TUNED_TABLE` is set). No CI
-  workflow regenerates it: run `convert_tables.py --update` yourself. You
-  cannot ship a row only to v2.
+  (`tests/moe_dispatch/convert_tables.py --check`; on a stale copy a call v2 would
+  serve raises, naming the files, and the pre-checks workflow fails,
+  `aiter/moev2/dispatch/table_sources.py`). No CI workflow regenerates it: run
+  `convert_tables.py --update` yourself. You cannot ship a row only to v2.
 - **A row naming a family legacy does not know is a bug for default users.** Legacy
   classifies kernel names with its own `startswith` checks. An unknown stage-1 name goes
   to its ASM branch (`asm_stage1`). An unknown stage-2 name goes to
@@ -307,16 +306,20 @@ There are few segments per span, so there are dozens of structures at most. For 
 call on gfx942:
 
 ```text
-[aiter.moe] feasible structures (2):
+[aiter.moe] feasible structures (4):
 [aiter.moe]    S1 sort | quant.a1 | ck.gemm1 | quant.inter | ck.gemm2
-[aiter.moe]    S2 impl.whole_graph
+[aiter.moe]    S2 flydsl942.sort | flydsl942.gemm1 | flydsl942.gemm2 | flydsl942.reduce
+[aiter.moe]    S3 flydsl942.sort | flydsl942.gemm1 | flydsl942.gemm2_atomic
+[aiter.moe]    S4 flydsl942.sort_decode | flydsl942.gemm1_decode | flydsl942.gemm2_decode
 [aiter.moe] rejected: asm.fmoe_1stage (act_in bfloat16/none not in {float8_e4m3fnuz/1x128};
             act_in bfloat16/none not in {float8_e4m3fnuz/per_token}; ...; arch gfx942 not in {gfx950})
 ```
 
 `asm.fmoe_1stage` has one `Cap` per format it runs, and the reason lists why each one
-fails. `S2` is feasible but never picked by the ranking: whole-graph structures have
-`reach = "tuned"`, so only a tuned row naming one of them runs it.
+fails. `S2` to `S4` (the gfx942 FlyDSL pipelines) are feasible but not picked by the
+ranking here: it ranks them only for the clamps their kernels apply and CK's do not
+(`flydsl_gfx942.flydsl_clamps_by_default`, `flydsl_gfx942.flydsl_applies_swiglu`), and
+`S3` has `reach = "tuned"`, so only a tuned row naming its kernels runs it.
 
 #### b. Debug overrides
 
@@ -332,8 +335,8 @@ They are for debugging and comparisons, not for deployment:
   structure and params:
   - **The structure**: of the feasible structures that contain every named segment, the
     one the default ranking (step e) picks, else the first. So naming a segment the
-    ranking does not pick (a `reach = "tuned"` variant, or `impl.whole_graph` outside
-    its one ranked region) selects a structure with it.
+    ranking does not pick (a `reach = "tuned"` variant such as `flydsl942.gemm2_atomic`)
+    selects a structure with it.
   - **Each segment's params**: the forced ones, then those every `param_space(p)`
     candidate with the forced values agrees on (a forced kernel brings its `block_m`),
     then its `default_params`. Each forced value must be some candidate's: forcing
@@ -374,12 +377,10 @@ Legacy's one-off variables are read only during the migration (section 3.9).
   plan files under `aiter/configs/moev2/` (`convert_tables.py --update`), one per legacy
   file; `sources.csv` there records each source file's sha256, and while a converted
   copy v2 would read is stale (`tuned_table.stale`: a legacy file changed, added or
-  removed) the legacy entry points run the calls on the legacy code, warning once with
-  the files, so the two can never silently disagree (with `AITER_MOEV2_TUNED_TABLE`
-  set, which legacy does not read, the call raises instead); the main and FHMoE tables are
-  checked unless the mode is `replace`, the stage-2 FP8 tables only while
-  AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1, the swiglu_limit tables only
-  for a call that reads them;
+  removed) a call that reads it raises, naming the files, so the two can never
+  disagree; the main and FHMoE tables are checked unless the mode is `replace`, the
+  stage-2 FP8 tables only while AITER_FLYDSL_STAGE2_FP8=1 or
+  AITER_MXFP4_INTERMEDIATE=1, the swiglu_limit tables only for a call that reads them;
 - **the swiglu_limit tables**, for a SiLU call clamped on per-tensor, per-token or
   1x128 fp8 (`tuned_table.limit_tag`): legacy's rows tuned at one limit (`_tag`
   `swiglu_limit=<limit>`), one table per limit, read before the main table by
@@ -393,7 +394,7 @@ Legacy's one-off variables are read only during the migration (section 3.9).
   runs after a `--select power` tune), laid over the shipped tables as legacy lays them:
   a power row replaces the shipped rows of its shape, and of its `_tag` when the power
   file has that column (blank, `0` and `0.0` all mean no tag). A missing or stale copy
-  hands the calls back to legacy, as a stale shipped copy does;
+  raises, as a stale shipped copy does;
 - **the user's tables**: `AITER_MOEV2_TUNED_TABLE` (one or more files, plan files or
   legacy CSVs) with the required `AITER_MOEV2_TUNED_TABLE_MODE`: `replace` (the shipped
   tables are not read), `override` (one table in which the user's row of a key wins:
@@ -423,8 +424,8 @@ this order:
    heuristics`. The row then goes through:
    - **`match_row(plans, row)`**: `kernel_names.parse` classifies each name, and the row
      runs the feasible structure whose GEMM1 segment `owns` `kernelName1` and whose
-     GEMM2 segment owns `kernelName2` (a 1-stage row: the 1-stage segment; an
-     `impl__<name>__<config>` row: the whole-graph segment). A name no segment owns is
+     GEMM2 segment owns `kernelName2` (a 1-stage row: the 1-stage segment). A name
+     no segment owns is
      an error at the end state. A segment's `fits_row` can leave the row to another
      structure. Where several structures run the row, the one with the fewest segments
      wins: a row naming a fused kernel asks for the fused path, and its unfused fallback
@@ -476,7 +477,10 @@ and checks in `dispatch/ranking.py`) picks the structure:
 2. **One region.** `Entry.region_for(p)`: the entry's `Region`s split its class by
    `when(...)` thresholds on named scalars (`m`, `rows_per_expert`, `model_dim`,
    `inter_dim`, `experts`, `topk`, `cu_num`) and named predicates (`fmoe_1stage`,
-   `padded`, ...). Regions are disjoint too; `otherwise` is the rest of the class.
+   `padded`, ...). Regions are disjoint too; `otherwise` is the rest of the class. A
+   region, or an entry in place of `otherwise`, may instead name the legacy branch
+   that runs there (`legacy=`): its problems are declined back to the legacy code (the
+   `a16w16_g1u0` regions that name legacy's CK 2-stage on g1u0 weights).
 3. **The first feasible structure** of the region's `prefer` list, which is the only
    ordered list. The last structure of every list is feasible for every problem of the
    class, so a new shape outside the tested grid cannot run out of choices.
@@ -626,12 +630,14 @@ MOEMetadata(
 as above, and the result is `MOEMetadata(one_stage.build(p, params), None, block_m,
 ksplit, run_1stage, flat=flat)`.
 
-**A whole-graph plan** is one segment and has no boundaries. The tuned row's
-`kernelName1` names a registered fused-MoE implementation (`resolve_fused_moe_impl`),
-the segment's `check_row` may discard the row, and the plan carries the implementation:
-`MOEMetadata(None, None, block_m, ksplit, full_impl=impl)`, run by `WholeGraph.execute`.
-This plan exists for the shipped `impl__flydsl_gfx942__*` rows during the migration and
-is removed with the legacy code (section 6.3).
+**A whole-graph plan** is one segment and has no boundaries; no tuned row names
+one. The segment's default params carry a legacy whole-graph implementation, which
+the plan carries: `MOEMetadata(None, None, block_m, ksplit, full_impl=impl)`, run by
+`FullImpl.execute`. It exists for the whole graphs legacy runs ahead of its dispatch
+(`nvfp4.moe`, `impl.deterministic`) during the migration and is removed with the legacy
+code (section 6.3). The gfx942 FlyDSL pipelines, which legacy runs as whole graphs
+from its `impl__flydsl_gfx942__<config>` rows, are 2-stage plans in v2
+(`segments/flydsl_gfx942.py`).
 
 ### 3.7 Step 5: execute
 
@@ -720,7 +726,8 @@ above is reached through them:
   call back: the path returns `DECLINED`, and the legacy code runs the call unchanged. A
   call is declined when there is no feasible plan, a tuned row names a family no segment
   of the path owns, a segment `declines_row` (migration parity only), a ranking region
-  is `legacy=` (a legacy branch not ported yet), a dedicated table has no exact row, the
+  (or an entry, for the rest of its class) is `legacy=` (a legacy branch not ported
+  yet, such as CK 2-stage on g1u0 weights), a dedicated table has no exact row, the
   chosen kernels disagree, or the lookup after the sort would raise or be
   declined. The
   explain output ends with `declined: <reason>; the legacy code runs this call`; v2
@@ -734,13 +741,15 @@ above is reached through them:
   for a call that reads that table) raises, naming `AITER_MOEV2_TUNED_TABLE`, which
   reads legacy tuned CSVs too, or for the stage-2 FP8 and swiglu_limit ones, whose
   rows v2 reads only from its converted copies, `AITER_MOEV2=off`; so does one under
-  AITER_SELECT=power whose power table has no current v2 copy. A converted shipped
-  table that is stale still sends the call back to legacy (warned once). Calls whose
-  legacy code reads none of these tables (`Path.tuned_tables` None: the mega and
-  gfx1250 grouped paths, and a16w16's gfx1201 small-M calls) never raise over them.
-  `MoeEngine` and `aiter.moev2.api`, which have no legacy code to go back to, read the
-  files legacy reads instead, for that group of tables (also while a converted copy is
-  stale), warned once.
+  AITER_SELECT=power whose power table has no current v2 copy, and a stale converted
+  shipped table. `AITER_CONFIG_FMOE` or `AITER_CONFIG_FHMOE` naming exactly the files
+  `AITER_MOEV2_TUNED_TABLE` names with `AITER_MOEV2_TUNED_TABLE_MODE=replace` is not
+  a conflict: both sides read the same rows (the MoE tuner's `--fhmoe-table` sets
+  both). Calls whose legacy code reads none of these tables (`Path.tuned_tables` None:
+  the mega and gfx1250 grouped paths, and a16w16's gfx1201 small-M calls) never raise
+  over them. `MoeEngine` and `aiter.moev2.api` raise as well when they read such a
+  group of tables (`tuned_table._check_readable`), with `AITER_MOEV2_TUNED_TABLE` or
+  unsetting the variable as the remedy (`AITER_MOEV2=off` does not reach them).
 - **Legacy's debug variables.** Next to `AITER_MOE_FORCE` (not in this PR yet), which
   only v2 will read (the legacy code ignores it, so it has no legacy counterpart to
   match), v2 reads each of legacy's one-off variables where the matching choice is made,
@@ -829,9 +838,11 @@ TRACE problem: gfx950 M=512(bucket 512) H=6144 I=512 E=192 k=8
 ```text
 [aiter.moe] problem: gfx950 M=512(bucket 512) H=6144 I=512 E=192 k=8
             act_in=bfloat16/none w=bfloat16/none silu separated shuffled
-[aiter.moe] feasible structures (2):
+[aiter.moe] feasible structures (4):
 [aiter.moe]    S1 sort | quant.a1 | ck.gemm1 | quant.inter | ck.gemm2
-[aiter.moe]    S2 impl.whole_graph
+[aiter.moe]    S2 flydsl942.sort | flydsl942.gemm1 | flydsl942.gemm2 | flydsl942.reduce
+[aiter.moe]    S3 flydsl942.sort | flydsl942.gemm1 | flydsl942.gemm2_atomic
+[aiter.moe]    S4 flydsl942.sort_decode | flydsl942.gemm1_decode | flydsl942.gemm2_decode
 [aiter.moe] rejected: asm.fmoe_1stage (arch gfx950 not in {gfx942}; act_in bfloat16/none not in
             {float8_e4m3fn/1x128}; ...; act_in bfloat16/none not in {bfloat16/1x32})
 [aiter.moe] tuned lookup: kernelName1='G1' kernelName2='G2'
@@ -946,7 +957,8 @@ So for a new instance:
 4. Run the CPU gates of section 8.
 
 Every CPU gate except `convert_tables.py` reads a frozen copy of the tables
-(`tests/moe_dispatch/golden/inputs/`), so that tuning PRs do not change them. Your new
+(`tests/moe_dispatch/golden/inputs/`: the main, FHMoE and swiglu_limit tables, which
+legacy reads by default), so that tuning PRs do not change them. Your new
 rows are invisible to them until the copy is refrozen, in a PR of its own: refresh the
 copy, update the two golden files, then run all the gates of section 8, since the
 coverage and the known declines can change too:
@@ -1256,15 +1268,16 @@ What each part is for:
   written this way: `mxmoe.gemm1_unsorted` (`segments/mxfp4.py`) sorts and runs GEMM1
   in one launch, covers `(Op.SORT, Op.QUANT_INTER)`, reads only `CALL_INPUT` and hands
   the routing on as a side output for GEMM2.
-- **Not a whole-graph implementation.** `WholeGraph` (`segments/whole_graph.py`) runs
-  the shipped `impl__flydsl_gfx942__*` rows, and legacy's default one for a clamped
-  SiLU, as legacy does, and is deleted with the legacy code. Do not register a new
-  kernel in `aiter.fused_moe_registry`: a whole-graph implementation picks its own
-  algorithm and launches out of v2's sight (one segment from the sort to the reduction),
-  so the plan, the ranking and the tuner cannot see its parts. Write a kernel of several
-  launches as a chain of segments, each covering its ops and declaring its boundary
-  `Buf`s (a new arrangement is a new `ROWS` or `SCALES` value), each with its `execute`
-  (above).
+- **Not a whole-graph implementation.** `FullImpl` (`segments/full_impl.py`) runs
+  the whole graphs legacy runs ahead of its dispatch, as legacy does, and is deleted
+  with the legacy code. Do not register a new kernel in `aiter.fused_moe_registry`: a
+  whole-graph implementation picks its own algorithm and launches out of v2's sight
+  (one segment from the sort to the reduction), so the plan, the ranking and the tuner
+  cannot see its parts. Write a kernel of several launches as a chain of segments, each
+  covering its ops and declaring its boundary `Buf`s (a new arrangement is a new `ROWS`
+  or `SCALES` value), each with its `execute` (above), as the gfx942 FlyDSL pipelines
+  are (`segments/flydsl_gfx942.py`: a sort, a stage 1 that quantizes its input and
+  output itself, a Down and a routing sum, each its own launches).
 
 ### 6.4 Add it to a path
 
@@ -1280,7 +1293,7 @@ SEGMENTS = (
     QuantInter(),
     CkGemm2(),
     AcmeGemm2(),
-    WholeGraph(),
+    *GFX942_SEGMENTS,
     AsmFmoe1Stage(),
 )
 ```
@@ -1322,8 +1335,8 @@ Then register the path's name where the code and the tests list paths:
   must be listed there.
 - `tests/moe_dispatch/known_call_gaps.py`: a gap the path now takes goes (its probe in
   `tests/test_moev2_coverage.py` fails). A call the path refuses for a reason the key
-  grid does not hold (a call argument, state such as a registered presort, an arch
-  outside the grid, another entry) must be listed there, and a new entry parameter
+  grid does not hold (a call argument, state besides the arguments, an arch outside
+  the grid, another entry) must be listed there, and a new entry parameter
   classified.
 
 ### 6.5 Decide how dispatch reaches it: `reach`
@@ -1458,6 +1471,21 @@ python -m aiter.moev2.tuning my_keys.csv -o my_plans.csv --paths a16w16 --device
   of the same plan file.
 - The legacy `TUNE_ONLY` filter keeps working; a new family's segments are left out of
   it unless you add them to `TUNE_ONLY_SEGMENTS` in `aiter/moev2/tuning/candidates.py`.
+
+To check a table's rows (the legacy tuner's `--run_config`), time them through v2
+dispatch reading that table alone (`AITER_MOEV2_TUNED_TABLE` in replace mode):
+
+```bash
+python -m aiter.moev2.tuning --run-config my_plans.csv -o report.csv --devices 0
+```
+
+Each key runs once through `aiter.moev2.api.fused_moe`, its output checked against the
+torch reference, and is timed in its deployment mode (`--mode graph` for the device
+time the legacy run reports). The report gives per row the plan dispatch ran, whether
+it is the row's, the time and the errors, and the status (`ok`, `unused`, `mismatch`,
+`error`); the exit status is 1 when a row is not `ok`. The tables may be v2 plan files
+or legacy tuned CSVs; without a table, `--run-config` times the keys of the input CSVs
+with the tables dispatch reads.
 
 For rows to ship to every user, tune with the legacy tuner too (it must know the family:
 the legacy side of section 1), ship the rows in the legacy table, and regenerate the v2

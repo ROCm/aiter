@@ -39,6 +39,7 @@ order, so their rows are not bitwise reproducible from run to run.
 """
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 
@@ -258,6 +259,91 @@ def call_unsupported_reason(
     return shape_unsupported_reason(tokens, hidden_dim, inter_dim, topk, experts)
 
 
+def _sorted_blocks(sorted_expert_ids, tokens, topk, local_experts):
+    """The expert of each 256-row block the sort can emit (`max_sorted_blocks`)."""
+    blocks = min(
+        sorted_expert_ids.numel(), max_sorted_blocks(tokens, topk, local_experts)
+    )
+    return sorted_expert_ids[:blocks]
+
+
+def _clear_output(sorted_ids, num_valid_ids, expert_ids, out, topk, num_rows):
+    """For single_store: each token's count of local routes, and out cleared at the
+    rows of the tokens without exactly one (below num_rows)."""
+    route_counts = torch.empty(out.shape[0], device=out.device, dtype=torch.int32)
+    moe_route_counts(sorted_ids, num_valid_ids, expert_ids, route_counts, topk)
+    moe_zero_rows(out, route_counts, num_rows)
+    return route_counts
+
+
+def _gate_up(
+    a1,
+    a1_scale_t,
+    w1,
+    w1_scale,
+    sorted_ids,
+    expert_ids,
+    num_valid_ids,
+    inter_dim,
+    topk,
+    activation,
+):
+    """GateUp: act(gate) * up of every sorted row as FP8 [blocks * 256, I] with its
+    scales [I/128, blocks * 256]."""
+    capacity = expert_ids.numel() * SORT_BLOCK_M
+    a2 = torch.empty((capacity, inter_dim), device=a1.device, dtype=a1.dtype)
+    a2_scale_t = torch.empty(
+        (inter_dim // 128, capacity), device=a1.device, dtype=torch.float32
+    )
+    moe_gateup_a8w8_blockscale_gfx942_lds(
+        a1,
+        w1,
+        a1_scale_t,
+        w1_scale,
+        sorted_ids,
+        expert_ids,
+        num_valid_ids,
+        a2,
+        a2_scale_t,
+        topk,
+        activation=ACTIVATIONS[activation],
+    )
+    return a2, a2_scale_t
+
+
+def _down(
+    a2,
+    a2_scale_t,
+    w2,
+    w2_scale,
+    sorted_ids,
+    sorted_weights,
+    expert_ids,
+    num_valid_ids,
+    out,
+    topk,
+    route_counts,
+):
+    """Down: every route added into out, or, with `route_counts` (single_store), the
+    rows of single-route tokens stored."""
+    moe_down_a8w8_blockscale_gfx942_lds(
+        a2,
+        w2,
+        a2_scale_t,
+        w2_scale,
+        sorted_ids,
+        sorted_weights,
+        expert_ids,
+        num_valid_ids,
+        out,
+        topk,
+        zero_out=False,
+        single_store=route_counts is not None,
+        route_counts=route_counts,
+    )
+    return out
+
+
 def fused_moe_a8w8_blockscale_gfx942(
     a1,
     a1_scale_t,
@@ -286,39 +372,28 @@ def fused_moe_a8w8_blockscale_gfx942(
     tensor with the valid token count; with single_store, rows of out at or
     past it are left untouched. activation: a key of ACTIVATIONS.
     """
-    tokens = a1.shape[0]
-    inter_dim = w2.shape[2]
-    blocks = min(
-        sorted_expert_ids.numel(), max_sorted_blocks(tokens, topk, w1.shape[0])
-    )
-    expert_ids = sorted_expert_ids[:blocks]
-    capacity = blocks * SORT_BLOCK_M
-    a2 = torch.empty((capacity, inter_dim), device=a1.device, dtype=a1.dtype)
-    a2_scale_t = torch.empty(
-        (inter_dim // 128, capacity), device=a1.device, dtype=torch.float32
-    )
+    expert_ids = _sorted_blocks(sorted_expert_ids, a1.shape[0], topk, w1.shape[0])
     route_counts = None
     if single_store:
-        route_counts = torch.empty(tokens, device=a1.device, dtype=torch.int32)
-        moe_route_counts(sorted_ids, num_valid_ids, expert_ids, route_counts, topk)
-        moe_zero_rows(out, route_counts, num_rows)
-    moe_gateup_a8w8_blockscale_gfx942_lds(
+        route_counts = _clear_output(
+            sorted_ids, num_valid_ids, expert_ids, out, topk, num_rows
+        )
+    a2, a2_scale_t = _gate_up(
         a1,
-        w1,
         a1_scale_t,
+        w1,
         w1_scale,
         sorted_ids,
         expert_ids,
         num_valid_ids,
-        a2,
-        a2_scale_t,
+        w2.shape[2],
         topk,
-        activation=ACTIVATIONS[activation],
+        activation,
     )
-    moe_down_a8w8_blockscale_gfx942_lds(
+    return _down(
         a2,
-        w2,
         a2_scale_t,
+        w2,
         w2_scale,
         sorted_ids,
         sorted_weights,
@@ -326,14 +401,51 @@ def fused_moe_a8w8_blockscale_gfx942(
         num_valid_ids,
         out,
         topk,
-        zero_out=False,
-        single_store=single_store,
-        route_counts=route_counts,
+        route_counts,
     )
-    return out
 
 
-def run_flydsl_moe_fp8_blockscale_gfx942(
+@dataclass(frozen=True)
+class PreparedCall:
+    """A call `prepare` checked, with its activations quantized (`a1`, its scales
+    transposed in `a1_scale_t`) and the output buffer the Down writes (`out`: the
+    caller's `output` where it is 4-byte aligned): what `sort`, `gate_up` and `down`
+    launch from."""
+
+    a1: torch.Tensor
+    a1_scale_t: torch.Tensor
+    w1: torch.Tensor
+    w2: torch.Tensor
+    topk_weight: torch.Tensor
+    topk_ids: torch.Tensor
+    w1_scale: torch.Tensor
+    w2_scale: torch.Tensor
+    expert_mask: torch.Tensor | None
+    num_local_tokens: torch.Tensor | None
+    moe_sorting_dispatch_policy: int
+    config: Config
+    out: torch.Tensor
+    output: torch.Tensor | None
+    activation: ActivationType
+
+    @property
+    def single_store(self) -> bool:
+        return self.config.out_mode == "single_store"
+
+
+class Routing(NamedTuple):
+    """What `sort` hands GateUp and Down: the routes in 256-row blocks (`expert_ids`,
+    one per block the sort can emit) and, for single_store, each token's count of
+    local routes (None for atomic). The output buffer is cleared for the Down mode."""
+
+    sorted_ids: torch.Tensor
+    sorted_weights: torch.Tensor
+    expert_ids: torch.Tensor
+    num_valid_ids: torch.Tensor
+    route_counts: torch.Tensor | None
+
+
+def prepare(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -349,10 +461,10 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
     output: torch.Tensor | None = None,
     block_size_m: int | None = None,
     activation: ActivationType = ActivationType.Silu,
-) -> torch.Tensor:
-    """The whole MoE of one fused_moe call; ``config_string`` "" takes default_config."""
-    from aiter.fused_moe import moe_sorting
-
+) -> PreparedCall:
+    """The call checked (`call_unsupported_reason`, NotImplementedError), its
+    activations quantized per (token, 128 columns) and its output buffer;
+    ``config_string`` "" takes default_config."""
     reason = call_unsupported_reason(
         hidden_states,
         w1,
@@ -367,7 +479,7 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
     )
     if reason is not None:
         raise NotImplementedError(f"gfx942 FlyDSL FP8 block-scale MoE: {reason}")
-    tokens, topk = topk_ids.shape
+    tokens = topk_ids.shape[0]
     model_dim = w2.shape[1]
     device = hidden_states.device
     config = Config.from_string(config_string or default_config(tokens))
@@ -395,41 +507,189 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
         if output is not None and output.data_ptr() % 4 == 0
         else torch.empty((tokens, model_dim), dtype=dtypes.bf16, device=device)
     )
-    single_store = config.out_mode == "single_store"
-    num_experts = expert_mask.numel() if expert_mask is not None else w1.shape[0]
-    # The sort clears the buffer it is handed: out for atomic, else nothing.
-    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
-        topk_ids,
-        topk_weight,
-        num_experts,
-        model_dim,
-        dtypes.bf16,
-        SORT_BLOCK_M,
-        expert_mask,
-        num_local_tokens,
-        moe_sorting_dispatch_policy,
-        output=(
-            torch.empty((0, 0), dtype=out.dtype, device=device) if single_store else out
-        ),
-    )
-    fused_moe_a8w8_blockscale_gfx942(
+    return PreparedCall(
         a1,
         a1_scale_t,
         w1,
-        w1_scale,
         w2,
+        topk_weight,
+        topk_ids,
+        w1_scale,
         w2_scale,
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
+        expert_mask,
+        num_local_tokens,
+        moe_sorting_dispatch_policy,
+        config,
         out,
-        topk,
-        num_rows=num_local_tokens,
-        single_store=single_store,
-        activation=activation,
+        output,
+        activation,
     )
+
+
+def sort(call: PreparedCall) -> Routing:
+    """The routes in 256-row blocks, and the output cleared for the Down: by the sort
+    for atomic, by `moe_route_counts` and `moe_zero_rows` for single_store."""
+    from aiter.fused_moe import moe_sorting
+
+    w1, out = call.w1, call.out
+    tokens, topk = call.topk_ids.shape
+    expert_mask = call.expert_mask
+    num_experts = expert_mask.numel() if expert_mask is not None else w1.shape[0]
+    # The sort clears the buffer it is handed: out for atomic, else nothing.
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+        call.topk_ids,
+        call.topk_weight,
+        num_experts,
+        call.w2.shape[1],
+        dtypes.bf16,
+        SORT_BLOCK_M,
+        expert_mask,
+        call.num_local_tokens,
+        call.moe_sorting_dispatch_policy,
+        output=(
+            torch.empty((0, 0), dtype=out.dtype, device=out.device)
+            if call.single_store
+            else out
+        ),
+    )
+    expert_ids = _sorted_blocks(sorted_expert_ids, tokens, topk, w1.shape[0])
+    route_counts = None
+    if call.single_store:
+        route_counts = _clear_output(
+            sorted_ids, num_valid_ids, expert_ids, out, topk, call.num_local_tokens
+        )
+    return Routing(sorted_ids, sorted_weights, expert_ids, num_valid_ids, route_counts)
+
+
+def gate_up(call: PreparedCall, routing: Routing):
+    """GateUp of the sorted routes: `(a2, a2_scale_t)`, act(gate) * up per sorted
+    row in FP8 and its transposed scales."""
+    return _gate_up(
+        call.a1,
+        call.a1_scale_t,
+        call.w1,
+        call.w1_scale,
+        routing.sorted_ids,
+        routing.expert_ids,
+        routing.num_valid_ids,
+        call.w2.shape[2],
+        call.topk_ids.shape[1],
+        call.activation,
+    )
+
+
+def down(call: PreparedCall, routing: Routing, inter) -> torch.Tensor:
+    """Down of GateUp's rows `inter` into the output buffer, atomic or single-store;
+    the result in the caller's output where it gave one."""
+    a2, a2_scale_t = inter
+    out = _down(
+        a2,
+        a2_scale_t,
+        call.w2,
+        call.w2_scale,
+        routing.sorted_ids,
+        routing.sorted_weights,
+        routing.expert_ids,
+        routing.num_valid_ids,
+        call.out,
+        call.topk_ids.shape[1],
+        routing.route_counts,
+    )
+    output = call.output
     return out if output is None or out is output else output.copy_(out)
+
+
+def run_flydsl_moe_fp8_blockscale_gfx942(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    a1_scale: torch.Tensor | None = None,
+    expert_mask: torch.Tensor | None = None,
+    num_local_tokens: torch.Tensor | None = None,
+    moe_sorting_dispatch_policy: int = 0,
+    config_string: str = "",
+    output: torch.Tensor | None = None,
+    block_size_m: int | None = None,
+    activation: ActivationType = ActivationType.Silu,
+) -> torch.Tensor:
+    """The whole MoE of one fused_moe call; ``config_string`` "" takes default_config."""
+    call = prepare(
+        hidden_states,
+        w1,
+        w2,
+        topk_weight,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        a1_scale,
+        expert_mask,
+        num_local_tokens,
+        moe_sorting_dispatch_policy,
+        config_string,
+        output,
+        block_size_m,
+        activation,
+    )
+    routing = sort(call)
+    return down(call, routing, gate_up(call, routing))
+
+
+def check_request(
+    *,
+    w1,
+    w2,
+    bias1,
+    bias2,
+    doweight_stage1,
+    a2_scale,
+    hidden_pad,
+    intermediate_pad,
+    gate_mode,
+    activation,
+    quant_type,
+    dtype,
+    ksplit,
+    swiglu_limit,
+    q_dtype_a,
+    w1_global_scale,
+    w2_global_scale,
+) -> None:
+    """Raise NotImplementedError for what of a ``fused_moe`` call the backend does
+    not run, before ``prepare`` checks the rest (the checks of
+    ``run_flydsl_moe_fp8_blockscale_gfx942_impl`` on its request)."""
+    unsupported = None
+    if not (getattr(w1, "is_shuffled", False) and getattr(w2, "is_shuffled", False)):
+        unsupported = "requires preshuffled weights"
+    elif bias1 is not None or bias2 is not None:
+        unsupported = "does not support per-expert bias"
+    elif doweight_stage1:
+        unsupported = "does not support doweight_stage1=True"
+    elif a2_scale is not None:
+        unsupported = "does not support a2_scale"
+    elif hidden_pad or intermediate_pad:
+        unsupported = "does not support hidden/intermediate padding"
+    elif gate_mode not in (None, "separated"):
+        unsupported = "only supports separated gate weights"
+    elif activation not in ACTIVATIONS:
+        unsupported = f"does not support activation {activation}"
+    elif quant_type != QuantType.per_1x128:
+        unsupported = f"does not support {quant_type}"
+    elif dtype not in (None, dtypes.bf16):
+        unsupported = f"does not support output dtype {dtype}"
+    elif ksplit not in (0, 1):
+        unsupported = "does not support split-K"
+    elif swiglu_limit not in (None, 0, float("inf")):
+        unsupported = "does not support swiglu_limit"
+    elif q_dtype_a not in (None, dtypes.fp8):
+        unsupported = f"does not support activation dtype {q_dtype_a}"
+    elif w1_global_scale is not None or w2_global_scale is not None:
+        unsupported = "does not support global weight scales"
+    if unsupported is not None:
+        raise NotImplementedError(f"gfx942 FlyDSL FP8 block-scale MoE {unsupported}")
 
 
 def run_flydsl_moe_fp8_blockscale_gfx942_impl(
@@ -437,38 +697,25 @@ def run_flydsl_moe_fp8_blockscale_gfx942_impl(
     config_string: str,
 ) -> torch.Tensor:
     config = Config.from_string(config_string)
-    unsupported = None
-    if not (
-        getattr(request.w1, "is_shuffled", False)
-        and getattr(request.w2, "is_shuffled", False)
-    ):
-        unsupported = "requires preshuffled weights"
-    elif request.bias1 is not None or request.bias2 is not None:
-        unsupported = "does not support per-expert bias"
-    elif request.doweight_stage1:
-        unsupported = "does not support doweight_stage1=True"
-    elif request.a2_scale is not None:
-        unsupported = "does not support a2_scale"
-    elif request.hidden_pad or request.intermediate_pad:
-        unsupported = "does not support hidden/intermediate padding"
-    elif request.gate_mode not in (None, "separated"):
-        unsupported = "only supports separated gate weights"
-    elif request.activation not in ACTIVATIONS:
-        unsupported = f"does not support activation {request.activation}"
-    elif request.quant_type != QuantType.per_1x128:
-        unsupported = f"does not support {request.quant_type}"
-    elif request.dtype not in (None, dtypes.bf16):
-        unsupported = f"does not support output dtype {request.dtype}"
-    elif request.ksplit not in (0, 1):
-        unsupported = "does not support split-K"
-    elif request.swiglu_limit not in (None, 0, float("inf")):
-        unsupported = "does not support swiglu_limit"
-    elif request.q_dtype_a not in (None, dtypes.fp8):
-        unsupported = f"does not support activation dtype {request.q_dtype_a}"
-    elif request.w1_global_scale is not None or request.w2_global_scale is not None:
-        unsupported = "does not support global weight scales"
-    if unsupported is not None:
-        raise NotImplementedError(f"gfx942 FlyDSL FP8 block-scale MoE {unsupported}")
+    check_request(
+        w1=request.w1,
+        w2=request.w2,
+        bias1=request.bias1,
+        bias2=request.bias2,
+        doweight_stage1=request.doweight_stage1,
+        a2_scale=request.a2_scale,
+        hidden_pad=request.hidden_pad,
+        intermediate_pad=request.intermediate_pad,
+        gate_mode=request.gate_mode,
+        activation=request.activation,
+        quant_type=request.quant_type,
+        dtype=request.dtype,
+        ksplit=request.ksplit,
+        swiglu_limit=request.swiglu_limit,
+        q_dtype_a=request.q_dtype_a,
+        w1_global_scale=request.w1_global_scale,
+        w2_global_scale=request.w2_global_scale,
+    )
     return run_flydsl_moe_fp8_blockscale_gfx942(
         request.hidden_states,
         request.w1,

@@ -35,6 +35,31 @@ def test_sort_impl_override_is_restored_on_error():
     assert hooks.sort_impl("default") == "default"
 
 
+@pytest.mark.parametrize("outside", [None, "on", "a16w16"])
+def test_legacy_only_deselects_v2_and_restores_the_selection(monkeypatch, outside):
+    import os
+
+    from aiter.moev2 import envs, paths
+
+    if outside is None:
+        monkeypatch.delenv(envs.AITER_MOEV2, raising=False)
+    else:
+        monkeypatch.setenv(envs.AITER_MOEV2, outside)
+    envs.reload()
+    try:
+        selected = paths.active()
+        assert selected or outside is None
+        with pytest.raises(RuntimeError), hooks.legacy_only():
+            assert envs.moev2_selection() == "off"
+            assert paths.active() == () and not paths.any_active("op")
+            raise RuntimeError
+        assert os.environ.get(envs.AITER_MOEV2) == outside
+        assert paths.active() == selected
+    finally:
+        monkeypatch.undo()
+        envs.reload()
+
+
 @pytest.mark.parametrize("module", ["aiter.fused_moe", "aiter.moev2.segments.sort"])
 def test_a_rebound_sort_implementation_runs_on_the_legacy_sort(monkeypatch, module):
     """#9070: code written before the sort moved to aiter.moev2 rebinds
@@ -81,16 +106,17 @@ def test_a_rebound_sort_implementation_is_not_run_by_a_v2_whole_graph_call(
     monkeypatch,
 ):
     """#9070: v2's whole-graph segment runs backends that legacy also calls, and the
-    gfx942 FlyDSL one sorts through `aiter.fused_moe.moe_sorting`. A rebinding of
-    `aiter.fused_moe._moe_sorting_impl` takes effect on the legacy call only."""
+    gfx942 FlyDSL segments run the gfx942 FlyDSL backend's stages, which sort through
+    `aiter.fused_moe.moe_sorting`. A rebinding of `aiter.fused_moe._moe_sorting_impl`
+    takes effect on the legacy call only."""
     from types import SimpleNamespace
 
     import torch
 
     import aiter.fused_moe as fm
     from aiter.fused_moe import moe_sorting
-    from aiter.moev2.segments import sort
-    from aiter.moev2.segments.whole_graph import WholeGraph
+    from aiter.moev2.segments import flydsl_gfx942, sort
+    from aiter.moev2.segments.full_impl import FullImpl
 
     warnings, ran = [], []
     monkeypatch.setattr(sort, "_USE_CK_MOE_SORTING", False)
@@ -131,11 +157,14 @@ def test_a_rebound_sort_implementation_is_not_run_by_a_v2_whole_graph_call(
     )
     fm._warn_sort_impl_rebound.cache_clear()
     try:
-        WholeGraph().execute(run, None)
+        FullImpl().execute(run, None)
         assert run.values["out"] is out
         assert (ran, warnings) == (["sort"], [])
+        run.held = []
+        flydsl_gfx942._launch(run, "sort", backend_impl, SimpleNamespace(**call))
+        assert (ran, warnings) == (["sort", "sort"], [])
         moe_sorting(topk_ids, topk_weights, 8, 128, torch.bfloat16)
-        assert ran == ["sort", "rebound"] and len(warnings) == 1
+        assert ran == ["sort", "sort", "rebound"] and len(warnings) == 1
     finally:
         fm._warn_sort_impl_rebound.cache_clear()
 

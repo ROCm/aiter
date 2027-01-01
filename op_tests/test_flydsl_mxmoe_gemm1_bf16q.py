@@ -80,8 +80,11 @@ def _case(tokens, seed):
 
 
 def _select_row(mp, csv_dir, tokens, kn1, kn2):
-    """Make (kn1, kn2) the only tuned fused_moe row for this shape."""
+    """Make (kn1, kn2) the only tuned fused_moe row for this shape: in the table
+    aiter.moev2 reads where AITER_MOEV2 runs these calls on it, else in the legacy
+    one."""
     import aiter.fused_moe as fm
+    from aiter.moev2 import paths as moev2_paths
 
     row = {
         "gfx": get_gfx_runtime(),
@@ -110,7 +113,11 @@ def _select_row(mp, csv_dir, tokens, kn1, kn2):
         writer = csv.DictWriter(f, fieldnames=list(row))
         writer.writeheader()
         writer.writerow(row)
-    mp.setenv("AITER_CONFIG_FMOE", path)
+    if moev2_paths.any_active("op"):
+        mp.setenv("AITER_MOEV2_TUNED_TABLE", path)
+        mp.setenv("AITER_MOEV2_TUNED_TABLE_MODE", "replace")
+    else:
+        mp.setenv("AITER_CONFIG_FMOE", path)
     mp.setattr(fm, "cfg_2stages", None)
     fm.AITER_CONFIGS.get_config_file.cache_clear()
     fm.get_2stage_cfgs.cache_clear()

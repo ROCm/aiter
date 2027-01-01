@@ -7,7 +7,8 @@ imports it with its helpers: the backend comes from the same environment variabl
 (Opus by default, CK with AITER_USE_CK_MOE_SORTING=1, FlyDSL with
 AITER_USE_FLYDSL_MOE_SORTING=1), and it also runs the local topk ids, the auxiliary
 outputs (the adaptive sort) and FLAT's unsorted input. Segment `sort` runs the plain
-sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels, segment
+sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels (or takes
+a caller's matching presort in its place, `presorted_routing`), segment
 `sort.flat` the pass-through of the 1-stage FLAT kernels and segment `sort.post_reduce`
 the sort of the 1-stage post-reduction kernels; `hooks.set_sort_impl` replaces it
 there. Two decode sorts are fused with the stage-1 activation quant: MXFP4 per-1x32
@@ -46,9 +47,10 @@ from aiter.ops.asm import fused_decode_sort_quant_1x128 as _asm_fp8
 from aiter.ops.flydsl.mxfp4_kname import parse_g2_kname_any
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
-from aiter.presorted_moe import aux_sort_capacity
+from aiter.presorted_moe import aux_sort_capacity, match_presorted_moe
 
 from .. import hooks
+from ..archs import GFX942, GFX950
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
@@ -159,7 +161,7 @@ def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
         topk_weights,
         max_m=_FUSED_DECODE_SORT_QUANT_MAX_M,
         model_dims=_FUSED_DECODE_SORT_QUANT_MODEL_DIMS,
-    ) and _on_arch("gfx950")
+    ) and _on_arch(GFX950)
 
 
 def fused_decode_config(
@@ -216,14 +218,12 @@ def fused_decode_fp8_route(
         else (global_experts, topk, model_dim, block_m)
         in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
     ):
-        return _on_arch("gfx950") if arch is None else arch == "gfx950"
+        return _on_arch(GFX950) if arch is None else arch == GFX950
     return (
         _asm_fp8.covers(global_experts, topk, model_dim, tokens)
         and block_m in (None, 16, 32)
         and (
-            _on_arch("gfx942") and _asm_fp8.enabled()
-            if arch is None
-            else arch == "gfx942"
+            _on_arch(GFX942) and _asm_fp8.enabled() if arch is None else arch == GFX942
         )
     )
 
@@ -242,7 +242,7 @@ def fused_decode_fp8_inputs(
     and the activations 16-byte aligned where they are contiguous (the kernel loads
     them with 16-byte loads and refuses a misaligned pointer; neither pipeline copies
     contiguous activations, while strided ones are copied, which aligns them)."""
-    asm = _on_arch("gfx942")
+    asm = _on_arch(GFX942)
     if asm and (
         num_local_tokens is not None
         or dispatch_policy not in (0, 2)
@@ -264,7 +264,7 @@ def fused_decode_fp8_inputs(
             hidden_states, topk_ids, topk_weights, max_m=max_m, model_dims=model_dims
         )
         and (not hidden_states.is_contiguous() or hidden_states.data_ptr() % 16 == 0)
-        and (asm or _on_arch("gfx950"))
+        and (asm or _on_arch(GFX950))
     )
 
 
@@ -296,7 +296,7 @@ def fused_decode_fp8_config(
         # ksplit > 1 hands stage 1 the BF16 activations, except on gfx942
         and (
             (ksplit <= 1 and not is_ep)
-            or (_on_arch("gfx942") if arch is None else arch == "gfx942")
+            or (_on_arch(GFX942) if arch is None else arch == GFX942)
         )
     )
 
@@ -397,7 +397,7 @@ def _fused_decode_sort_quant_fp8(
     a1_scale = torch.empty((tokens, model_dim // 128), dtype=dtypes.fp32, device=device)
     fwd = (
         functools.partial(_asm_fp8.moe_sort_quant_fp8, expert_mask=expert_mask)
-        if _on_arch("gfx942")
+        if _on_arch(GFX942)
         else aiter.fp8_1x128_moe_sort_quant_fwd
     )
     fwd(
@@ -1135,6 +1135,57 @@ def _sorted(run, routing):
         run.values["out"] = out
 
 
+def presorted_routing(run, accumulate) -> Sorted | None:
+    """The routing of the presort the call consumed (`Run.presorted`) where legacy's
+    `match_presorted_moe` takes it in place of the auxiliary sort, else None, with
+    legacy's warning where it ignores a presort. `accumulate`: GEMM2 accumulates into
+    the output, which then starts zeroed: the caller's output where 4-byte aligned (the
+    atomics fault on an odd bf16 element), else a new buffer, zeroed unless the caller
+    zeroed this very output (`moe_buf_zeroed` with its `moe_buf_ptr`); a new buffer
+    may reuse a freed block at that address, so it is always zeroed."""
+    c = run.c
+    output, topk_ids = c["output"], c["topk_ids"]
+    presorted = match_presorted_moe(
+        run.presorted,
+        topk_ids,
+        c["topk_weight"],
+        block_m=run.metadata.block_m,
+        num_experts=c.global_E,
+        topk=c.topk,
+        stage_block_m=run.block_size_M,
+        expert_mask=c["expert_mask"],
+        num_local_tokens=c["num_local_tokens"],
+        output=output,
+    )
+    if presorted is None:
+        return None
+    if accumulate:
+        in_place = output is not None and output.data_ptr() % 4 == 0
+        moe_buf = (
+            output
+            if in_place
+            else torch.empty((c.M, c.model_dim), dtype=c.dtype, device=topk_ids.device)
+        )
+        if not (
+            in_place
+            and presorted.get("moe_buf_zeroed")
+            and int(presorted.get("moe_buf_ptr", 0)) == output.data_ptr()
+        ):
+            moe_buf.zero_()
+    else:
+        moe_buf = torch.empty((0, 0), dtype=c.dtype, device=topk_ids.device)
+    return Sorted(
+        presorted["sorted_token_ids"],
+        presorted["sorted_weights"],
+        presorted["sorted_expert_ids"],
+        presorted["num_valid_ids"],
+        topk_ids,
+        moe_buf,
+        presorted["m_indices"],
+        presorted["reverse_sorted"],
+    )
+
+
 class Sort(Segment):
     name = "sort"
     flat = False  # the FLAT pass-through (`SortFlat`)
@@ -1209,7 +1260,9 @@ class Sort(Segment):
             route_reduce
             and run.q_dtype_a in (dtypes.fp4x2, dtypes.fp8)
             and c["w1"].dtype == dtypes.fp4x2
-            and c.args.get("comm_fused") is None
+            # Legacy sorts into no scratch where a stage 2 replaces the plan's own
+            # (`local.with_stage2`).
+            and "wraps" not in run.plan.starting(Op.GEMM2).params
         ):
             scratch = fp4_sort_scratch(
                 run.metadata.stage2,
@@ -1250,7 +1303,8 @@ class Sort(Segment):
 
 
 class SortAux(Sort):
-    """The sort with the MXFP4 auxiliary outputs (`m_indices`, `reverse_sorted`)."""
+    """The sort with the MXFP4 auxiliary outputs (`m_indices`, `reverse_sorted`), or
+    no launch where the presort the call consumed matches (`presorted_routing`)."""
 
     name = "sort.aux"
 
@@ -1308,6 +1362,10 @@ class SortAux(Sort):
             else g2["atomic"]
         )
         route_reduce, local_topk_ids = call_params(run)
+        presorted = presorted_routing(run, atomic and not route_reduce)
+        if presorted is not None:
+            _sorted(run, presorted)
+            return
         sorting_ret = self.run(
             c["topk_ids"],
             c["topk_weight"],

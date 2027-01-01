@@ -13,6 +13,17 @@ stage-2 FP8 tables (`stage2_fp8_sources`, read under AITER_FLYDSL_STAGE2_FP8=1 o
 AITER_MXFP4_INTERMEDIATE=1, apart by `stage2_fp8`, whatever the user's tables) are
 checked apart, each where v2 reads it.
 
+While `AITER_CONFIGS.set_model_key` names a model (`model_key`), legacy lays that
+model's overlay tables (`model_configs/models/<key>/`) over each of its tables, and so
+does v2 with their converted copies (under `CONVERTED` at the same path, listed in
+`SOURCES`), checked apart per model and table (`_model_group`; a stale copy counts
+while its model is set): the overlay's rows first, the shipped rows of a shape it has
+none of after them (`_model_layer`), then the power tables under AITER_SELECT=power
+(`_power_layer`), as legacy lays them. Legacy reads no overlay of a table its
+`AITER_CONFIG_*` variable names, nor does v2 (it reads none of those files). A key
+change clears every v2 dispatch cache (`tuned.clear_cache`, an `AITER_CONFIGS` cache
+clearer).
+
 The user's tables are the files `AITER_MOEV2_TUNED_TABLE` names (`envs.tuned_table`),
 each a v2 plan file (a header with `structure` and `candidates`) or a legacy tuned
 CSV, read on its own (a legacy table with the FHMoE columns as a dedicated table), in
@@ -44,11 +55,10 @@ v2 does not read legacy's `AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE` or
 `AITER_CONFIG_FMOE_STAGE2_FP8`: while one the legacy code reads for a call is set
 (`envs.legacy_tuned_tables`: for a call that names the FHMoE table only the FHMoE one;
 the stage-2 FP8 one while AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1), or
-under AITER_SELECT=power a power table has no current v2 copy (`stale_power`), the
-legacy entry points raise for a call v2 takes; while a converted shipped copy it would
-read is stale, they take the call back (`paths.route_to_v2`). A caller that runs v2
-without them (`MoeEngine`, `aiter.moev2.api`) reads, for such a group of tables, the
-files the legacy code reads instead (`_live`).
+under AITER_SELECT=power a power table has no current v2 copy (`stale_power`), or a
+converted shipped copy it would read is stale, the legacy entry points raise for a call
+v2 takes (`paths.route_to_v2`). A caller that runs v2 without them (`MoeEngine`,
+`aiter.moev2.api`) raises when it reads such a group of tables (`_check_readable`).
 """
 
 import csv
@@ -57,17 +67,15 @@ import hashlib
 import io
 import json
 import math
-import os
 import pathlib
 from dataclasses import dataclass, field
 
-from aiter import logger
+from aiter.jit.core import AITER_CONFIGS
 from aiter.ops.flydsl.moe_common import (
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
 )
 from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
-from aiter.utility.tune_result import row_tag
 
 from .. import envs
 from ..shapes import _PADDED_M_TIERS
@@ -145,11 +153,28 @@ def swiglu_limit_sources():
 
 def _model_fhmoe_tables() -> list:
     """The `model_configs/` FHMoE tables legacy merges into the FHMoE table."""
-    return sorted(
-        p
-        for p in (CONFIGS / "model_configs").glob("*tuned_fhmoe*.csv")
-        if p.is_file() and "untuned" not in p.name
-    )
+    return table_sources.model_fhmoe_tables(CONFIGS)
+
+
+def model_key() -> str | None:
+    """The model legacy scopes its tuned tables to (`AITER_CONFIGS.set_model_key`), or
+    None: v2 reads that model's overlay of each table it reads (`_model_layer`)."""
+    return AITER_CONFIGS.model_key
+
+
+def model_keys() -> list:
+    """The models with overlay tables (`model_configs/models/<key>/`)."""
+    return table_sources.model_keys(CONFIGS)
+
+
+def model_sources(key) -> tuple:
+    """`(main, fhmoe, stage-2 FP8, swiglu_limit)`: the legacy files of model `key`'s
+    overlay of each table, as legacy lays them over it."""
+    return tuple(_model_files(g, key) for g in (MAIN, FHMOE, STAGE2_FP8, SWIGLU_LIMIT))
+
+
+def _model_files(group, key) -> list:
+    return table_sources.model_overlay_sources(CONFIGS, key, _power_names(group)[0])
 
 
 @dataclass
@@ -648,11 +673,21 @@ def _group_files(group) -> list:
     return [fhmoe] if group == FHMOE else main
 
 
-def _merges(source, name) -> bool:
-    """Whether the table `name` merges legacy file `source` (relative to `CONFIGS`), by
-    the legacy table's source glob, whether or not the file is there."""
+def _model_of(source) -> str | None:
+    """The model whose overlay legacy file `source` (relative to `CONFIGS`) is, or
+    None."""
     path = pathlib.PurePosixPath(source)
-    if path.parent == pathlib.PurePosixPath("model_configs"):
+    if path.parent.parent == pathlib.PurePosixPath(table_sources.MODEL_OVERLAYS):
+        return path.parent.name
+    return None
+
+
+def _merges(source, name) -> bool:
+    """Whether the table `name` merges legacy file `source` (relative to `CONFIGS`), or
+    lays it over (a model's overlay), by the legacy table's source glob, whether or not
+    the file is there."""
+    path = pathlib.PurePosixPath(source)
+    if path.parent == pathlib.PurePosixPath("model_configs") or _model_of(source):
         return name in path.name and "untuned" not in path.name
     return source == f"{name}.csv"
 
@@ -660,7 +695,8 @@ def _merges(source, name) -> bool:
 def _group_of(source) -> str:
     """The group of a `SOURCES` row's legacy file, by its name: a removed file stays
     stale in its own group."""
-    if source == "tuned_fhmoe.csv":
+    overlay = _model_of(source) is not None
+    if source == "tuned_fhmoe.csv" or (overlay and _merges(source, power.FHMOE)):
         return FHMOE
     for group, name in (
         (STAGE2_FP8, "tuned_stage2_fp8_fmoe"),
@@ -671,16 +707,38 @@ def _group_of(source) -> str:
     return MAIN
 
 
+def _manifest(group, key=None) -> list:
+    """The `SOURCES` rows `(source, sha256)` of a group of tables, or of model `key`'s
+    overlay of it."""
+    with open(CONVERTED / SOURCES, newline="") as f:
+        rows = [(r["source"], r["sha256"]) for r in csv.DictReader(f)]
+    return [
+        (s, sha) for s, sha in rows if _model_of(s) == key and _group_of(s) == group
+    ]
+
+
+def _stale_copies(listed, files) -> list:
+    """Each legacy file of `files` (paths) or of the `SOURCES` rows `listed` whose
+    converted copy is stale, with why."""
+    legacy = [p.relative_to(CONFIGS).as_posix() for p in files]
+    names = {s for s, _ in listed}
+    stale = [f"{s} (not converted)" for s in legacy if s not in names]
+    for source, sha in listed:
+        path = CONFIGS / source
+        if source not in legacy or not path.is_file():
+            stale.append(f"{source} (gone)")
+        elif _sha256(path) != sha:
+            stale.append(f"{source} (changed)")
+    return stale
+
+
 @functools.cache
 def _group(group) -> tuple:
     """`(listed, stale)` of a group of tables (`MAIN`, `FHMOE`, `STAGE2_FP8`,
     `SWIGLU_LIMIT`):
     their `SOURCES` rows `(source, sha256)`, and each of their legacy files whose
     converted copy is stale, with why."""
-    with open(CONVERTED / SOURCES, newline="") as f:
-        rows = [(r["source"], r["sha256"]) for r in csv.DictReader(f)]
-    listed = [(s, sha) for s, sha in rows if _group_of(s) == group]
-    legacy = [p.relative_to(CONFIGS).as_posix() for p in _group_files(group)]
+    listed = _manifest(group)
     stale = []
     if group == FHMOE:
         stale += [
@@ -689,18 +747,25 @@ def _group(group) -> tuple:
             f"{envs.AITER_MOEV2_TUNED_TABLE})"
             for p in _model_fhmoe_tables()
         ]
-    names = {s for s, _ in listed}
-    stale += [f"{s} (not converted)" for s in legacy if s not in names]
-    for source, sha in listed:
-        path = CONFIGS / source
-        if source not in legacy or not path.is_file():
-            stale.append(f"{source} (gone)")
-        elif _sha256(path) != sha:
-            stale.append(f"{source} (changed)")
+    stale += _stale_copies(listed, _group_files(group))
     return tuple(listed), tuple(stale)
 
 
-def _stale_message(stale) -> str:
+@functools.cache
+def _model_group(group, key) -> tuple:
+    """`(listed, stale)` of model `key`'s overlay of a group of tables, as `_group`
+    gives them for the group."""
+    listed = _manifest(group, key)
+    return tuple(listed), tuple(_stale_copies(listed, _model_files(group, key)))
+
+
+def _model_stale(group) -> tuple:
+    """`_model_group`'s stale files for the model `model_key` names (empty: none)."""
+    key = model_key()
+    return _model_group(group, key)[1] if key else ()
+
+
+def stale_message(stale) -> str:
     power_copies = any(s.startswith(f"{power.POWER_CONFIG_DIRNAME}/") for s in stale)
     return (
         f"the converted tuned tables v2 reads do not match the legacy tables they come "
@@ -718,7 +783,7 @@ def _listed(group) -> tuple:
     """One group's `SOURCES` rows (`_group`); raises when it is stale."""
     listed, stale = _group(group)
     if stale:
-        raise ValueError(_stale_message(stale))
+        raise ValueError(stale_message(stale))
     return listed
 
 
@@ -736,14 +801,15 @@ def _read_groups(swiglu_limit, fhmoe) -> list:
 def stale(swiglu_limit=False, fhmoe=False) -> tuple:
     """Each legacy file whose converted copy v2 would read is stale, with why (empty:
     none): the main tables, or for a call that names the FHMoE table (`fhmoe`) that
-    table, and their power tables while AITER_SELECT=power (`power`), unless
-    `AITER_MOEV2_TUNED_TABLE_MODE` is replace; except for such a call, the stage-2
-    FP8 tables and theirs while legacy reads them (`stage2_fp8_read`); the swiglu_limit
-    tables and theirs for a call that reads them (`swiglu_limit`: a `limit_tag`)."""
+    table, the set model's overlay of them (`model_key`) and their power tables while
+    AITER_SELECT=power (`power`), unless `AITER_MOEV2_TUNED_TABLE_MODE` is replace;
+    except for such a call, the stage-2 FP8 tables and theirs while legacy reads them
+    (`stage2_fp8_read`); the swiglu_limit tables and theirs for a call that reads them
+    (`swiglu_limit`: a `limit_tag`)."""
     return tuple(
         why
         for group in _read_groups(swiglu_limit, fhmoe)
-        for why in _group(group)[1] + _power(group)[1]
+        for why in _group(group)[1] + _model_stale(group) + _power(group)[1]
     )
 
 
@@ -772,63 +838,47 @@ _GROUP_VARIABLES = {
 }
 
 
-def _live(group) -> tuple:
-    """Why v2 reads the files the legacy code reads for a group of tables
-    (`_live_tables`) instead of its converted copies (empty: it does not): a legacy
-    variable naming them is set, or a copy, or a power copy under AITER_SELECT=power,
-    is stale. `paths.route_to_v2` raises for such calls or hands them back to the
-    legacy code, so only callers that run v2 without it (`MoeEngine`,
-    `aiter.moev2.api`) read them."""
+def _unreadable(group) -> tuple:
+    """Why v2 cannot read a group of tables (empty: it can): a legacy variable naming
+    them is set (`envs.legacy_variable_set`), or a converted copy (the set model's
+    overlay's too), or a power copy under AITER_SELECT=power, is stale.
+    `paths.route_to_v2` raises for the calls it routes; callers that run v2 without it
+    (`MoeEngine`, `aiter.moev2.api`) raise when they read the group
+    (`_check_readable`)."""
     named = tuple(
-        f"{n} set" for n in _GROUP_VARIABLES[group] if os.environ.get(n, "").strip()
+        f"{n} set" for n in _GROUP_VARIABLES[group] if envs.legacy_variable_set(n)
     )
-    return named + _group(group)[1] + _power(group)[1]
+    return named + _group(group)[1] + _model_stale(group) + _power(group)[1]
 
 
-def _legacy_files(group) -> tuple:
-    """The files the legacy code reads for a group (`AITER_CONFIGS`: the variable's,
-    else the shipped table merged with model_configs/, under the power tables while
-    AITER_SELECT=power)."""
-    from aiter.jit.core import AITER_CONFIGS
-
-    if group == MAIN:
-        return (AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,)
-    if group == FHMOE:
-        return (AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,)
-    if group == STAGE2_FP8:
-        return (AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE,)
-    return (AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE,)
+def _check_readable(group):
+    """Raises, as `paths.route_to_v2` does, where v2 cannot read a group of tables
+    (`_unreadable`): it reads neither the legacy code's files nor a stale copy."""
+    named = [n for n in _GROUP_VARIABLES[group] if envs.legacy_variable_set(n)]
+    if named:
+        names = ", ".join(named)
+        remedy = f"unset {names}"
+        if group in (MAIN, FHMOE):
+            remedy = (
+                f"name the same files in {envs.AITER_MOEV2_TUNED_TABLE} with "
+                f"{envs.AITER_MOEV2_TUNED_TABLE_MODE}=replace, which both then read, "
+                f"or {remedy}"
+            )
+        raise ValueError(
+            f"{names} set: aiter.moev2 reads only its converted copy of that table; "
+            f"{remedy}"
+        )
+    stale = _group(group)[1] + _model_stale(group)
+    if stale:
+        raise ValueError(stale_message(stale))
+    stale = _power(group)[1]
+    if stale:
+        raise ValueError(power_stale_message(stale))
 
 
 def _header(name) -> list:
     with open(name, newline="") as f:
         return next(csv.reader(f), [])
-
-
-@cached
-def _live_tables(group) -> tuple:
-    """`(tables, sha256 of the files)` of the files the legacy code reads for a group
-    (`_legacy_files`), as the legacy reader reads them: a `Table`, or for the
-    swiglu_limit table `{tag: Table}`. Warns once."""
-    files = _legacy_files(group)
-    logger.warning(
-        "[fused_moe] aiter.moev2 reads %s as the legacy code does, not its converted "
-        "copy: %s",
-        ", ".join(files),
-        ", ".join(_live(group)),
-    )
-    digest = hashlib.sha256()
-    for name in files:
-        digest.update(pathlib.Path(name).read_bytes())
-    if group == SWIGLU_LIMIT:
-        (name,) = files
-        with open(name, newline="") as f:
-            tags = {base_tag(row_tag(r.get("_tag"))) for r in csv.DictReader(f)}
-        header = _header(name)
-        tables = {t: _legacy_table(name, header, t) for t in sorted(tags - {""})}
-    else:
-        tables = _combine([_legacy_table(n, _header(n)) for n in files], list(files))
-    return tables, digest.hexdigest()
 
 
 def _power_names(group) -> tuple:
@@ -871,110 +921,197 @@ def _power_tables(group) -> dict:
     return tables
 
 
-def _shape_of(shape):
-    """`of(table, key, replaced)`: the shape (`_overlay`) of a table's row."""
+@dataclass(frozen=True)
+class _Row:
+    """A table's row as the tables are laid over each other (`_laid`): its local key,
+    whether a replaced row, its cells and `_tag`, and its comm_fused rows `(key,
+    CommCells)`."""
+
+    key: tuple
+    replaced: bool
+    cells: dict
+    tag: str = ""
+    comm: tuple = ()
+
+
+def _rows(table) -> list:
+    """`table`'s rows in its order, the replaced rows after the others."""
+    comm = {}
+    for key, row in table.comm.items():
+        comm.setdefault(key[:_LOCAL], []).append((key, row))
+    return [
+        *(
+            _Row(k, False, v, table.tags.get((k, False), ""), tuple(comm.get(k, ())))
+            for k, v in table.cells.items()
+        ),
+        *(
+            _Row(k, True, v, table.tags.get((k, True), ""))
+            for k, v in table.replaced.items()
+        ),
+    ]
+
+
+def _table(rows, tuner, dedicated=False) -> Table:
+    """The table legacy's reader reads from `rows` in their order: the first row of
+    each key, and of each key among the replaced rows, with its tag and comm_fused
+    rows; the activation-agnostic row of a key the first that falls back of every row,
+    one a later row of its key hides included. Two rows of a key raise in a dedicated
+    table (the FHMoE table: `dedicated`), as its reader raises."""
+    out = Table(tuner=dict(tuner))
+    for row in rows:
+        held = out.replaced if row.replaced else out.cells
+        if row.key not in held:
+            held[row.key] = row.cells
+            if row.tag:
+                out.tags[row.key, row.replaced] = row.tag
+            out.comm.update(row.comm)
+        elif dedicated and not row.replaced:
+            key = dict(zip(tuned_plans.LOCAL_KEY_COLUMNS, row.key))
+            raise ValueError(f"two rows of the dedicated FHMoE key {key}")
+        if not row.replaced and not _fhmoe(row.key) and _falls_back(row.cells):
+            out.fallback.setdefault(_disabled(row.key), row.cells)
+    return out
+
+
+def _row_shape(shape):
+    """`of(row)`: a row's shape, its values of the columns `shape` (`_tag` among them
+    where it is one)."""
     tagged = "_tag" in shape
     at = [tuned_plans.LOCAL_KEY_COLUMNS.index(c) for c in shape if c != "_tag"]
-
-    def of(table, key, replaced):
-        tag = table.tags.get((key, replaced), "")
-        return tuple(key[i] for i in at) + ((tag,) if tagged else ())
-
-    return of
+    return lambda row: tuple(row.key[i] for i in at) + ((row.tag,) if tagged else ())
 
 
-def _covered(laid, shape) -> set:
-    of = _shape_of(shape)
-    return {of(laid, k, False) for k in laid.cells} | {
-        of(laid, k, True) for k in laid.replaced
-    }
-
-
-def _overlay(base, laid, shape, dedicated, covered=None) -> Table:
-    """`base` as legacy's AITER_SELECT=power overlay leaves its table (the main table,
-    or the FHMoE table: `dedicated`) under the power table `laid`
-    (`power_configs._overlay_power_tables`): without its rows of each shape (the
-    columns `shape`, `_tag` among them when the power table has the column) a row of
-    the power table has (`covered`, by default `laid`'s), `laid`'s rows after them, and
-    the reader's first row of a key kept."""
-    of = _shape_of(shape)
+def _model_layer(rows, laid, shape, covered=None) -> list:
+    """`rows` under a model's overlay rows `laid` as legacy lays them
+    (`AITER_CONFIG._apply_model_overlay`): `laid` first, then the rows of each shape
+    (the columns `shape`, `_model_shape`; None: legacy compares none) no overlay row
+    has (`covered`, by default `laid`'s shapes)."""
+    if shape is None:
+        return [*laid, *rows]
+    of = _row_shape(shape)
     if covered is None:
-        covered = _covered(laid, shape)
+        covered = {of(r) for r in laid}
+    return [*laid, *(r for r in rows if of(r) not in covered)]
 
-    def kept(key, replaced):
-        theirs = _fhmoe(key) == dedicated
-        return not (theirs and of(base, key, replaced) in covered)
 
-    out = Table(tuner=dict(base.tuner))
-    out.cells = {k: v for k, v in base.cells.items() if kept(k, False)}
-    survived = set(out.cells)
-    # The reader's activation-agnostic row of a key is the first row of the table,
-    # the power rows after the shipped ones, a power row whose key a shipped row kept
-    # included.
-    for key, row_cells in [*out.cells.items(), *laid.cells.items()]:
-        if not _fhmoe(key) and _falls_back(row_cells):
-            out.fallback.setdefault(_disabled(key), row_cells)
-    for key, row_cells in laid.cells.items():
-        out.cells.setdefault(key, row_cells)
-    out.replaced = {k: v for k, v in base.replaced.items() if kept(k, True)}
-    survived_replaced = set(out.replaced)
-    for key, row_cells in laid.replaced.items():
-        out.replaced.setdefault(key, row_cells)
-    out.comm = {k: v for k, v in base.comm.items() if k[:_LOCAL] in survived}
-    out.comm |= {k: v for k, v in laid.comm.items() if k[:_LOCAL] not in survived}
-    out.tags = {(k, r): t for (k, r), t in base.tags.items() if kept(k, r)}
-    out.tags |= {
-        (k, r): t
-        for (k, r), t in laid.tags.items()
-        if k not in (survived_replaced if r else survived)
-    }
-    return out
+def _power_layer(rows, laid, shape, dedicated, covered=None) -> list:
+    """`rows` under the power rows `laid` as legacy's AITER_SELECT=power overlay lays
+    them over its table (the main table, or the FHMoE table: `dedicated`;
+    `power_configs._overlay_power_tables`): without that table's rows of each shape
+    (the columns `shape`, `_tag` among them when the power table has the column) a
+    power row has (`covered`, by default `laid`'s), `laid` after them."""
+    of = _row_shape(shape)
+    if covered is None:
+        covered = {of(r) for r in laid}
+    return [
+        *(r for r in rows if _fhmoe(r.key) != dedicated or of(r) not in covered),
+        *laid,
+    ]
+
+
+@functools.cache
+def _model_shape(group, key) -> tuple | None:
+    """The columns legacy compares rows by when it lays model `key`'s overlay over a
+    group of tables (`_shape_dedup_keys`): the untuned table's, cu_num, and gfx,
+    `_tag` and intermediate_pad where a file of the merge has the column; None without
+    an untuned table, where it compares none."""
+    stem = _power_names(group)[0]
+    untuned = CONFIGS / f"{'untuned'.join(stem.rsplit('tuned', 1))}.csv"
+    if not untuned.is_file():
+        return None
+    files = [
+        p for p in (*_group_files(group), *_model_files(group, key)) if p.is_file()
+    ]
+    merged = set().union(*(_header(p) for p in files))
+    shape = _header(untuned)
+    shape += [
+        c for c in ("cu_num", "gfx", "_tag", "intermediate_pad") if c not in shape
+    ]
+    return tuple(c for c in shape if c in merged)
+
+
+def _model_overlay(group) -> tuple:
+    """`(laid, shape)`: the set model's converted overlay of a group of tables (a
+    `Table`, or `{limit tag: Table}` for the swiglu_limit tables; None: no model is
+    set, or it has none) and the columns its rows replace shipped rows by
+    (`_model_shape`)."""
+    key = model_key()
+    if not key:
+        return None, None
+    laid = _model_shipped(group, key)[0]
+    return laid, None if laid is None else _model_shape(group, key)
+
+
+def _laid(table, group, dedicated=False) -> Table:
+    """`table`, the shipped tables of a group, as legacy reads its own: under the set
+    model's overlay (`_model_layer`), then under the power tables while
+    AITER_SELECT=power (`_power_layer`)."""
+    laid, shape = _model_overlay(group)
+    powers = list(_power_tables(group).values())
+    if laid is None and not powers:
+        return table
+    rows = _rows(table)
+    if laid is not None:
+        rows = _model_layer(rows, _rows(laid), shape)
+    for power_table, power_shape in powers:
+        rows = _power_layer(rows, _rows(power_table), power_shape, dedicated)
+    return _table(rows, table.tuner, dedicated)
 
 
 @cached
 def _default(fhmoe=False) -> Table:
     """The shipped main tables, or the FHMoE table (`fhmoe`: for a call that names it),
-    under its power table while AITER_SELECT=power (`_overlay`); the legacy code's while
-    v2 cannot read its copies (`_live`)."""
+    under the set model's overlay and the power table while AITER_SELECT=power
+    (`_laid`); raises where v2 cannot read them (`_check_readable`)."""
     group = FHMOE if fhmoe else MAIN
-    if _live(group):
-        return _live_tables(group)[0]
-    table = _shipped(group)[0]
-    for laid, shape in _power_tables(group).values():
-        table = _overlay(table, laid, shape, fhmoe)
-    return table
+    _check_readable(group)
+    return _laid(_shipped(group)[0], group, fhmoe)
 
 
 @cached
 def _default_fp8() -> Table:
-    """The shipped stage-2 FP8 tables, under theirs while
-    AITER_SELECT=power; the legacy code's while v2 cannot read its copies (`_live`)."""
-    if _live(STAGE2_FP8):
-        return _live_tables(STAGE2_FP8)[0]
-    table = _shipped_fp8()[0]
-    for laid, shape in _power_tables(STAGE2_FP8).values():
-        table = _overlay(table, laid, shape, False)
-    return table
+    """The shipped stage-2 FP8 tables, under the set model's overlay and theirs while
+    AITER_SELECT=power (`_laid`); raises where v2 cannot read them
+    (`_check_readable`)."""
+    _check_readable(STAGE2_FP8)
+    return _laid(_shipped_fp8()[0], STAGE2_FP8)
 
 
 @cached
 def _default_limit() -> dict:
-    """`{limit tag: Table}` of the shipped swiglu_limit tables, under theirs while
-    AITER_SELECT=power: legacy lays a power table over the merged table, rows of every
-    tag together, then reads one tag's rows. The legacy code's while v2 cannot read its
-    copies (`_live`)."""
-    if _live(SWIGLU_LIMIT):
-        return _live_tables(SWIGLU_LIMIT)[0]
+    """`{limit tag: Table}` of the shipped swiglu_limit tables, under the set model's
+    overlay and theirs while AITER_SELECT=power: legacy lays each over the merged
+    table, rows of every tag together, then reads one tag's rows. Raises where v2
+    cannot read them (`_check_readable`)."""
+    _check_readable(SWIGLU_LIMIT)
     tables = dict(_shipped_limit()[0])
-    for laid, shape in _power_tables(SWIGLU_LIMIT).values():
-        covered = set().union(*(_covered(t, shape) for t in laid.values()))
-        tables = {
-            tag: _overlay(
-                tables.get(tag, Table()), laid.get(tag, Table()), shape, False, covered
-            )
-            for tag in {*tables, *laid}
-        }
-    return tables
+    laid, shape = _model_overlay(SWIGLU_LIMIT)
+    powers = []
+    for power_tables, power_shape in _power_tables(SWIGLU_LIMIT).values():
+        by_tag = {tag: _rows(t) for tag, t in power_tables.items()}
+        powers.append((by_tag, power_shape, _shapes(by_tag, power_shape)))
+    if laid is None and not powers:
+        return tables
+    overlay = {} if laid is None else {tag: _rows(t) for tag, t in laid.items()}
+    covered = None if shape is None else _shapes(overlay, shape)
+    out = {}
+    for tag in {*tables, *overlay, *(t for by_tag, _, _ in powers for t in by_tag)}:
+        base = tables.get(tag, Table())
+        rows = _rows(base)
+        if laid is not None:
+            rows = _model_layer(rows, overlay.get(tag, []), shape, covered)
+        for by_tag, power_shape, power_covered in powers:
+            laid_rows = by_tag.get(tag, [])
+            rows = _power_layer(rows, laid_rows, power_shape, False, power_covered)
+        out[tag] = _table(rows, base.tuner)
+    return out
+
+
+def _shapes(by_tag, shape) -> set:
+    """The shapes (the columns `shape`) of the rows of every tag of `{tag: rows}`: a
+    layer laid over the swiglu_limit tables covers each tag's rows by them."""
+    of = _row_shape(shape)
+    return {of(r) for rows in by_tag.values() for r in rows}
 
 
 def _read_converted(sources) -> tuple:
@@ -984,6 +1121,23 @@ def _read_converted(sources) -> tuple:
         digest.update(data)
         tables.append(_plan_table(data.decode(), str(CONVERTED / source)))
     return _combine(tables, list(sources)), digest.hexdigest()
+
+
+def _read_tagged(sources) -> tuple:
+    """`({limit tag: Table}, sha256)` of the converted swiglu_limit tables `sources`."""
+    digest, by_tag = hashlib.sha256(), {}
+    for source in sources:
+        data = (CONVERTED / source).read_bytes()
+        digest.update(data)
+        for tag, table in _tagged_tables(
+            data.decode(), str(CONVERTED / source)
+        ).items():
+            by_tag.setdefault(tag, []).append((table, source))
+    tables = {
+        tag: _combine([t for t, _ in held], [n for _, n in held])
+        for tag, held in by_tag.items()
+    }
+    return tables, digest.hexdigest()
 
 
 @functools.cache
@@ -1004,20 +1158,23 @@ def _shipped_fp8() -> tuple:
 def _shipped_limit() -> tuple:
     """`({limit tag: Table}, sha256 of the converted files)` of the shipped swiglu_limit
     tables; raises when they are stale."""
-    digest, by_tag = hashlib.sha256(), {}
-    sources = [s for s, _ in _listed(SWIGLU_LIMIT)]
-    for source in sources:
-        data = (CONVERTED / source).read_bytes()
-        digest.update(data)
-        for tag, table in _tagged_tables(
-            data.decode(), str(CONVERTED / source)
-        ).items():
-            by_tag.setdefault(tag, []).append((table, source))
-    tables = {
-        tag: _combine([t for t, _ in held], [n for _, n in held])
-        for tag, held in by_tag.items()
-    }
-    return tables, digest.hexdigest()
+    return _read_tagged([s for s, _ in _listed(SWIGLU_LIMIT)])
+
+
+@functools.cache
+def _model_shipped(group, key) -> tuple:
+    """`(tables, sha256 of the converted files)` of model `key`'s converted overlay of
+    a group of tables, as `_shipped`, `_shipped_fp8` and `_shipped_limit` give the
+    group's (None, "": the model has none); raises when it is stale."""
+    listed, stale = _model_group(group, key)
+    if stale:
+        raise ValueError(stale_message(stale))
+    sources = [s for s, _ in listed]
+    if not sources:
+        return None, ""
+    if group == SWIGLU_LIMIT:
+        return _read_tagged(sources)
+    return _read_converted(sources)
 
 
 @cached
@@ -1266,8 +1423,8 @@ def limit_lookup(problem) -> Found | None:
     """`problem`'s row in the swiglu_limit table of its `limit_tag` (the legacy
     `_lookup_cfg`, with the CK row a FlyDSL row of that table replaced), or None for a
     call without one. Whatever `AITER_MOEV2_TUNED_TABLE` names: legacy reads this table
-    apart, from `AITER_CONFIG_FMOE_SWIGLU_LIMIT`, which v2 reads only while it cannot
-    read its copy (`_live`)."""
+    apart, from `AITER_CONFIG_FMOE_SWIGLU_LIMIT`, which v2 does not read
+    (`_check_readable`)."""
     tag = limit_tag(problem)
     if not tag:
         return None
@@ -1350,17 +1507,21 @@ def fhmoe_keys() -> tuple:
 
 
 def _group_digest(group) -> str:
-    """The sha256 of a group's tables as v2 reads them: the legacy code's files
-    (`_live`), or its converted copies and their power copies."""
-    if _live(group):
-        return f"legacy {_live_tables(group)[1]}"
+    """The sha256 of a group's tables as v2 reads them, its converted copies, the set
+    model's overlay of them and their power copies; why it cannot read them where it
+    cannot (`_unreadable`: reading them raises)."""
+    unreadable = _unreadable(group)
+    if unreadable:
+        return f"unreadable: {'; '.join(unreadable)}"
     if group == STAGE2_FP8:
         shipped = _shipped_fp8()
     elif group == SWIGLU_LIMIT:
         shipped = _shipped_limit()
     else:
         shipped = _shipped(group)
-    return shipped[1] + _power(group)[2]
+    key = model_key()
+    overlay = _model_shipped(group, key)[1] if key else ""
+    return shipped[1] + overlay + _power(group)[2]
 
 
 @cached

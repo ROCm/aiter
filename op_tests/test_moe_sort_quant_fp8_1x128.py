@@ -30,6 +30,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter import fused_moe as fused_moe_mod
 from aiter.fused_moe import fused_moe, get_quant, moe_sorting
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.moev2 import hooks as moev2_hooks
 
 E, TOPK, HIDDEN, INTER, BLOCK_M = 512, 10, 2560, 640, 16
 
@@ -366,7 +367,7 @@ def test_another_fp8_format_keeps_the_generic_path(monkeypatch):
         raise GenericSort
 
     monkeypatch.setattr(fused_moe_mod, "moe_sorting", generic_sort)
-    with pytest.raises(GenericSort):
+    with moev2_hooks.legacy_only(), pytest.raises(GenericSort):
         fused_moe(
             x,
             w1,

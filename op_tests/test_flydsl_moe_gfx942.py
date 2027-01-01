@@ -45,9 +45,15 @@ from aiter.fused_moe_registry import (
 )
 from aiter.jit.core import AITER_CONFIGS, model_config_files
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.moev2 import hooks as moev2_hooks
 from aiter.moev2.dispatch import tuned, tuned_table
 from aiter.moev2.problem import MoeProblem
-from aiter.moev2.segments.whole_graph import WholeGraph
+from aiter.moev2.segments.flydsl_gfx942 import (
+    Gfx942Gemm1,
+    Gfx942Gemm1Decode,
+    Gfx942Gemm2Decode,
+    config_of,
+)
 from aiter.ops.flydsl import fused_moe_gfx942
 from aiter.ops.flydsl.fused_moe_gfx942 import (
     Config,
@@ -905,7 +911,7 @@ def _moev2_keeps(problem, csv):
         try:
             found = tuned_table.lookup(problem)
             name = str(found.cells["kernelName1"])
-            rejection = WholeGraph().check_row(
+            rejection = Gfx942Gemm1().check_row(
                 problem, found.cells, name, exact=found.exact
             )
             return rejection is None
@@ -1264,9 +1270,9 @@ def test_intermediate_pad_param_space():
             QuantType.No, True, ActivationType.Silu, False, 0, pad,
             arch="gfx942", cu_num=304,
         )  # fmt: skip
-        return {
-            p["kernel"].rpartition("__")[2] for p in WholeGraph().param_space(problem)
-        }
+        stage1 = Gfx942Gemm1Decode().param_space(problem)
+        stage2 = Gfx942Gemm2Decode().param_space(problem)
+        return {config_of(a["kernel"], b["kernel"]) for a in stage1 for b in stage2}
 
     narrow = {"16_16_16_False:default:0", "16_16_16_False_True:default:0"}
     assert decode_configs(0) == narrow
@@ -2535,7 +2541,8 @@ def test_zero_tokens():
         resolved.append(name)
         return real_resolve(name)
 
-    # The shipped tables only, as block_scale_dispatch reads them.
+    # The shipped tables only, as block_scale_dispatch reads them, on the legacy code,
+    # which reads the patched globals.
     env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
     with patch.dict(os.environ, env, clear=True), patch(
         "aiter.fused_moe.cfg_2stages", None
@@ -2543,7 +2550,7 @@ def test_zero_tokens():
         "aiter.fused_moe.get_cu_num", return_value=304
     ), patch(
         "aiter.fused_moe.resolve_fused_moe_impl", resolve
-    ):
+    ), moev2_hooks.legacy_only():
         AITER_CONFIGS.get_config_file.cache_clear()
         get_2stage_cfgs.cache_clear()
         try:

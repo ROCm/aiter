@@ -2,11 +2,24 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Resolve a `MoeProblem` to a plan.
 
-The order and every message are the legacy `get_2stage_cfgs` ones for the kernel families
-the given segments cover: tuned lookup (with its fallbacks), checks that discard a tuned
-row (logged as today), then the tuned or the default parameters. A tuned row naming a
-family no given segment owns is not resolved here: the result is a decline, with nothing
-logged, and the caller hands the call back to the legacy code.
+`resolve` builds the segment tuples that cover the problem's op chain from the given
+segments' capabilities (`feasible_plans`), then picks one in the order and with every
+message of the legacy `get_2stage_cfgs` for the kernel families those segments cover:
+
+- a segment legacy runs ahead of its dispatch (`Segment.ahead_of_dispatch`) takes the
+  problem at its default params, and no tuned row is read;
+- else the key's tuned row (`tuned_table`, or a legacy comm_fused row's cells), with its
+  fallbacks and the checks that discard a row (logged as today), runs on the plan whose
+  segments own its kernels (`match_row`);
+- without a row that runs, the default ranking (`ranking`) picks the structure, which
+  runs at its segments' default params.
+
+A tuned row naming a family no given segment owns, a ranking entry naming a legacy
+route not ported, and a problem the ranking does not serve are not resolved here: the
+result is a decline, with nothing logged, and the caller hands the call back to the
+legacy code. `for_call` adapts a plan to what legacy's `_fused_moe_impl` decides on
+each call; `build` and `default_plan` resolve one tuned row or one default structure
+for the tuner and the refit report.
 
 Log lines are collected, not emitted; the caller emits them (`Resolution.emit`) once per
 problem, where the legacy cache would have logged. A declined resolution holds only the
@@ -49,6 +62,8 @@ from ..segments.flydsl import (
     _needs_swiglu_bias_support,
     _stage2_runtime_uses_route_reduce,
 )
+from ..segments.flydsl_gfx942 import gfx942_blockscale, staged_blockscale
+from ..segments.flydsl_gfx942_blockscale import staged_fallback
 from ..segments.mxfp4 import mx_token
 from ..segments.sort import (
     AUX_SORT_OPUS,
@@ -57,11 +72,6 @@ from ..segments.sort import (
     fused_decode_config,
     fused_decode_fp8_config,
     fused_decode_fp8_route,
-)
-from ..segments.whole_graph import (
-    FusedMoeImplResolutionError,
-    gfx942_blockscale,
-    resolve_fused_moe_impl,
 )
 from . import kernel_names, online, overrides, ranking, tuned_table
 from .buf import CALL_INPUT
@@ -522,11 +532,6 @@ def match_row(problem, plans, row):
                 return structure
         sort = " (FLAT)" if flat else " (post-reduction)" if post_reduce else ""
         return f"no segment runs 1-stage {k1}{sort}"
-    if k1 is not None and k1.family == kernel_names.IMPL:
-        for structure in plans:
-            if len(structure) == 1 and structure[0].owns(k1):
-                return structure
-        return f"no segment runs {k1}"
     k2 = _owned_kernel(row.get("kernelName2", ""))
     if isinstance(k2, str):
         return k2
@@ -574,6 +579,25 @@ def _stage1(segment):
     """Whether `segment` is a stage 1: it covers GEMM1 but not GEMM2."""
     first, last = segment.covers
     return first <= Op.GEMM1 <= last < Op.GEMM2
+
+
+def _whole_graph_stage(structure):
+    """The stage 1 of a 2-stage `structure` legacy runs as one whole graph
+    (`Segment.legacy_whole_graph`), or None."""
+    return next(
+        (s for s in structure if s.legacy_whole_graph and _stage1(s)),
+        None,
+    )
+
+
+def legacy_whole_graph(plan, metadata) -> bool:
+    """Legacy runs `plan` (lowered to `metadata`) as one whole-graph implementation,
+    which no lookup after the sort, fused decode sort or staged stage 2 follows: a
+    whole-graph segment's (`MOEMetadata.full_impl`), or one of segments that say so
+    (`Segment.legacy_whole_graph`)."""
+    return metadata.full_impl is not None or any(
+        c.segment.legacy_whole_graph for c in plan.segments
+    )
 
 
 def _one_stage(structure):
@@ -957,75 +981,72 @@ def _resolve(
                 cfg = matched = None
     bypass_tuned_config = row is None and overrides.bypass_tuned()
     blockscale_pair = None
+    # Legacy runs a CK block-scale pair it falls back to as a tuned row, past the
+    # row checks.
+    fallback = False
     if cfg is not None and not bypass_tuned_config:
-        cfg, blockscale_pair = gfx942_blockscale(problem, cfg, logs, selected)
-        if cfg is None:
+        chosen, blockscale_pair = gfx942_blockscale(problem, cfg, logs, selected)
+        if chosen is None:
             note(f"tuned row discarded: {logs[-1][1]}")
             matched = None
-    if matched is not None and len(matched) > 1:
+        elif chosen is not cfg:
+            matched = match_row(problem, plans, chosen)
+            if isinstance(matched, str):
+                return declined(matched)
+            fallback = _whole_graph_stage(matched) is None
+            if fallback:
+                note(f"tuned row discarded: {logs[-1][1]}")
+        cfg = chosen
+        staged = (
+            None if cfg is None else staged_blockscale(problem, cfg, blockscale_pair)
+        )
+        if staged is not None:
+            # Legacy runs the pair through the row checks that follow.
+            rejection, cfg = staged
+            logs.append((WARNING, rejection.warning))
+            note(f"tuned row discarded: {rejection.warning}")
+            blockscale_pair = None
+            matched = None if cfg is None else match_row(problem, plans, cfg)
+            if isinstance(matched, str):
+                return declined(matched)
+    whole = None if matched is None else _whole_graph_stage(matched)
+    if whole is not None and not bypass_tuned_config:
+        rejection = whole.check_row(
+            problem,
+            cfg,
+            fallback=blockscale_pair,
+            exact=selected.exact,
+            keys=keys,
+        )
+        if rejection is None:
+            staged = staged_fallback(problem, cfg, selected, keys)
+            if staged is not None:
+                rejection, blockscale_pair = staged
+        if rejection is not None:
+            if rejection.warning is not None:
+                logs.append((WARNING, rejection.warning))
+            note(f"tuned row discarded: {rejection.warning or 'expert_mask'}")
+            cfg, matched, whole, fallback = blockscale_pair, None, None, True
+            if cfg is not None:
+                matched = match_row(problem, plans, cfg)
+                if isinstance(matched, str):
+                    return declined(matched)
+    if matched is not None and len(matched) > 1 and whole is None:
         reason = next(
             filter(None, (s.declines_row(problem, cfg) for s in matched)), None
         )
         if reason is not None:
             return declined(reason)
-        rejection = next(
-            filter(None, (s.check_row(problem, cfg) for s in matched)), None
+        rejection = (
+            None
+            if fallback
+            else next(filter(None, (s.check_row(problem, cfg) for s in matched)), None)
         )
         if rejection is not None:
             logs.append((WARNING, rejection.warning))
             note(f"tuned row discarded: {rejection.warning}")
             cfg = None
             matched = None
-    kernel_name1 = (
-        str(cfg.get("kernelName1", "") or "").strip() if cfg is not None else ""
-    )
-    try:
-        full_impl = (
-            None if bypass_tuned_config else resolve_fused_moe_impl(kernel_name1)
-        )
-    except FusedMoeImplResolutionError as error:
-        logs.append((WARNING, f"[fused_moe] {error}; using default heuristics."))
-        cfg = None
-        full_impl = None
-    if full_impl is not None:
-        rejection = matched[0].check_row(
-            problem,
-            cfg,
-            kernel_name1,
-            fallback=blockscale_pair,
-            exact=selected.exact,
-            keys=keys,
-        )
-        if rejection is not None:
-            if rejection.warning is not None:
-                logs.append((WARNING, rejection.warning))
-            note(f"tuned row discarded: {rejection.warning or 'expert_mask'}")
-            cfg = blockscale_pair
-            full_impl = None
-            matched = None
-            if cfg is not None:
-                # Legacy runs the pair as it runs a tuned row, past the row checks.
-                matched = match_row(problem, plans, cfg)
-                if isinstance(matched, str):
-                    return declined(matched)
-                reason = next(
-                    filter(None, (s.declines_row(problem, cfg) for s in matched)), None
-                )
-                if reason is not None:
-                    return declined(reason)
-    if full_impl is not None:
-        block_m = int(cfg.get("block_m", BLOCK_SIZE_M))
-        ksplit = int(cfg.get("ksplit", 0))
-        logs.append((INFO, f"[fused_moe] using {kernel_name1!r} for {keys}"))
-        whole = matched[0]
-        plan = MoePlan(
-            (SegmentChoice(whole, Params(kernel=kernel_name1, impl=full_impl)),),
-            "tuned",
-            Params(block_m=block_m, ksplit=ksplit),
-        )
-        note(f"selected {plan.describe()}")
-        metadata = MOEMetadata(None, None, block_m, ksplit, full_impl=full_impl)
-        return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
     if problem.extras.get("tuned_table") is not None and (
         cfg is None or bypass_tuned_config
     ):
@@ -1059,9 +1080,11 @@ def _resolve(
             except ValueError as error:
                 return declined(f"ranking {region}: {error}")
         if len(structure) == 1:
-            # Legacy returns its default whole graph before the "run_1stage" line.
+            # Legacy returns its default whole graph before the "run_1stage" line, and
+            # logs nothing for the one it runs ahead of its lookup.
             whole = defaults[structure[0]]
-            logs.append((INFO, f"[fused_moe] using {whole.kernel!r} for {keys}"))
+            if not structure[0].ahead_of_dispatch:
+                logs.append((INFO, f"[fused_moe] using {whole.kernel!r} for {keys}"))
             note(f"ranking: {_plan_name(structure)} ({region})")
             plan = MoePlan(
                 (SegmentChoice(structure[0], whole),),
@@ -1088,12 +1111,15 @@ def _resolve(
             dims = (q_type, s.m, s.topk, s.experts, s.inter_dim, s.model_dim)
             block_m, ksplit = default_block_m(*dims), default_ksplit(*dims)
         use_non_temporal_load = use_nt(s.m, s.topk, s.experts)
-        logs.append(
-            (
-                INFO,
-                f"run_1stage = {run_1stage}, xbf16 = {run_1stage_xbf16}, ksplit = {ksplit} q_type = {q_type} block_m = {block_m} use_nt = {use_non_temporal_load}, estimated_m_per_expert = {s.m * s.topk // s.experts}",
+        if _whole_graph_stage(structure) is None:
+            # Legacy returns a whole graph before this line.
+            line = (
+                f"run_1stage = {run_1stage}, xbf16 = {run_1stage_xbf16}, "
+                f"ksplit = {ksplit} q_type = {q_type} block_m = {block_m} "
+                f"use_nt = {use_non_temporal_load}, "
+                f"estimated_m_per_expert = {s.m * s.topk // s.experts}"
             )
-        )
+            logs.append((INFO, line))
         source = "override" if cfg is not None else "default"
         note(f"ranking: {_plan_name(structure)} ({region})")
     else:
@@ -1161,14 +1187,12 @@ def _resolve(
         return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
     gemm1 = next(s for s in structure if _stage1(s))
     gemm2 = next(s for s in structure if s.covers[0] == Op.GEMM2)
+    whole = _whole_graph_stage(structure)
     kernelName2 = gemm2.stage2_kernel(problem, kernelName1, kernelName2)
-    tag = f"({kernelName1=}, {kernelName2=})"
-    logs.append(
-        (
-            INFO,
-            f"[fused_moe] using 2stage {'default' if cfg is None else tag} for {keys} ",
-        )
-    )
+    if whole is None:
+        tag = f"({kernelName1=}, {kernelName2=})"
+        using = "default" if cfg is None else tag
+        logs.append((INFO, f"[fused_moe] using 2stage {using} for {keys} "))
     names = [s.name for s in structure]
     if "ck.gemm1" in names and "ck.gemm2" in names:
         _require_shuffled_ck_fp8(problem, logs, explain, emit_on_raise)
@@ -1181,6 +1205,9 @@ def _resolve(
         warning = gemm1.default_warning(problem)
         if warning is not None:
             logs.append((WARNING, warning))
+    if whole is not None:
+        label = whole.legacy_label(kernelName1, kernelName2)
+        logs.append((INFO, f"[fused_moe] using {label!r} for {keys}"))
     built = _two_stage_plan(
         problem,
         structure,
@@ -1211,7 +1238,7 @@ def _with_fused_decode_fp8(problem, plan, metadata):
     if (
         plan is None
         or metadata.run_1stage
-        or metadata.full_impl is not None
+        or legacy_whole_graph(plan, metadata)
         or metadata.output_aux
         or not problem.call.decode_inputs_fp8
     ):
@@ -1275,7 +1302,7 @@ def for_call(problem, resolution):
     if (
         problem.quant_type != QuantType.per_1x32
         or metadata.run_1stage
-        or metadata.full_impl is not None
+        or legacy_whole_graph(plan, metadata)
     ):
         return plan
     facts = problem.call

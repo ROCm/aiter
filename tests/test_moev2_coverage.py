@@ -84,10 +84,11 @@ def test_takes_rejects_the_keys_claims_rejects():
     takes, base = fhmoe.PATH.takes, api.fhmoe_problem(_problem(QuantType.per_1x32, fp4))
     assert takes(base)
     assert takes(replace(base, features=base.features | {"num_local_tokens"}))
-    # Scales no kernel reads (an a2_scale, an a1_scale of bf16 activations), and the
-    # routing weights in stage 1.
-    for features in ({"act_scales"}, {"act_scales", "a1_scale"}, {"doweight_stage1"}):
-        assert not takes(replace(base, features=base.features | features))
+    # Scales no kernel reads (an a2_scale, an a1_scale of bf16 activations), ignored as
+    # in legacy; not the routing weights in stage 1.
+    for features in ({"act_scales"}, {"act_scales", "a1_scale"}):
+        assert takes(replace(base, features=base.features | features))
+    assert not takes(replace(base, features=base.features | {"doweight_stage1"}))
 
 
 def _reach_errors(reach, *, ranked=False, used=None, tested=(), ahead=False):
@@ -136,8 +137,8 @@ def test_the_registered_segments_hold_their_reach():
     assert coverage.segment_errors(registered, tested=set(hibernating.TESTS)) == []
     ranked = coverage.ranked_segments()
     segments = {s.name: s for p in registered for s in p.segments}
-    assert {"sort", "ck.gemm1", "flydsl_fhmoe.gemm2", "impl.whole_graph"} <= ranked
-    assert {"mxmoe.gemm1_unsorted", "sort.flat"} <= {
+    assert {"sort", "ck.gemm1", "flydsl_fhmoe.gemm2", "flydsl942.gemm1"} <= ranked
+    assert {"mxmoe.gemm1_unsorted", "sort.flat", "flydsl942.gemm2_atomic"} <= {
         name for name, s in segments.items() if s.reach == "tuned"
     }
 
@@ -177,10 +178,16 @@ def test_known_unclaimed_lists_features_and_reasons_not_new_combinations():
     )  # fmt: skip
     assert ku.find(relu2) is None and a8w8_pt.PATH.takes(relu2)
     assert not a8w8_pt.PATH.takes(replace(relu2, arch="gfx942"))
-    # gfx1201: no CK format is taken; int8 and per_1x32 kernels do not run there.
+    # gfx1201: only bf16 and fp8 1x128, which CK runs there, are taken; int8 and
+    # per_1x32 kernels do not run there.
     gfx1201 = replace(plain, arch="gfx1201")
     assert ku.find(gfx1201).name == "CK MoE on gfx1201 (1b.2)"
     assert not a8w8_pt.PATH.takes(gfx1201)
+    for quant, w in ((QuantType.No, dtypes.bf16), (QuantType.per_1x128, dtypes.fp8)):
+        tuned = replace(_problem(quant, w), arch="gfx1201")
+        assert ku.find(tuned) is None
+        bias = replace(_problem(quant, w, has_stage1_bias=True), arch="gfx1201")
+        assert ku.find(bias).name == f"bias on {ku.family(bias)}"
     int8 = replace(_problem(w=dtypes.i8), arch="gfx1201")
     assert ku.find(int8).name == "int8 on gfx1201 (1b.2)"
     assert not a8w8_pt.PATH.takes(int8)
@@ -216,6 +223,13 @@ def test_known_declines_match_path_reason_and_problem():
         False, ActivationType.Silu, False, 0, 0, arch="gfx942", cu_num=304,
     )  # fmt: skip
     assert known_declines.find("a16w16", one_stage, "no feasible plan") is None
+    # gfx1201: no entry lists a key without a tuned row, nor a bf16 clamp: CK runs
+    # them, as in legacy.
+    plain = replace(_problem(QuantType.No, dtypes.bf16), arch="gfx1201")
+    activation = replace(plain.activation, swiglu_limit=3.0)
+    clamped = replace(plain, activation=activation)
+    for problem in (plain, clamped):
+        assert known_declines.find("a16w16", problem, "no feasible plan") is None
     situv2_ck = (
         "ranking a4w4_situv2[not mxmoe_fallback, not flydsl_mxfp4]: CK-Tile split-K "
         "MXFP4 or CK 2-stage SiTUv2 is not ported"
@@ -314,28 +328,9 @@ def _op_call(quant=QuantType.No, w=dtypes.bf16, g1u1=True, **changes):
 def _gap_probes(kc):
     """`{gap: (base, probe)}`, each `(arch, call, presort registered)`: a path takes
     the base, and none the probe, which differs in what the gap is about alone."""
-    fp4 = {"quant": QuantType.per_1x32, "w": dtypes.fp4x2}
-    scales = {"w1_global_scale": torch.empty(8, 2), "w2_global_scale": torch.empty(8)}
     plain = ("gfx950", _op_call(), False)
     return {
-        kc.DETERMINISTIC: (
-            ("gfx942", _op_call(), False),
-            ("gfx942", _op_call(deterministic=True), False),
-        ),
-        kc.PRESORT: (plain, ("gfx950", _op_call(), True)),
-        kc.NVFP4: (
-            ("gfx950", _op_call(**fp4), False),
-            ("gfx950", _op_call(**fp4, **scales), False),
-        ),
-        kc.ACT_DTYPE: (plain, ("gfx950", _op_call(quant_dtype_a=dtypes.bf16), False)),
-        kc.SITU_PARAMS: (
-            plain,
-            ("gfx950", _op_call(beta=1.0, linear_beta=1.0), False),
-        ),
-        kc.GFX1250: (
-            ("gfx950", _op_call(g1u1=False), False),
-            ("gfx1250", _op_call(g1u1=False), False),
-        ),
+        kc.ACT_DTYPE: (plain, ("gfx950", _op_call(quant_dtype_a=dtypes.fp8), False)),
     }
 
 
@@ -364,14 +359,52 @@ def test_no_path_takes_the_probe_of_a_known_call_gap(monkeypatch):
     for name in ("AITER_ONLINE_TUNE", "AITER_MOE_EXPLAIN", "AITER_USE_GROUPED_GEMM"):
         monkeypatch.delenv(name, raising=False)
     probes = _gap_probes(kc)
-    # Their calls need gfx1250's grouped kernels, a runtime or an instance.
-    unprobed = {kc.SCATTER_GFX1250, kc.COMM_FUSED, kc.MEGA_GFX1250}
+    # Its calls need an instance.
+    unprobed = {kc.MEGA_GFX1250}
     try:
         assert set(probes) | unprobed == {g.name for g in kc.GAPS}
         assert not set(probes) & unprobed
         for name, (base, probe) in probes.items():
             assert route(*base) is not None, name
             assert route(*probe) is None, f"{name}: a path takes it; remove the entry"
+    finally:
+        monkeypatch.undo()
+        tuned.clear_cache()
+
+
+def test_the_stage2_entry_takes_what_the_op_entry_takes(monkeypatch):
+    """The calls of `fused_moe_prepare_stage2` (entry "stage2") are the "op" calls
+    it makes (`staged.staged_call`), which the local paths run (`Path.staged`): the
+    path that takes the base or the probe of a known call gap at "op" takes it there
+    too, and none where none does."""
+    import inspect
+
+    sys.path.insert(0, str(_HERE))
+    from moe_dispatch import arch_sim
+    from moe_dispatch import known_call_gaps as kc
+
+    from aiter.fused_moe import fused_moe_prepare_stage2
+    from aiter.moev2 import envs, paths
+    from aiter.moev2.dispatch import call_cache, tuned
+    from aiter.moev2.segments import staged
+
+    names = inspect.signature(fused_moe_prepare_stage2).parameters
+
+    def route(arch, call, entry):
+        with arch_sim.simulated_arch(arch):
+            tuned.clear_cache()
+            path = paths.route_to_v2(dict(call), entry)
+        return None if path is None else path.name
+
+    monkeypatch.setenv(envs.AITER_MOEV2, "on")
+    monkeypatch.setenv(call_cache.AITER_MOEV2_CALL_CACHE, "check")
+    try:
+        for name, cases in _gap_probes(kc).items():
+            for arch, call, _ in cases:
+                args = {n: call[n] for n in names if n in call}
+                staged_call = staged.staged_call({**args, "config_shape": None})
+                taken = route(arch, call, "op")
+                assert route(arch, staged_call, "stage2") == taken, (name, taken)
     finally:
         monkeypatch.undo()
         tuned.clear_cache()

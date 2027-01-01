@@ -37,6 +37,7 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes, logger
 from aiter.ops.flydsl.moe_common import GateMode
 
+from ..archs import GFX950
 from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
@@ -50,7 +51,17 @@ from .flydsl import (
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
-from .mxfp4 import A16W4_ARCHS, a16w4, flydsl_mxfp4_runs, mxfp4, mxfp8, swiglu_bias
+from .mxfp4 import (
+    A16W4_ARCHS,
+    MXFP8_ACT_ARCHS,
+    a16w4,
+    flydsl_mxfp4_runs,
+    gfx1250_caps,
+    gfx1250_unclamped_swiglu,
+    mxfp4,
+    mxfp8,
+    swiglu_bias,
+)
 from .stage import Stage1, Stage2
 
 
@@ -395,13 +406,14 @@ def cktile_relu2(p) -> bool:
     return (
         p.activation.activation == ActivationType.Relu2
         and cktile_relu2_instance_exists(p)
-        and p.arch == "gfx950"
+        and p.arch == GFX950
     )
 
 
 def flydsl_a16w4(p) -> bool:
     """The legacy `_is_a16w4`: bf16 activations into MXFP4 weights on the FlyDSL a16w4
-    kernels, for SiTUv2, and for Swiglu where CK-Tile is unsafe (`cktile_mxfp4_ok`)."""
+    kernels, for SiTUv2, for Swiglu where CK-Tile is unsafe (`cktile_mxfp4_ok`), and
+    for SiLU on gfx950 (`flydsl_a16w4_silu`)."""
     activation = p.activation.activation
     return (
         p.out_dtype in (dtypes.bf16, dtypes.fp16)
@@ -414,6 +426,45 @@ def flydsl_a16w4(p) -> bool:
         and (
             activation == ActivationType.Situv2
             or (activation == ActivationType.Swiglu and not cktile_mxfp4_ok(p))
+            or flydsl_a16w4_silu(p)
+        )
+    )
+
+
+def flydsl_a16w4_silu(p) -> bool:
+    """The legacy `_is_a16w4_silu`: SiLU with bf16 activations into MXFP4 weights on the
+    FlyDSL a16w4 kernels on gfx950, in either gate/up layout, where the reroute takes
+    the shape (`_can_reroute_mxfp4_to_flydsl`: no expert mask), without bias; not the
+    smallest batches CK-Tile's split-K runs (gate and up interleaved, inter_dim % 256
+    == 0, no clamp)."""
+    s = p.shape
+    return (
+        p.arch == GFX950
+        and p.activation.activation == ActivationType.Silu
+        and _can_reroute_mxfp4_to_flydsl(
+            model_dim=s.model_dim,
+            inter_dim=s.inter_dim,
+            dtype=p.out_dtype,
+            q_dtype_a=p.act_in.dtype,
+            q_dtype_w=p.w1.dtype,
+            q_type=p.quant_type,
+            activation=p.activation.activation,
+            is_shuffled=p.fully_shuffled,
+            use_g1u1=p.layout.g1u1,
+            doweight_stage1="doweight_stage1" in p.features,
+            gate_mode=p.gate_mode,
+            gate_up_interleave=p.layout.gate_up_interleave,
+            is_ep=p.is_ep,
+        )
+        and not p.features & {"bias1", "bias2"}
+        and not (
+            p.gate_mode == GateMode.INTERLEAVE
+            and not cktile_mxfp4_unsafe(p)
+            and p.activation.swiglu_limit is None
+            and default_ksplit(
+                p.quant_type, s.m, s.topk, s.experts, s.inter_dim, s.model_dim
+            )
+            > 1
         )
     )
 
@@ -540,18 +591,31 @@ def cktile_branch(p, ksplit, tuned_row) -> DefaultKernels | None:
 
 
 _FEATURES = frozenset(
-    {"ep_mask", "bias1", "bias2", "doweight_stage1", "num_local_tokens"}
+    {
+        "ep_mask",
+        "bias1",
+        "bias2",
+        "num_local_tokens",
+        "act_scales",
+        "a1_scale",
+    }
 )
 
 
 def cktile_caps():
-    """bf16, MXFP4 or mxfp8 activations; the caller's activation scales only with
-    mxfp8 ones (fp8 activations passed with their a1_scale, which `quant.a1` sorts):
-    the MXFP4 branches split K, and legacy hands such a stage 1 the activations cast
-    to bf16 on preshuffled weights. No doweight_stage1 with bf16 activations: the
-    stage 2 instances multiply by the routing weights, which legacy leaves to stage 1
-    and passes as a null pointer, and the call faults (todo 5.5)."""
-    return (
+    """bf16, MXFP4 or mxfp8 activations, with the caller's activation scales: fp8
+    activations passed with their a1_scale, which `quant.a1` sorts; an a2_scale and
+    the a1_scale of bf16/fp16 activations no kernel reads, as in legacy. fp4 ones
+    passed with their a1_scale raise on a split-K stage 1, as in legacy, which casts
+    them to bf16 for it. No doweight_stage1: the stage 2 instances multiply by the
+    routing weights, which legacy leaves to stage 1 and passes as a null pointer, and
+    the call faults (todo 5.5, 5.162: legacy on gfx950 with bf16, MXFP4 and fp8
+    activations). SiLU on bf16 activations only with gate and up interleaved (gfx950),
+    which legacy keeps in bf16 for its split-K; separated, it quantizes them to MXFP4,
+    which no instance takes, and there is no SiLU bias instance. On gfx1250 the MXFP4
+    and mxfp8 ones also with doweight_stage1, g1u0 and either gate/up layout, as legacy
+    runs them there (`mxfp4.gfx1250_caps`)."""
+    caps = (
         Cap(
             arch=A16W4_ARCHS,
             act_in=frozenset({a16w4()}),
@@ -561,12 +625,25 @@ def cktile_caps():
             activation=frozenset({"swiglu", "situv2", "relu2"}),
             gate_mode=frozenset({"separated", "interleave"}),
             g1u1=frozenset({True, False}),
-            features=_FEATURES - {"doweight_stage1"},
+            features=_FEATURES,
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
         Cap(
-            arch=frozenset({"gfx950"}),
+            arch=frozenset({GFX950}),
+            act_in=frozenset({a16w4()}),
+            w1=frozenset({mxfp4()}),
+            w2=frozenset({mxfp4()}),
+            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+            activation=frozenset({"silu"}),
+            gate_mode=frozenset({"interleave"}),
+            g1u1=frozenset({True}),
+            features=_FEATURES - {"bias1", "bias2"},
+            pads=True,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        ),
+        Cap(
+            arch=frozenset({GFX950}),
             act_in=frozenset({mxfp4()}),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
@@ -579,7 +656,7 @@ def cktile_caps():
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
         Cap(
-            arch=frozenset({"gfx950"}),
+            arch=MXFP8_ACT_ARCHS,
             act_in=frozenset({mxfp8()}),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
@@ -587,11 +664,12 @@ def cktile_caps():
             activation=frozenset({"silu", "swiglu", "situv2"}),
             gate_mode=frozenset({"separated", "interleave"}),
             g1u1=frozenset({True}),
-            features=_FEATURES | {"act_scales", "a1_scale"},
+            features=_FEATURES,
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
     )
+    return caps + gfx1250_caps(cap for cap in caps if a16w4() not in cap.act_in)
 
 
 # The block_m values the legacy tuner tries for CK-Tile (`cktile_a8w4_bm<block_m>`).
@@ -664,7 +742,7 @@ class CktileGemm1(Stage1):
 
     @property
     def capabilities(self):
-        return with_clamps(cktile_caps(), FIXED_SWIGLU)
+        return gfx1250_unclamped_swiglu(with_clamps(cktile_caps(), FIXED_SWIGLU))
 
     def stage1_args(self, run, activation):
         if run.stage1_func is not cktile_moe_stage1:

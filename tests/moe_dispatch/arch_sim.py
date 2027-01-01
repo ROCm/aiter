@@ -40,7 +40,9 @@ ARCHS = {
 }
 # Archs `simulated_arch` takes that the dispatch snapshot does not cover: their MoE
 # branches run before `get_2stage_cfgs` (the grouped gfx1250 kernel), so the tests
-# compare whole calls instead (tests/test_moev2_grouped_gfx1250.py).
+# compare whole calls instead (tests/test_moev2_grouped_gfx1250.py), and the
+# differential checks, against live legacy records, only the keys their calls reach
+# past those branches (`keys.call_only_keys`).
 CALL_ONLY_ARCHS = {
     "gfx1250": ("gfx1250", 256),
 }
@@ -62,15 +64,17 @@ _EXTRA_SCRUB_ENV = {"GPU_ARCHS", "GPTOSS_SWIGLU_MXFP4_BF16_BOUND"}
 _CHIP_FUNCS = ("get_gfx", "get_gfx_runtime", "get_cu_num")
 
 
-def prepare_process(legacy_tables=None, v2_tables=None, env=()):
+def prepare_process(legacy_tables=None, v2_tables=None, env=(), v2_limit_table=None):
     """Hide GPUs and drop dispatch-affecting env vars. Call before importing torch.
 
-    `legacy_tables` (`{"fmoe": path, "fhmoe": path}`, either optional) gives legacy
-    dispatch these CSVs instead of the shipped tables (`use_legacy_tables`, which
-    imports aiter), and `v2_tables` (paths) v2 dispatch these instead of its shipped
-    tables (`AITER_MOEV2_TUNED_TABLE`, mode replace): the snapshot freezes its inputs
-    this way. `env` (`NAME=VALUE` items) is set after the variables are dropped and
-    before aiter is imported.
+    `legacy_tables` (`{"fmoe": path, "fhmoe": path, "swiglu_limit": path}`, each
+    optional) gives legacy dispatch these CSVs instead of the shipped tables
+    (`use_legacy_tables`, which imports aiter), `v2_tables` (paths) v2 dispatch these
+    instead of its shipped tables (`AITER_MOEV2_TUNED_TABLE`, mode replace), and
+    `v2_limit_table` (a path) v2 dispatch this converted swiglu_limit table instead of
+    its shipped ones (`use_v2_limit_table`): the snapshot freezes its inputs this way.
+    `env` (`NAME=VALUE` items) is set after the variables are dropped and before aiter
+    is imported.
     """
     if "torch" in sys.modules:
         raise RuntimeError("prepare_process() must run before torch is imported")
@@ -91,18 +95,22 @@ def prepare_process(legacy_tables=None, v2_tables=None, env=()):
         os.environ["AITER_MOEV2_TUNED_TABLE_MODE"] = "replace"
     if legacy_tables:
         use_legacy_tables(legacy_tables)
+    if v2_limit_table is not None:
+        use_v2_limit_table(v2_limit_table)
 
 
 _LEGACY_TABLE_FILES = {
     "fmoe": "AITER_CONFIG_FMOE_FILE",
     "fhmoe": "AITER_CONFIG_FHMOE_FILE",
+    "swiglu_limit": "AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE",
 }
 
 
 def use_legacy_tables(tables):
     """Make legacy dispatch in this process read `tables` (`{"fmoe": path, "fhmoe":
-    path}`), as with AITER_CONFIG_FMOE and AITER_CONFIG_FHMOE naming them, without
-    setting those (while they are set, v2 hands its calls back to legacy)."""
+    path, "swiglu_limit": path}`), as with AITER_CONFIG_FMOE, AITER_CONFIG_FHMOE and
+    AITER_CONFIG_FMOE_SWIGLU_LIMIT naming them, without setting those (while they are
+    set, v2 refuses the calls that read them)."""
     from aiter.jit import core
 
     for name, path in tables.items():
@@ -111,6 +119,26 @@ def use_legacy_tables(tables):
             _LEGACY_TABLE_FILES[name],
             property(lambda self, path=str(path): path),
         )
+
+
+def use_v2_limit_table(path):
+    """Make v2 dispatch in this process read the swiglu_limit rows of the plan file
+    `path` (a conversion of a legacy swiglu_limit table) instead of its shipped
+    converted copies. v2 reads that table whatever AITER_MOEV2_TUNED_TABLE names, so
+    the snapshot gives it its frozen copy this way."""
+    import functools
+    import hashlib
+    import pathlib
+
+    from aiter.moev2.dispatch import tuned_table
+
+    @functools.cache
+    def frozen():
+        data = pathlib.Path(path).read_bytes()
+        tables = tuned_table._tagged_tables(data.decode(), str(path))
+        return tables, hashlib.sha256(data).hexdigest()
+
+    tuned_table._shipped_limit = frozen
 
 
 def _probe_fmoe_fp8_blockscale_g1u1_has_kernel(

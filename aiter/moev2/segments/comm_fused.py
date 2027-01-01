@@ -5,7 +5,9 @@
 One runner per token bucket fuses GEMM2, the TP all-reduce or reduce-scatter and the
 shared-expert add. The runners and their packed symmetric arena stay in
 `aiter.ops.flydsl.comm_fused_moe_host`; this segment adapts a runner set. In a plan it
-replaces the stage 2 of the local a8w4 plan of the call padded to the runner's bucket:
+replaces the stage 2 of the local plan of the call padded to the runner's bucket (an
+a8w4 plan, or another local path's: a Direct runner launches that stage 2 itself, the
+Mega and Window runners read its arguments as a8w4's):
 sorting, stage 1 and the intermediate quantization run as in that plan, and the runner
 gets the launch the plan's own stage 2 would have got (its kernel name tells the runner
 the intermediate layout): the segment's parameter `wraps` is that stage 2
@@ -23,6 +25,7 @@ import torch
 from aiter import dtypes
 
 from .. import hooks
+from ..archs import GFX950
 from ..dispatch.ops import Op
 from .base import Cap, MemoryNeed
 from .mxfp4 import mxfp4, mxfp8
@@ -369,7 +372,7 @@ class CommFusedStage2(Stage2):
     covers = (Op.GEMM2, Op.REDUCE)
     capabilities = (
         Cap(
-            arch=frozenset({"gfx950"}),
+            arch=frozenset({GFX950}),
             act_in=frozenset({mxfp8()}),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),

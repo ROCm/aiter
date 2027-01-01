@@ -21,7 +21,9 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import kernel_swiglu_limit
+from aiter.presorted_moe import presorted_moe_ignored
 
+from ..archs import GFX942, GFX950
 from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
@@ -186,7 +188,9 @@ class Run:
     `block_size_M`: the caller's, else the plan's. `stage2_args`: what stage 1 took
     for stage 2 (`segments.stage`). `done`: set by a segment that has the answer early
     (a zero-token call, after the sort); the walk stops there. Before the first
-    segment, `c` may be replaced (a contiguous input)."""
+    segment, `c` may be replaced (a contiguous input). `presorted`: the presort the
+    call consumed (`register_presorted_moe`), which the segment that sorts a plan with
+    an auxiliary sort matches (`segments.sort.presorted_routing`)."""
 
     c: Call
     metadata: MOEMetadata
@@ -194,6 +198,7 @@ class Run:
     q_dtype_a: torch.dtype
     facts: CallFacts = field(default_factory=CallFacts)
     after_sort: Callable | None = None
+    presorted: dict | None = None
     values: dict = field(default_factory=dict)
     held: list = field(default_factory=list)
     block_size_M: int | None = None
@@ -227,11 +232,17 @@ class Run:
         return getattr(self.metadata.stage2, "func", self.metadata.stage2)
 
 
-def run(c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None):
+def run(
+    c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None, presorted=None
+):
     """Run `plan` on `c`: the contiguous input, each segment's `check_call`, then each
-    segment's `execute`, in plan order; returns the output."""
+    segment's `execute`, in plan order; returns the output. `presorted`: the presort
+    the call consumed (`register_presorted_moe`): a pipeline with an auxiliary sort
+    takes it in place of that sort where it matches (`Run.presorted`); one without
+    ignores it with legacy's warning; a plan legacy returns before that warning
+    (`Segment.skips_presort_warning`), without it."""
     facts = CallFacts() if facts is None else facts
-    state = Run(c, metadata, plan, q_dtype_a, facts, after_sort)
+    state = Run(c, metadata, plan, q_dtype_a, facts, after_sort, presorted)
     hidden_states = c["hidden_states"]
     if not hidden_states.is_contiguous() and not _is_mxfp4_inline_sort(metadata):
         state.c = replace(
@@ -242,6 +253,12 @@ def run(c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None):
     state.block_size_M = None if block_size_M is None else int(block_size_M)
     for choice in plan.segments:
         choice.segment.check_call(state)
+    if (
+        presorted
+        and not metadata.output_aux
+        and not any(choice.segment.skips_presort_warning for choice in plan.segments)
+    ):
+        presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     check = call_cache.mode() == call_cache.CHECK
     for i, choice in enumerate(plan.segments):
         before = dict(state.values) if check else None
@@ -309,7 +326,7 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     )
     for bad, why in (
         (
-            arch not in ("gfx942", "gfx950"),
+            arch not in (GFX942, GFX950),
             f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
         ),
         (

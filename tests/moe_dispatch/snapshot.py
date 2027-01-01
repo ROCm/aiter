@@ -43,8 +43,16 @@ INPUTS_DIR = GOLDEN_DIR / "inputs"
 FORMAT_VERSION = 1
 # Legacy dispatch reads these, v2 dispatch their conversion (`FROZEN_CONVERTED`,
 # checked by convert_tables.py).
-FROZEN_TABLES = {"fmoe": "tuned_fmoe.csv", "fhmoe": "tuned_fhmoe.csv"}
-FROZEN_CONVERTED = {"fmoe": "tuned_fmoe.moev2.csv", "fhmoe": "tuned_fhmoe.moev2.csv"}
+FROZEN_TABLES = {
+    "fmoe": "tuned_fmoe.csv",
+    "fhmoe": "tuned_fhmoe.csv",
+    "swiglu_limit": "tuned_swiglu_limit_fmoe.csv",
+}
+FROZEN_CONVERTED = {
+    "fmoe": "tuned_fmoe.moev2.csv",
+    "fhmoe": "tuned_fhmoe.moev2.csv",
+    "swiglu_limit": "tuned_swiglu_limit_fmoe.moev2.csv",
+}
 SAME_AS_BASE = "=base"
 
 
@@ -70,10 +78,12 @@ def _setup(frozen=True, env=()):
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="moe_dispatch_inputs_"))
     for name in (*FROZEN_TABLES.values(), *FROZEN_CONVERTED.values()):
         (tmp / name).write_bytes(read_input(name))
+    # v2 reads its swiglu_limit table apart from the main and FHMoE tables.
     arch_sim.prepare_process(
         {k: tmp / name for k, name in FROZEN_TABLES.items()},
-        [tmp / name for name in FROZEN_CONVERTED.values()],
+        [tmp / FROZEN_CONVERTED[k] for k in ("fmoe", "fhmoe")],
         env,
+        tmp / FROZEN_CONVERTED["swiglu_limit"],
     )
 
 
@@ -82,18 +92,30 @@ def _variant_label(label, variant):
     return f"{head}|{variant}|{rest}" if current != variant else label
 
 
-def dispatch_keys(gfx, cu_num):
-    """`get_2stage_cfgs` keys for one arch; call inside `arch_sim.simulated_arch`."""
+def dispatch_keys(gfx, cu_num, model=None):
+    """`get_2stage_cfgs` keys for one arch (a call-only arch's: `keys.call_only_keys`);
+    call inside `arch_sim.simulated_arch`. `model`: the keys model `model`'s overlay
+    changes (`keys.model_keys`), with `AITER_CONFIGS.set_model_key` naming it."""
     from aiter.utility import dtypes
-    from moe_dispatch import keys
+    from moe_dispatch import arch_sim, keys
 
     table = keys.tuned_table()
-    base = (
-        keys.tuned_keys(gfx, cu_num, dtypes.fp8, table)
-        + keys.fhmoe_keys(gfx, cu_num, dtypes.fp8)
-        + keys.grid_keys(dtypes.fp8, table)
-    )
-    return base + keys.feature_keys(base, dtypes.fp8)
+    if (gfx, cu_num) in arch_sim.CALL_ONLY_ARCHS.values():
+        every = keys.call_only_keys(dtypes.fp8, table)
+    else:
+        base = (
+            keys.tuned_keys(gfx, cu_num, dtypes.fp8, table)
+            + keys.fhmoe_keys(gfx, cu_num, dtypes.fp8)
+            + keys.grid_keys(dtypes.fp8, table)
+        )
+        every = (
+            base
+            + keys.feature_keys(base, dtypes.fp8)
+            + keys.limit_keys(gfx, cu_num, dtypes.fp8)
+        )
+    if model is None:
+        return every
+    return keys.model_keys(every, gfx, cu_num, dtypes.fp8, model)
 
 
 def resolve_same_as_base(records, label):
@@ -101,8 +123,9 @@ def resolve_same_as_base(records, label):
     return records.get(_variant_label(label, "base")) if rec == SAME_AS_BASE else rec
 
 
-def generate(arch):
-    """Return {label: record} for one simulated arch."""
+def generate(arch, model=None):
+    """Return {label: record} for one simulated arch (of `dispatch_keys`' keys of
+    `model`'s overlay, if given)."""
     import logging
 
     import aiter.fused_moe as fm
@@ -114,7 +137,12 @@ def generate(arch):
         from aiter.utility import dtypes
 
         arch_fp8 = dtypes.fp8
-        for key in dispatch_keys(gfx, cu_num):
+        keys_of_arch = (
+            dispatch_keys(gfx, cu_num)
+            if model is None
+            else dispatch_keys(gfx, cu_num, model)
+        )
+        for key in keys_of_arch:
             label = key.label()
             if label in out:
                 continue
@@ -205,7 +233,11 @@ def diff(expected, actual):
 
 def refresh_inputs():
     """Freeze the current merged runtime tuned tables as the snapshot inputs, with
-    their conversion."""
+    their conversion: the tables legacy dispatch reads by default (`FROZEN_TABLES`),
+    each the merge of its files under configs/ and configs/model_configs/. Not the
+    stage-2 FP8 table (read under AITER_FLYDSL_STAGE2_FP8=1 or
+    AITER_MXFP4_INTERMEDIATE=1) nor a model's overlay (read once
+    `AITER_CONFIGS.set_model_key` names the model)."""
     from moe_dispatch import arch_sim, convert_tables
 
     # The merge takes every table under configs/ whatever the arch, but loading it asks
@@ -216,6 +248,7 @@ def refresh_inputs():
         sources = {
             "fmoe": AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
             "fhmoe": AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
+            "swiglu_limit": AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE,
         }
     for key, name in FROZEN_TABLES.items():
         write_input(name, pathlib.Path(sources[key]).read_bytes())

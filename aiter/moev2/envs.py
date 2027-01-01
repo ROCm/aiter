@@ -89,17 +89,38 @@ def tuned_table_files() -> tuple:
     return tuple(f.strip() for f in raw.split(os.pathsep) if f.strip())
 
 
+def _files(raw) -> set:
+    return {os.path.realpath(f.strip()) for f in raw.split(os.pathsep) if f.strip()}
+
+
+def legacy_variable_set(name) -> bool:
+    """Whether the legacy tuned-table variable `name` is set (non-empty) to other files
+    than v2 reads: `AITER_CONFIG_FMOE` or `AITER_CONFIG_FHMOE` naming exactly the files
+    `AITER_MOEV2_TUNED_TABLE` names with `AITER_MOEV2_TUNED_TABLE_MODE=replace` is not,
+    as the legacy code and v2 then read the same rows."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return False
+    if name not in ("AITER_CONFIG_FMOE", "AITER_CONFIG_FHMOE"):
+        return True
+    mode = os.environ.get(AITER_MOEV2_TUNED_TABLE_MODE, "").strip().lower()
+    return mode != "replace" or _files(raw) != _files(
+        os.environ.get(AITER_MOEV2_TUNED_TABLE, "")
+    )
+
+
 @functools.cache
 def _legacy_tuned_tables_set() -> tuple:
-    return tuple(n for n in LEGACY_TUNED_TABLES if os.environ.get(n, "").strip())
+    return tuple(n for n in LEGACY_TUNED_TABLES if legacy_variable_set(n))
 
 
 def legacy_tuned_tables(fhmoe=False) -> tuple:
-    """The names in `LEGACY_TUNED_TABLES` that are set (non-empty) and that the legacy
-    code reads for a call: `AITER_CONFIG_FMOE`, and `AITER_CONFIG_FMOE_STAGE2_FP8` while
-    AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1; for a call that names the
-    dedicated FHMoE table (`fhmoe`) `AITER_CONFIG_FHMOE` only (legacy reads that table
-    alone). An FHMoE call without one reads the main table, as a `fused_moe` call does.
+    """The names in `LEGACY_TUNED_TABLES` that are set (`legacy_variable_set`) and that
+    the legacy code reads for a call: `AITER_CONFIG_FMOE`, and
+    `AITER_CONFIG_FMOE_STAGE2_FP8` while AITER_FLYDSL_STAGE2_FP8=1 or
+    AITER_MXFP4_INTERMEDIATE=1; for a call that names the dedicated FHMoE table
+    (`fhmoe`) `AITER_CONFIG_FHMOE` only (legacy reads that table alone). An FHMoE call
+    without one reads the main table, as a `fused_moe` call does.
     """
     reads = {
         "AITER_CONFIG_FMOE": not fhmoe,

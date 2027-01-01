@@ -125,6 +125,7 @@ PATHS = {
         _py(_MOE_2STAGE, "-q", "9", *_LEGACY_SWEEP, archs=("gfx950",)),
         _pytest("op_tests/test_moe_mxfp8_passthrough.py", archs=("gfx950",)),
     ),
+    "nvfp4": (_pytest("op_tests/test_moe_nvfp4.py", archs=("gfx950",)),),
     "fhmoe": (_pytest("op_tests/test_fhmoe.py", archs=("gfx950",)),),
     "comm_fused": (_torchrun("op_tests/multigpu_tests/test_comm_fused_moe.py"),),
     "grouped_gfx1250": (

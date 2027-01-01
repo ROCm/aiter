@@ -8,7 +8,9 @@ stage 1 needs it: `problem_of`), keyed as dispatch looks the call up. The struct
 hold the cells dispatch reads, which `resolver.candidate_row` gives back (`cells`):
 each tunable segment's kernel (stage 1's kernelName1, stage 2's kernelName2, a 1-stage
 segment's kernelName1; a plain FlyDSL stage 1 before a layout GEMM2 as the twin it runs
-as, `v2_kernel1`) with the row's block_m, ksplit, nt, xbf16 and flat. A 1-stage
+as, `v2_kernel1`; a gfx942 FlyDSL whole-graph row, `impl__flydsl_gfx942__<config>` or
+`impl__flydsl_gfx942_fp8_blockscale__<config>`, as the two stage kernels of its config,
+`legacy_kernels`) with the row's block_m, ksplit, nt, xbf16 and flat. A 1-stage
 row's kernelName2 (empty, "Null" or a blank cell) is not kept: dispatch picks and
 discards alike for the three, and logs it as empty. `e2e_us` is the row's `us`; `us1`,
 `us2` and `us` (`INFO_COLUMNS`) are kept as the table reads them (numbers as Python
@@ -36,6 +38,7 @@ from aiter.ops.flydsl.moe_common import GateMode
 from aiter.utility.tune_result import row_tag
 
 from .. import api, paths
+from ..segments import flydsl_gfx942, flydsl_gfx942_blockscale
 from ..segments.base import Params
 from ..segments.defaults import BLOCK_SIZE_M
 from ..segments.flydsl import _fp8_gate_up_unsupported
@@ -98,6 +101,14 @@ def _enum(cls, text):
     return getattr(cls, str(text).strip().split(".")[-1])
 
 
+def _flag(text) -> bool:
+    """A key's flag column: 1 or 0 in a legacy table, True or False in a plan file."""
+    text = str(text).strip()
+    if text in ("True", "False"):
+        return text == "True"
+    return bool(int(text))
+
+
 def _declares_mxfp8(fhmoe_table, args, gate_mode) -> bool:
     """Whether FHMoE table `fhmoe_table` declares the fp8-weight contract of the key
     `args` (as dispatch decides it reads that table); raises where dispatch raises,
@@ -122,13 +133,13 @@ def _declares_mxfp8(fhmoe_table, args, gate_mode) -> bool:
 
 
 def problem_of(row, arch, cu_num, fhmoe_table=None):
-    """The `MoeProblem` of an input row (a dict of strings), gate and up interleaved
-    for fp8 activations with MXFP4 or MXFP8 weights on gfx950: FlyDSL's fp8 stage 1
-    reads only that layout, and legacy raises for the separated one
-    (`_fp8_gate_up_unsupported`). `fhmoe_table`: the row is an FHMoE key, of the
-    dedicated table where dispatch reads it (the DSV4 I384 contract, or an fp8-weight
-    contract the file `fhmoe_table` declares), which it names as dispatch does
-    (`tuned_table.FHMOE_TABLE`), whatever the file."""
+    """The `MoeProblem` of an input row (a dict of strings: a legacy table's or a plan
+    file's), gate and up interleaved for fp8 activations with MXFP4 or MXFP8 weights on
+    gfx950: FlyDSL's fp8 stage 1 reads only that layout, and legacy raises for the
+    separated one (`_fp8_gate_up_unsupported`). `fhmoe_table`: the row is an FHMoE
+    key, of the dedicated table where dispatch reads it (the DSV4 I384 contract, or an
+    fp8-weight contract the file `fhmoe_table` declares), which it names as dispatch
+    does (`tuned_table.FHMOE_TABLE`), whatever the file."""
     missing = [f for f in KEY_FIELDS if f not in row]
     if missing:
         raise ValueError(f"row without {missing}")
@@ -145,9 +156,9 @@ def problem_of(row, arch, cu_num, fhmoe_table=None):
         q_dtype_a,
         _dtype(row["q_dtype_w"]),
         _enum(QuantType, row["q_type"]),
-        bool(int(row["use_g1u1"])),
+        _flag(row["use_g1u1"]),
         activation,
-        bool(int(row["doweight_stage1"])),
+        _flag(row["doweight_stage1"]),
         int(row.get("hidden_pad") or 0),
         int(row.get("intermediate_pad") or 0),
     )
@@ -199,6 +210,15 @@ def _text(value) -> str:
     return "" if _blank(value) else str(value)
 
 
+def legacy_kernels(kernel_name1, kernel_name2) -> tuple:
+    """The kernels v2 holds for a legacy row's pair: the two stage kernels of a gfx942
+    FlyDSL whole-graph config (`flydsl_gfx942.legacy_kernels`,
+    `flydsl_gfx942_blockscale.legacy_kernels`), any other pair as is."""
+    return flydsl_gfx942_blockscale.legacy_kernels(
+        *flydsl_gfx942.legacy_kernels(kernel_name1, kernel_name2)
+    )
+
+
 def v2_kernel1(kernel_name1, kernel_name2) -> str:
     """The name v2 holds for a legacy row's stage 1 `kernel_name1`: a plain FlyDSL
     stage 1 before a layout GEMM2 (`flydsl_moe2_layout_*`) runs as its `_fp4` /
@@ -223,12 +243,16 @@ def v2_kernel1(kernel_name1, kernel_name2) -> str:
 
 def cells(row) -> dict:
     """The cells of legacy tuned `row` dispatch reads, as it reads them (stage 1's
-    name as v2 holds it, `v2_kernel1`), in `resolver.candidate_row`'s form."""
+    name as v2 holds it, `v2_kernel1`; a gfx942 FlyDSL whole-graph config as its two
+    stage kernels, `legacy_kernels`), in `resolver.candidate_row`'s form."""
     nt, run_1stage, xbf16, flat = resolver._row_values(row)
     one_stage = bool(run_1stage)
-    kernel_name2 = "" if one_stage else _text(row.get("kernelName2"))
+    kernel_name1, kernel_name2 = legacy_kernels(
+        _text(row.get("kernelName1")),
+        "" if one_stage else _text(row.get("kernelName2")),
+    )
     return {
-        "kernelName1": v2_kernel1(_text(row.get("kernelName1")), kernel_name2),
+        "kernelName1": v2_kernel1(kernel_name1, kernel_name2),
         "kernelName2": kernel_name2,
         "block_m": int(row.get("block_m", BLOCK_SIZE_M)),
         "ksplit": int(row.get("ksplit", 0)),
@@ -271,6 +295,13 @@ def plan_row(problem, segments, row):
     plans, _ = resolver.feasible_plans(problem, segments)
     if not plans:
         return "no feasible plan"
+    name1 = _text(row.get("kernelName1"))
+    try:
+        kernel1, kernel2 = legacy_kernels(name1, _text(row.get("kernelName2")))
+    except ValueError as error:
+        return f"the cells do not fit the structure: {error}"
+    if kernel1 != name1:
+        row = dict(row, kernelName1=kernel1, kernelName2=kernel2)
     structure = resolver.match_row(problem, plans, row)
     if isinstance(structure, str):
         return f"dispatch declines the row: {structure}"

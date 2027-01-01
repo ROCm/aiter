@@ -69,9 +69,15 @@ def with_clamps(caps, clamps) -> tuple:
     return tuple(replace(cap, clamps=clamps) for cap in caps)
 
 
-# Extras every segment takes at launch anyway (the caller's block size). They key the
-# problem for the tuned-row checks that read them, so no capability has to list them.
-LAUNCH_EXTRAS = frozenset({"block_size_M"})
+# Extras every segment takes at launch anyway (the caller's block size; `staged`, a
+# `fused_moe_prepare_stage2` call's key resolved again where it resolved to a whole
+# graph, whose stage 2 the call replaces). They key the problem for the tuned-row
+# checks that read them, so no capability has to list them.
+LAUNCH_EXTRAS = frozenset({"block_size_M", "staged"})
+# Extras only a tuned-row check reads: which row runs, not what a segment launches
+# (legacy's `_exclude_flydsl_blockscale`, read by
+# `flydsl_gfx942_blockscale.unsupported_reason`).
+ROW_EXTRAS = frozenset({"exclude_flydsl_blockscale"})
 
 
 @dataclass(frozen=True)
@@ -139,7 +145,7 @@ class Cap:
             return f"feature {', '.join(missing)} not supported"
         if not self.pads and (layout.hidden_pad or layout.intermediate_pad):
             return "hidden/intermediate padding not supported"
-        unknown = sorted(set(p.extras) - self.extras - LAUNCH_EXTRAS)
+        unknown = sorted(set(p.extras) - self.extras - LAUNCH_EXTRAS - ROW_EXTRAS)
         if unknown:
             return f"extras {', '.join(unknown)} not understood"
         for what, allowed, value in (
@@ -226,7 +232,7 @@ class MemoryNeed:
 
 
 # The values of `Segment.reach`, described there.
-REACHES = ("ranked", "tuned", "hibernating", "ahead")
+REACHES = ("ranked", "tuned", "hibernating", "ahead", "deterministic")
 
 
 class Segment:
@@ -261,17 +267,31 @@ class Segment:
       shipped row, only by a table passed with AITER_MOEV2_TUNED_TABLE or by a test; it
       needs a GPU test (tests/moe_dispatch/hibernating.py). "ahead": in no ranking
       entry, an `ahead_of_dispatch` segment, which the resolver runs where it is
-      feasible, as legacy does before its dispatch.
-    - `ahead_of_dispatch`: legacy `_fused_moe_impl` runs the segment before its
-      dispatch, from call facts the key does not have: where a whole-graph plan of it
-      is feasible, the resolver reads no tuned row, and `LocalDispatch` logs no lookup
-      for the call (`small_m.SmallMBf16`).
+      feasible, as legacy does before its dispatch. "deterministic": in no ranking entry
+      and run by no shipped row; only a `deterministic=True` call reaches it, whose
+      pipeline `LocalDispatch` resolves ahead of the key's lookup
+      (`segments.deterministic`).
+    - `ahead_of_dispatch`: legacy `_fused_moe_impl` runs the segment without reading
+      a tuned row or logging a lookup: before its dispatch, from call facts the key
+      does not have (`small_m.SmallMBf16`), or as the first branch of
+      `get_2stage_cfgs`, from a key field no tuned row is keyed on (`nvfp4.moe`).
+      Where a whole-graph plan of it is feasible, the resolver reads no tuned row, and
+      `LocalDispatch` logs no lookup for the call.
+    - `skips_presort_warning`: legacy returns the segment's result before it warns
+      that a registered presort is ignored (`small_m.SmallMBf16`), so `executor.run`
+      does not warn for its plan either.
     - `checks_unowned_rows`: a tuned row whose kernels no segment of the path runs is
       not declined at once but checked with this segment's `check_unowned_row`:
       discarded where legacy discards it, and under AITER_BYPASS_TUNE_CONFIG ignored
       where legacy keeps it, both then taking the default ranking; declined otherwise.
       For a path whose legacy entry raises on the plans of those kernels, after its
       discard checks (FHMoE).
+    - `legacy_whole_graph` (migration only): legacy runs the plans of this segment as
+      one whole-graph implementation (`segments.flydsl_gfx942`, the gfx942 FlyDSL
+      pipelines): the resolver logs legacy's one line for them, naming the stage 1's
+      `legacy_label`, and applies its checks of a whole-graph row (the stage 1's
+      `check_row`), and no lookup after the sort, fused decode sort or staged stage 2
+      follows (`resolver.legacy_whole_graph`).
 
     Plan parameters (declared for the tuner and the engine):
 
@@ -380,7 +400,9 @@ class Segment:
     capabilities: tuple = ()
     reach: str = "ranked"
     ahead_of_dispatch: bool = False
+    skips_presort_warning: bool = False
     checks_unowned_rows: bool = False
+    legacy_whole_graph: bool = False
     structure_params: frozenset = frozenset()
     rank_local_params: bool = False
     stateful: bool = False
@@ -498,6 +520,11 @@ class Segment:
         no segment of the path runs, for `p`: discards it (a `RowRejection`), raises
         on it (why, a str) or keeps it (None)."""
         return None
+
+    def legacy_label(self, kernel1, kernel2) -> str:
+        """For a `legacy_whole_graph` stage 1: the name legacy's log gives the whole
+        graph of the plan's kernels."""
+        raise NotImplementedError(self.name)
 
     def stage2_kernel(self, p: MoeProblem, kernel_name1, kernel_name2) -> str:
         """For a stage 2: the kernel name it runs for these tuned names."""

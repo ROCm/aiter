@@ -19,12 +19,20 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
+from ..archs import GFX942, GFX950, GFX1201, GFX1250_FAMILY
 from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..policy import quant_remap
 from ..problem import ScaleSpec, scale_spec
-from .base import FIXED_SWIGLU, RUNTIME_SILU, Cap, Params, RowRejection
+from .base import (
+    FIXED_SWIGLU,
+    RUNTIME_CLAMPS,
+    RUNTIME_SILU,
+    Cap,
+    Params,
+    RowRejection,
+)
 from .defaults import TUNE_BLOCK_MS, default_stage1_params, tunable
 from .stage import Stage1, Stage2
 
@@ -120,7 +128,7 @@ def _require_shuffled_gfx950_fp8(gfx, q_dtype_w, q_type, weights_shuffled):
     # which fused_moe and fused_moe_2stages do. gfx is the live device;
     # get_gfx() follows GPU_ARCHS and can hide an actual gfx950 process.
     if (
-        gfx == "gfx950"
+        gfx == GFX950
         and q_dtype_w == dtypes.fp8
         and q_type in (QuantType.per_Tensor, QuantType.per_Token)
         and not weights_shuffled
@@ -142,7 +150,7 @@ def _cap(specs, weights=None):
     rows and columns are zero."""
     weights = specs if weights is None else weights
     return Cap(
-        arch=frozenset({"gfx942", "gfx950"}),
+        arch=frozenset({GFX942, GFX950}),
         act_in=specs,
         w1=weights,
         w2=weights,
@@ -177,7 +185,7 @@ def relu2_per_tensor_caps():
     return (
         replace(
             cap,
-            arch=frozenset({"gfx950"}),
+            arch=frozenset({GFX950}),
             activation=frozenset({"relu2"}),
             g1u1=frozenset({False}),
             features=cap.features - {"doweight_stage1"},
@@ -201,6 +209,12 @@ def per_token_int8():
     return scale_spec(QuantType.per_Token, dtypes.i8)
 
 
+def per_tensor_int4():
+    """int4 weights packed eight to a `uint32`, one scale per expert (fp8
+    activations)."""
+    return scale_spec(QuantType.per_Tensor, torch.uint32)
+
+
 def per_token_int4():
     """int4 weights packed eight to a `uint32`, per-token scales (fp8 activations)."""
     return scale_spec(QuantType.per_Token, torch.uint32)
@@ -212,6 +226,10 @@ def int8_per_tensor_caps():
 
 def int8_per_token_caps():
     return (_cap(frozenset({per_token_int8()})),)
+
+
+def int4_per_tensor_caps():
+    return (_cap(frozenset({per_tensor_fp8()}), frozenset({per_tensor_int4()})),)
 
 
 def int4_per_token_caps():
@@ -251,21 +269,33 @@ def a8w4_caps():
 
 
 def a16w4_caps():
-    """bf16 activations into MXFP4 weights, GELU only: `quant.a1` quantizes them to
-    MXFP4 for it, as legacy does for any activation but Swiglu, SiTUv2 and Relu2, so
-    the fp4 x fp4 instances run. CK has no bf16 x fp4 instance, and its fp4-weight
-    instances have no gfx942 code (`gen_instances.py`: `#ifndef __gfx942__`)."""
+    """bf16 activations into MXFP4 weights, GELU and SiLU with gate and up separated:
+    `quant.a1` quantizes them to MXFP4 for them, as legacy does for any activation but
+    Swiglu, SiTUv2 and Relu2 off the FlyDSL a16w4 port, so the fp4 x fp4 instances run
+    (no kernel reads the caller's activation scales, as in legacy). CK has no bf16 x
+    fp4 instance, and its fp4-weight instances have no gfx942 code
+    (`gen_instances.py`: `#ifndef __gfx942__`)."""
     from .mxfp4 import a16w4_caps
 
-    return tuple(
+    # The formats of the FlyDSL a16w4 caps, which differ only in arch, activation,
+    # gate mode and features.
+    return (
         replace(
-            cap,
-            arch=frozenset({"gfx950"}),
-            activation=frozenset({"gelu"}),
-            features=frozenset({"ep_mask", "num_local_tokens", "doweight_stage1"}),
+            a16w4_caps()[0],
+            arch=frozenset({GFX950}),
+            activation=frozenset({"gelu", "silu"}),
+            gate_mode=frozenset({"separated"}),
+            features=frozenset(
+                {
+                    "ep_mask",
+                    "num_local_tokens",
+                    "doweight_stage1",
+                    "act_scales",
+                    "a1_scale",
+                }
+            ),
             pads=False,
-        )
-        for cap in a16w4_caps()
+        ),
     )
 
 
@@ -284,25 +314,84 @@ def mxfp8_caps():
     )
 
 
+def mx_gfx1250_caps():
+    """MXFP4 or mxfp8 activations into MXFP4 or mxfp8 weights on gfx1250, where legacy
+    runs CK for those its other branches leave, g1u0 and any gate/up layout included
+    (`mxfp4.gfx1250_caps`)."""
+    from .mxfp4 import a4w4_caps, a8w4_caps, afp4_wfp8_caps, gfx1250_caps, mxfp8_caps
+
+    return gfx1250_caps(a4w4_caps() + a8w4_caps() + mxfp8_caps() + afp4_wfp8_caps())
+
+
+def _with_gfx1201(caps):
+    """`caps` on gfx1201 too, where legacy runs CK for every key, from a tuned row or
+    with its defaults (entry `ck_gfx1201`), though aiter tests no CK MoE there: only
+    the rows tuned on gfx1201 (#4815's) were measured working (todo 1b.2)."""
+    return tuple(replace(cap, arch=cap.arch | {GFX1201}) for cap in caps)
+
+
+def gfx1250_act_specs(spec):
+    """The activation specs legacy keys gfx1250 calls with in place of `spec`: the
+    policy gives every format MXFP4 activations there, fp8 under AITER_FORCE_A8W4
+    (`resolve_activation_dtype`), with the quant type's grouping."""
+    return tuple(replace(spec, dtype=d) for d in (dtypes.fp4x2, dtypes.fp8))
+
+
+def with_gfx1250(caps):
+    """`caps` and their copies on gfx1250 for g1u1 weights with gate and up interleaved
+    (legacy raises for any other g1u1 layout there, which the paths refuse) and g1u0
+    ones, one per activation format it keys there (`gfx1250_act_specs`): its 2-stage
+    branch picks the kernels it picks on gfx950 for the weights, whatever the
+    activations and the gate mode, which these kernels do not read, and reads a g1u0
+    w1 as gate and up halves (todo 5.3, 5.164: not run on gfx1250)."""
+    return caps + tuple(
+        replace(
+            cap,
+            arch=frozenset(GFX1250_FAMILY),
+            act_in=frozenset({spec}),
+            gate_mode=frozenset({"separated", "interleave"}),
+            g1u1=frozenset({True, False}),
+        )
+        for cap in caps
+        for act_in in cap.act_in
+        for spec in gfx1250_act_specs(act_in)
+    )
+
+
+def _clamps_silu(cap) -> bool:
+    """CK stage 1 clamps a SiLU at the call's value (`ck_moe_stage1`): fp8 weights of
+    `RUNTIME_SILU_LIMIT_QUANT_TYPES`, per-tensor and per-token ones only with fp8
+    activations (legacy raises for the gfx1250 MXFP4 ones; it hands a 1x128 clamp to
+    the kernel whatever the activations)."""
+    if not cap.w1 <= {per_tensor_fp8(), per_token_fp8(), blockscale_fp8()}:
+        return False
+    return cap.w1 == {blockscale_fp8()} or all(
+        spec.dtype == dtypes.fp8 for spec in cap.act_in
+    )
+
+
 def ck_2stage_caps():
     """The `gen_instances.py` build list: f8 and i8 (and f8 x i4) per-tensor/per-token,
     f8 1x128, fp4 1x32 (fp4 or fp8 activations, and bf16 ones quantized to fp4 for
     GELU), and unquantized f16/b16; the f8 1x32 calls legacy hands the CK branch, and
-    gate-only Relu2 per-tensor fp8. Not gfx1201: aiter does not support CK MoE
-    there."""
+    gate-only Relu2 per-tensor fp8. On gfx1201 only f16/b16 and f8 1x128
+    (`_with_gfx1201`); on gfx1250 the formats but MXFP4 and mxfp8 weights, at the
+    activations legacy keys there (`with_gfx1250`)."""
     return (
-        a8w8_per_tensor_caps()
+        with_gfx1250(a8w8_per_tensor_caps())
         + relu2_per_tensor_caps()
-        + a8w8_per_token_caps()
-        + a8w8_blockscale_caps()
-        + int8_per_tensor_caps()
-        + int8_per_token_caps()
-        + int4_per_token_caps()
+        + with_gfx1250(a8w8_per_token_caps())
+        + with_gfx1250(_with_gfx1201(a8w8_blockscale_caps()))
+        + with_gfx1250(int8_per_tensor_caps())
+        + with_gfx1250(int8_per_token_caps())
+        + with_gfx1250(int4_per_tensor_caps())
+        + with_gfx1250(int4_per_token_caps())
         + a4w4_caps()
         + a16w4_caps()
         + a8w4_caps()
         + mxfp8_caps()
-        + a16w16_caps()
+        + mx_gfx1250_caps()
+        + with_gfx1250(_with_gfx1201(a16w16_caps()))
     )
 
 
@@ -424,11 +513,20 @@ def _silu_clamp(p) -> float | None:
     return p.activation.swiglu_limit
 
 
+def _gfx1201_b16(p) -> bool:
+    """gfx1201 bf16/fp16 weights, which legacy runs on CK stage 1 for any clamp (no
+    other kernel runs there): `ck_moe_stage1` raises at launch for a SiLU one (its
+    clamping instances are fp8 only), and the kernels apply a Swiglu one at their
+    built-in 7.0 whatever the limit."""
+    return p.arch == GFX1201 and p.w1.dtype in (dtypes.bf16, dtypes.fp16)
+
+
 def _silu_clamp_unsupported(p, kernel_name="", ksplit=0) -> str | None:
     """Why CK stage 1 cannot clamp `p`'s SiLU with this kernel (the launcher's
     heuristic for an empty name) and split, or None: the clamping instances are the
-    non-split `_silu_` ones, for `inter_dim % 128 == 0`."""
-    if _silu_clamp(p) is None:
+    non-split `_silu_` ones, for `inter_dim % 128 == 0`. None on `_gfx1201_b16`,
+    where `ck_moe_stage1` raises for any of them."""
+    if _silu_clamp(p) is None or _gfx1201_b16(p):
         return None
     if p.shape.inter_dim % 128:
         return f"inter_dim={p.shape.inter_dim} is not a multiple of 128"
@@ -469,13 +567,21 @@ class CkGemm1(Stage1):
 
     @property
     def capabilities(self):
-        """Swiglu at the 7.0 the kernels build in; SiLU at the call's value only for
-        fp8 weights of `RUNTIME_SILU_LIMIT_QUANT_TYPES` (`ck_moe_stage1`)."""
-        silu = frozenset({per_tensor_fp8(), per_token_fp8(), blockscale_fp8()})
-        return tuple(
-            replace(cap, clamps=RUNTIME_SILU if cap.w1 <= silu else FIXED_SWIGLU)
-            for cap in ck_stage1_caps()
-        )
+        """Swiglu at the 7.0 the kernels build in (on gfx1250 also unclamped, for g1u0:
+        `mxfp4.gfx1250_unclamped_swiglu`); SiLU at the call's value where
+        `_clamps_silu`. Any clamp on `_gfx1201_b16`, as legacy runs it there."""
+        from .mxfp4 import gfx1250_unclamped_swiglu
+
+        caps = []
+        for cap in ck_stage1_caps():
+            if _clamps_silu(cap):
+                caps.append(replace(cap, clamps=RUNTIME_SILU))
+                continue
+            caps.append(replace(cap, arch=cap.arch - {GFX1201}, clamps=FIXED_SWIGLU))
+            if GFX1201 in cap.arch:
+                gfx1201 = frozenset({GFX1201})
+                caps.append(replace(cap, arch=gfx1201, clamps=RUNTIME_CLAMPS))
+        return gfx1250_unclamped_swiglu(caps)
 
     def owns(self, kernel) -> bool:
         """An empty kernelName1 runs the CK heuristic kernel."""

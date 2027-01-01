@@ -39,6 +39,7 @@ from aiter.jit.utils.torch_guard import (
     calling_eager_bodies_directly,
     is_direct_call_event,
 )
+from aiter.moev2 import hooks as moev2_hooks
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, run_perftest
 
@@ -336,7 +337,7 @@ def test_the_fused_moe_call_takes_the_generated_bind():
 
 def test_fused_moe_body_gets_the_schema_types():
     """What reaches fused_moe_'s body (its kernel plugin route, then
-    _fused_moe_impl) is what the op's schema passes it."""
+    _fused_moe_impl) is what the op's schema passes it, on the legacy code."""
     seen = []
 
     def impl(**kwargs):
@@ -345,7 +346,7 @@ def test_fused_moe_body_gets_the_schema_types():
 
     x, w, ids, _ = _routes(16, False, seed=71)
     w1, w2 = _weights(QuantType.No)[0][:2]
-    with mock.patch.object(fm, "_fused_moe_impl", impl):
+    with mock.patch.object(fm, "_fused_moe_impl", impl), moev2_hooks.legacy_only():
         for kwargs, arrives_as in _CONVERTED:
             seen.clear()
             if arrives_as is None:

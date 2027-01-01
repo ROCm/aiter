@@ -37,9 +37,13 @@ the moev2 docstrings and comments still exists.
 - **family**: the kernel-name prefix a segment's tuned rows carry.
   `kernel_names.FAMILIES`, `base.Segment.owns`
 - **capability**: one combination of problem fields a segment supports. `base.Cap`
-- **reach** (ranked, tuned, hibernating, ahead): how dispatch gets to a segment
-  without a tuned row. `base.Segment`, `base.REACHES`; hibernating segments are tested
-  by `tests/moe_dispatch/hibernating.py`.
+- **reach** (ranked, tuned, hibernating, ahead, deterministic): how dispatch gets to a
+  segment without a tuned row. `base.Segment`, `base.REACHES`; hibernating segments
+  are tested by `tests/moe_dispatch/hibernating.py`.
+- **deterministic mode**: `deterministic=True`, a fixed batch-invariant pipeline legacy
+  `_fused_moe_impl` runs ahead of its dispatch (bf16 and FP8 on gfx942, MXFP4 on
+  gfx950); the call fact `CallFacts.deterministic`, run without the key's lookup.
+  `segments/deterministic.py`, `LocalDispatch._deterministic`
 - **structure parameter**: a parameter every segment of a plan must agree on (sort
   `block_m`). `base.Segment`, `plan.MoePlan.params`
 - **fits**, **check**, **decline** a row: a structure cannot run a row another may; the
@@ -67,7 +71,12 @@ the moev2 docstrings and comments still exists.
 - **power copy**: legacy's power tables (`aiter/configs/power_configs/`) converted for
   this machine, which v2 lays over the shipped tables under AITER_SELECT=power: a power
   row replaces the shipped rows of its shape and `_tag`. `power.convert`,
-  `tuned_table._overlay`
+  `tuned_table._power_layer`
+- **model key**, **model overlay**: the model `AITER_CONFIGS.set_model_key` names, and
+  its tables under `aiter/configs/model_configs/models/<key>/`, which legacy and v2 (its
+  converted copy) lay over the shipped tables while the key is set: an overlay row
+  replaces the shipped rows of its shape and comes first, power rows go over both.
+  `tuned_table.model_key`, `tuned_table._model_layer`
 - **activation clamp**: the value an activation's inputs are clamped at
   (`ActSpec.swiglu_limit`, None for none), read from the caller's `swiglu_limit` once at
   the entry: SiLU clamps at a positive finite value (None, 0, inf: none); Swiglu at 7.0
@@ -114,11 +123,18 @@ the moev2 docstrings and comments still exists.
   legacy to v2. `paths.Path`, `paths.ENTRIES`, `paths.route_to_v2`, `paths.DECLINED`
 - **why_not**, **takes**: a local path's refusal reasons and the problems it runs.
   `local.why_not`, `migration/local.py`
-- **whole graph**: an implementation of the whole chain as one segment, named by a
-  tuned row (or ranked: legacy's gfx942 default for a clamped SiLU).
-  `whole_graph.WholeGraph`
-- **ahead of dispatch**: a segment legacy `_fused_moe_impl` runs before its dispatch,
-  from call facts: no tuned row is read and no lookup logged for the call.
-  `Segment.ahead_of_dispatch`, `small_m.SmallMBf16`
+- **whole graph**: an implementation of the whole chain as one segment, which legacy
+  runs ahead of its dispatch. `full_impl.FullImpl`; a chain of segments legacy runs as
+  one whole graph (the gfx942 FlyDSL pipelines, the gfx942 FlyDSL FP8 block-scale one)
+  says so: `base.Segment.legacy_whole_graph`
+- **ahead of dispatch**: a segment legacy `_fused_moe_impl` runs without a tuned
+  lookup, before its dispatch from call facts or as the first branch of
+  `get_2stage_cfgs`: no tuned row is read and no lookup logged for the call.
+  `Segment.ahead_of_dispatch`, `small_m.SmallMBf16`, `nvfp4.moe`
 - **coverage**: per taken problem, a plan, a gap, a legacy region, a declined row or a
   raise. `coverage.KINDS`
+- **staged call**: a call of the public two-stage API's `fused_moe_prepare_stage2`
+  (entry `stage2`), the `fused_moe_` call it makes with its `config_shape`; a local
+  path runs it with its stage 2 handed back (`MoeStage2Inputs`) for
+  `fused_moe_run_stage2`. `staged.staged_call`, `paths.Path.staged`,
+  `local.LocalDispatch.run_staged`, `staged.StagedStage2`

@@ -48,6 +48,7 @@ from aiter.int4_utils import (
 )
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
+from aiter.moev2 import hooks as moev2_hooks
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
@@ -1990,7 +1991,11 @@ def test_presorted_moe_hook():
         }
 
     real_fused_moe = fused_moe
-    real_sorting = fm.moe_sorting
+    # Legacy's moe_sorting and the v2 sort segments both call this module's, so the
+    # count holds whichever runs the call.
+    import aiter.moev2.segments.sort as sorting
+
+    real_sorting = sorting.moe_sorting
     sort_calls = []
 
     def counting_sorting(*a, **kw):
@@ -2074,7 +2079,7 @@ def test_presorted_moe_hook():
     candidates = {"moe_sorting": real_fused_moe, "presorted": presorted_fused_moe}
     rows = []
     try:
-        fm.moe_sorting = counting_sorting
+        sorting.moe_sorting = counting_sorting
         with override_env("AITER_SITUV2_A8W4", None), override_env(
             "AITER_SITUV2_A4W4", "1"
         ):
@@ -2163,7 +2168,7 @@ def test_presorted_moe_hook():
                 rows.append(row)
     finally:
         fused_moe = real_fused_moe
-        fm.moe_sorting = real_sorting
+        sorting.moe_sorting = real_sorting
         fm.register_presorted_moe(None)
     aiter.logger.info(
         "moe_2stage presorted MoE hook summary (markdown):\n%s",
@@ -2175,7 +2180,7 @@ def test_presorted_moe_hook():
     hidden, topk_weights, topk_ids = route(token)
 
     try:
-        fm.moe_sorting = counting_sorting
+        sorting.moe_sorting = counting_sorting
         ref = fused_moe(hidden, w1, w2, topk_weights, topk_ids, **kwargs)
 
         # Without output=, the buffer fused_moe allocates is zeroed even when it
@@ -2205,8 +2210,12 @@ def test_presorted_moe_hook():
 
         # An output at an odd bf16 element (2-byte aligned) cannot be the atomic
         # moe_buf (GEMM2's 4-byte atomics fault on it): fused_moe uses a fresh
-        # one and copies back. A 4-byte-aligned one is used in place.
-        real_return = fm._return_output
+        # one and copies back. A 4-byte-aligned one is used in place. Legacy and the
+        # v2 executor each bind the helper that copies back; both are tracked, so the
+        # check holds whichever runs the call.
+        import aiter.moev2.execute.executor as v2_executor
+
+        real_return, real_v2_return = fm._return_output, v2_executor._return_output
         copies = []
 
         def tracking_return(ret, output):
@@ -2220,12 +2229,13 @@ def test_presorted_moe_hook():
             copies.clear()
             fm.register_presorted_moe(presort(topk_ids, topk_weights))
             try:
-                fm._return_output = tracking_return
+                fm._return_output = v2_executor._return_output = tracking_return
                 out = fused_moe(
                     hidden, w1, w2, topk_weights, topk_ids, output=buf, **kwargs
                 )
             finally:
                 fm._return_output = real_return
+                v2_executor._return_output = real_v2_return
             assert out is buf and not sort_calls
             assert copies == [copied], f"{2 * offset}-byte offset: copied={copies}"
             check_close(ref, out, f"{2 * offset}-byte-aligned output")
@@ -2256,7 +2266,7 @@ def test_presorted_moe_hook():
             getattr(presorted_moe._PRESORTED_MOE, "aux", None) is None
         ), "not consumed on error"
     finally:
-        fm.moe_sorting = real_sorting
+        sorting.moe_sorting = real_sorting
         fm.register_presorted_moe(None)
     torch.cuda.synchronize()
     aiter.logger.info("moe_2stage: presorted MoE hook contract passed")
@@ -3081,7 +3091,8 @@ def _track_ck_moe_stage1_dispatch():
     is bound to this tracking shim instead of the real ck_moe_stage1 --
     that entry would persist until the next cache_clear(), silently
     routing unrelated callers through the shim. Yields the list that
-    accumulates one entry per dispatch.
+    accumulates one entry per dispatch. Its calls run on the legacy code, the
+    only reader of the patched global.
     """
     import aiter.fused_moe as _fused_moe_mod
 
@@ -3092,7 +3103,7 @@ def _track_ck_moe_stage1_dispatch():
         dispatched.append(True)
         return orig_ck_moe_stage1(*args, **kwargs)
 
-    with _RELU2_DISPATCH_TRACKING_LOCK:
+    with _RELU2_DISPATCH_TRACKING_LOCK, moev2_hooks.legacy_only():
         get_2stage_cfgs.cache_clear()
         _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
         try:

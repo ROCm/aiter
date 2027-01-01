@@ -17,9 +17,21 @@ although legacy runs it must be listed in `known_declines.py`.
 records are then generated live rather than read from the golden files (which hold the
 default environment). The keys are split across `--jobs` processes.
 
+The call-only archs (gfx1250, `arch_sim.CALL_ONLY_ARCHS`), which the snapshot does not
+cover, are checked the same way on the keys their calls reach past the grouped branch
+(`keys.call_only_keys`), against live legacy records of the frozen tables.
+
+Each model with overlay tables (`model_configs/models/<key>/`) is checked after that
+(`--model-key <key>` alone checks one): with `AITER_CONFIGS.set_model_key` naming it,
+the keys its overlay changes on the archs it has rows for (`keys.model_keys`), against
+live legacy records of the shipped tables, which the snapshot does not freeze.
+
+    python tests/moe_dispatch/differential.py --check --model-key muse_spark_open
+
 GPU: `run_differential(path_name, call)` runs one call through AITER_MOEV2=off and
 AITER_MOEV2=<path> and compares the kernel launches and outputs (see
-tests/moe_dispatch/gpu_differential.py).
+tests/moe_dispatch/gpu_differential.py); `run_staged_differential` does the same for
+the call through `fused_moe_prepare_stage2` and `fused_moe_run_stage2`.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
@@ -33,6 +45,7 @@ import argparse
 import contextlib
 import dataclasses
 import functools
+import importlib
 import json
 import os
 import pathlib
@@ -172,6 +185,45 @@ def as_v2_record(record):
     return {**record, "stage1": {**stage1, "kw": kw}}
 
 
+# The stage-1 callables of the gfx942 FlyDSL pipelines' plans: the segments module
+# (`flydsl_gfx942`, `flydsl_gfx942_blockscale`) and the backend legacy runs.
+_GFX942_STAGE1 = {
+    "moev2.segments.flydsl_gfx942.gate_up": "flydsl_gfx942",
+    "moev2.segments.flydsl_gfx942.decode_gate_up": "flydsl_gfx942",
+    "moev2.segments.flydsl_gfx942_blockscale.gate_up": "flydsl_gfx942_blockscale",
+}
+_GFX942_BACKENDS = {
+    "flydsl_gfx942": "ops.flydsl.fused_moe_gfx942.run_flydsl_moe_gfx942_impl",
+    "flydsl_gfx942_blockscale": (
+        "ops.flydsl.fused_moe_fp8_blockscale_gfx942."
+        "run_flydsl_moe_fp8_blockscale_gfx942_impl"
+    ),
+}
+
+
+def as_legacy_whole_graph(record):
+    """v2's record of a gfx942 FlyDSL pipeline plan as legacy records the whole graph
+    it runs as: the backend at the config of the plan's two kernels (`config_of` of
+    `flydsl_gfx942` or `flydsl_gfx942_blockscale`), with the plan's block_m and ksplit;
+    any other record as it is."""
+    stage1, stage2 = record.get("stage1"), record.get("stage2")
+    if not (isinstance(stage1, dict) and stage1.get("fn") in _GFX942_STAGE1):
+        return record
+    module = _GFX942_STAGE1[stage1["fn"]]
+    segments = importlib.import_module(f"aiter.moev2.segments.{module}")
+    config = segments.config_of(stage1["kw"]["kernelName"], stage2["kw"]["kernelName"])
+    return {
+        **record,
+        "stage1": None,
+        "stage2": None,
+        "full_impl": {
+            "config": config,
+            "implementation": _GFX942_BACKENDS[module],
+            "type": "ResolvedFusedMoeImpl",
+        },
+    }
+
+
 def _legacy_logs(key):
     import aiter.fused_moe as fm
 
@@ -190,6 +242,8 @@ _LEGACY_2STAGE = {
     "CK 2-stage, padding ignored": ("fused_moe.ck_moe_stage1",),
     "CK 2-stage a16w4": ("fused_moe.ck_moe_stage1",),
     "CK-Tile split-K GELU": (_CKTILE,),
+    "CK-Tile split-K SiLU on MXFP4 activations": (_CKTILE,),
+    "CK-Tile with doweight_stage1": (_CKTILE,),
     "CK 2-stage g1u0": ("fused_moe.ck_moe_stage1",),
     "ASM stage 1 + CK stage 2 g1u0": ("fused_moe.asm_stage1",),
     "FlyDSL 2-stage, interleaved gate/up": ("fused_moe._flydsl_stage1_wrapper",),
@@ -380,13 +434,15 @@ OUTCOMES = {
 _LEGACY_RUNS = ("one_stage", "two_stage", "declined")
 
 
-def compare(arch, check_logs=True, live=False, shard=None):
+def compare(arch, check_logs=True, live=False, shard=None, model=None):
     """`(outcomes, problems, known, intended)`: `{outcome: {label: path name}}` for each
     of `OUTCOMES`, a list of strings, the count of declines per `known_declines.py`
     entry, and the count of claimed keys that differ per `intended_differences.py`
     entry. `live`: generate the legacy records instead of reading golden/. `shard`:
     `(index, count)` to check only every count-th distinct key from the index-th; the
-    shards of all indexes together check every key.
+    shards of all indexes together check every key. `model`: only the keys model
+    `model`'s overlay changes (`keys.model_keys`), live, with
+    `AITER_CONFIGS.set_model_key` naming it (the caller sets it).
 
     `one_stage`: keys a path hands back as legacy 1-stage keys, which must be 1-stage
     in the legacy record. `two_stage`: keys a ranking region hands back to a named legacy
@@ -404,14 +460,14 @@ def compare(arch, check_logs=True, live=False, shard=None):
         snapshot,
     )
 
-    if live:
+    if live or arch in arch_sim.CALL_ONLY_ARCHS:
         import logging
 
         import aiter.fused_moe as fm
 
         logger = logging.getLogger("aiter")
         level = logger.level
-        golden = snapshot.generate(arch)
+        golden = snapshot.generate(arch, model)
         logger.setLevel(level)
         fm.get_2stage_cfgs.cache_clear()
     else:
@@ -458,13 +514,23 @@ def compare(arch, check_logs=True, live=False, shard=None):
             known[entry.name] += 1
 
     with arch_sim.simulated_arch(arch) as (gfx, cu_num):
-        keys = snapshot.dispatch_keys(gfx, cu_num)
+        if model is None:
+            keys = snapshot.dispatch_keys(gfx, cu_num)
+        else:
+            keys = snapshot.dispatch_keys(gfx, cu_num, model)
         # Load legacy's tuned tables once up front so no key's logs include their load
-        # lines: one key per variant, quant type and activation, as the swiglu_limit
-        # table loads for a SiLU limit of a quant type that reads it only.
+        # lines: one key per variant, quant type, activation and limit, as the
+        # swiglu_limit table loads one limit at a time for a SiLU limit of a quant type
+        # that reads it only.
         with captured_logs():
             firsts = {
-                (key.variant, key.args[8], key.args[10]): key for key in reversed(keys)
+                (
+                    key.variant,
+                    key.args[8],
+                    key.args[10],
+                    key.call_kwargs().get("swiglu_limit"),
+                ): key
+                for key in reversed(keys)
             }
             for key in firsts.values():
                 _legacy_logs(key)
@@ -537,7 +603,9 @@ def compare(arch, check_logs=True, live=False, shard=None):
                     problems.extend(differences)
                     continue
                 claimed[label] = path.name
-                got = plan if isinstance(plan, dict) else record.normalize(plan)
+                got = as_legacy_whole_graph(
+                    plan if isinstance(plan, dict) else record.normalize(plan)
+                )
                 expected = as_v2_record(snapshot.resolve_same_as_base(golden, label))
                 if got != expected:
                     differences.append(
@@ -587,6 +655,14 @@ def main(argv=None):
         default=min(len(os.sched_getaffinity(0)), 16),
         help="processes the keys are split across (default: the CPUs, at most 16)",
     )
+    parser.add_argument(
+        "--model-key",
+        help=(
+            "check the keys this model's overlay changes, with "
+            "AITER_CONFIGS.set_model_key naming it, against live legacy records of the "
+            "shipped tables (default: each model after the frozen check)"
+        ),
+    )
     # A worker of --jobs: checks shard I/N and writes the results to --out.
     parser.add_argument("--shard", help=argparse.SUPPRESS)
     parser.add_argument("--out", help=argparse.SUPPRESS)
@@ -599,21 +675,42 @@ def main(argv=None):
     sys.path[:] = front + [p for p in sys.path if p not in front]
     from moe_dispatch import snapshot
 
-    snapshot._setup(env=args.env)
-    from moe_dispatch import arch_sim, known_declines
+    model = args.model_key
+    if model is None:
+        snapshot._setup(env=args.env)
+    else:
+        # A model's overlay is laid over the shipped tables, not the frozen ones.
+        snapshot._setup(frozen=False, env=args.env)
+    from moe_dispatch import arch_sim, keys, known_declines
 
-    archs = args.arch or list(arch_sim.ARCHS)
+    every = {**arch_sim.ARCHS, **arch_sim.CALL_ONLY_ARCHS}
+    archs = args.arch or list(every)
+
+    def overlaid(name):
+        """The archs of `archs` model `name`'s overlay has rows of."""
+        return [a for a in archs if not keys.model_overlay_rows(name, *every[a]).empty]
+
+    if model is not None:
+        from aiter.jit.core import AITER_CONFIGS
+
+        AITER_CONFIGS.set_model_key(model)
+        archs = overlaid(model)
+    live = bool(args.env) or model is not None
     if args.shard:
         shard = tuple(int(n) for n in args.shard.split("/"))
         results = {
             arch: compare(
-                arch, check_logs=not args.no_logs, live=bool(args.env), shard=shard
+                arch,
+                check_logs=not args.no_logs,
+                live=live,
+                shard=shard,
+                model=model,
             )
             for arch in archs
         }
         pathlib.Path(args.out).write_text(json.dumps(results))
         return 0
-    results = _in_workers(args, environ) if args.jobs > 1 else None
+    results = _in_workers(args, environ) if args.jobs > 1 and archs else None
     if results is False:
         return 1
 
@@ -622,7 +719,7 @@ def main(argv=None):
     for arch in archs:
         if results is None:
             outcomes, problems, known, intended = compare(
-                arch, check_logs=not args.no_logs, live=bool(args.env)
+                arch, check_logs=not args.no_logs, live=live, model=model
             )
         else:
             outcomes, problems, known, intended = results[arch]
@@ -636,7 +733,8 @@ def main(argv=None):
             f"{len(outcomes[name])} {what} ({summary(outcomes[name])})"
             for name, what in OUTCOMES.items()
         )
-        print(f"{arch}: {counts}, {len(problems)} problems")
+        where = arch if model is None else f"{arch} with model key {model}"
+        print(f"{where}: {counts}, {len(problems)} problems")
         runs = sum(len(outcomes[name]) for name in _LEGACY_RUNS)
         print(
             f"  {runs} declined where legacy runs, {sum(known.values())} of them known:"
@@ -649,12 +747,39 @@ def main(argv=None):
         for line in problems[:40]:
             print("  " + line)
         failed |= bool(problems)
+    if model is not None:
+        return 1 if failed else 0
     if not args.arch:
         # Not a failure: some entries hold only under an environment (e.g.
         # AITER_BYPASS_TUNE_CONFIG), but a stale entry shows up here.
         for name in sorted(unmatched):
             print(f"known entry matching no decline here: {name}")
+    from aiter.moev2.dispatch import tuned_table
+
+    for name in tuned_table.model_keys():
+        if overlaid(name):
+            failed |= not _check_model(args, environ, name)
     return 1 if failed else 0
+
+
+def _check_model(args, environ, model):
+    """Whether `--model-key model` (with the caller's other options) finds no problem;
+    prints its report."""
+    command = [sys.executable, __file__, "--check", "--model-key", model]
+    for arch in args.arch or ():
+        command += ["--arch", arch]
+    for item in args.env:
+        command += ["--env", item]
+    if args.no_logs:
+        command.append("--no-logs")
+    command += ["--jobs", str(args.jobs)]
+    run = subprocess.run(
+        command, env=environ, capture_output=True, text=True, check=False
+    )
+    print(run.stdout, end="")
+    if run.returncode:
+        print(f"--model-key {model} failed:\n{run.stderr[-6000:]}")
+    return run.returncode == 0
 
 
 def _in_workers(args, environ):
@@ -668,6 +793,8 @@ def _in_workers(args, environ):
         command += ["--env", item]
     if args.no_logs:
         command.append("--no-logs")
+    if args.model_key is not None:
+        command += ["--model-key", args.model_key]
     with tempfile.TemporaryDirectory(prefix="moe_differential_") as tmp:
         tmp = pathlib.Path(tmp)
         workers = []
@@ -990,6 +1117,29 @@ def _without_v2_marker(launches):
     ]
 
 
+def _gfx942_whole_graph(launches) -> bool:
+    """`launches` are legacy's one launch of a gfx942 FlyDSL whole graph."""
+    if len(launches) != 1 or launches[0][0] != "whole_graph":
+        return False
+    impl = getattr(launches[0][1], "func", None)
+    implementation = getattr(impl, "implementation", None)
+    return getattr(implementation, "__name__", "") in (
+        "run_flydsl_moe_gfx942_impl",
+        "run_flydsl_moe_fp8_blockscale_gfx942_impl",
+    )
+
+
+def _gfx942_stage(launch) -> bool:
+    """`launch` (stage name, callable) runs a stage of a gfx942 FlyDSL pipeline."""
+    fn = getattr(launch[1], "func", None)
+    return getattr(fn, "__module__", "") in (
+        "aiter.ops.flydsl.fused_moe_gfx942",
+        "aiter.moev2.segments.flydsl_gfx942",
+        "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942",
+        "aiter.moev2.segments.flydsl_gfx942_blockscale",
+    )
+
+
 def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     """`{(stage, argument): problem}` between two `kernel_bench_callable` recordings.
 
@@ -1032,6 +1182,13 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     legacy, v2 = _without_v2_marker(legacy), _without_v2_marker(v2)
     if legacy2 is not None:
         legacy2 = _without_v2_marker(legacy2)
+    if _gfx942_whole_graph(legacy) and v2 and all(map(_gfx942_stage, v2)):
+        # Legacy launches the gfx942 FlyDSL pipeline as one whole graph, v2 as its
+        # stages: their kernel calls are compared with the kernels mocked
+        # (test_moev2_dispatch.py::test_a_gfx942_flydsl_plan_launches_legacys_kernels,
+        # ::test_a_gfx942_fp8_blockscale_plan_launches_legacys_kernels), the outputs
+        # here.
+        return {}
     if [n for n, _ in legacy] != [n for n, _ in v2]:
         return {
             ("", ""): f"stages differ: {[n for n, _ in legacy]} vs {[n for n, _ in v2]}"
@@ -1471,6 +1628,119 @@ def run_differential(path_name, call, *, bitwise=False):
             f"{type(exc).__name__}: {exc} {_LEGACY_NOISE}{unrepeatable}]"
         ) from exc
     return ref, out
+
+
+def staged_args(call, config_shape=None):
+    """The `fused_moe_prepare_stage2` arguments of `call` (legacy fused_moe arguments by
+    name) with `config_shape`, or None where `call` sets an argument that function does
+    not take."""
+    import inspect
+
+    import aiter.fused_moe as fm
+
+    taken = inspect.signature(fm.fused_moe_prepare_stage2).parameters
+    bound = inspect.signature(fm.fused_moe).bind(**call)
+    bound.apply_defaults()
+    defaults = inspect.signature(fm.fused_moe).parameters
+    args = {}
+    for name, value in bound.arguments.items():
+        if name in taken:
+            args[name] = value
+        elif value is not defaults[name].default:
+            return None
+    return {**args, "config_shape": config_shape}
+
+
+def ordinary_stage2_launches(bench):
+    """A `kernel_bench_callable` recording of a staged call with its stage 2, a
+    `_stage2_override` that launches nothing (legacy's capture, `staged.capture`),
+    as the launch it hands back."""
+    launches = []
+    for name, launch in bench:
+        kw = getattr(launch, "keywords", {})
+        if name == "stage2" and "ordinary_stage2" in kw:
+            launch = functools.partial(
+                kw["ordinary_stage2"], *kw["stage2_args"], **kw["stage2_kwargs"]
+            )
+        launches.append((name, launch))
+    return launches
+
+
+def run_staged_differential(path_name, call, config_shape=None, per_slot=False):
+    """`run_differential` for the public two-stage API: `fused_moe_prepare_stage2` of
+    `call` (`staged_args`) with `config_shape`, then `fused_moe_run_stage2` of its
+    inputs, on legacy and on `path_name`, which must run the call
+    (`paths.Path.staged`, twice: the second from the call cache) with the same
+    launches, the stage 2 the inputs hold as the launch it hands back
+    (`ordinary_stage2_launches`), and the same output; with `per_slot`, also the same
+    rows of `fused_moe_run_stage2(inputs, per_slot=True)`. Returns legacy's outputs and
+    v2's (the summed one, then the rows per slot, if asked)."""
+    import dataclasses
+
+    import torch
+
+    import aiter.fused_moe as fm
+    from aiter.moev2 import paths
+
+    path = paths.registered()[path_name]
+    prepare = staged_args(call, config_shape)
+    if prepare is None:
+        raise AssertionError("fused_moe_prepare_stage2 does not take this call")
+
+    def launch(mode, runs=1):
+        done = []
+        with moev2_mode(mode):
+            for _ in range(runs):
+                bench, previous = [], fm.kernel_bench_callable
+                fm.kernel_bench_callable = bench
+                try:
+                    inputs = fm.fused_moe_prepare_stage2(**prepare)
+                finally:
+                    fm.kernel_bench_callable = previous
+                out = fm.fused_moe_run_stage2(inputs)
+                slots = (
+                    fm.fused_moe_run_stage2(inputs, per_slot=True) if per_slot else None
+                )
+                torch.cuda.synchronize()
+                done.append((out, out.clone(), ordinary_stage2_launches(bench), slots))
+        return done
+
+    [(ref_raw, ref, legacy_launches, ref_slots)] = launch("off")
+    [(_, ref2, legacy2_launches, ref2_slots)] = launch("off")
+    results = []
+
+    def staged(c, capture):
+        out = path.staged(c, capture)
+        results.append(out)
+        return out
+
+    paths._REGISTRY[path_name] = dataclasses.replace(path, staged=staged)
+    try:
+        v2_runs = launch(path_name, runs=2)
+    finally:
+        paths._REGISTRY[path_name] = path
+        paths.reload()
+    if len(results) != 2 or any(r is paths.DECLINED for r in results):
+        raise AssertionError(f"path {path_name} did not run this call: {results}")
+    rows = _sorted_token_num(call)
+    for run_name, (out_raw, out, v2_launches, slots) in zip(("", "cached: "), v2_runs):
+        problems = compare_launches(
+            legacy_launches, v2_launches, call, ref_raw, out_raw, legacy2_launches
+        )
+        if problems:
+            raise AssertionError(
+                f"{run_name}{path_name}: launches differ: "
+                + "; ".join(list(problems.values())[:6])
+            )
+        _check_output(f"{run_name}{path_name}", ref[:rows], ref2[:rows], out[:rows])
+        if per_slot:
+            _check_output(
+                f"{run_name}{path_name} per slot",
+                ref_slots[:rows],
+                ref2_slots[:rows],
+                slots[:rows],
+            )
+    return ref, out, ref_slots, slots
 
 
 _LEGACY_NOISE = "[legacy does not repeat "

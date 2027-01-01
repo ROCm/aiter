@@ -4,14 +4,23 @@
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and fp4x2 weights on gfx942 and
 gfx950 whose activations are bf16 (the `policy.py` choice or `quant_dtype_a`): Swiglu
-and SiTUv2 (g1u1), GELU (g1u1, gfx950 only: legacy runs CK's fp4 x fp4 instances for it,
-which have no gfx942 code) and gate-only Relu2, separated or interleaved gate/up,
-without global scales, scatter, HERD routing, deterministic mode, registered presort or
-caller activation scales (no kernel reads them: `local.per_1x32_scale_ignored`), with
-num_local_tokens. Today these resolve to CK-Tile (Swiglu: interleaved, split-K, or
-without a kernelName1; Relu2), the FlyDSL a16w4 heuristic (SiTUv2; Swiglu where CK-Tile
-is unsafe), CK 2-stage (GELU, whose activations `quant.a1` quantizes to MXFP4 as legacy
-does), or a tuned FlyDSL a16w4 row or `swiglu_mxfp4_bf16_cktile` row. Calls with
+and SiTUv2 (g1u1), GELU and SiLU (g1u1, gfx950 only: legacy runs CK's fp4 x fp4
+instances for them, which have no gfx942 code, and SiLU on the FlyDSL a16w4 kernels)
+and gate-only Relu2, separated or interleaved gate/up,
+without global scales, scatter, HERD routing or deterministic mode, with
+num_local_tokens and caller activation scales, which no kernel reads (ignored, as in
+legacy; not the a1_scale of fp8 activations, which legacy casts to bf16 without it:
+`local.per_1x32_scale_dropped`); a registered presort is consumed and ignored, as in
+legacy. Today these resolve
+to CK-Tile (Swiglu: interleaved, split-K, or
+without a kernelName1; Relu2; SiLU interleaved at split-K sizes), the FlyDSL a16w4
+heuristic (SiTUv2; Swiglu where CK-Tile is unsafe; SiLU where legacy's #9336 route
+takes it, gate and up separated or interleaved), CK 2-stage (GELU, and SiLU off that
+route with gate and up separated, whose activations `quant.a1` quantizes to MXFP4 as
+legacy does), or a tuned FlyDSL a16w4 row or `swiglu_mxfp4_bf16_cktile` row. SiLU
+with bias, which legacy's CK and CK-Tile branches drop and its a16w4 guard rejects on
+the FlyDSL route, and interleaved SiLU off the FlyDSL and CK-Tile kernels that read it
+are not taken. Calls with
 `doweight_stage1` are declined (but for GELU on CK): legacy's CK-Tile faults on them
 (todo 5.5) and its a16w-mix FlyDSL stages never apply the routing weights (todo 5.70).
 The CK branch for the activations that stay bf16 (Relu2 outside the CK-Tile Relu2
@@ -38,9 +47,16 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import paths
+from ..archs import GFX942, GFX950
 from ..segments.asm import AsmFmoe1Stage
 from ..segments.ck import CkGemm1, CkGemm2
-from ..segments.ck_tile import CktileGemm1, CktileGemm2, cktile_interleaved_swiglu
+from ..segments.ck_tile import (
+    CktileGemm1,
+    CktileGemm2,
+    cktile_interleaved_swiglu,
+    cktile_split_k,
+    flydsl_a16w4_silu,
+)
 from ..segments.mxfp4 import FlydslGemm1, FlydslGemm2, a16w4, mxfp4
 from ..segments.quant import QuantA1, QuantInter
 from ..segments.sort import Sort, SortFlat
@@ -48,7 +64,7 @@ from ..shapes import get_inter_dim
 from . import local
 
 NAME = "a16w4"
-ARCHS = ("gfx942", "gfx950")
+ARCHS = (GFX942, GFX950)
 SEGMENTS = (
     Sort(),
     SortFlat(),
@@ -67,11 +83,13 @@ ACTIVATIONS = (
     ActivationType.Swiglu,
     ActivationType.Situv2,
     ActivationType.Gelu,
+    ActivationType.Silu,
     ActivationType.Relu2,
 )
 GATE_MODES = (GateMode.SEPARATED, GateMode.INTERLEAVE)
-# CK's fp4-weight instances, which legacy runs GELU on, have no gfx942 code.
-GELU_ARCHS = ("gfx950",)
+# Taken on gfx950 only: CK's fp4-weight instances, which legacy runs them on, have no
+# gfx942 code, and the FlyDSL a16w4 SiLU route is gfx950's.
+GFX950_ONLY = {ActivationType.Gelu: "GELU", ActivationType.Silu: "SiLU"}
 
 
 def why_not(call):
@@ -93,8 +111,11 @@ def why_not(call):
     if reason is not None:
         return reason
     activation = ActivationType(call["activation"])
-    if activation == ActivationType.Gelu and get_gfx_runtime() not in GELU_ARCHS:
-        return f"GELU on {get_gfx_runtime()}, where CK's fp4 instances have no code"
+    if activation in GFX950_ONLY and get_gfx_runtime() != GFX950:
+        return (
+            f"{GFX950_ONLY[activation]} on {get_gfx_runtime()}, where CK's fp4 "
+            "instances have no code"
+        )
     # Relu2 is gate-only, the others g1u1; legacy raises for Relu2 with g1u1, bias or
     # doweight_stage1.
     relu2 = activation == ActivationType.Relu2
@@ -117,6 +138,7 @@ def claims(call) -> bool:
 def takes(problem) -> bool:
     """The dispatch keys this path runs: the key-level counterpart of `claims`."""
     relu2 = problem.activation.activation == ActivationType.Relu2
+    silu = problem.activation.activation == ActivationType.Silu
     return (
         local.key_args_supported(
             problem,
@@ -134,10 +156,12 @@ def takes(problem) -> bool:
         # Relu2 is gate-only; legacy raises for g1u1, bias or doweight_stage1.
         and problem.layout.g1u1 != relu2
         and not (relu2 and {"bias1", "bias2", "doweight_stage1"} & problem.features)
-        and (problem.activation.kind != "gelu" or problem.arch in GELU_ARCHS)
+        and (problem.activation.activation not in GFX950_ONLY or problem.arch == GFX950)
+        and not (silu and {"bias1", "bias2"} & problem.features)
         and (
             problem.gate_mode == GateMode.SEPARATED
             or cktile_interleaved_swiglu(problem)
+            or (silu and (flydsl_a16w4_silu(problem) or cktile_split_k(problem)))
         )
     )
 
@@ -153,6 +177,7 @@ PATH = paths.Path(
     dispatch_record=LOCAL.dispatch_record,
     entry="op",
     resolve=LOCAL.resolve_call,
+    staged=LOCAL.run_staged,
     segments=SEGMENTS,
     supported_archs=frozenset(ARCHS),
     takes=takes,

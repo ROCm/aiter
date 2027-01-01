@@ -27,18 +27,35 @@ ROWS = {
     # weights unsorted, for kernels that route themselves (`sort.flat`); "post_reduce":
     # sorted, with the output to reduce into rather than a zeroed one
     # (`sort.post_reduce`); "route_blocks": a sorting block per route, the topk ids as
-    # the block experts (`mxmoe.gemm1_unsorted` writes it with its intermediate).
-    "sorted": ("expert_sorted", "aux_sorted", "flat", "post_reduce", "route_blocks"),
+    # the block experts (`mxmoe.gemm1_unsorted` writes it with its intermediate);
+    # "route_rows": sorted, with each route's sorted row, for the gfx942 FlyDSL
+    # prefill pipeline (`flydsl942.sort`); "decode": the gfx942 FlyDSL decode
+    # pipeline's, sorted, or the topk ids unsorted where its batch-1 kernels run
+    # (`flydsl942.sort_decode`); "cleared_out": sorted in 256-row blocks, with the
+    # output cleared for the gfx942 FlyDSL FP8 block-scale Down's mode
+    # (`flydsl942bs.sort`).
+    "sorted": (
+        "expert_sorted",
+        "aux_sorted",
+        "flat",
+        "post_reduce",
+        "route_blocks",
+        "route_rows",
+        "decode",
+        "cleared_out",
+    ),
     "inter": ("token_major", "expert_sorted"),
-    # "comb_staging": the gfx1250 combine's staging rows, one per received token.
-    "routed_out": ("token_major", "comb_staging"),
+    # "comb_staging": the gfx1250 combine's staging rows, one per received token;
+    # "expert_sorted": a row per sorted route, in the sort's order.
+    "routed_out": ("token_major", "comb_staging", "expert_sorted"),
     "p2p_scatter": ("token_major",),
     "out": ("token_major",),
 }
 # "v2": the arrangement the layout GEMM2s (`flydsl_moe2_layout_*`,
 # `opus_moe2_layout_*`) read; "mxmoe": MXMOE stage 1's (its native BM16 chunks or
-# v2's, by tile), read by the MXMOE stage 2; "transposed": the 1x128 A1 scales of
-# `quant.a1_transposed`, read by `asm.stage1_1x128`.
+# v2's, by tile), read by the MXMOE stage 2; "transposed": 1x128 scales stored
+# [K / 128, rows], those of `quant.a1_transposed`, read by `asm.stage1_1x128`, and
+# the gfx942 FlyDSL FP8 block-scale pipeline's (`flydsl942bs.*`).
 SCALES = ("plain", "v2", "mxmoe", "transposed")
 
 _KIND_DEFAULT = object()

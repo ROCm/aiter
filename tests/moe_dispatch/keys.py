@@ -3,15 +3,21 @@
 """Dispatch keys: every tuned row plus a grid of untuned keys, per simulated arch.
 
 A key is the full argument set of one `get_2stage_cfgs` call, built the way
-`_fused_moe_impl` and `aiter.fhmoe` build it. Keys come in three sections:
+`_fused_moe_impl` and `aiter.fhmoe` build it. Keys come in four sections:
 
 - `tuned`: one key per row of the merged runtime table for the arch, in three call
-  variants (`base`, `ep`, `unshuffled`);
+  variants (`base`, `ep`, `unshuffled`), with the row's intermediate_pad where it has
+  one;
 - `fhmoe`: one key per row of the dedicated FHMoE table (`config_file=` path);
+- `limit`: one key per row of the swiglu_limit table, with the row's limit
+  (`limit_keys`);
 - `grid`: the quant combinations found in any tuned table (fp8 mapped to the arch's
   fp8), times `GRID_SHAPES`, times `GRID_M`, in the `base` and `ep` variants; the
   `per_1x32` combinations also on `MXFP4_SHAPES` and in the `MXFP4_VARIANTS`, for
   `MXFP4_VARIANT_M`.
+
+A call-only arch (gfx1250) has a section of its own instead, `call` (`call_only_keys`):
+the keys its calls reach.
 
 The `base` tuned and grid keys of the quant types in `FEATURE_QUANT_TYPES` also come in
 feature variants (`feature_keys`): the same call with one more `get_2stage_cfgs` feature
@@ -77,6 +83,7 @@ EXTRA_COMBOS = (
     ("Silu", "bfloat16", "fp8", "fp8", "per_Tensor", True, False),
     ("Gelu", "bfloat16", "fp8", "fp8", "per_Token", True, False),
     ("Silu", "bfloat16", "fp8", "uint32", "per_Token", True, False),
+    ("Silu", "bfloat16", "fp8", "uint32", "per_Tensor", True, False),
     # Swiglu and GeluTanh outside per_1x32: CK (or ASM for int8) stage 1, CK stage 2.
     *(
         (act, dtype, qa, qw, qt, True, False)
@@ -84,6 +91,7 @@ EXTRA_COMBOS = (
         for dtype, qa, qw, qt in (
             ("bfloat16", "fp8", "fp8", "per_Tensor"),
             ("bfloat16", "int8", "int8", "per_Tensor"),
+            ("bfloat16", "fp8", "uint32", "per_Tensor"),
             ("bfloat16", "fp8", "fp8", "per_Token"),
             ("bfloat16", "int8", "int8", "per_Token"),
             ("bfloat16", "fp8", "uint32", "per_Token"),
@@ -105,6 +113,9 @@ EXTRA_COMBOS = (
         True,
         True,
     ),
+    # bf16 into MXFP4 SiLU: the a16w4 FlyDSL kernels on gfx950 (#9336), in either
+    # gate/up layout, but at CK-Tile split-K sizes; elsewhere CK-Tile split-K or CK.
+    ("Silu", "bfloat16", "bfloat16", "float4_e2m1fn_x2", "per_1x32", True, False),
     # bf16 into MXFP4 SiTUv2 with routed weights in stage 1: not FlyDSL, CK-Tile split-K.
     (
         "Situv2",
@@ -129,6 +140,8 @@ MXFP4_VARIANT_M = (1, 256, 512, 2048, 4096, 16384)
 MXFP4_PADS = (192, 192)
 # per_1x32 only: inter_dim 128- but not 256-aligned, where FlyDSL takes over from CK-Tile.
 MXFP4_SHAPES = ((4096, 384, 128, 8),)  # Qwen3-235B, TP4
+# The token counts of `call_only_keys`.
+CALL_ONLY_M = (1, 16, 64, 256, 1024, 4096, 32768)
 
 _FP8_NAMES = ("float8_e4m3fn", "float8_e4m3fnuz")
 
@@ -164,6 +177,8 @@ class Key:
         if a[12] or a[13]:
             parts.append(f"pad={a[12]},{a[13]}")
         kw = dict(self.kwargs)
+        if self.section == "limit":
+            parts.append(f"limit={kw['swiglu_limit']:g}")
         if "gate_mode" in kw:
             parts.append(f"gate={_short(kw['gate_mode'])}")
         if kw.get("config_file"):
@@ -289,14 +304,57 @@ def fhmoe_table():
     return path, pd.read_csv(path)
 
 
+def limit_table():
+    import pandas as pd
+
+    from aiter.jit.core import AITER_CONFIGS
+
+    return pd.read_csv(
+        AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE,
+        dtype={"_tag": str},
+        keep_default_na=False,
+    )
+
+
+def _row_intermediate_pad(row):
+    """The row's intermediate_pad: legacy matches a row with a nonzero one only to
+    calls with that pad (none: a table without the column, or a blank cell)."""
+    import pandas as pd
+
+    pad = row.get("intermediate_pad", 0)
+    return 0 if pd.isna(pad) or pad == "" else int(pad)
+
+
 def tuned_keys(gfx, cu_num, arch_fp8, table=None):
     df = tuned_table() if table is None else table
     rows = df[(df["gfx"] == gfx) & (df["cu_num"] == cu_num)]
     keys = []
     for _, row in rows.iterrows():
         combo = _row_combo(row, arch_fp8)
+        pad = _row_intermediate_pad(row)
+        if pad:
+            combo = (*combo[:-1], (0, pad))
         for variant in TUNED_VARIANTS:
             keys.append(_make_key("tuned", variant, _row_shape(row), combo))
+    return keys
+
+
+def limit_keys(gfx, cu_num, arch_fp8):
+    """One key per row of the swiglu_limit table for the arch, with the limit its
+    `_tag` names (`swiglu_limit=<limit>`), in the `base` variant; not the CK rows a
+    FlyDSL row replaced (`<tag>;flydsl_fallback`), which are read with their pair."""
+    from aiter.fused_moe import FLYDSL_FALLBACK_TAG
+
+    df = limit_table()
+    rows = df[(df["gfx"] == gfx) & (df["cu_num"] == cu_num)]
+    keys = []
+    for _, row in rows.iterrows():
+        tag = row["_tag"]
+        if tag.endswith(f";{FLYDSL_FALLBACK_TAG}"):
+            continue
+        limit = {"swiglu_limit": float(tag.removeprefix("swiglu_limit="))}
+        combo = _row_combo(row, arch_fp8)
+        keys.append(_make_key("limit", "base", _row_shape(row), combo, limit))
     return keys
 
 
@@ -377,6 +435,37 @@ def grid_keys(arch_fp8, table=None):
                 for variant in MXFP4_VARIANTS:
                     padded = (*combo[:-1], MXFP4_PADS) if variant == "pad" else combo
                     keys.append(_make_key("grid", variant, shape, padded))
+    return keys
+
+
+def call_only_keys(arch_fp8, table=None):
+    """The keys a `fused_moe` call reaches on a call-only arch (gfx1250,
+    `arch_sim.CALL_ONLY_ARCHS`) past its grouped branch: the grid's quant combinations
+    with the activations of every format quantized to fp4, or to fp8 under
+    AITER_FORCE_A8W4 (`policy.resolve_activation_dtype`), each g1u1 one also g1u0,
+    gate and up interleaved for g1u1 (legacy raises for separated ones there), times
+    `GRID_SHAPES` (and
+    `MXFP4_SHAPES` for per_1x32), `CALL_ONLY_M`, in the `base` and `ep` variants."""
+    from aiter import QuantType
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    combos = {
+        (*combo[:2], q_dtype_a, *combo[3:5], g1u1, *combo[6:])
+        for combo in grid_combos(arch_fp8, table)
+        for q_dtype_a in (torch.float4_e2m1fn_x2, arch_fp8)
+        for g1u1 in {combo[5], False}
+    }
+    interleave = {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True}
+    keys = []
+    for combo in sorted(combos, key=lambda c: tuple(_short(x) for x in c)):
+        mxfp4 = combo[4] == QuantType.per_1x32
+        shapes = GRID_SHAPES + (MXFP4_SHAPES if mxfp4 else ())
+        for model_dim, inter_dim, expert, topk in shapes:
+            for token in CALL_ONLY_M:
+                shape = (token, model_dim, inter_dim, expert, topk)
+                for variant in GRID_VARIANTS:
+                    extra = interleave if combo[5] else None
+                    keys.append(_make_key("call", variant, shape, combo, extra))
     return keys
 
 
@@ -466,6 +555,54 @@ def feature_keys(base_keys, arch_fp8):
                 Key(key.section, name, tuple(args), tuple(sorted(kwargs.items())))
             )
     return keys
+
+
+# Token counts between those of `GRID_M`, where the row of a smaller token tier is read:
+# a model's overlay geometries are swept at both (`model_keys`).
+MODEL_M = (3, 100, 300, 3000, 20000, 65536)
+
+
+def model_overlay_rows(model, gfx, cu_num):
+    """The rows of the arch of model `model`'s overlay tables, of every table legacy
+    lays one over (`tuned_table.model_sources`)."""
+    import pandas as pd
+
+    from aiter.moev2.dispatch import tuned, tuned_table
+
+    frames = [
+        tuned.ensure_gfx_column(pd.read_csv(path))
+        for files in tuned_table.model_sources(model)
+        for path in files
+    ]
+    if not frames:
+        return pd.DataFrame(columns=["gfx", "cu_num"])
+    rows = pd.concat(frames, ignore_index=True)
+    return rows[(rows["gfx"] == gfx) & (rows["cu_num"] == cu_num)]
+
+
+def model_keys(base_keys, gfx, cu_num, arch_fp8, model):
+    """The keys model `model`'s overlay changes on the arch: those of `base_keys` (the
+    keys of the tables with the overlay laid over them) of a geometry (model_dim,
+    inter_dim, experts, topk) one of its rows has, and each geometry and quant
+    combination of its rows at every token count of `GRID_M` and `MODEL_M`, in the
+    `GRID_VARIANTS` and the feature variants (`feature_keys`)."""
+    rows = model_overlay_rows(model, gfx, cu_num)
+    geometries = set()
+    swept = {}
+    for _, row in rows.iterrows():
+        geometry = tuple(int(v) for v in _row_shape(row)[1:])
+        geometries.add(geometry)
+        combo = _row_combo(row, arch_fp8)
+        pad = _row_intermediate_pad(row)
+        if pad:
+            combo = (*combo[:-1], (0, pad))
+        for token in sorted({*GRID_M, *MODEL_M}):
+            for variant in GRID_VARIANTS:
+                key = _make_key("grid", variant, (token, *geometry), combo)
+                swept[key.label()] = key
+    swept = list(swept.values())
+    kept = [k for k in base_keys if tuple(k.args[1:5]) in geometries]
+    return kept + swept + feature_keys(swept, arch_fp8)
 
 
 ACT_DTYPE_QUANT = (

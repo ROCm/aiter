@@ -3,16 +3,18 @@
 """Path `fhmoe`: FHMoE, the shared expert computed as the last routed row (`aiter.fhmoe`).
 
 Claims `fhmoe_` calls (the legacy `fused_moe` sends calls with shared-expert tensors
-there) on gfx950 with no registered presort, except the interleaved MXFP4 calls
+there) on gfx950, consuming a registered presort as legacy does (no FHMoE pipeline
+takes an auxiliary sort), except the interleaved MXFP4 calls
 legacy's grouped gfx1250 branch takes, calls with `doweight_stage1`, which no FHMoE
-stage takes, caller activation scales no kernel reads (`local.per_1x32_scale_ignored`:
-an `a2_scale`, an `a1_scale` of activations not already in the GEMM1 format), and fp8
-hidden states without `a1_scale`, on which legacy aborts the process (its MX activation
-quant kernels take no fp8 input; a legacy bug). Activations passed quantized with their
-`a1_scale` and `num_local_tokens` run as in legacy: `quant.a1` sorts the scale, the
-sort and quants count the valid rows, and the FHMoE stage 2 gets no valid-row count
-(legacy passes it to the plain FlyDSL stage 2 only). `run` follows `fhmoe_`:
-the contract checks, the activation format from the gate layout (fp8 interleaved, fp4
+stage takes, and fp8 hidden states whose `a1_scale` no kernel reads
+(`local.per_1x32_scale_dropped`) or without one, on which legacy aborts the process
+(its MX activation quant kernels take no fp8 input; a legacy bug). Activations passed
+quantized with their `a1_scale` and `num_local_tokens` run as in legacy: `quant.a1`
+sorts the scale, the sort and quants count the valid rows, and the FHMoE stage 2 gets no
+valid-row count (legacy passes it to the plain FlyDSL stage 2 only). The scales no
+kernel reads (an `a2_scale`, the `a1_scale` of bf16/fp16 activations, which are
+quantized dynamically) are ignored, as in legacy. `run` follows `fhmoe_`: the contract
+checks, the activation format from the gate layout (fp8 interleaved, fp4
 separated), the dedicated table for the DSV4 I384 contract and for MXFP8 geometries it
 declares (raising where legacy raises), then the `_fused_moe_impl` dispatch with the
 FHMoE stages and the selected block size enforced. Legacy runs only FlyDSL 2-stage plans
@@ -37,6 +39,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import paths
+from ..archs import GFX950
 from ..dispatch import tuned, tuned_table
 from ..segments.flydsl import (
     _flydsl_route_output_nbytes,
@@ -59,7 +62,7 @@ from ..shapes import get_padded_M
 from . import local
 
 NAME = "fhmoe"
-ARCHS = ("gfx950",)
+ARCHS = (GFX950,)
 SEGMENTS = (
     Sort(),
     QuantA1(),
@@ -93,8 +96,6 @@ _PROBE_ERRORS = (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueE
 
 def why_not(call):
     """Why this path does not claim the `fhmoe_` call, or None if it does."""
-    if local.presort_registered():
-        return "a registered presort"
     arch = get_gfx_runtime()
     if arch not in ARCHS:
         return f"arch {arch}"
@@ -107,14 +108,13 @@ def why_not(call):
         return "doweight_stage1"
     hidden_dtype = call["hidden_states"].dtype
     interleave = GateMode(call["gate_mode"]) == GateMode.INTERLEAVE
-    ignored = local.per_1x32_scale_ignored(
+    dropped = local.per_1x32_scale_dropped(
         call["a1_scale"] is not None,
-        call["a2_scale"] is not None,
         hidden_dtype,
         dtypes.fp8 if interleave else dtypes.fp4x2,
     )
-    if ignored is not None:
-        return f"{ignored}, which no per_1x32 kernel reads"
+    if dropped is not None:
+        return f"{dropped}, which no per_1x32 kernel reads"
     # Legacy aborts the process on these: its MX activation quants take no fp8 input.
     if hidden_dtype == dtypes.fp8 and call["a1_scale"] is None:
         return "fp8 hidden_states without a1_scale"
@@ -155,6 +155,10 @@ LOCAL = local.LocalDispatch(SEGMENTS, takes, fhmoe=True)
 
 
 def _fhmoe_config_file() -> str:
+    """The dedicated table, as `config_file=` names it to the dispatch. Its rows are
+    the ones `tuned_table` reads (the shipped table, or what AITER_MOEV2_TUNED_TABLE
+    names), whatever this returns; legacy's `aiter.fhmoe._fhmoe_config_file` is not
+    read."""
     return tuned_table.FHMOE_TABLE
 
 
@@ -362,7 +366,7 @@ def supports_mxfp8_fhmoe_config(max_tokens: int, **request) -> bool:
     if type(max_tokens) is not int or max_tokens <= 0:
         return False
     try:
-        if get_gfx_runtime() != "gfx950":
+        if get_gfx_runtime() != GFX950:
             return False
         if int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0")) != 0:
             return False

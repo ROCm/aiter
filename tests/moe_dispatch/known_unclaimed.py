@@ -33,6 +33,8 @@ from dataclasses import dataclass
 _EIGHT_BIT = frozenset({"a16w16", "a8w8_pt", "a8w8_ptok", "a8w8_blockscale"})
 _PER_1X32 = frozenset({"a4w4", "a16w4", "a16wi4", "a8w4", "mxfp8"})
 _ALL = _EIGHT_BIT | _PER_1X32
+# The families whose gfx1201 keys a path takes: CK runs them there, as in legacy.
+_GFX1201_CK = frozenset({"a16w16", "a8w8_blockscale"})
 
 
 @dataclass(frozen=True)
@@ -80,21 +82,9 @@ def _int8_doweight(problem):
 def _a1_scale_dropped(problem):
     """An ignored `a1_scale` of activations already low precision (fp8), which legacy
     casts to bf16 or MX-quantizes without it."""
-    from aiter import dtypes
-    from aiter.moev2.migration.local import per_1x32_scales_ignored
+    from aiter.moev2.migration.local import per_1x32_scales_dropped
 
-    return (
-        per_1x32_scales_ignored(problem)
-        and "a1_scale" in problem.features
-        and problem.in_dtype not in (dtypes.bf16, dtypes.fp16)
-    )
-
-
-def _per_1x32_scales_ignored(problem):
-    """An ignored `a2_scale`, or the ignored `a1_scale` of bf16/fp16 activations."""
-    from aiter.moev2.migration.local import per_1x32_scales_ignored
-
-    return per_1x32_scales_ignored(problem) and not _a1_scale_dropped(problem)
+    return per_1x32_scales_dropped(problem)
 
 
 # (feature, predicate, the families no path takes it for, why, triage); first match
@@ -127,7 +117,22 @@ FEATURES = (
         (
             "legacy reads interleaved w1 as separated: CK, ASM and the separated "
             "FlyDSL kernels take no gate mode, CK-Tile faults off its interleaved "
-            "Swiglu branch (a GPU probe; 5.8)"
+            "Swiglu branch (a GPU probe; 5.8); a16w4 SiLU is taken where legacy runs "
+            "the FlyDSL a16w4 kernels or CK-Tile split-K, which read it, and CK has no "
+            "bf16 x fp4 instance for the rest (gfx950 GPU probe: 'Unsupported kernel "
+            "config for moe heuristic dispatch')"
+        ),
+        "legacy bug",
+    ),
+    (
+        "bias with SiLU",
+        lambda p: bool(p.features & {"bias1", "bias2"}) and p.activation.kind == "silu",
+        {"a16w4"},
+        (
+            "legacy's a16w4 guard raises for it where the FlyDSL a16w4 SiLU route "
+            "takes the shape (`executor.a16w4_unsupported`, #9336); elsewhere its CK "
+            "branch drops the bias (no has_bias in its metadata) and its CK-Tile "
+            "split-K builds bias instances for Swiglu only"
         ),
         "legacy bug",
     ),
@@ -162,6 +167,19 @@ FEATURES = (
         "legacy bug",
     ),
     (
+        "SiLU (gfx942)",
+        lambda p: p.activation.kind == "silu" and p.arch == "gfx942",
+        {"a16w4"},
+        (
+            "the FlyDSL a16w4 SiLU route is gfx950's (#9336); legacy quantizes the "
+            "activations to MXFP4 and runs CK's fp4 x fp4 instances, or CK-Tile "
+            "split-K, whose fp4-weight instances are all compiled out of the gfx942 "
+            "code (#ifndef __gfx942__ in both gen_instances.py): no kernel runs it "
+            "there"
+        ),
+        "legacy bug",
+    ),
+    (
         "int8 with doweight_stage1",
         _int8_doweight,
         {"a8w8_pt", "a8w8_ptok"},
@@ -183,19 +201,6 @@ FEATURES = (
             "FHMoE probe, 5.28)"
         ),
         "legacy bug",
-    ),
-    (
-        "activation scales no kernel reads",
-        _per_1x32_scales_ignored,
-        _PER_1X32,
-        (
-            "legacy ignores an a2_scale (the intermediate is quantized dynamically "
-            "or stays bf16) and the a1_scale of bf16/fp16 activations it quantizes "
-            "itself (aiter's MX quant takes no static scale); GPU probe: the output is "
-            "the call's without the scale, whatever its value (5.103). To port: take "
-            "and ignore them, as legacy does"
-        ),
-        "port",
     ),
 )
 
@@ -226,10 +231,12 @@ KNOWN = (
     ),
     Unclaimed(
         "CK MoE on gfx1201 (1b.2)",
-        lambda p: p.arch == "gfx1201",
-        "CK MoE is not supported on gfx1201: legacy runs CK 2-stage there, which "
-        "aiter does not support on gfx1201 (v2 runs only legacy's bf16 small-M kernel "
-        "there, for the calls whose facts allow it: `hip.small_m`)",
+        lambda p: p.arch == "gfx1201" and family(p) not in _GFX1201_CK,
+        "CK MoE is not supported on gfx1201: legacy runs CK 2-stage there for fp8 "
+        "per-tensor, per-token and fp8 x int4, which aiter does not support on gfx1201 "
+        "and no row tuned there runs (v2 runs CK there for bf16/fp16 and 1x128 fp8 "
+        "alone, as legacy does, from a tuned row or with its defaults; only #4815's "
+        "rows tuned on gfx1201 were measured working)",
         "legacy bug",
     ),
     Unclaimed(
@@ -257,14 +264,15 @@ KNOWN = (
         "legacy bug",
     ),
     Unclaimed(
-        "the shared expert with fp8 hidden states and no activation scales (5.28)",
+        "the shared expert with fp8 hidden states and no a1_scale (5.28)",
         lambda p: p.shared is not None
         and p.in_dtype == _fp8()
-        and "act_scales" not in p.features,
+        and "a1_scale" not in p.features,
         "legacy aborts the process: the FlyDSL FHMoE plan quantizes the activations "
         "with MX quant kernels that take no fp8 input (a GPU probe: SIGABRT, "
         "fused_mx_quant_moe_sort_kernel or dynamic_per_group_scaled_quant_kernel not "
-        "implemented for dtype fp8, both gate layouts, M 1 to 2048)",
+        "implemented for dtype fp8, both gate layouts, M 1 to 2048; with an a2_scale, "
+        "which no kernel reads, too: M 64, both gate layouts)",
         "legacy bug",
     ),
     Unclaimed(
@@ -274,15 +282,6 @@ KNOWN = (
         "quant kernels that take no fp8 input: the process aborts, as without the "
         "scale (the entry above)",
         "legacy bug",
-    ),
-    Unclaimed(
-        "the shared expert with activation scales no kernel reads (5.103)",
-        lambda p: p.shared is not None and _per_1x32_scales_ignored(p),
-        "fhmoe_ ignores an a2_scale (it quantizes the intermediate dynamically) and "
-        "the a1_scale of bf16/fp16 activations it quantizes itself, as the per_1x32 "
-        "paths do (5.103); GPU probe: the output is the call's without the scale. To "
-        "port: take and ignore them, as legacy does",
-        "port",
     ),
     *(
         Unclaimed(

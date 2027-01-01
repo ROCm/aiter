@@ -87,7 +87,7 @@ def test_whole_graph_recording_matches_legacy(monkeypatch):
 
     import aiter.fused_moe_registry as registry
     from aiter.moev2 import hooks
-    from aiter.moev2.segments.whole_graph import WholeGraph
+    from aiter.moev2.segments.full_impl import FullImpl
 
     on_v2 = []
 
@@ -124,7 +124,7 @@ def test_whole_graph_recording_matches_legacy(monkeypatch):
         values={},
     )
     with hooks.set_kernel_bench_callable() as v2:
-        WholeGraph().execute(run, None)
+        FullImpl().execute(run, None)
     (_, launch), request = v2[0], v2[0][1].args[1]
     launch()
     assert on_v2 == [True, True] and not hooks.on_v2()
@@ -161,7 +161,7 @@ def test_a_whole_graph_request_keeps_the_compiles_legacy_builds(
     import aiter.fused_moe_registry as registry
     from aiter import ActivationType
     from aiter.moev2 import hooks
-    from aiter.moev2.segments.whole_graph import WholeGraph
+    from aiter.moev2.segments.full_impl import FullImpl
     from aiter.ops.flydsl.fused_moe_gfx942 import _kernel_swiglu_limit
     from aiter.ops.moe_limits import kernel_swiglu_limit
 
@@ -200,7 +200,7 @@ def test_a_whole_graph_request_keeps_the_compiles_legacy_builds(
         values={},
     )
     with hooks.set_kernel_bench_callable() as v2:
-        WholeGraph().execute(run, None)
+        FullImpl().execute(run, None)
     request = v2[0][1].args[1]
     act = activation.name.lower()
     want = None if activation == ActivationType.Swiglu and limit == 7.0 else limit
@@ -219,6 +219,80 @@ def test_a_whole_graph_request_keeps_the_compiles_legacy_builds(
     legacy = [("whole_graph", partial(impl, legacy_request))]
     out = torch.empty(1, 2)
     assert not compare_launches(legacy, v2, call, out, out)
+
+
+def test_a_gfx942_flydsl_plan_record_reads_as_legacys_whole_graph():
+    """The differential reads v2's record of a gfx942 FlyDSL pipeline plan as legacy
+    records the whole graph it runs as: the backend at the config of the plan's two
+    kernels, with the plan's block_m and ksplit; it leaves other records as they
+    are."""
+    from moe_dispatch.differential import as_legacy_whole_graph
+
+    from aiter.moev2.segments import flydsl_gfx942
+
+    for config, gate_up in (
+        ("64_128_128_True:default:0", flydsl_gfx942.gate_up),
+        ("16_16_16_False_True:default:0", flydsl_gfx942.decode_gate_up),
+    ):
+        kernel1, kernel2 = flydsl_gfx942.kernels_of(config)
+        record = {
+            "block_m": 16,
+            "ksplit": 0,
+            "stage1": {"fn": record_name(gate_up), "kw": {"kernelName": kernel1}},
+            "stage2": {"fn": "x", "kw": {"kernelName": kernel2}},
+            "type": "MOEMetadata",
+        }
+        assert as_legacy_whole_graph(record) == {
+            "block_m": 16,
+            "ksplit": 0,
+            "stage1": None,
+            "stage2": None,
+            "full_impl": {
+                "config": config,
+                "implementation": (
+                    "ops.flydsl.fused_moe_gfx942.run_flydsl_moe_gfx942_impl"
+                ),
+                "type": "ResolvedFusedMoeImpl",
+            },
+            "type": "MOEMetadata",
+        }
+    other = {"stage1": {"fn": "fused_moe.ck_moe_stage1", "kw": {}}, "stage2": None}
+    assert as_legacy_whole_graph(other) is other
+
+
+def test_the_gpu_differential_compares_a_gfx942_flydsl_plan_by_its_output():
+    """Legacy launches the gfx942 FlyDSL pipeline as one whole graph and v2 as its
+    stages: the GPU differential leaves their launches to the CPU launch comparison
+    (`test_a_gfx942_flydsl_plan_launches_legacys_kernels`) and compares the outputs;
+    stages of anything else still differ from legacy's whole graph."""
+    import torch
+    from moe_dispatch.differential import compare_launches
+
+    from aiter.fused_moe_registry import ResolvedFusedMoeImpl
+    from aiter.moev2 import hooks
+    from aiter.moev2.segments import flydsl_gfx942
+    from aiter.ops.flydsl import fused_moe_gfx942
+
+    impl = ResolvedFusedMoeImpl(
+        fused_moe_gfx942.run_flydsl_moe_gfx942_impl, "64_128_128_True:default:0"
+    )
+    legacy = [("whole_graph", partial(impl, "request"))]
+    stage1 = partial(flydsl_gfx942.gate_up, kernelName="k1")
+    v2 = [
+        ("sort", partial(hooks.run_on_v2, fused_moe_gfx942.prefill_sort, "call")),
+        ("stage1", partial(hooks.run_on_v2, stage1, "call", "routing")),
+    ]
+    call = {"topk_ids": torch.zeros(1, 1, dtype=torch.int32), "expert_mask": None}
+    out = torch.empty(1, 2)
+    assert compare_launches(legacy, v2, call, out, out) == {}
+    other = [("stage1", partial(torch.zeros, 1))]
+    assert "stages differ" in compare_launches(legacy, other, call, out, out)[("", "")]
+
+
+def record_name(fn):
+    from moe_dispatch import record
+
+    return record.callable_name(fn)
 
 
 def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
@@ -284,12 +358,14 @@ def test_gptoss_swiglu_bias(gfx950_moe, monkeypatch):
     [
         (16, 7168, 256, 256, 8, "Gelu", False, "bf16", False, "fp4", {"q_a": "bf16"}),
         (300, 4096, 512, 64, 4, "Gelu", False, "bf16", True, "fp4", {"q_a": "bf16"}),
+        (16, 7168, 256, 256, 8, "Gelu", True, "bf16", False, "fp4", {"q_a": "bf16"}),
     ],
 )
 def test_a16w4_gelu_runs_ck_as_legacy_does(gfx950_moe, monkeypatch, case):
     """GELU with bf16 activations into MXFP4 weights: CK on the activations quantized
-    to MXFP4, as legacy runs it. The output is within MXFP4's quantization error of
-    the torch reference, and closer to it than to the SiLU one."""
+    to MXFP4, as legacy runs it, also with the routing weights in stage 1. The output
+    is within MXFP4's quantization error of the torch reference, and closer to it than
+    to the SiLU one."""
     from moe_dispatch.differential import moev2_mode
 
     import aiter.fused_moe as fm
@@ -357,6 +433,67 @@ def test_fp4_reduction_ignores_unwritten_slots(
     call["topk_ids"].zero_()
     call["topk_weight"].zero_()
     assert torch.count_nonzero(fused_moe(**call)) == 0
+
+
+def test_deterministic_mxfp4_runs_on_v2_as_legacy_does(gfx950_moe):
+    """`deterministic=True` with MXFP4 weights: path a8w4 runs the deterministic cases
+    of the GPU differential (64- and 128-row tiles, bias, a SiLU clamp, the generic
+    variants, zero-weight and dropped routes) with legacy's launches and log lines, the
+    lookup legacy makes after the sort included, and leaves to legacy the calls it
+    raises for."""
+    cases = [c for c in gfx950_moe._A8W4 if len(c) > 10 and c[10].get("deterministic")]
+    assert len(cases) == 20
+    problems = []
+    for case in cases:
+        problem = gfx950_moe.run_case("a8w4", case)
+        if problem is None and "legacy" not in case[10]:
+            gfx950_moe._clear_dispatch_caches()
+            call = gfx950_moe._make_call("a8w4", case)
+            outcome = gfx950_moe._v2_outcome("a8w4", call)
+            problem = None if outcome == "ran" else f"{case}: v2 {outcome}"
+        if problem is not None:
+            problems.append(problem)
+    assert not problems, "\n".join(problems)
+
+
+def test_deterministic_mxfp4_on_v2_is_batch_invariant(gfx950_moe):
+    """A token's output on v2 is bitwise the same in a batch of 2100 tokens (128-row
+    tiles), of 300 and of 1 (64-row tiles), wherever it sits in the batch."""
+    import torch
+    from moe_dispatch.differential import moev2_mode
+
+    from aiter.fused_moe import fused_moe
+
+    options = {"q_a": "fp8", "interleave": True, "deterministic": True}
+    for activation in ("Silu", "Swiglu"):
+        case = (
+            2100,
+            2048,
+            512,
+            64,
+            6,
+            activation,
+            False,
+            "bf16",
+            False,
+            "fp4",
+            options,
+        )
+        call = gfx950_moe._make_call("a8w4", case)
+        gfx950_moe._clear_dispatch_caches()
+        assert gfx950_moe._v2_outcome("a8w4", call) == "ran"
+        routed = ("hidden_states", "topk_ids", "topk_weight")
+        generator = torch.Generator().manual_seed(0)
+        with moev2_mode("a8w4"):
+            full = fused_moe(**call)
+            for rows in (
+                torch.arange(300),
+                torch.randperm(2100, generator=generator)[:300],
+                torch.tensor([1234]),
+            ):
+                rows = rows.cuda()
+                part = fused_moe(**{**call, **{n: call[n][rows] for n in routed}})
+                assert torch.equal(part, full[rows]), (activation, rows[:4])
 
 
 _ZERO_TOKEN_CASES = {
@@ -1363,7 +1500,7 @@ def _path_supports_device(path_name, gfx=None):
 
 def test_gpu_differential_architecture_filter():
     assert _path_supports_device("a8w8_pt", "gfx950")
-    assert not _path_supports_device("a8w8_pt", "gfx1250")
+    assert not _path_supports_device("a8w8_pt", "gfx1201")
 
 
 @pytest.mark.parametrize("path_name", _registered())

@@ -8,18 +8,26 @@ import csv
 import dataclasses
 import hashlib
 import json
-import logging
 import math
 import os
 import pathlib
+import shutil
 import sys
 import types
+from unittest import mock
 
 import pytest
 
 from aiter.jit.core import AITER_CONFIGS
 from aiter.moev2 import envs, paths
-from aiter.moev2.dispatch import convert, resolver, tuned, tuned_plans, tuned_table
+from aiter.moev2.dispatch import (
+    convert,
+    resolver,
+    table_sources,
+    tuned,
+    tuned_plans,
+    tuned_table,
+)
 from aiter.utility.tune_result import row_tag
 
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -366,8 +374,8 @@ def test_a_dedicated_table_and_its_declarations(tmp_path, monkeypatch):
         tuned_table.lookup(problem)
 
 
-def test_stale_converted_tables_hand_the_calls_back_to_legacy(
-    tmp_path, monkeypatch, caplog
+def test_stale_converted_tables_raise_for_the_calls_that_read_them(
+    tmp_path, monkeypatch
 ):
     configs = tmp_path / "configs"
     (configs / "model_configs").mkdir(parents=True)
@@ -411,32 +419,29 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         clear()
         assert tuned_table._shipped()[0] == tuned_table.Table()
         assert tuned_table.stale() == ()
-        assert paths._unless_handed_back(path) is path
+        assert paths._checked_tables(path) is path
         (configs / "tuned_fmoe.csv").write_text(f"{_HEADER}\n{_row()}\n")
         stale_main(r"tuned_fmoe.csv \(changed\); regenerate them")
-        assert "tuned_fmoe.csv (changed)" in tuned_table._live(tuned_table.MAIN)
-        # The calls go back to legacy, with one warning per stale state.
-        # caplog listens on the root logger; aiter's logger does not propagate.
-        monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
-        caplog.set_level(logging.WARNING, logger="aiter")
-        assert paths._unless_handed_back(path) is None
-        assert paths._unless_handed_back(path) is None
-        warned = [r for r in caplog.records if "converted tuned tables" in r.message]
-        assert len(warned) == 1 and "tuned_fmoe.csv (changed)" in warned[0].message
-        # A path whose legacy code reads no tuned table is never handed back.
+        assert "tuned_fmoe.csv (changed)" in tuned_table._unreadable(tuned_table.MAIN)
+        # A call that reads it raises, and so do `MoeEngine` and `aiter.moev2.api`,
+        # which read the table without `route_to_v2`; the digest does not.
+        changed = r"tuned_fmoe.csv \(changed\); regenerate them"
+        for read in (lambda: paths._checked_tables(path), tuned_table._default):
+            with pytest.raises(ValueError, match=changed):
+                read()
+        assert tuned_table.digest()
+        # A path whose legacy code reads no tuned table never raises over one.
         untabled = types.SimpleNamespace(entry="mega_v2", tuned_tables=None)
-        assert paths._unless_handed_back(untabled) is untabled
-        # With a user's table set, which legacy does not read, raises instead.
+        assert paths._checked_tables(untabled) is untabled
+        # A user's table read with the shipped ones.
         user = _csv(tmp_path, "user.csv", [_row()])
         for mode in ("override", "extend"):
             _use(monkeypatch, [user], mode)
-            with pytest.raises(
-                ValueError, match=r"tuned_fmoe.csv \(changed\).*TABLE is set"
-            ):
-                paths._unless_handed_back(path)
+            with pytest.raises(ValueError, match=changed):
+                paths._checked_tables(path)
         # Replace mode reads no shipped main table.
         _use(monkeypatch, [user], "replace")
-        assert tuned_table.stale() == () and paths._unless_handed_back(path) is path
+        assert tuned_table.stale() == () and paths._checked_tables(path) is path
         # The stage-2 FP8 tables count only while legacy reads them.
         sources(names)
         (configs / "tuned_stage2_fp8_fmoe.csv").write_text(f"{_HEADER}\n{_row()}\n")
@@ -456,17 +461,15 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         clear()
         op = types.SimpleNamespace(entry="op", tuned_tables=paths.FMOE)
         call = _op_call(swiglu_limit=7.0)
-        assert tuned_table.stale() == () and paths._unless_handed_back(op) is op
-        assert paths._unless_handed_back(op, {**call, "swiglu_limit": 0.0}) is op
+        assert tuned_table.stale() == () and paths._checked_tables(op) is op
+        assert paths._checked_tables(op, {**call, "swiglu_limit": 0.0}) is op
         assert tuned_table.stale(swiglu_limit=True) == (
             "tuned_swiglu_limit_fmoe.csv (changed)",
         )
-        assert paths._unless_handed_back(op, call) is None
-        _use(monkeypatch, [user], "replace")
-        with pytest.raises(
-            ValueError, match=r"limit_fmoe.csv \(changed\).*TABLE is set"
-        ):
-            paths._unless_handed_back(op, call)
+        for mode in (None, "replace"):
+            _use(monkeypatch, None if mode is None else [user], mode)
+            with pytest.raises(ValueError, match=r"limit_fmoe.csv \(changed\); regen"):
+                paths._checked_tables(op, call)
         _use(monkeypatch)
         with pytest.raises(ValueError, match="tuned_swiglu_limit_fmoe.csv .changed."):
             tuned_table._shipped_limit()
@@ -545,8 +548,9 @@ def test_the_converted_shipped_tables_are_the_legacy_ones():
         for reason, n in by_reason.items()
         if reason == "no path takes the key"
     )
-    # gfx1201's rows: legacy would run CK there, which aiter does not support.
-    assert len(skipped) == untaken and all("gfx1201" in k for k in skipped)
+    assert len(skipped) == untaken == 0
+    # gfx1201's rows (#4815): CK runs only these there.
+    assert sum("gfx1201" in k for k in shipped.cells) == 36
     # A row some path gets no plan for is held as its cells, as the reader gives them.
     held = {k: convert.cells(v) for k, v in shipped.cells.items()}
     assert held == {k: v for k, v in want.items() if k not in skipped}
@@ -651,7 +655,7 @@ def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch, tmp_path):
     with arch_sim.simulated_arch("gfx942"):
         tuned.clear_cache()
         found = tuned_table.limit_lookup(_limit_problem(5.0))
-        assert found.cells["kernelName1"].startswith("impl__flydsl_gfx942__")
+        assert found.cells["kernelName1"].startswith("flydsl942_moe1_")
         # The CK row the FlyDSL row replaced comes with it.
         assert found.replaced[0]["kernelName1"].startswith("moe_ck2stages_gemm1_")
         assert resolver._selected(_limit_problem(5.0), []) == found
@@ -671,8 +675,8 @@ def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch, tmp_path):
             assert (
                 tuned_table.limit_tag(p) == "" and tuned_table.limit_lookup(p) is None
             )
-        # With legacy's variable set, the calls that read the table are handed back;
-        # a caller that cannot hand back reads the file it names, as legacy does.
+        # With legacy's variable set, reading the table raises (`route_to_v2` raises
+        # for the calls that read it), naming the variable.
         named = tmp_path / "limit.csv"
         named.write_bytes(
             pathlib.Path(AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE).read_bytes()
@@ -680,19 +684,411 @@ def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch, tmp_path):
         monkeypatch.setenv(envs.LEGACY_SWIGLU_LIMIT_TABLE, str(named))
         AITER_CONFIGS.get_config_file.cache_clear()
         tuned.clear_cache()
-        assert tuned_table._live(tuned_table.SWIGLU_LIMIT) == (
+        assert tuned_table._unreadable(tuned_table.SWIGLU_LIMIT) == (
             "AITER_CONFIG_FMOE_SWIGLU_LIMIT set",
         )
-        assert tuned_table.limit_lookup(_limit_problem(5.0)) == found
-        assert tuned_table.limit_lookup(_limit_problem(7.0)).cells == seven
+        with pytest.raises(
+            ValueError, match="LIMIT set: .*; unset AITER_CONFIG_FMOE_SWIGLU_LIMIT$"
+        ):
+            tuned_table.limit_lookup(_limit_problem(5.0))
         assert tuned_table.limit_lookup(_limit_problem(None)) is None
 
 
-def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
-    monkeypatch, caplog, tmp_path
+_MODEL = "muse_spark_open"
+
+
+def _legacy_read(merged, group, tag=None) -> tuple:
+    """`(cells, fallback, replaced)`, by v2 key, legacy's reader gives of the merged
+    table `merged` of `group` (of limit tag `tag`, if given)."""
+    dedicated = group == tuned_table.FHMOE
+    columns = tuned.index_columns(dedicated)
+    primary, fallback = tuned.read_table(merged, columns, dedicated, tag)
+    replaced = {}
+    if not dedicated:
+        flydsl = tuned.FLYDSL_FALLBACK_TAG
+        replaced_tag = f"{tag};{flydsl}" if tag else flydsl
+        replaced, _ = tuned.read_table(merged, columns, False, replaced_tag)
+    return tuple(
+        {tuned_table.legacy_key(columns, k): convert.cells(v) for k, v in rows.items()}
+        for rows in (primary, fallback, replaced)
+    )
+
+
+def _held(table) -> tuple:
+    return tuple(
+        {k: convert.cells(v) for k, v in rows.items()}
+        for rows in (table.cells, table.fallback, table.replaced)
+    )
+
+
+def test_a_models_overlay_is_laid_over_the_shipped_tables_as_legacy_lays_it():
+    """With `AITER_CONFIGS.set_model_key` naming a shipped model, v2's tables hold the
+    rows of legacy's merge of the model's overlay (`_apply_model_overlay`, the overlay's
+    row of a shape first): the converted overlay's rows, the shipped rows of every
+    other key (todo 5.179)."""
+    try:
+        AITER_CONFIGS.set_model_key(_MODEL)
+        legacy = _legacy_read(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE, tuned_table.MAIN)
+        table = tuned_table._default()
+        overlay = tuned_table._model_shipped(tuned_table.MAIN, _MODEL)[0]
+    finally:
+        AITER_CONFIGS.set_model_key(None)
+    assert _held(table) == legacy
+    shipped = tuned_table._shipped(tuned_table.MAIN)[0]
+    assert overlay.cells and not overlay.cells.keys() & shipped.cells.keys()
+    assert {k: table.cells[k] for k in overlay.cells} == overlay.cells
+    assert {k: v for k, v in table.cells.items() if k not in overlay.cells} == (
+        shipped.cells
+    )
+    assert {t for (k, _), t in table.tags.items() if k in overlay.cells} == {
+        "muse_fp4_ep4",
+        "muse_bf16",
+    }
+    # Without the key, the shipped tables alone.
+    assert tuned_table._default() is shipped
+    # The model has no overlay of the other tables.
+    for group in (tuned_table.FHMOE, tuned_table.STAGE2_FP8, tuned_table.SWIGLU_LIMIT):
+        assert tuned_table._model_shipped(group, _MODEL) == (None, "")
+
+
+def test_a_model_key_change_reaches_v2s_lookups():
+    """`AITER_CONFIGS.set_model_key` clears v2's caches (`tuned.clear_cache`, its cache
+    clearer): a lookup reads the model's overlay row while its key is set, and the
+    shipped tables alone for another model or none."""
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.moev2.problem import MoeProblem
+
+    args = (8, 4096, 4096, 64, 1, dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2)
+    args += (QuantType.per_1x32, True, ActivationType.Silu, False, 0, 0)
+    problem = MoeProblem.from_legacy_key(*args, arch="gfx950", cu_num=256)
+    assert tuned_table.lookup(problem).cells is None
+    try:
+        assert "aiter.moev2" in AITER_CONFIGS.set_model_key(_MODEL)
+        assert tuned_table.model_key() == _MODEL
+        found = tuned_table.lookup(problem)
+        assert found.exact and _kernel(found) == (
+            "flydsl_moe1_afp4_wfp4_bf16_t32x128x256_w2"
+        )
+        AITER_CONFIGS.set_model_key("no_overlay_model")
+        assert tuned_table.lookup(problem).cells is None
+        AITER_CONFIGS.set_model_key(_MODEL)
+        assert tuned_table.lookup(problem) == found
+    finally:
+        AITER_CONFIGS.set_model_key(None)
+    assert tuned_table.lookup(problem).cells is None
+
+
+_MODEL_STEMS = {
+    tuned_table.MAIN: "tuned_fmoe",
+    tuned_table.FHMOE: "tuned_fhmoe",
+    tuned_table.STAGE2_FP8: "tuned_stage2_fp8_fmoe",
+    tuned_table.SWIGLU_LIMIT: table_sources.SWIGLU_LIMIT_TABLE,
+}
+
+
+def _converted(group, path) -> list:
+    """The gfx950 rows of legacy table `path` of `group` converted as
+    `convert_tables.py` converts them."""
+    if group == tuned_table.FHMOE:
+        table = tuned.read_table(str(path), tuned.index_columns(True), True)
+        return convert.convert_table(table, "gfx950", 256, str(path))[0]
+    flydsl = tuned.FLYDSL_FALLBACK_TAG
+    parts = [(None, flydsl if group == tuned_table.MAIN else None)]
+    if group == tuned_table.SWIGLU_LIMIT:
+        with open(path, newline="") as f:
+            tags = {tuned_table.base_tag(r["_tag"]) for r in csv.DictReader(f)}
+        parts = [(t, f"{t};{flydsl}") for t in sorted(tags)]
+    by_tag = group == tuned_table.SWIGLU_LIMIT
+    rows = []
+    for tag, replaced in parts:
+        (table,) = convert.merged_tables([path], tag, by_tag).values()
+        rows += convert.convert_table(table, "gfx950", 256)[0]
+        if replaced is not None:
+            (table,) = convert.merged_tables([path], replaced, by_tag).values()
+            mode = tuned_plans.REPLACED_MODE
+            rows += convert.convert_table(table, "gfx950", 256, mode=mode)[0]
+    return rows
+
+
+def _model_tables(tmp_path, monkeypatch, group, base, overlay, header=_HEADER):
+    """Shipped tables whose `group` table holds the legacy rows `base`, and model "m"
+    whose overlay of it holds `overlay` (rows of `header`), converted for v2, which
+    reads them; the file legacy's merge of them is (`_apply_model_overlay`)."""
+    configs = tmp_path / "configs"
+    models = configs / table_sources.MODEL_OVERLAYS / "m"
+    models.mkdir(parents=True)
+    for stem in _MODEL_STEMS.values():
+        untuned = tuned_table.CONFIGS / f"un{stem}.csv"
+        if untuned.is_file():
+            shutil.copy(untuned, configs)
+        (configs / f"{stem}.csv").write_text(f"{_HEADER}\n")
+    stem = _MODEL_STEMS[group]
+    tables = [
+        _csv(configs, f"{stem}.csv", base, header),
+        _csv(models, f"m_{stem}.csv", overlay, header),
+    ]
+    sources = [configs / f"{s}.csv" for s in _MODEL_STEMS.values()] + tables[1:]
+    (configs / "moev2").mkdir()
+    with open(configs / "moev2" / tuned_table.SOURCES, "w") as f:
+        f.write("source,sha256\n")
+        for path in sources:
+            name = path.relative_to(configs).as_posix()
+            (configs / "moev2" / name).parent.mkdir(parents=True, exist_ok=True)
+            rows = _converted(group, path) if path in tables else []
+            _plan_file(configs / "moev2", name, rows)
+            f.write(f"{name},{hashlib.sha256(path.read_bytes()).hexdigest()}\n")
+    monkeypatch.setattr(tuned_table, "CONFIGS", configs)
+    monkeypatch.setattr(tuned_table, "CONVERTED", configs / "moev2")
+    _clear_shipped()
+    with mock.patch("tempfile.gettempdir", return_value=str(tmp_path)):
+        return AITER_CONFIGS._apply_model_overlay(
+            str(tables[0]), [str(tables[1])], stem, None, "m"
+        )
+
+
+def _clear_shipped():
+    for cache in (
+        tuned_table._group,
+        tuned_table._model_group,
+        tuned_table._model_shipped,
+        tuned_table._model_shape,
+        tuned_table._shipped,
+        tuned_table._shipped_fp8,
+        tuned_table._shipped_limit,
+    ):
+        cache.cache_clear()
+    tuned.clear_cache()
+
+
+@pytest.mark.parametrize("group", list(_MODEL_STEMS))
+def test_a_models_overlay_of_each_table_is_laid_as_legacy_lays_it(
+    tmp_path, monkeypatch, group
 ):
+    """The model's overlay of the main, FHMoE, stage-2 FP8 and swiglu_limit tables:
+    its row of a shape replaces the shipped one, its other rows are added, as in
+    legacy's merge."""
+    header, limit = _HEADER, ""
+    if group == tuned_table.SWIGLU_LIMIT:
+        header, limit = f"{_HEADER},_tag", ",swiglu_limit=7"
+    token = 32768 if group == tuned_table.STAGE2_FP8 else 1
+
+    def rows(*specs):
+        return [_row(e, kernel=k, token=token) + limit for e, k in specs]
+
+    base, overlay = rows((40, "b40"), (42, "b42")), rows((40, "o40"), (43, "o43"))
+    want = [f"{_CK1}_{k}" for k in ("b42", "o40", "o43")]
+    if group == tuned_table.FHMOE:
+        header, fhmoe = _FHMOE_HEADER, _FHMOE_FP8_ROW.split(",")
+        base = [_FHMOE_FP8_ROW]
+        # The base row's key with another stage-2 kernel, and another token count.
+        overlay = [",".join([*fhmoe[:-1], f"{fhmoe[-1]}_o"])]
+        overlay += [",".join([*fhmoe[:2], "2", *fhmoe[3:]])]
+        want = [fhmoe[-2]] * 2
+    merged = _model_tables(tmp_path, monkeypatch, group, base, overlay, header)
+    try:
+        AITER_CONFIGS.set_model_key("m")
+        if group == tuned_table.SWIGLU_LIMIT:
+            table = tuned_table._default_limit()["swiglu_limit=7"]
+        elif group == tuned_table.STAGE2_FP8:
+            table = tuned_table._default_fp8()
+        else:
+            table = tuned_table._default(group == tuned_table.FHMOE)
+    finally:
+        AITER_CONFIGS.set_model_key(None)
+    assert _held(table) == _legacy_read(merged, group, limit[1:] or None)
+    assert sorted(c["kernelName1"] for c in table.cells.values()) == want
+    if group == tuned_table.FHMOE:
+        stage2 = {c["kernelName2"] for c in table.cells.values()}
+        assert stage2 == {f"{fhmoe[-1]}_o", fhmoe[-1]}
+
+
+def test_a_shipped_row_a_models_row_hides_stays_under_it_as_in_legacys_merge(
+    tmp_path, monkeypatch
+):
+    """The overlay's row of a key whose shipped row has another `_tag` hides that row
+    in legacy's merged table without removing it: the reader reads the overlay row,
+    its activation-agnostic table still the first row that falls back (the shipped
+    1-stage row behind a CK 2-stage one), and a power row of the overlay row's shape
+    (AITER_SELECT=power, laid after the overlay) leaves the shipped row to be read
+    before it. v2 reads them as legacy does."""
+    from aiter.moev2.dispatch import power
+    from aiter.utility.power_configs import _overlay_power_tables
+
+    header = f"{_HEADER},_tag"
+    base = [_row(40, kernel="b1") + ",", _row(41, one_stage=True) + ",base"]
+    base += [_row(42, kernel="b3") + ","]
+    overlay = [_row(40, kernel="o1") + ",", _row(41, kernel="o2") + ",model"]
+    overlay += [_row(43, kernel="o3") + ",model"]
+    merged = _model_tables(
+        tmp_path, monkeypatch, tuned_table.MAIN, base, overlay, header
+    )
+    monkeypatch.setattr(power, "POWER", tmp_path / "power_configs")
+    monkeypatch.setattr(power, "CONVERTED", power.POWER / "moev2")
+    power.POWER.mkdir()
+    laid = [_row(41, kernel="p") + ",model,power,1.0"]
+    files = [_csv(power.POWER, "p_tuned_fmoe.csv", laid, f"{header},select,us")]
+    gelu = _problem(_row(41, act="Gelu"))
+    try:
+        AITER_CONFIGS.set_model_key("m")
+        assert _held(tuned_table._default()) == _legacy_read(merged, tuned_table.MAIN)
+        assert _kernel(tuned_table.lookup(_problem(_row(40)))) == f"{_CK1}_o1"
+        assert _kernel(tuned_table.lookup(_problem(_row(41)))) == f"{_CK1}_o2"
+        assert _kernel(tuned_table.lookup(gelu)) == _ASM
+        power.convert("gfx950", 256)
+        monkeypatch.setenv("AITER_SELECT", "power")
+        tuned.clear_cache()
+        with mock.patch("tempfile.gettempdir", return_value=str(tmp_path)):
+            powered = _overlay_power_tables(
+                AITER_CONFIGS, merged, files, "tuned_fmoe", None
+            )
+        assert _held(tuned_table._default()) == _legacy_read(powered, tuned_table.MAIN)
+        assert _kernel(tuned_table.lookup(_problem(_row(41)))) == _ASM
+        assert _kernel(tuned_table.lookup(_problem(_row(43)))) == f"{_CK1}_o3"
+    finally:
+        AITER_CONFIGS.set_model_key(None)
+        monkeypatch.delenv("AITER_SELECT", raising=False)
+        tuned.clear_cache()
+    # Two rows of a key in the FHMoE table, which takes one per key: its reader raises.
+    key = tuned_plans.key_values(_problem(_row()))[: len(tuned_plans.LOCAL_KEY_COLUMNS)]
+    row = tuned_table._Row(key, False, {"kernelName1": _CK1, "kernelName2": ""}, "a")
+    with pytest.raises(ValueError, match="two rows of the dedicated FHMoE key"):
+        tuned_table._table([row, dataclasses.replace(row, tag="b")], {}, True)
+
+
+def test_a_stale_model_overlay_counts_while_its_model_is_set(tmp_path, monkeypatch):
+    """A model's overlay file not converted, changed or gone makes the calls that read
+    its table raise while its model is set, as a stale shipped table does; an empty
+    file is none (legacy skips it)."""
+    configs = tmp_path / "configs"
+    models = configs / table_sources.MODEL_OVERLAYS / "m"
+    (configs / "moev2" / table_sources.MODEL_OVERLAYS / "m").mkdir(parents=True)
+    models.mkdir(parents=True)
+    names = [f"{stem}.csv" for stem in _MODEL_STEMS.values()]
+    for name in names:
+        (configs / name).write_text(f"{_HEADER}\n")
+        _plan_file(configs / "moev2", name, [])
+    overlay = models / "m_tuned_fmoe.csv"
+    listed = overlay.relative_to(configs).as_posix()
+
+    def sources(*extra):
+        with open(configs / "moev2" / tuned_table.SOURCES, "w") as f:
+            f.write("source,sha256\n")
+            for name in [*names, *extra]:
+                sha = hashlib.sha256((configs / name).read_bytes()).hexdigest()
+                f.write(f"{name},{sha}\n")
+        _clear_shipped()
+
+    def stale_with(key):
+        AITER_CONFIGS.set_model_key(key)
+        return tuned_table.stale()
+
+    path = types.SimpleNamespace(name="p", entry="api", tuned_tables=paths.FMOE)
+    monkeypatch.setattr(tuned_table, "CONFIGS", configs)
+    monkeypatch.setattr(tuned_table, "CONVERTED", configs / "moev2")
+    try:
+        overlay.write_text(f"{_HEADER}\n{_row()}\n")
+        sources()
+        assert stale_with(None) == () and stale_with("other") == ()
+        assert stale_with("m") == (f"{listed} (not converted)",)
+        for read in (lambda: paths._checked_tables(path), tuned_table._default):
+            with pytest.raises(ValueError, match="m_tuned_fmoe.csv .not converted."):
+                read()
+        _plan_file(configs / "moev2", listed, [])
+        sources(listed)
+        assert stale_with("m") == () and paths._checked_tables(path) is path
+        overlay.write_text(f"{_HEADER}\n{_row(kernel='new')}\n")
+        _clear_shipped()
+        assert stale_with("m") == (f"{listed} (changed)",)
+        overlay.write_text("")
+        _clear_shipped()
+        assert stale_with("m") == (f"{listed} (gone)",)
+        sources()
+        assert stale_with("m") == ()
+        # The FHMoE overlay counts for the calls that name the FHMoE table only.
+        (models / "m_tuned_fhmoe.csv").write_text(f"{_HEADER}\n")
+        _clear_shipped()
+        assert stale_with("m") == ()
+        assert "m_tuned_fhmoe.csv (not converted)" in tuned_table.stale(fhmoe=True)[0]
+    finally:
+        AITER_CONFIGS.set_model_key(None)
+        _clear_shipped()
+
+
+def test_ci_fails_in_every_state_a_stale_shipped_table_makes_v2_raise(
+    tmp_path, monkeypatch
+):
+    """`table_sources.check_sources`, which the pre-checks workflow runs, reports each
+    state in which a converted copy is stale at run time (`tuned_table._group`, and
+    `_model_group` for a model's overlay), so no stale copy reaches the repo (todo
+    5.163)."""
+    configs = tmp_path / "configs"
+    names = ["tuned_fmoe.csv", "tuned_fhmoe.csv", "tuned_stage2_fp8_fmoe.csv"]
+    names.append("tuned_swiglu_limit_fmoe.csv")
+    monkeypatch.setattr(tuned_table, "CONFIGS", configs)
+    monkeypatch.setattr(tuned_table, "CONVERTED", configs / "moev2")
+
+    def shipped():
+        shutil.rmtree(configs, ignore_errors=True)
+        (configs / "model_configs").mkdir(parents=True)
+        (configs / "moev2").mkdir()
+        with open(configs / "moev2" / tuned_table.SOURCES, "w", newline="") as f:
+            f.write("source,sha256\n")
+            for name in names:
+                (configs / name).write_text(f"{_HEADER}\n")
+                columns = ",".join(tuned_plans.COLUMNS)
+                (configs / "moev2" / name).write_text(f"{columns}\n")
+                sha = hashlib.sha256((configs / name).read_bytes()).hexdigest()
+                f.write(f"{name},{sha}\n")
+
+    def write(name):
+        def mutate():
+            (configs / name).parent.mkdir(parents=True, exist_ok=True)
+            (configs / name).write_text(f"{_HEADER}\n{_row()}\n")
+
+        return mutate
+
+    def list_gone(name="model_configs/gone_tuned_fmoe.csv"):
+        with open(configs / "moev2" / tuned_table.SOURCES, "a") as f:
+            f.write(f"{name},0\n")
+
+    groups = (tuned_table.MAIN, tuned_table.FHMOE, tuned_table.STAGE2_FP8)
+    groups += (tuned_table.SWIGLU_LIMIT,)
+
+    def stale():
+        tuned_table._group.cache_clear()
+        tuned_table._model_group.cache_clear()
+        return [
+            s
+            for g in groups
+            for s in tuned_table._group(g)[1] + tuned_table._model_group(g, "m")[1]
+        ]
+
+    shipped()
+    assert stale() == [] and table_sources.check_sources(configs) == []
+    overlay = f"{table_sources.MODEL_OVERLAYS}/m"
+    for mutate in (
+        *(write(name) for name in names),
+        write("model_configs/m_tuned_fmoe.csv"),
+        write("model_configs/m_tuned_stage2_fp8_fmoe.csv"),
+        write("model_configs/m_tuned_swiglu_limit_fmoe.csv"),
+        write("model_configs/m_tuned_fhmoe.csv"),
+        list_gone,
+        # A model's overlay of each table (`AITER_CONFIGS.set_model_key`).
+        *(write(f"{overlay}/m_{name}") for name in names),
+        lambda: list_gone(f"{overlay}/gone_tuned_fmoe.csv"),
+    ):
+        shipped()
+        mutate()
+        assert stale() and table_sources.check_sources(configs)
+    tuned_table._group.cache_clear()
+    tuned_table._model_group.cache_clear()
+
+
+def test_v2_raises_for_its_calls_while_legacys_variables_are_set(monkeypatch, tmp_path):
     """A legacy tuned-table variable the legacy code reads for a call v2 takes makes
-    `route_to_v2` raise, naming it and AITER_MOEV2_TUNED_TABLE (todo 2.41)."""
+    `route_to_v2` raise, naming it and AITER_MOEV2_TUNED_TABLE (todo 2.41), and so does
+    reading the table without it (todo 5.163); not while AITER_MOEV2_TUNED_TABLE names
+    the same files in replace mode."""
     path = types.SimpleNamespace(
         name="t", entry="api", claims=lambda call: True, graduated_claims=None
     )
@@ -700,13 +1096,12 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
     fhmoe = types.SimpleNamespace(name="f", entry="fhmoe", tuned_tables=paths.FHMOE)
     untabled = types.SimpleNamespace(entry="mega_tp", tuned_tables=None)
     monkeypatch.setattr(paths, "active", lambda: (path,))
-    # caplog listens on the root logger; aiter's logger does not propagate.
-    monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
     monkeypatch.setenv("AITER_MOEV2", "on")
     _use(monkeypatch)
     assert paths.route_to_v2({}) is path
     shipped_digest = tuned_table.digest()
-    monkeypatch.setenv("AITER_CONFIG_FMOE", str(_csv(tmp_path, "m.csv", [_row()])))
+    main = _csv(tmp_path, "m.csv", [_row()])
+    monkeypatch.setenv("AITER_CONFIG_FMOE", str(main))
     AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
     for _ in range(2):
@@ -715,16 +1110,24 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
         ):
             paths.route_to_v2({})
     # Legacy FHMoE reads only its own table; the mega paths read none.
-    assert paths._unless_handed_back(fhmoe, {}) is fhmoe
-    assert paths._unless_handed_back(untabled, {}) is untabled
+    assert paths._checked_tables(fhmoe, {}) is fhmoe
+    assert paths._checked_tables(untabled, {}) is untabled
     # A caller that runs v2 without `route_to_v2` (`MoeEngine`, `aiter.moev2.api`)
-    # reads the file the legacy code reads, warned once.
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="aiter"):
-        assert _kernel(tuned_table.lookup(_problem(_row()))) == f"{_CK1}_k"
-        assert tuned_table.digest() != shipped_digest
-        assert not tuned_table.lookup(_problem(_row(expert=48))).cells
-    assert caplog.text.count("as the legacy code does") == 1
+    # raises too, with the remedies it honours.
+    with pytest.raises(
+        ValueError,
+        match="FMOE set: .* AITER_MOEV2_TUNED_TABLE with .*=replace.* unset AITER_CON",
+    ):
+        tuned_table.lookup(_problem(_row()))
+    assert tuned_table.digest() != shipped_digest
+    # The same file named in AITER_MOEV2_TUNED_TABLE in replace mode: both read it.
+    for mode, same in (("replace", True), ("override", False)):
+        _use(monkeypatch, [main], mode)
+        assert envs.legacy_variable_set("AITER_CONFIG_FMOE") is not same
+    _use(monkeypatch, [main], "replace")
+    assert paths.route_to_v2({}) is path
+    assert _kernel(tuned_table.lookup(_problem(_row()))) == f"{_CK1}_k"
+    assert not tuned_table.lookup(_problem(_row(expert=48))).cells
     _use(monkeypatch, [_csv(tmp_path, "t.csv", [_row()])], "override")
     with pytest.raises(ValueError, match="are both set"):
         paths.route_to_v2({})
@@ -742,7 +1145,7 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
     table = _csv(tmp_path, "fhmoe.csv", [_FHMOE_FP8_ROW], _FHMOE_HEADER)
     dedicated = convert.problem_of(named, "gfx950", 256, str(table))
     _use(monkeypatch, [table], "override")
-    assert paths._unless_handed_back(fhmoe, {}) is fhmoe
+    assert paths._checked_tables(fhmoe, {}) is fhmoe
     assert _kernel(tuned_table.lookup(dedicated)) == named["kernelName1"]
     key = tuned_plans.key_values(dedicated)[: len(tuned_plans.LOCAL_KEY_COLUMNS)]
     assert dict(zip(tuned_plans.LOCAL_KEY_COLUMNS, key)) in tuned_table.fhmoe_keys()
@@ -759,9 +1162,17 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
     _use(monkeypatch)
     assert paths.route_to_v2({}) is path and tuned_table.digest() != shipped_digest
     assert tuned_table.lookup(_problem(_row())).cells == shipped_main
-    with pytest.raises(ValueError, match="AITER_CONFIG_FHMOE set"):
-        paths._unless_handed_back(fhmoe, {})
+    for read in (
+        lambda: paths._checked_tables(fhmoe, {}),
+        lambda: tuned_table.lookup(dedicated),
+    ):
+        with pytest.raises(ValueError, match="AITER_CONFIG_FHMOE set"):
+            read()
+    # As the MoE tuner's `--fhmoe-table` sets them.
+    _use(monkeypatch, [table], "replace")
+    assert paths._checked_tables(fhmoe, {}) is fhmoe
     assert _kernel(tuned_table.lookup(dedicated)) == named["kernelName1"]
+    _use(monkeypatch)
     monkeypatch.delenv("AITER_CONFIG_FHMOE")
     stage2 = _csv(tmp_path, "s.csv", [_row(kernel="fp8")])
     monkeypatch.setenv("AITER_CONFIG_FMOE_STAGE2_FP8", str(stage2))
@@ -780,8 +1191,10 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
             paths.route_to_v2({})
         _use(monkeypatch)
         assert tuned_table.digest() != shipped_digest
-        cells, _ = tuned_table.stage2_fp8(_problem(_row()))
-        assert cells["kernelName1"] == f"{_CK1}_fp8"
+        with pytest.raises(
+            ValueError, match="FP8 set: .*; unset AITER_CONFIG_FMOE_STAGE2_FP8$"
+        ):
+            tuned_table.stage2_fp8(_problem(_row()))
         monkeypatch.delenv(switch)
     monkeypatch.delenv("AITER_CONFIG_FMOE_STAGE2_FP8")
     AITER_CONFIGS.get_config_file.cache_clear()
@@ -789,22 +1202,22 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
     # Legacy's swiglu_limit table variable: the calls that read that table only.
     op = types.SimpleNamespace(name="op", entry="op", tuned_tables=paths.FMOE)
     monkeypatch.setenv(envs.LEGACY_SWIGLU_LIMIT_TABLE, "/limit.csv")
-    assert paths._unless_handed_back(op, _op_call()) is op
-    assert paths._unless_handed_back(op, _op_call(swiglu_limit=0.0)) is op
-    assert paths._unless_handed_back(path, _op_call(swiglu_limit=7.0)) is path
+    assert paths._checked_tables(op, _op_call()) is op
+    assert paths._checked_tables(op, _op_call(swiglu_limit=0.0)) is op
+    assert paths._checked_tables(path, _op_call(swiglu_limit=7.0)) is path
     with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_SWIGLU_LIMIT set") as e:
-        paths._unless_handed_back(op, _op_call(swiglu_limit=7.0))
+        paths._checked_tables(op, _op_call(swiglu_limit=7.0))
     # The limit lookup reads no table AITER_MOEV2_TUNED_TABLE names.
     assert "AITER_MOEV2=off" in str(e.value)
     assert "name the table" not in str(e.value)
 
 
-def test_a_legacy_table_variable_is_read_for_the_calls_of_its_table_only(
+def test_a_legacy_table_variable_raises_for_the_calls_of_its_table_only(
     monkeypatch, tmp_path
 ):
     """AITER_CONFIG_FMOE names the main table and AITER_CONFIG_FHMOE the dedicated FHMoE
-    one; a call that reads the other table reads the shipped one, even while the file
-    named is missing (which the calls of its table raise for, as legacy does)."""
+    one; a call that reads the other table reads the shipped one, and the calls of its
+    table raise (`tuned_table._check_readable`)."""
     named = dict(zip(_FHMOE_HEADER.split(","), _FHMOE_FP8_ROW.split(",")))
     table = _csv(tmp_path, "fhmoe.csv", [_FHMOE_FP8_ROW], _FHMOE_HEADER)
     main, dedicated = _problem(_row()), convert.problem_of(named, "gfx950", 256, table)
@@ -817,7 +1230,7 @@ def test_a_legacy_table_variable_is_read_for_the_calls_of_its_table_only(
         AITER_CONFIGS.get_config_file.cache_clear()
         _use(monkeypatch)
         assert tuned_table.lookup(unread).cells == shipped[unread]
-        with pytest.raises(FileNotFoundError):
+        with pytest.raises(ValueError, match=f"{name} set"):
             tuned_table.lookup(read)
         monkeypatch.delenv(name)
         AITER_CONFIGS.get_config_file.cache_clear()
@@ -930,14 +1343,14 @@ def test_the_stage2_fp8_rows_are_the_shipped_ones(tmp_path, monkeypatch):
     _use(monkeypatch, [_csv(tmp_path, "user.csv", [_row(kernel="u")])], "replace")
     assert tuned_table.stage2_fp8(_problem(_row(token=32768)))[0] == cells
     _use(monkeypatch)
-    # Legacy's variable set: the file it names, as legacy reads it.
+    # Legacy's variable set: reading them raises.
     named = _csv(tmp_path, "named.csv", [_row(token=32768, kernel="named")])
     monkeypatch.setenv("AITER_CONFIG_FMOE_STAGE2_FP8", str(named))
     monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
     AITER_CONFIGS.get_config_file.cache_clear()
     tuned.clear_cache()
-    cells, _ = tuned_table.stage2_fp8(_problem(_row(token=32768)))
-    assert cells["kernelName1"] == f"{_CK1}_named"
+    with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_STAGE2_FP8 set"):
+        tuned_table.stage2_fp8(_problem(_row(token=32768)))
 
 
 def test_exact_cells_reads_the_exact_row_of_a_changed_key(tmp_path, monkeypatch):

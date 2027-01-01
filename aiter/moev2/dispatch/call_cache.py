@@ -16,10 +16,12 @@ function by its class in `PARAMS`:
 - EXEC: not at all; only the execution reads it, and the execution runs on every call;
 
 and adds what the decision reads besides the parameters: the activation dtype (which
-depends on the raw token count; memoized on its inputs and `ACTIVATION_ENV`), the arch
-and CU count, AITER_ONLINE_TUNE, AITER_MOE_EXPLAIN, a registered presort, legacy's
+depends on the raw token count, for a `fused_moe_prepare_stage2` call that of its
+`config_shape`; memoized on its inputs and `ACTIVATION_ENV`), the arch
+and CU count, AITER_ONLINE_TUNE, AITER_MOE_EXPLAIN, legacy's
 grouped gfx1250 branch, the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`), the
-`gate_up_interleave` tag of `w1_scale` (the a16w4 SiTUv2 guard reads it), and
+`gate_up_interleave` tag of `w1_scale` (the a16w4 SiTUv2 guard reads it), the model
+key (`AITER_CONFIGS.set_model_key`, whose overlay the tuned tables read), and
 the call's `MoeProblem.call` (`local.call_facts`: the raw token count against the
 output size, four stage 2 environment variables, the layout of the activations and
 routing tensors, `topk_weight` included, and the route count against the experts).
@@ -58,7 +60,7 @@ import os
 import threading
 from operator import itemgetter
 
-from aiter import presorted_moe
+from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
 from ..policy import resolve_activation_dtype
@@ -99,6 +101,8 @@ PARAMS = {
     "gate_mode": VALUE,
     "herd_topk": VALUE,
     "deterministic": VALUE,
+    # `fused_moe_prepare_stage2`'s: the token count and topk its lookup keys on.
+    "config_shape": VALUE,
     "expert_mask": PRESENT,
     "w1_scale": PRESENT,
     "w2_scale": PRESENT,
@@ -138,6 +142,7 @@ ENTRY_FUNCTIONS = {
     "api": ("aiter.fused_moe", "fused_moe"),
     "op": ("aiter.fused_moe", "fused_moe_"),
     "fhmoe": ("aiter.fhmoe", "fhmoe_"),
+    "stage2": ("aiter.fused_moe", "fused_moe_prepare_stage2"),
 }
 
 # The other `paths.ENTRIES`, decided afresh on every call: a `comm_fused` call passes
@@ -300,13 +305,14 @@ def _resolve_activation_dtype(
 
 def _activation_dtype(call, env):
     w1 = call["w1"]
+    config_shape = call.get("config_shape")
     return _resolve_activation_dtype(
         env.activation,
         call["quant_type"],
         w1.dtype,
         call["activation"],
         call["gate_mode"],
-        call["topk_ids"].shape[0],
+        call["topk_ids"].shape[0] if config_shape is None else config_shape[0],
         call["hidden_states"].dtype,
         call["a1_scale"] is not None,
         get_gfx_runtime(),
@@ -326,16 +332,20 @@ def _local():
 # gfx942_a8w4_layout predict that the legacy code takes the call down a branch no
 # v2 segment runs; the paths decline those calls (`local.legacy_grouped_gfx1250`,
 # `local.gfx942_a8w4_layout`), and the two go when v2 runs those kernels.
-# w1_scale_gate_up_interleave is read by the a16w4 SiTUv2 layout guard.
+# w1_scale_gate_up_interleave is read by the a16w4 SiTUv2 layout guard. model_key is
+# the model whose overlay the tuned tables read (`tuned_table.model_key`). iod_placed:
+# the weights are placed for the gfx1250 grouped kernels, which legacy refuses past
+# its grouped branch (`local.iod_placed`).
 STATE = (
     "arch",
     "cu_num",
     "online_tune",
     "explain",
-    "presort_registered",
     "legacy_grouped_gfx1250",
     "gfx942_a8w4_layout",
     "w1_scale_gate_up_interleave",
+    "model_key",
+    "iod_placed",
 )
 
 
@@ -399,10 +409,11 @@ def _state(call, env):
         get_cu_num(),
         env.online_tune,
         env.explain,
-        getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None,
         _local().legacy_grouped_gfx1250(call),
         _local().gfx942_a8w4_layout(call),
         getattr(call["w1_scale"], "gate_up_interleave", None),
+        AITER_CONFIGS.model_key,
+        _local().iod_placed(call),
     )
 
 
