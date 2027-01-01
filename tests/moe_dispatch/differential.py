@@ -1642,11 +1642,19 @@ def staged_args(call, config_shape=None):
     bound = inspect.signature(fm.fused_moe).bind(**call)
     bound.apply_defaults()
     defaults = inspect.signature(fm.fused_moe).parameters
+    scalars = (bool, int, float, str)
     args = {}
     for name, value in bound.arguments.items():
+        default = defaults[name].default
         if name in taken:
             args[name] = value
-        elif value is not defaults[name].default:
+        elif value is default:
+            continue
+        elif not (
+            isinstance(default, scalars)
+            and isinstance(value, scalars)
+            and value == default
+        ):
             return None
     return {**args, "config_shape": config_shape}
 

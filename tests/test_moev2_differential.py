@@ -305,6 +305,22 @@ def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
     )
 
 
+def test_staged_args_compare_scalar_defaults_by_value():
+    """`staged_args` refuses a call that sets an argument the staged API does not take,
+    unless the argument is at its default: a scalar equal to it counts, though a float
+    parsed from text is another object than the default."""
+    import inspect
+
+    from moe_dispatch.differential import staged_args
+
+    import aiter.fused_moe as fm
+
+    params = inspect.signature(fm.fused_moe).parameters
+    call = {n: None for n, p in params.items() if p.default is p.empty}
+    assert staged_args({**call, "post_gemm2_rms_eps": float("0.000001")}) is not None
+    assert staged_args({**call, "post_gemm2_rms_eps": 1e-5}) is None
+
+
 def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
     """The shipped tuned row for this call names an `_unsorted` stage 1, which legacy
     launches without a sort."""

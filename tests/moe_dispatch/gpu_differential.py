@@ -249,19 +249,27 @@ _A16W16_GFX950_CU256 = (
 # paths there). For a bf16 clamp CK raises at launch (SiLU) or applies Swiglu's 7.0
 # whatever the limit.
 _A16W16_GFX1201_CU32 = (
-    *((m, 2048, i, 256, 8, "Silu", False, "bf16", False)
-      for m in (32, 512) for i in (128, 256)),
+    *(
+        (m, 2048, i, 256, 8, "Silu", False, "bf16", False)
+        for m in (32, 512)
+        for i in (128, 256)
+    ),
     (4096, 2048, 128, 256, 8, "Silu", False, "bf16", False),
-    *((64, 2048, 128, 256, 8, a, False, "bf16", False, "fp8", {"swiglu_limit": 3.0})
-      for a in ("Silu", "Swiglu")),
-)  # fmt: skip
+    *(
+        (64, 2048, 128, 256, 8, a, False, "bf16", False, "fp8", {"swiglu_limit": 3.0})
+        for a in ("Silu", "Swiglu")
+    ),
+)
 _A8W8_BLOCKSCALE_GFX1201_CU32 = (
-    *((m, 2048, i, 256, 8, "Silu", False, "bf16", False)
-      for m in (1, 16, 256) for i in (128, 256)),
+    *(
+        (m, 2048, i, 256, 8, "Silu", False, "bf16", False)
+        for m in (1, 16, 256)
+        for i in (128, 256)
+    ),
     (4096, 2048, 128, 256, 8, "Silu", False, "bf16", False),
     # The untuned split-K stage 1 (ksplit 2).
     (1, 2048, 384, 256, 8, "Silu", False, "bf16", False),
-)  # fmt: skip
+)
 
 # gfx950's default 1-stage ASM region is `token > 16 or inter_dim % 128` (bf16 output,
 # Silu or Gelu, Silu only with doweight_stage1); most cases are outside it.
@@ -788,41 +796,46 @@ _FHMOE = (
 # sort takes. "quant_type": the call's (legacy runs NVFP4 whatever it is; per_1x32
 # keys bf16 activations below 256 tokens and fp4 above).
 _NVFP4_PER_1X32 = {"quant_type": "per_1x32"}
+
+
+def _nvfp4_case(*opts, m=16, activation="Swiglu", ep=False):
+    return (m, 2048, 256, 32, 8, activation, False, "bf16", ep, "nvfp4", *opts)
+
+
 _NVFP4 = (
-    *((m, 6144, i, 128, 4, "Swiglu", False, out, False, "nvfp4")
-      for i in (384, 768) for out in ("bf16", "fp16") for m in (1, 64, 300, 2048)),
+    *(
+        (m, 6144, i, 128, 4, "Swiglu", False, out, False, "nvfp4")
+        for i in (384, 768)
+        for out in ("bf16", "fp16")
+        for m in (1, 64, 300, 2048)
+    ),
     *((m, 2048, 256, 640, 8, "Swiglu", False, "bf16", False, "nvfp4") for m in (16,)),
-    *((m, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4", _NVFP4_PER_1X32)
-      for m in (16, 512)),
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4",
-     {"quant_type": "per_Tensor"}),
+    *(_nvfp4_case(_NVFP4_PER_1X32, m=m) for m in (16, 512)),
+    _nvfp4_case({"quant_type": "per_Tensor"}),
     # quant_dtype_a and SiTUv2's parameters, which legacy's NVFP4 branch ignores.
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4", _Q_FP8),
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4",
-     {"variant": "situ_params"}),
-    *((m, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4", {"variant": v})
-      for v in ("output", "noncontiguous", "strided_routes", "block_m_128")
-      for m in (16, 512)),
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4",
-     {"swiglu_limit": 7.0}),
+    _nvfp4_case(_Q_FP8),
+    _nvfp4_case({"variant": "situ_params"}),
+    *(
+        _nvfp4_case({"variant": v}, m=m)
+        for v in ("output", "noncontiguous", "strided_routes", "block_m_128")
+        for m in (16, 512)
+    ),
+    _nvfp4_case({"swiglu_limit": 7.0}),
     # Both raise: legacy's NVFP4 MoE takes no EP, prequantized activations,
     # num_local_tokens, clamp but 7.0 (a limit of 0 included), or other output dtype;
     # v2 declines them.
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", True, "nvfp4"),
-    *((16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4", {"variant": v})
-      for v in ("a1_scale", "num_local_tokens", "swiglu_limit_0", "swiglu_limit_inf")),
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4",
-     {"swiglu_limit": 3.0}),
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4",
-     {"variant": "fp16_output"}),
+    _nvfp4_case(ep=True),
+    *(
+        _nvfp4_case({"variant": v})
+        for v in ("a1_scale", "num_local_tokens", "swiglu_limit_0", "swiglu_limit_inf")
+    ),
+    _nvfp4_case({"swiglu_limit": 3.0}),
+    _nvfp4_case({"variant": "fp16_output"}),
     # Left to legacy, which raises: another activation, bias, padding.
-    (16, 2048, 256, 32, 8, "Silu", False, "bf16", False, "nvfp4",
-     {"legacy": "activation"}),
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4",
-     {"bias": True, "legacy": "bias1"}),
-    (16, 2048, 256, 32, 8, "Swiglu", False, "bf16", False, "nvfp4",
-     {"variant": "pads", "legacy": "hidden_pad"}),
-)  # fmt: skip
+    _nvfp4_case({"legacy": "activation"}, activation="Silu"),
+    _nvfp4_case({"bias": True, "legacy": "bias1"}),
+    _nvfp4_case({"variant": "pads", "legacy": "hidden_pad"}),
+)
 
 _CASES = {
     "a8w8_pt": _A8W8_PT_DEFAULT,
@@ -851,16 +864,21 @@ _ARCH_CASES = {
 _MODEL_CASES = {
     "muse_spark_open": {
         "a4w4": (
-            *((m, 4096, 4096, 64, 1, "Silu", False, "bf16", False, "fp4")
-              for m in (8, 128, 2048)),
-            *((m, 4096, 4096, 64, 8, "Silu", False, "bf16", False, "fp4")
-              for m in (16, 300, 4096)),
+            *(
+                (m, 4096, 4096, 64, 1, "Silu", False, "bf16", False, "fp4")
+                for m in (8, 128, 2048)
+            ),
+            *(
+                (m, 4096, 4096, 64, 8, "Silu", False, "bf16", False, "fp4")
+                for m in (16, 300, 4096)
+            ),
         ),
         "a16w16": tuple(
-            (m, 4096, 4096, 64, 1, "Silu", False, "bf16", False) for m in (1, 1024, 16384)
+            (m, 4096, 4096, 64, 1, "Silu", False, "bf16", False)
+            for m in (1, 1024, 16384)
         ),
     },
-}  # fmt: skip
+}
 # The dispatch key's quant type and weight dtype of each path's tuned rows.
 _ROWS = {
     "a8w8_pt": ("QuantType.per_Tensor", "float8"),
