@@ -18,7 +18,7 @@
         "BLOCK_N": 128,
         "BLOCK_K": 64,
         "GROUP_SIZE_M": 8,
-        "num_warps": 4,
+        "num_warps": 8,
         "num_stages": 2
       },
       "N=1536,K=2048,E=16,gather=0": {
@@ -26,7 +26,7 @@
         "BLOCK_N": 128,
         "BLOCK_K": 64,
         "GROUP_SIZE_M": 8,
-        "num_warps": 4,
+        "num_warps": 8,
         "num_stages": 2
       },
       "N=2048,K=768,E=16,gather=0": {
@@ -34,7 +34,7 @@
         "BLOCK_N": 128,
         "BLOCK_K": 64,
         "GROUP_SIZE_M": 8,
-        "num_warps": 4,
+        "num_warps": 8,
         "num_stages": 2
       },
       "N=768,K=2048,E=16,gather=0": {
@@ -42,7 +42,7 @@
         "BLOCK_N": 128,
         "BLOCK_K": 64,
         "GROUP_SIZE_M": 8,
-        "num_warps": 4,
+        "num_warps": 8,
         "num_stages": 2
       },
       "N=2048,K=1536,E=16,gather=0": {
@@ -50,7 +50,7 @@
         "BLOCK_N": 128,
         "BLOCK_K": 64,
         "GROUP_SIZE_M": 8,
-        "num_warps": 4,
+        "num_warps": 8,
         "num_stages": 2
       }
     },
@@ -59,7 +59,7 @@
       "BLOCK_N": 64,
       "BLOCK_K": 64,
       "GROUP_SIZE_M": 8,
-      "num_warps": 4,
+      "num_warps": 8,
       "num_stages": 2
     },
     "medium_NK": {
@@ -94,22 +94,22 @@
     },
     "_specialized": {
       "N=1536,K=2048,E=16,gather=1": {
-        "BLOCK_K": 128,
-        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "BLOCK_N": 64,
         "BLOCK_T": 64,
         "num_warps": 4,
         "num_stages": 2
       },
       "N=1536,K=2048,E=16,gather=0": {
-        "BLOCK_K": 128,
-        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "BLOCK_N": 64,
         "BLOCK_T": 64,
         "num_warps": 4,
         "num_stages": 2
       },
       "N=2048,K=768,E=16,gather=0": {
-        "BLOCK_K": 128,
-        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "BLOCK_N": 64,
         "BLOCK_T": 32,
         "num_warps": 4,
         "num_stages": 2
@@ -118,21 +118,21 @@
     "small_NK": {
       "BLOCK_K": 64,
       "BLOCK_N": 64,
-      "BLOCK_T": 16,
+      "BLOCK_T": 32,
       "num_warps": 4,
       "num_stages": 2
     },
     "medium_NK": {
       "BLOCK_K": 128,
       "BLOCK_N": 128,
-      "BLOCK_T": 16,
+      "BLOCK_T": 32,
       "num_warps": 4,
       "num_stages": 2
     },
     "large_NK": {
       "BLOCK_K": 128,
       "BLOCK_N": 128,
-      "BLOCK_T": 16,
+      "BLOCK_T": 32,
       "num_warps": 4,
       "num_stages": 2
     }
@@ -145,7 +145,7 @@
     "small_H": {
       "BLOCK_H": 256,
       "BLOCK_K": 1,
-      "num_warps": 4,
+      "num_warps": 2,
       "num_stages": 4
     },
     "medium_H": {
@@ -155,15 +155,15 @@
       "num_stages": 4
     },
     "large_H": {
-      "BLOCK_H": 4096,
-      "BLOCK_K": 4,
+      "BLOCK_H": 2048,
+      "BLOCK_K": 2,
       "num_warps": 4,
       "num_stages": 4
     }
   },
   "db2_and_ds_kernel": {
     "BLOCK_H_MAX": 2048,
-    "BLOCK_TK": 32,
+    "BLOCK_TK": 16,
     "BLOCK_OLD_DS_PARTIAL_N": 1,
     "num_warps": 8,
     "num_stages": 4
@@ -175,17 +175,17 @@
     "num_stages": 4
   },
   "activation_kernel": {
-    "BLOCK_M": 32,
+    "BLOCK_M": 8,
     "BLOCK_I_MAX": 1024,
     "num_warps": 4,
     "num_stages": 2
   },
   "topk_routing": {
-    "ENTRIES_PER_TILE": 1024,
+    "ENTRIES_PER_TILE": 256,
     "PREFIX_BLOCK_M": 128
   },
   "general_routing": {
-    "BLOCK_SIZE": 1024,
+    "BLOCK_SIZE": 512,
     "PREFIX_BLOCK_M": 128,
     "TOKEN_SEARCH_BLOCK": 1024
   }
