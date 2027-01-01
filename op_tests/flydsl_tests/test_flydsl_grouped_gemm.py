@@ -1487,6 +1487,25 @@ def test_csv_blank_topk_takes_the_cli_topk():
     assert _csv_topk("-1", 4) == -1
 
 
+@pytest.mark.parametrize("disable,fused", [("0", True), ("1", False)])
+def test_grouped_a8w8_honors_gemm1_requant_disable(disable, fused, monkeypatch):
+    """``AITER_FLYDSL_DISABLE_GEMM1_REQUANT=1`` selects the separate
+    quantization for a tile that can quantize in GEMM1."""
+    monkeypatch.setenv("AITER_FLYDSL_DISABLE_GEMM1_REQUANT", disable)
+    from aiter.ops.flydsl import grouped_gemm_a8w8_gfx1250 as a8w8
+
+    original = a8w8.flydsl_grouped_gemm_a8w8_masked
+    quantizes = []
+
+    def counted(*args, **kwargs):
+        quantizes.append(kwargs.get("scale_out") is not None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(a8w8, "flydsl_grouped_gemm_a8w8_masked", counted)
+    run_moe("a8w8", experts=16, tokens=77, topk=4)
+    assert quantizes == [fused, False]
+
+
 def test_grouped_a8w8_swiglu_limit_clamps(monkeypatch):
     calls = _count_a8w8_gemms(monkeypatch)
     run_moe("a8w8", swiglu_limit=1.0)

@@ -1604,7 +1604,9 @@ def _grouped_a8w4_tdm_moe(
         if disable_gemm1_act:
             raise NotImplementedError("a8w8 grouped MoE has the SwiGLU in GEMM1 only")
         # GEMM1 of a memory-bound tile also quantizes its output for GEMM2.
-        _a8w8_fq = grouped_a8w8_fuses_quant(tile_m, m_warp, n_warp, tile_n, True)
+        _a8w8_fq = _fuse_quant and grouped_a8w8_fuses_quant(
+            tile_m, m_warp, n_warp, tile_n, True
+        )
         if _a8w8_fq:
             y = torch.empty(
                 (1, contiguous_m, inter_dim), dtype=torch.uint8, device=device
