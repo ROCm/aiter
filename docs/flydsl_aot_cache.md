@@ -1062,7 +1062,7 @@ FlyDSL kernels those rows reach launch through these caches:
 
 | Cache | Kernel | How |
 |---|---|---|
-| `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
+| `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; `specialization_key` includes every constexpr, including `N` in the GEMM geometry tuple |
 | `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
 | `iod_pack_gfx1250` | `iod_locality.pack` and the gfx1250 MXFP4 MoE replay | `build_pack.lazy()`, device key in memory only. Addresses, E, column and K-block counts, and gate interleaving are runtime arguments. |
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
