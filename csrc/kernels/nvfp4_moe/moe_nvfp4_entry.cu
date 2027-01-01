@@ -83,6 +83,7 @@ int moe_nvfp4_entry_gemm(int kernel,
                          int n_out,
                          int grid_x,
                          int grid_y,
+                         int num_xcds,
                          hipStream_t stream)
 {
     // Same field values as the reference ctypes host code: no zeroing.
@@ -101,5 +102,6 @@ int moe_nvfp4_entry_gemm(int kernel,
     p.K           = K;
     p.ntiles      = ntiles;
     p.n_out       = n_out;
+    p.num_xcds    = num_xcds;
     return moe_nvfp4_kernels_launch(kernel, &p, grid_x, grid_y, stream);
 }

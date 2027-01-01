@@ -43,9 +43,10 @@ struct Params
     // f32 [T*topk, H])
     uint8_t* out;
     int T, topk;
-    int K;      // reduction length
-    int ntiles; // weight row tiles per expert (stage1: 2I/16, stage2: H/16)
-    int n_out;  // stage1: I, stage2: H
+    int K;        // reduction length
+    int ntiles;   // weight row tiles per expert (stage1: 2I/16, stage2: H/16)
+    int n_out;    // stage1: I, stage2: H
+    int num_xcds; // dies the grid's WGs are dealt over (Cfg::xcdremap)
 };
 
 // ---------------------------------------------------------------- kernel config
@@ -189,16 +190,14 @@ DEV void static_for(F&& f)
 // N block of the WG when Cfg::xcdremap or Cfg::staged (set by the kernel).
 __shared__ int lds_n_block;
 // The hardware dispatches the WGs of a grid round-robin over the XCDs: WG i runs on XCD
-// i % NUM_XCDS.
-constexpr int NUM_XCDS_LOG2 = 3;
-constexpr int NUM_XCDS      = 1 << NUM_XCDS_LOG2;
+// i % num_xcds.
 // AITER's gemm1 XCD remap (mxfp4_gemm1.py). The valid tiles are m_blocks (valid M blocks at run
-// time) x n_blocks. Each XCD gets a contiguous run of tiles / NUM_XCDS tile ids (the first
-// tiles % NUM_XCDS XCDs one more), so WGs that share weights share an L2. Tile ids are walked in
+// time) x n_blocks. Each XCD gets a contiguous run of tiles / num_xcds tile ids (the first
+// tiles % num_xcds XCDs one more), so WGs that share weights share an L2. Tile ids are walked in
 // groups of GM M blocks x all N blocks, M fastest. Returns the M block (-1: idle WG) and stores
 // the N block to lds_n_block (every thread writes the same value and reads its own write).
 template <int GM>
-DEV int xcd_remap(int BM, int nvalid)
+DEV int xcd_remap(int BM, int nvalid, int num_xcds)
 {
     const int n_blocks = gridDim.x;
     const int wg_id    = blockIdx.x + blockIdx.y * n_blocks;
@@ -206,10 +205,10 @@ DEV int xcd_remap(int BM, int nvalid)
     const int tiles    = m_blocks * n_blocks;
     if(wg_id >= tiles)
         return -1;
-    const int current_xcd = wg_id & (NUM_XCDS - 1);
-    const int per_xcd     = tiles >> NUM_XCDS_LOG2;
-    const int extra       = tiles & (NUM_XCDS - 1);
-    const int xcd_slot    = wg_id >> NUM_XCDS_LOG2;
+    const int current_xcd = wg_id % num_xcds;
+    const int per_xcd     = tiles / num_xcds;
+    const int extra       = tiles % num_xcds;
+    const int xcd_slot    = wg_id / num_xcds;
     const int tile        = current_xcd * per_xcd + min(current_xcd, extra) + xcd_slot;
     const int group_tiles = GM * n_blocks;
     const int group_m0    = tile / group_tiles * GM;
