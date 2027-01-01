@@ -462,12 +462,18 @@ def ref_paged_attn(
             mask |= sliding_window_mask
         if bidirectional_query_block:
             mask[:, kv_len - query_len :] = False
+        if not causal:
+            # only a sliding window masks, on both sides of the query
+            mask = torch.zeros_like(mask)
+            if sliding_window is not None:
+                q_pos = torch.arange(query_len, device=q.device) + kv_len - query_len
+                k_pos = torch.arange(kv_len, device=q.device)
+                mask = (q_pos[:, None] - k_pos[None, :]).abs() >= sliding_window
         if soft_cap is not None and soft_cap > 0:
             attn = soft_cap * torch.tanh(attn / soft_cap)
         if qq_bias is not None:
             attn[:, :, kv_len - query_len :] += qq_bias[:query_len, :query_len]
-        if causal:
-            attn.masked_fill_(mask, float("-inf"))
+        attn.masked_fill_(mask, float("-inf"))
         if sinks is not None:
             s_aux = sinks[:, None, None].repeat_interleave(attn.shape[-2], dim=-2)
             attn = torch.cat((attn, s_aux), dim=-1)
@@ -1973,6 +1979,120 @@ def test_triton_unified_attn_gptoss_long_prefill(
         rtol=0,
         msg=lambda m: f"max abs diff {max_diff}, atol {atol}: {m}",
     )
+
+
+def _check_noncausal(
+    seq_lens,
+    sliding_window,
+    shuffled_kv_cache=False,
+):
+    """unified_attention(causal=False) against ref_paged_attn."""
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        *_,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=2048,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 1),
+        sliding_window=sliding_window,
+        shuffled_kv_cache=shuffled_kv_cache,
+        device="cuda",
+    )
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=False,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=sinks,
+        shuffled_kv_cache=shuffled_kv_cache,
+    )
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
+        query_lens=[x[0] for x in seq_lens],
+        kv_lens=[x[1] for x in seq_lens],
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        sliding_window=sliding_window,
+        sinks=sinks,
+        causal=False,
+    )
+    torch.testing.assert_close(
+        output.to(torch.float32), ref_output.to(torch.float32), atol=1.5e-2, rtol=1e-2
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [(64, 256)],
+        [(64, 2041)],
+        # decode runs as causal
+        [(1, 2048), (1, 997)],
+        [(64, 256), (1, 2041), (17, 97)],
+    ],
+)
+# Exercise the right-hand sliding window boundary.
+@pytest.mark.parametrize("sliding_window", [None, 16])
+@pytest.mark.parametrize("shuffled_kv_cache", [False, True])
+@torch.inference_mode()
+def test_triton_unified_attn_noncausal(
+    seq_lens: list[tuple[int, int]],
+    sliding_window: int | None,
+    shuffled_kv_cache: bool,
+) -> None:
+    _check_noncausal(seq_lens, sliding_window, shuffled_kv_cache)
+
+
+@pytest.mark.parametrize(
+    "seq_lens, sliding_window",
+    [
+        # 2D kernel, with the unmasked loop on gfx950
+        ([(300, 512)], None),
+        # split-KV kernel
+        ([(2, 2048)], None),
+        ([(17, 30000)], None),
+        # split-KV kernel with a window: segments outside the window are empty
+        ([(4, 8192), (4, 8192)], 4000),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_noncausal_launch_shapes(
+    seq_lens: list[tuple[int, int]],
+    sliding_window: int | None,
+) -> None:
+    """Reach the non-causal 2D and split-KV launches through the call's shapes."""
+    _check_noncausal(seq_lens, sliding_window)
 
 
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),
