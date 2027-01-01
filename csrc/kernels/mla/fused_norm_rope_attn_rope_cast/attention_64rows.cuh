@@ -657,6 +657,29 @@ __device__ inline auto scale_lds_bases(char* smem, const US& u_ss)
 
 // ------------------------------------------------------------------------------------ q / k / v
 
+// Load a Bytes-wide fp8 or scale fragment as dwords; assemble fragments in a dword
+// vector and bit_cast it once. Clang 24 (ROCm 10.3) puts a freeze on set_slice's
+// promoted local copies, which stops a byte-vector load from folding into a dword
+// load. If the result is used in a later basic block, every byte then takes its own
+// register and each dword is rebuilt with v_perm/v_bitop3.
+template <int Bytes, class D>
+__device__ __forceinline__ auto load_dwords(const D* ptr)
+{
+    static_assert(sizeof(D) == 1 && Bytes % 4 == 0);
+    // Global KV rows only guarantee 4-byte alignment.
+    typedef opus::vector_t<uint32_t, Bytes / 4> Words __attribute__((aligned(4), may_alias));
+    return *reinterpret_cast<const Words*>(ptr);
+}
+
+template <int Bytes, class D>
+__device__ __forceinline__ auto load_dwords(const opus::smem<D>& s, int offset)
+{
+    static_assert(sizeof(D) == 1 && Bytes % 4 == 0);
+    typedef opus::vector_t<uint32_t, Bytes / 4> Words __attribute__((may_alias));
+    return opus::vector_t<uint32_t, Bytes / 4>(
+        *reinterpret_cast<const OPUS_LDS_ADDR Words*>(s.ptr + offset));
+}
+
 template <class T, class UK>
 __device__ inline auto load_q(char* smem, const UK& u_rk, int warp_id)
 {
@@ -670,14 +693,15 @@ __device__ inline auto load_q(char* smem, const UK& u_rk, int warp_id)
     auto q_offsets = layout_to_offsets<T::VEC_KV>(u_rk);
     v_q_t<T> v_q;
     static_for<T::GEMM0_E_K>([&](auto ek) {
-        v_k_t<T> op;
+        vector_t<uint32_t, sizeof(v_k_t<T>) / 4> op;
         static_for<K_PIECES<T>>([&](auto h) {
+            constexpr int w = h.value * T::VEC_Q / 4;
             set_slice(op,
-                      load<T::VEC_Q>(s_q, q_offsets[h.value] + k_step_off<T, ek.value>),
-                      number<h.value * T::VEC_Q>{},
-                      number<(h.value + 1) * T::VEC_Q>{});
+                      load_dwords<T::VEC_Q>(s_q, q_offsets[h.value] + k_step_off<T, ek.value>),
+                      number<w>{},
+                      number<w + T::VEC_Q / 4>{});
         });
-        v_q[ek.value] = (op);
+        v_q[ek.value] = __builtin_bit_cast(v_k_t<T>, op);
     });
     return v_q;
 }
@@ -694,16 +718,17 @@ __device__ inline void load_k_step(char* smem, const UK& u_rk, VK& v_k)
     auto k_offsets = layout_to_offsets<T::VEC_KV>(u_rk);
 
     static_for<N_TILES_SUB<T>>([&](auto e2) {
-        v_k_t<T> op;
+        vector_t<uint32_t, sizeof(v_k_t<T>) / 4> op;
         static_for<K_PIECES<T>>([&](auto h) {
             constexpr int i = e2.value * K_PIECES<T> + h.value;
-            set_slice(
-                op,
-                load<T::VEC_KV>(s_k, k_offsets[i] + kv_sub_tile_off<T, ns> + k_step_off<T, ek>),
-                number<h.value * T::VEC_KV>{},
-                number<(h.value + 1) * T::VEC_KV>{});
+            constexpr int w = h.value * T::VEC_KV / 4;
+            set_slice(op,
+                      load_dwords<T::VEC_KV>(
+                          s_k, k_offsets[i] + kv_sub_tile_off<T, ns> + k_step_off<T, ek>),
+                      number<w>{},
+                      number<w + T::VEC_KV / 4>{});
         });
-        v_k[b][e2.value] = (op);
+        v_k[b][e2.value] = __builtin_bit_cast(v_k_t<T>, op);
     });
 }
 
@@ -1047,7 +1072,11 @@ __device__ inline void compute_pv(char* smem,
     constexpr int P_CHUNK_BYTES = T::WARP_SIZE * T::dwordx4_size;
     constexpr int SM_SLOTS      = (B2_STEP + 1) * (PV_GROUPS<T> - 1);
 
-    const auto fac = __builtin_bit_cast(vector_t<D_ACC, T::NUM_WARPS>, lds_read_b128_v(xchg.fac));
+    // SingleTileH64 has no previous PV result to rescale. Do not issue an unused
+    // inline LDS read whose destination could be reused before lgkmcnt retires it.
+    vector_t<D_ACC, T::NUM_WARPS> fac;
+    if constexpr(!T::COMBINE_ROWS)
+        fac = __builtin_bit_cast(decltype(fac), lds_read_b128_v(xchg.fac));
     load_v_tile<T, 0>(smem, u_rv, v_lane_off, v_v);
     p_chunk_t p_oth[PV_GROUPS<T> - 1][T::GEMM1_E_K];
     static_for<PV_GROUPS<T> - 1>([&](auto r) {
@@ -1061,10 +1090,13 @@ __device__ inline void compute_pv(char* smem,
     s_waitcnt_lgkmcnt(number<P_READS<T> + V_TR_PER_TILE<T>>{});
     __builtin_amdgcn_sched_barrier(0);
 
-    bool rescale = false;
-    static_for<PV_GROUPS<T>>([&](auto g) { rescale |= fac[g.value] != D_ACC(1.0f); });
-    if(__builtin_amdgcn_ballot_w64(rescale) != 0)
-        scale_o<T>(v_o, fac, warp_id);
+    if constexpr(!T::COMBINE_ROWS)
+    {
+        bool rescale = false;
+        static_for<PV_GROUPS<T>>([&](auto g) { rescale |= fac[g.value] != D_ACC(1.0f); });
+        if(__builtin_amdgcn_ballot_w64(rescale) != 0)
+            scale_o<T>(v_o, fac, warp_id);
+    }
 
     static_for<PV_STEPS<T>>([&](auto st) {
         constexpr int step    = st.value;
@@ -1091,11 +1123,12 @@ __device__ inline void compute_pv(char* smem,
                 else
                     return p_oth[r.value - 1][ks];
             }();
-            // Expose MFMA dependencies to LLVM for checked split segments.
-            if constexpr(CompilerMFMA)
+            // The first SingleTileH64 MFMA for each output starts at zero. Let LLVM
+            // encode it directly or enforce the VALU-to-MFMA delay on SrcC.
+            if constexpr(CompilerMFMA || (T::COMBINE_ROWS && ks == 0))
             {
                 auto acc = mfma_pv(p_op, v_op, o_tiles[ot]);
-                // Keep checked-path accumulators in VGPRs between compiler-visible
+                // Keep accumulators in VGPRs between compiler-visible
                 // MFMAs, without retaining a second full accumulator bank in AGPRs.
                 asm volatile("" : "+v"(acc));
                 o_tiles[ot] = acc;

@@ -652,7 +652,8 @@ def get_gemm_kernel_tables(
         for arch in add_runtime_arch_variant(get_gfx_list())
     ]
     tables = {}
-    for arch in dict.fromkeys(archs):
+    # Sorted, so the order of GPU_ARCHS does not change the generated code.
+    for arch in sorted(set(archs)):
         _, gemm1_kernels = get_gemm1_kernels_list(
             Adtype,
             Bdtype,
