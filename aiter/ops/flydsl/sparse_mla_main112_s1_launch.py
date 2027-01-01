@@ -19,10 +19,14 @@ from .kernels.sparse_mla_main112_s1_core import (
     build_sparse_mla_main112_s1 as _combined_builder,
 )
 from .kernels.sparse_mla_main112_s1_metadata import build_main112_metadata_extension
+from .kernels.sparse_mla_main112_s1_pipeline_core import (
+    build_sparse_mla_main112_s1 as _pipeline_builder,
+)
 from .kernels.sparse_mla_main112_s1_raw_core import (
     build_sparse_mla_main112_s1_raw as _raw_builder,
 )
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .sparse_mla_primary_dispatch import main112_default_api_enabled
 
 # Resolve the optional Torch API once; never cache a live stream handle.
 _MAIN112_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
@@ -262,6 +266,7 @@ def prewarm_sparse_mla_main112_s1(device):
         return (
             public_compiled_main112_s1(_combined_builder, index),
             public_compiled_main112_s1(_raw_builder, index),
+            public_compiled_main112_s1(_pipeline_builder, index),
         )
 
 
@@ -325,9 +330,12 @@ def _launch_main112_s1_validated(
         output_address,
         tokens,
     )
-    # R10 and R11 now share an API body. Keep the historical alias-selection
-    # lineage visible while removing the copied raw instruction mechanism.
-    builder = _combined_builder if metadata_safe else _raw_builder
+    # The accepted normal S1 pipeline has its own immutable API template.
+    # Aliased metadata and uncaptured grids retain their original factory.
+    if metadata_safe and main112_default_api_enabled(tokens, 1):
+        builder = _pipeline_builder
+    else:
+        builder = _combined_builder if metadata_safe else _raw_builder
     launcher = builder(query_device.index, width, heads, sink is not None)
     if env.compile.compile_only:
         # A cached callable must still honor a later compile-only phase.

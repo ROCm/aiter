@@ -116,6 +116,40 @@ class MainPrimaryArguments:
                 result.append(fx.Float32(value))
         return tuple(result)
 
+    def grouped_kernarg_values(self):
+        # == main112: one by-value 112-byte structure, unchanged field order.
+        # Keep the bounded first 64 bytes as one typed constant-memory load.
+        # Remaining fields use ordinary by-value extraction when consumed;
+        # volatile is a scheduling constraint, not cache invalidation.
+        constant_pointer = ir.Type.parse("!llvm.ptr<4>")
+        i32 = ir.IntegerType.get_signless(32)
+        i64 = ir.IntegerType.get_signless(64)
+        base = llvm.CallIntrinsicOp(
+            constant_pointer, "llvm.amdgcn.kernarg.segment.ptr", [], [], []
+        ).results[0]
+        address = fx.Int64(llvm.PtrToIntOp(i64, base).res)
+        words = []
+        for offset, count in ((0, 16),):
+            pointer = llvm.IntToPtrOp(
+                constant_pointer, (address + offset).ir_value()
+            ).res
+            group = llvm.LoadOp(
+                ir.VectorType.get([count], i32), pointer, alignment=4, volatile_=False
+            ).res
+            for index in range(count):
+                words.append(
+                    llvm.ExtractElementOp(group, fx.Int32(index).ir_value()).res
+                )
+        result = list(self.values())
+        for position in range(8):
+            lo = fx.Uint32(words[position * 2]).to(fx.Uint64)
+            hi = fx.Uint32(words[position * 2 + 1]).to(fx.Uint64)
+            pointer = llvm.IntToPtrOp(
+                ir.Type.parse("!llvm.ptr<1>"), (lo | (hi << 32)).ir_value()
+            ).res
+            result[position] = _typed_pointer(pointer, POINTER_DTYPES[position])
+        return tuple(result)
+
 
 class MainSplitArguments(MainPrimaryArguments):
     """The base112 structure followed by the naturally aligned split32."""

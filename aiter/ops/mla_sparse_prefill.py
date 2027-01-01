@@ -1082,10 +1082,27 @@ def _mla_sparse_prefill_routed(
             fit = _opus_split_fit("gfx1250", "v4_a16w16", 64)
             selected_splits = _kv_splits(num_kv_splits, fit, query_shape[0], 64, nnz)
             query_metadata = (query_shape, query_device, query_dtype)
-            # API qualification retains the real native S1 main below.
-            # The split bridge selects its accepted default N/S range without
-            # tuning envs; no removed instruction-copy kernel is a fallback.
-            if selected_splits > 1:
+            from .flydsl.sparse_mla_primary_dispatch import main112_default_api_enabled
+
+            if main112_default_api_enabled(query_shape[0], selected_splits):
+                from .flydsl.sparse_mla_main112_s1 import _try_prefill_query_validated
+
+                result = _try_prefill_query_validated(
+                    q,
+                    unified_kv,
+                    kv_indices_prefix,
+                    kv_indptr_prefix,
+                    kv,
+                    kv_indices_extend,
+                    kv_indptr_extend,
+                    attn_sink,
+                    out,
+                    softmax_scale,
+                    query_metadata=query_metadata,
+                )
+                if result is not None:
+                    return result
+            elif selected_splits > 1:
                 from .flydsl.sparse_mla_main144 import try_prefill
 
                 result = try_prefill(
