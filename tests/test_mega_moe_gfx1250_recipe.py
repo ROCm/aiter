@@ -593,6 +593,63 @@ def test_resolve_tdm_tiles_csv_miss_configures_no_tile(monkeypatch):
     assert tdm_kw == {"tiles_configured": False}
 
 
+def test_find_grouped_config_row_with_blank_tile_m_is_no_row(monkeypatch):
+    """The real lookup over stubbed rows: a chosen row with a blank tile_m is a
+    miss, as above, for its token and every wider bucket capped to it, whatever
+    its other cells hold; a tiled row below it still matches. Blank as written
+    by hand, "nan" as the tuner's astype(str) writes it."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    def row(token, **cells):
+        return {
+            "gfx": "gfx1250",
+            "cu_num": "256",
+            "token": str(token),
+            "model_dim": "5120",
+            "inter_dim": "2304",
+            "expert": "96",
+            "topk": "6",
+            "act_type": "ActivationType.Silu",
+            "dtype": "torch.bfloat16",
+            "q_dtype_a": str(dtypes.fp4x2),
+            "q_dtype_w": str(dtypes.fp4x2),
+            "q_type": "QuantType.per_1x32",
+            "us": "0",
+            **cells,
+        }
+
+    def lookup(token):
+        return GM._find_grouped_config(
+            token_num=token,
+            model_dim=5120,
+            inter_dim=2304,
+            experts=96,
+            topk=6,
+            activation=ActivationType.Silu,
+            dtype=dtypes.bf16,
+            q_dtype_a=dtypes.fp4x2,
+            q_dtype_w=dtypes.fp4x2,
+            quant_type=QuantType.per_1x32,
+        )
+
+    rows = []
+    monkeypatch.setattr(GM, "_load_grouped_config_rows", lambda: rows)
+    monkeypatch.setattr(GM, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    tiled = row(8192, tile_m="64")
+    try:
+        for blank in ("", "nan"):
+            # Stage-2 cells do not make it a row.
+            tileless = row(16384, tile_m=blank, tile_m2="128", num_buffer_stage2="3")
+            rows[:] = [tiled, tileless]
+            GM._find_grouped_config.cache_clear()
+            assert lookup(8192) is tiled
+            assert lookup(16384) is None
+            assert lookup(32768) is None
+    finally:
+        GM._find_grouped_config.cache_clear()
+
+
 def test_resolve_tdm_tiles_sparse_row_precedence(monkeypatch):
     """Every knob a sparse row leaves blank falls back the documented way:
     the *2 stage to the (CSV-or-default) stage-1 value, tile_n/tile_k/m_warp/
