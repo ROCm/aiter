@@ -17,6 +17,9 @@ Providers
                       flat   ``[P, 512]`` fp8 + ``[P, 64]`` bf16 -- ATOM's own
                              buffers, one stream. The like-for-like partner
                              for ``asm``.
+
+``v4_a8w8_prefill`` the gfx950 persistent prefill path with 64 local heads,
+                    two cache streams, inverse RoPE and MXFP8 output.
                       paged  ``[nb, page, 640]`` uint8 -- what a stock vLLM
                              deployment allocates, handed over with no repack,
                              and the form that carries the second stream.
@@ -128,6 +131,16 @@ wall-clocks the same as a large one.
       --extra-page 64 \
       --metric bandwidth \
       --timer profiler
+
+  # DSV4.1-Flash persistent prefill: 112-row window + 512-row top-k.
+  python op_tests/op_benchmarks/triton/bench_pa_decode_sparse.py \
+      --shape 4096 64 512 112 \
+      --providers v4_a8w8_prefill \
+      --page 64 \
+      --extra-len 512 \
+      --extra-page 64 \
+      --metric time \
+      --timer profiler
 """
 
 import argparse
@@ -162,7 +175,7 @@ NUM_TILES = NOPE_DIM // 64  # 7 E8M0 quant groups
 # + the gqa remap in csrc/py_itfs_cu/asm_mla_v4.cu).
 _ASM_SHIPPED_GQA = (16, 64, 128)
 
-ALL_PROVIDERS = ("bf16", "v4_a8w8", "asm")
+ALL_PROVIDERS = ("bf16", "v4_a8w8", "v4_a8w8_prefill", "asm")
 METRICS = ("time", "bandwidth", "throughput")
 # vLLM's fp8_ds_mla record: 448 B fp8 NoPE | 128 B bf16 RoPE | 8 B UE8M0
 # (7 real scales + 1 pad), and the scales live in a per-block trailer.
@@ -261,6 +274,32 @@ def paged_cache(packed_2buff, rope, page):
     view = big.as_strided((nb, page, rec), (stride0, rec, 1))
     view.copy_(cache)
     return view
+
+
+def v4_pack_trailer(x_bf16, page):
+    """Pack bf16 rows as the gfx950 584-byte paged record with scale trailers."""
+    rows = x_bf16.shape[0]
+    assert rows % page == 0
+    nb = rows // page
+    nope = x_bf16[:, :NOPE_DIM].float().reshape(rows, NUM_TILES, 64)
+    fp8_max = float(torch.finfo(FP8_DTYPE).max)
+    scale = torch.pow(
+        2.0, torch.clamp_min(nope.abs().amax(dim=-1) / fp8_max, 1e-4).log2().ceil()
+    )
+    nope_fp8 = (nope / scale.unsqueeze(-1)).to(FP8_DTYPE).reshape(nb, page, NOPE_DIM)
+    exps = (scale.log2().round().to(torch.int32) + 127).clamp(0, 254).to(torch.uint8)
+    rope = x_bf16[:, NOPE_DIM:].contiguous().reshape(nb, page, ROPE_DIM)
+
+    cache = torch.zeros(
+        (nb, page, V4_ROW_BYTES + V4_SC_RAW), dtype=torch.uint8, device=x_bf16.device
+    )
+    flat = cache.view(nb, page * (V4_ROW_BYTES + V4_SC_RAW))
+    data = flat[:, : page * V4_ROW_BYTES].view(nb, page, V4_ROW_BYTES)
+    trailer = flat[:, page * V4_ROW_BYTES :].view(nb, page, V4_SC_RAW)
+    data[:, :, :NOPE_DIM] = nope_fp8.view(torch.uint8)
+    data[:, :, NOPE_DIM:] = rope.view(torch.uint8).reshape(nb, page, 2 * ROPE_DIM)
+    trailer[:, :, :NUM_TILES] = exps.reshape(nb, page, NUM_TILES)
+    return cache
 
 
 def build_topk_indices(T, n, npages, page, device, gen):
@@ -401,6 +440,7 @@ def build_inputs(
         x_packed, x_rope = v4_pack_2buff(x_kv)
         extra = {
             "cache": paged_cache(x_packed, x_rope, extra_page),
+            "kv": x_kv,
             "indices": build_topk_indices(
                 T, extra_len, x_npages, extra_page, device, gen
             ),
@@ -430,7 +470,7 @@ def build_inputs(
 
 def _make_fn(provider, inp, T, H, D):
     """Return ``(callable, bytes_moved)`` for one provider, or None if unsupported."""
-    if inp["extra"] is not None and provider != "v4_a8w8":
+    if inp["extra"] is not None and provider not in ("v4_a8w8", "v4_a8w8_prefill"):
         # Only the vLLM paged path attends over two caches in one pass. Timing
         # the others on the main stream alone would be a different amount of
         # work reported in the same column.
@@ -479,7 +519,7 @@ def _make_fn(provider, inp, T, H, D):
         kv_row = HEAD_DIM * 1 + ROPE_DIM * 2
         return fn, n_idx * kv_row + T * H * kv_row + out_bytes
 
-    if provider == "v4_a8w8":
+    if provider in ("v4_a8w8", "v4_a8w8_prefill"):
         # One kernel, two presentations of the same bytes. `flat` hands over
         # ATOM's two tensors directly; `paged` hands over vLLM's single tensor
         # and the driver slices each 640-byte record into the same two views.
@@ -508,17 +548,55 @@ def _make_fn(provider, inp, T, H, D):
             if x is not None
             else {}
         )
-        fn = lambda: pa_decode_sparse(
-            inp["q_packed"],
-            inp["unified"],
-            ind,
-            iptr,
-            sink,
-            scale,
-            q_rope=inp["q_rope"],
-            has_invalid=False,
-            **kw,
-        )
+        if provider == "v4_a8w8_prefill":
+            if (
+                x is None
+                or H != 64
+                or inp.get("pool", "paged") != "paged"
+                or arch_info.get_arch() != "gfx950"
+            ):
+                return None
+            main_cache = v4_pack_trailer(inp["kv"], inp["page"])
+            extra_cache = v4_pack_trailer(x["kv"], x["cache"].shape[1])
+            positions = torch.arange(T, dtype=torch.int64, device=inp["q"].device)
+            cos = torch.ones((T, ROPE_DIM // 2), device=inp["q"].device)
+            sin = torch.zeros_like(cos)
+            cos_sin = torch.cat([cos, sin], dim=1)
+            out_data = torch.empty(
+                (T, H * D), dtype=torch.float8_e4m3fn, device=inp["q"].device
+            )
+            out_scale = torch.empty(
+                (T, H * D // 32), dtype=torch.uint8, device=inp["q"].device
+            )
+            fn = lambda: pa_decode_sparse(
+                inp["q"],
+                main_cache,
+                ind,
+                iptr,
+                sink,
+                scale,
+                has_invalid=False,
+                inv_rope_positions=positions,
+                inv_rope_cos_sin_cache=cos_sin,
+                out_mxfp8=(out_data, out_scale),
+                extra_cache=extra_cache,
+                extra_indices=x["indices"],
+                extra_indptr=x["indptr"],
+            )
+            out_bytes = out_data.numel() + out_scale.numel()
+            kv_row = V4_ROW_BYTES + V4_SC_RAW
+        else:
+            fn = lambda: pa_decode_sparse(
+                inp["q_packed"],
+                inp["unified"],
+                ind,
+                iptr,
+                sink,
+                scale,
+                q_rope=inp["q_rope"],
+                has_invalid=False,
+                **kw,
+            )
         keys = n_idx + (x["n_idx"] if x is not None else 0)
         return fn, keys * kv_row + T * H * kv_row + out_bytes
 
@@ -763,7 +841,7 @@ def parse_args(argv=None):
         help="Keys in the SECOND (top-k) stream, attended in the same pass. "
         "vLLM's decode always has one: 256 on CSA layers (compress_ratio 4) or "
         "8 on HCA layers (compress_ratio 128), against a 128-key SWA main "
-        "stream. 0 leaves the bench single-stream. Only v4_a8w8 supports it.",
+        "stream. 0 leaves the bench single-stream. The v4_a8w8 providers support it.",
     )
     p.add_argument(
         "--extra-page",
