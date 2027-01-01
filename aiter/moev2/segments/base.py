@@ -226,7 +226,7 @@ class MemoryNeed:
 
 
 # The values of `Segment.reach`, described there.
-REACHES = ("ranked", "tuned", "hibernating")
+REACHES = ("ranked", "tuned", "hibernating", "ahead")
 
 
 class Segment:
@@ -259,7 +259,19 @@ class Segment:
       "tuned": in no ranking entry, so run only through tuned rows, as in legacy; some
       shipped tuned row runs it. "hibernating": in no ranking entry and run by no
       shipped row, only by a table passed with AITER_MOEV2_TUNED_TABLE or by a test; it
-      needs a GPU test (tests/moe_dispatch/hibernating.py).
+      needs a GPU test (tests/moe_dispatch/hibernating.py). "ahead": in no ranking
+      entry, an `ahead_of_dispatch` segment, which the resolver runs where it is
+      feasible, as legacy does before its dispatch.
+    - `ahead_of_dispatch`: legacy `_fused_moe_impl` runs the segment before its
+      dispatch, from call facts the key does not have: where a whole-graph plan of it
+      is feasible, the resolver reads no tuned row, and `LocalDispatch` logs no lookup
+      for the call (`small_m.SmallMBf16`).
+    - `checks_unowned_rows`: a tuned row whose kernels no segment of the path runs is
+      not declined at once but checked with this segment's `check_unowned_row`:
+      discarded where legacy discards it, and under AITER_BYPASS_TUNE_CONFIG ignored
+      where legacy keeps it, both then taking the default ranking; declined otherwise.
+      For a path whose legacy entry raises on the plans of those kernels, after its
+      discard checks (FHMoE).
 
     Plan parameters (declared for the tuner and the engine):
 
@@ -323,7 +335,8 @@ class Segment:
       the owned row, another may: a fused segment for a row its unfused fallback runs
       too), `check_row` (the row is discarded, as legacy discards it, with an optional
       warning), `declines_row` (migration only: the row goes back to the legacy code),
-      `row_params` (what the row sets besides the kernel names).
+      `row_params` (what the row sets besides the kernel names), `check_unowned_row`
+      (a row no segment of the path owns: see `checks_unowned_rows`).
     - Without a tuned row: `default_params(p)`, the `Params` it runs at, None where
       legacy runs it only from tuned rows (any `reach` but "ranked"). A stage 1's params
       also hold the plan's `block_m`, `ksplit` and `nt`, as legacy's default branches pick
@@ -344,8 +357,9 @@ class Segment:
       `output_aux`, which the resolver reads off the boundaries), `call_args(c)` the
       arguments taken from the call; `stage.Stage1.stage1_args` and
       `stage.Stage2.stage2_args` the arguments of a family's kernel,
-      `stage.Stage2.launch` the launch (`comm_fused.stage2_rs` runs the plan's stage 2
-      kernel through its runner).
+      `stage.Stage1.raw_input` the caller's activations as a stage 1 quantizing them
+      itself reads them, `stage.Stage2.launch` the launch (`comm_fused.stage2_rs`
+      runs the plan's stage 2 kernel through its runner).
     - Lifecycle, for stateful segments (`MoeEngine` calls them on the segments a plan
       lists in `BucketPlan.stateful`, each instance once): `workspace_bytes()` is the
       `MemoryNeed` that `prepare` will allocate, known before it does (the engine sums
@@ -355,8 +369,9 @@ class Segment:
       healthy group (collective); `abort()` frees this rank's state without
       communicating.
 
-    Read off specific segments, not declared here: `flat` (`sort.flat`), and
-    `out_buffer` and `split_out` (stage 1s that write GEMM2's input; `stage.Stage1`).
+    Read off specific segments, not declared here: `flat` (`sort.flat`), `post_reduce`
+    (`sort.post_reduce`), and `out_buffer` and `split_out` (stage 1s that write GEMM2's
+    input; `stage.Stage1`).
     """
 
     name: str = ""
@@ -364,6 +379,8 @@ class Segment:
     covers: tuple = (Op.SORT, Op.SORT)
     capabilities: tuple = ()
     reach: str = "ranked"
+    ahead_of_dispatch: bool = False
+    checks_unowned_rows: bool = False
     structure_params: frozenset = frozenset()
     rank_local_params: bool = False
     stateful: bool = False
@@ -474,6 +491,12 @@ class Segment:
 
     def declines_row(self, p: MoeProblem, row) -> str | None:
         """Why tuned `row` goes back to the legacy code for `p`, though owned, or None."""
+        return None
+
+    def check_unowned_row(self, p: MoeProblem, row) -> RowRejection | str | None:
+        """With `checks_unowned_rows`: what legacy does with tuned `row`, whose kernels
+        no segment of the path runs, for `p`: discards it (a `RowRejection`), raises
+        on it (why, a str) or keeps it (None)."""
         return None
 
     def stage2_kernel(self, p: MoeProblem, kernel_name1, kernel_name2) -> str:

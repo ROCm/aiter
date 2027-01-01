@@ -1191,8 +1191,8 @@ OPUS_H_D constexpr auto slice(C&& container, S&&.../*ss*/) { return container; }
 OPUS_D bf16_t fp32_to_bf16_rtn_asm(const float& x) {
     union { float f; u32_t i; } u = {x}; constexpr u32_t f32_nan = 0x7fff0000; constexpr u32_t round_bias = 0x7fff; u32x2_t check_nan; u32_t tmp;
     asm volatile("\nv_cmp_u_f32 %0, %2, %2 \nv_bfe_u32 %1, %2, 16, 1 \nv_add3_u32 %1, %2, %1, %3 \nv_cndmask_b32 %2, %1, %4, %0 \nv_lshrrev_b32 %2, 16, %2 \n"
-                 : "=s"(check_nan), "+v"(tmp), "+v"(u.f) : "v"(round_bias), "v"(f32_nan));
-    return bf16_t(u.i);
+                 : "=&s"(check_nan), "=&v"(tmp), "+v"(u.f) : "v"(round_bias), "v"(f32_nan));
+    return __builtin_bit_cast(bf16_t, static_cast<unsigned short>(u.i));
 }
 
 OPUS_D constexpr auto fp16_to_fp32(const fp16_t& x) { return static_cast<fp32_t>(x); }
@@ -1204,6 +1204,12 @@ OPUS_D constexpr unsigned short fp32_to_bf16_rtn_raw(float f)
     if(~bits & 0x7f800000) { bits += 0x7fff + ((bits >> 16) & 1); /* Round to nearest even */ }
     else if(bits & 0xffff) { bits |= 0x10000; /* Preserve signaling NaN */ }
     return static_cast<unsigned short>(bits >> 16);
+}
+
+OPUS_D constexpr unsigned short fp32_to_bf16_trunc_nan_raw(float f)
+{
+    u32_t z = __builtin_bit_cast(u32_t, f);
+    return static_cast<unsigned short>((z | (!(~z & 0x7f800000) && (z & 0xffff) ? 0x10000 : 0)) >> 16);
 }
 
 // Optimized software RNE, selected with rounding mode 5. Canonicalizes NaNs to 0x7fff.
@@ -1222,7 +1228,7 @@ OPUS_D constexpr auto fp32_to_bf16(const fp32_t& x, number<rm> = {}) { return st
 template<index_t rm = OPUS_FP32_to_BF16_DEFAULT> // 0:standard, 1:truncate_with_nan, 2:truncate, 3:standard asm, 4:rta_asm(round to nearest away), 5:optimized software RNE
 OPUS_D constexpr auto fp32_to_bf16(const fp32_t& x, number<rm> = {}) {
     if      constexpr (rm == 0) {return __builtin_bit_cast(bf16_t, fp32_to_bf16_rtn_raw(x)); }
-    else if constexpr (rm == 1) {u32_t z = __builtin_bit_cast(u32_t, x); return __builtin_bit_cast(bf16_t, static_cast<unsigned short>(z | (!(~z & 0x7f800000) && (z & 0xffff) ? 0x10000 : 0) >> 16)); }
+    else if constexpr (rm == 1) { return __builtin_bit_cast(bf16_t, fp32_to_bf16_trunc_nan_raw(x)); }
     else if constexpr (rm == 2) {u32_t z = __builtin_bit_cast(u32_t, x); return __builtin_bit_cast(bf16_t, static_cast<unsigned short>(z >> 16)); }
     else if constexpr (rm == 3) { return fp32_to_bf16_rtn_asm(x); }
     else if constexpr (rm == 5) { return __builtin_bit_cast(bf16_t, fp32_to_bf16_rtn_fast_raw(x)); }

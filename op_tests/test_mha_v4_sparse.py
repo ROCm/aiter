@@ -30,11 +30,13 @@ from aiter.jit.core import AITER_ROOT_DIR
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.mha_v4 import (
     MHA_V4_SOL_MODE,
+    MHA_V4_SOL_PREQUANTIZED_RECIPES,
     MHA_V4_SPARSE_MODE,
     AttentionFormat,
     AttentionPack,
     AttentionScaleMode,
     _resolve_raw_recipe,
+    _sol_prequantized_means,
     mha_v4,
     mha_v4_block_tile,
     mha_v4_block_tiles,
@@ -44,11 +46,14 @@ from aiter.ops.mha_v4 import (
     mha_v4_packed,
     mha_v4_ragged_kv,
     mha_v4_sol,
+    mha_v4_sol_prequantized,
     mha_v4_sparse_work_table,
     native_fp8_format,
     scale_modes_for_formats,
+    sol_prepare_pooled,
 )
 from aiter.ops.mha_v4_quant import (
+    MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
     MHA_V4_LOG2E,
     mha_v4_q_multiplier,
     mxfp4_k_view,
@@ -68,6 +73,11 @@ from aiter.ops.mha_v4_quant import (
     quantize_v_mxfp6_fp6_p,
     rotate_activation_hd128,
 )
+from aiter.ops.triton.attention.sol_tilt import (
+    sol_q_abs_max,
+    sol_tilt_planes,
+    sol_tilt_scaled_params,
+)
 from aiter.ops.triton.attention.utils import (
     SOL_ATTN_TS_KV,
     SOL_ATTN_TS_QO,
@@ -76,6 +86,7 @@ from aiter.ops.triton.attention.utils import (
     _sol_attn_block_mean,
     _sol_attn_block_variance,
     _sol_attn_pool_mx,
+    _sol_attn_pool_q,
     _sol_attn_pool_reuse_descale,
     block_attn_mask_to_ragged_lut,
     sol_prepare,
@@ -2136,11 +2147,12 @@ def _sol_attn_launch(
     sorted_dispatch=None,
     kv_range_tokens=0,
     jensen=False,
+    sol_tilt=None,
 ):
     """Launch the Sol-Attn row over a sol_prepare() plan, overriding tensors if asked.
 
     jensen passes the plan's mean_k_var (and its scale), so the plan must have been prepared with
-    k_variance=True.
+    k_variance=True. sol_tilt is passed through.
     """
     recipe = _FP8_SOL_ATTN_RECIPE if recipe is None else recipe
     block_tile = recipe.block_tile() if block_tile is None else block_tile
@@ -2172,6 +2184,7 @@ def _sol_attn_launch(
         mean_k_var=plan["mean_k_var"] if jensen else None,
         mean_k_var_scale=plan["mean_k_var_scale"] if jensen else None,
         v_pack=recipe.v_pack,
+        sol_tilt=sol_tilt,
     )
 
 
@@ -2734,6 +2747,183 @@ def test_mha_v4_sol_mxfp4_fills_both_pooled_scale_slots(beta):
         assert not torch.equal(baseline, perturbed), f"{slot} is not being read"
 
 
+def _sol_attn_structured_inputs(sequence, heads=2, seed=0, batch=1, gqa_ratio=1):
+    """BF16 Q/K/V whose attention concentrates near the diagonal, so routing has blocks to tell
+    apart: Q and K share a smooth positional trajectory, plus noise; V drifts smoothly. Q has
+    gqa_ratio heads per K/V head, each on its K/V head's trajectory.
+    """
+    torch.manual_seed(seed)
+    shape = (batch, sequence, heads, 128)
+    walk = torch.randn(shape, device="cuda").cumsum(dim=1)
+    direction = walk / walk.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    amplitude = 2.0 * 128**0.5
+    drift = 4.0 * torch.randn(shape, device="cuda").cumsum(dim=1) / sequence**0.5
+    q_mean = (amplitude * direction).repeat_interleave(gqa_ratio, dim=2)
+    return tuple(
+        (mean + torch.randn(mean.shape, device="cuda")).to(torch.bfloat16)
+        for mean in (q_mean, amplitude * direction, drift)
+    )
+
+
+# The rows mha_v4_sol_prequantized serves: every Sol-Attn row with an MX operand.
+_SOL_ATTN_PREQUANTIZED_RECIPES = [
+    r
+    for r in _SOL_ATTN_RECIPES
+    if r.id in ("mxfp4_fp6p", "mxfp6_fp6p", "f6f4_fp6p", "f6f8", "f8f6_fp6p")
+]
+
+
+def _prequantized(recipe, q, k, v):
+    """Q/K/V as Attention A2A's input hop delivers them for `recipe`'s row: codes and descales."""
+    q, k, v = recipe.quantize(q, k, v)
+    return q.quantized, k.quantized, v.quantized, q.descale, k.descale, v.descale
+
+
+def _means_from_codes(recipe, operands, tile_m, tile_n):
+    """The Q tile means and K/V block means mha_v4_sol_prequantized takes from `recipe`'s codes:
+    an MX operand's from the pooling kernel, an FP8 one's as stored."""
+    return _sol_prequantized_means(
+        *operands, recipe.qk_format, recipe.v_format, (tile_m, tile_n)
+    )
+
+
+def test_mha_v4_sol_prequantized_serves_every_row_with_an_mx_operand():
+    served = {
+        (r.qk_format, r.qk_format, r.v_format) for r in _SOL_ATTN_PREQUANTIZED_RECIPES
+    }
+    assert len(served) == 5
+    assert served <= set(MHA_V4_SOL_PREQUANTIZED_RECIPES)
+    fp8 = native_fp8_format()
+    placeholder = torch.empty(0)
+    with expect_raises(NotImplementedError, match="with an MX operand"):
+        mha_v4_sol_prequantized(*[placeholder] * 6, fp8, fp8, fp8)
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@parametrize("recipe", _sol_attn_recipe_params(_SOL_ATTN_PREQUANTIZED_RECIPES))
+@parametrize("sequence_k", [2048, 2048 - 37])
+def test_sol_prepare_pooled_on_the_sources_means_is_sol_prepare(recipe, sequence_k):
+    """Handed the means sol_prepare takes -- a packed operand's from its BF16 source, an FP8 one's
+    from its codes -- sol_prepare_pooled routes and packs exactly as sol_prepare does, so
+    mha_v4_sol_prequantized differs from the raw route only in where its means come from.
+    """
+    q, k, v = _sol_attn_structured_inputs(sequence_k)
+    tile_m, tile_n = recipe.block_tile()
+    q_op, k_op, v_op = recipe.quantize(q, k, v)
+    expected = recipe.prepare(q_op, k_op, v_op, beta=0.4, heads=2)
+    if recipe.packed_format is None:
+        q_mean = _sol_attn_pool_q(q_op.quantized, tile_m)
+        k_mean = _sol_attn_pool_reuse_descale(k_op.quantized, tile_n)
+    else:
+        q_mean = _sol_attn_pool_q(q, tile_m)
+        k_mean = _sol_attn_block_mean(k.float(), tile_n)
+    if recipe.v_packed is None:
+        v_mean = _sol_attn_pool_reuse_descale(v_op.quantized, tile_n)
+    else:
+        v_mean = _sol_attn_block_mean(v.float(), tile_n)
+    pooled = sol_prepare_pooled(
+        q_mean,
+        k_mean,
+        v_mean,
+        sequence_k,
+        0.4,
+        tile_m,
+        tile_n,
+        k_packed_format=recipe.packed_format,
+        v_packed_format=recipe.v_packed,
+        k_rotated=False,
+    )
+
+    def same(actual, wanted):
+        if actual is None or wanted is None:
+            return actual is None and wanted is None
+        if actual.element_size() == 1:
+            actual, wanted = actual.view(torch.uint8), wanted.view(torch.uint8)
+        return torch.equal(actual, wanted)
+
+    for name in (
+        "block_attn_mask",
+        "block_bitmap",
+        "lut_start",
+        "lut_count",
+        "mean_k_pooled" if recipe.packed_format else "mean_k",
+        "mean_v_pooled" if recipe.v_packed else "mean_v",
+        "mean_k_scale",
+        "mean_v_scale",
+    ):
+        assert same(pooled[name], expected[name]), name
+    # Overallocated: only the spans the LUT names are written.
+    used = int(expected["lut_count"].sum())
+    assert torch.equal(
+        pooled["kv_block_indices"][:used], expected["kv_block_indices"][:used]
+    )
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@parametrize("recipe", _sol_attn_recipe_params(_SOL_ATTN_PREQUANTIZED_RECIPES))
+@parametrize("beta, batch, gqa_ratio", [(0.4, 1, 1), (1.0, 1, 1), (0.4, 2, 2)])
+def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(
+    recipe, beta, batch, gqa_ratio
+):
+    """Routing and pooling on the codes instead of the BF16 inputs changes a few selections, the
+    means carrying the codes' rounding, but leaves the output as close to dense attention as
+    mha_v4_sol's. A block near the threshold can land either way, and at a high beta the outputs
+    can be several percent apart at the same distance from dense attention: at beta 1.0 other
+    input draws put the prequantized route at 0.95-1.06x of the raw route's error, beyond the
+    bound, so the batch 2 / GQA draw runs at the default beta, where the two agree."""
+    q, k, v = _sol_attn_structured_inputs(2048 - 37, batch=batch, gqa_ratio=gqa_ratio)
+    formats = (recipe.qk_format, recipe.qk_format, recipe.v_format)
+    operands = _prequantized(recipe, q, k, v)
+    raw = mha_v4_sol(q, k, v, *formats, beta=beta)
+    prequantized = mha_v4_sol_prequantized(*operands, *formats, beta=beta)
+    torch.cuda.synchronize()
+
+    def relative(actual, target):
+        return ((actual.float() - target.float()).norm() / target.float().norm()).item()
+
+    k_heads, v_heads = (x.repeat_interleave(gqa_ratio, dim=2) for x in (k, v))
+    reference = _reference(q, k_heads, v_heads)
+    assert torch.isfinite(prequantized).all()
+    assert relative(prequantized, reference) <= 1.02 * relative(raw, reference) + 1e-3
+
+    tile_m, tile_n = recipe.block_tile()
+    from_sources = recipe.prepare(
+        *recipe.quantize(q, k, v), beta=beta, heads=q.shape[2]
+    )
+    from_codes = sol_prepare_pooled(
+        *_means_from_codes(recipe, operands, tile_m, tile_n),
+        k.shape[1],
+        beta,
+        tile_m,
+        tile_n,
+        k_packed_format=recipe.packed_format,
+        v_packed_format=recipe.v_packed,
+    )
+    differ = from_codes["block_attn_mask"] != from_sources["block_attn_mask"]
+    assert differ.float().mean().item() < 0.02
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@parametrize("recipe", _sol_attn_recipe_params(_SOL_ATTN_PREQUANTIZED_RECIPES))
+def test_mha_v4_sol_prequantized_compiles_without_graph_breaks(recipe):
+    """The route traces as one graph, packed_kv_records' view of the K/V records included, and the
+    compiled graph gives the eager output, at a key length that ends inside a tile."""
+    operands = _prequantized(recipe, *_sol_attn_structured_inputs(2048 - 37))
+    formats = (recipe.qk_format, recipe.qk_format, recipe.v_format)
+
+    def call(*operands):
+        return mha_v4_sol_prequantized(*operands, *formats, beta=0.4)
+
+    explained = torch._dynamo.explain(call)(*operands)
+    assert explained.break_reasons == [], [
+        str(reason.reason) for reason in explained.break_reasons
+    ]
+    eager = call(*operands)
+    compiled = torch.compile(call, fullgraph=True)(*operands)
+    torch.cuda.synchronize()
+    assert torch.equal(eager, compiled)
+
+
 _SOL_ATTN_K_ONLY_POOLED_SCALE = next(
     r
     for r in _SOL_ATTN_RECIPES
@@ -2983,6 +3173,267 @@ def test_mha_v4_mx_scales_must_be_producer_contiguous(recipe, block_tile, mode):
             RuntimeError, match=f"MX {slot.upper()} descale must be contiguous"
         ):
             _mx_k_scale_launch(recipe, *launched.values(), plan, block_tile, mode)
+
+
+_SOL_ATTN_MXFP8 = next(r for r in _SOL_ATTN_RECIPES if r.id == "mxfp8")
+# 8 pooled rows leave most of the 128-row scale tile as padding; 128 fill it.
+_POOLED_K_SCALE_ROWS = [
+    param(8, id="padded-tile"),
+    param(SOL_ATTN_TS_KV, id="full-tile"),
+]
+
+
+def _mxfp8_64x64_plan(kv_blocks, compiled=False, heads=2):
+    """MXFP8 operands over kv_blocks 64-key blocks, and their sol_prepare plan at 64x64 with the
+    Jensen variance, traced under torch.compile if asked."""
+    recipe = _SOL_ATTN_MXFP8
+    operands = recipe.operands(sequence_k=kv_blocks * _MHA_V4_FINE_TILE[1], heads=heads)
+    args, kwargs = recipe.prepare_args(
+        *operands, block_tile=_MHA_V4_FINE_TILE, k_variance=True
+    )
+
+    def prepare():
+        return sol_prepare(*args, beta=0.4, num_heads=heads, **kwargs)
+
+    return operands, (torch.compile(prepare, fullgraph=True) if compiled else prepare)()
+
+
+def _mxfp8_64x64_tilt(operands, plan, rank):
+    """sol_tilt_planes' rank-`rank` planes over the plan, and the plan with their pooled tensors."""
+    q, k, v = operands
+
+    def dequantized(x):
+        scale = torch.exp2(x.descale.float() - 127).repeat_interleave(32, -1)
+        return (x.quantized.float() * scale).to(torch.bfloat16)
+
+    planes = sol_tilt_planes(
+        dequantized(k),
+        v.quantized,
+        sol_q_abs_max(dequantized(q), _MHA_V4_FINE_TILE[0]),
+        plan["mean_k"],
+        plan["mean_v"],
+        _SOL_ATTN_MXFP8.ref_softmax_scale,
+        rank,
+        _MHA_V4_FINE_TILE[1],
+        k_format="mxfp8",
+        v_format="e4m3",
+        v_descale=v.descale,
+        mean_k_scale=plan["mean_k_scale"],
+        mean_v_scale=plan["mean_v_scale"],
+    )
+    stacked = {
+        **plan,
+        **{key: getattr(planes, key) for key in ("mean_k", "mean_v")},
+        **{key: getattr(planes, key) for key in ("mean_k_scale", "mean_v_scale")},
+    }
+    return planes, stacked
+
+
+def _mxfp8_64x64_launch(operands, plan, planes=None, jensen=False, kv_range_tokens=0):
+    tilt = None
+    if planes is not None:
+        params = sol_tilt_scaled_params(planes, planes.k_scale_plane_stride)
+        tilt = (planes.rank, planes.k_plane_stride, params)
+    return _sol_attn_launch(
+        *operands,
+        plan,
+        recipe=_SOL_ATTN_MXFP8,
+        block_tile=_MHA_V4_FINE_TILE,
+        kv_range_tokens=kv_range_tokens,
+        jensen=jensen,
+        sol_tilt=tilt,
+    )
+
+
+@_requires_sol_row(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE)
+@parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@parametrize("kv_blocks", _POOLED_K_SCALE_ROWS)
+def test_mha_v4_mxfp8_sol_64x64_pooled_k_scales_carry_lookahead_rows(
+    kv_blocks, compiled
+):
+    """The 64x64 MXFP8 row reads its pooled K scales, and the Jensen variance's, past their last
+    128-row tile, as it reads K's own. So sol_prepare backs both with the zeroed lookahead rows
+    AITER's own K scales carry, under torch.compile too, and the launch takes them as they are.
+    """
+    operands, plan = _mxfp8_64x64_plan(kv_blocks, compiled)
+    out = _mxfp8_64x64_launch(operands, plan, jensen=True)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+
+    for name in ("mean_k_scale", "mean_k_var_scale"):
+        scale = plan[name]
+        assert scale.is_contiguous(), name
+        row_bytes = scale[0, 0].numel()
+        tile_rows = -(-scale.shape[1] // SOL_ATTN_TS_KV) * SOL_ATTN_TS_KV
+        padding = tile_rows - scale.shape[1] + MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
+        backed = padding * row_bytes
+        end = (scale.storage_offset() + scale.numel()) * scale.element_size()
+        tail = _uint8_storage(scale)[end:]
+        assert (
+            tail.numel() >= backed
+        ), f"{name}: {tail.numel()} of {backed} bytes backed"
+        assert not tail[:backed].any(), f"{name}: backing past its tile is not zeroed"
+
+
+@_requires_sol_row(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE)
+def test_mha_v4_mxfp8_sol_64x64_refuses_pooled_k_scales_without_lookahead_rows():
+    """A pooled K scale without the lookahead rows is refused rather than read past. A clone keeps
+    the values and drops the backing."""
+    operands, plan = _mxfp8_64x64_plan(SOL_ATTN_TS_KV)
+    for name in ("mean_k_scale", "mean_k_var_scale"):
+        bare = {**plan, name: plan[name].clone()}
+        with expect_raises(RuntimeError, match=f"{name} needs .* mapped bytes"):
+            _mxfp8_64x64_launch(operands, bare, jensen=True)
+
+
+@_requires_sol_row(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE)
+@parametrize("rank", [2, 8])
+@parametrize("kv_blocks", _POOLED_K_SCALE_ROWS)
+def test_mha_v4_mxfp8_sol_64x64_tilt_reads_its_k_scale_planes(kv_blocks, rank):
+    """With the tilt, mean_k_scale is plane 0 of sol_tilt_planes' stack, planes 1..rank a byte
+    stride behind it, and the row reads every plane. The launch passes the stack through as it is,
+    so the tilt moves the output, and stays finite, at every rank."""
+    operands, plan = _mxfp8_64x64_plan(kv_blocks)
+    planes, stacked = _mxfp8_64x64_tilt(operands, plan, rank)
+    plain = _mxfp8_64x64_launch(operands, stacked)
+    tilted = _mxfp8_64x64_launch(operands, stacked, planes)
+    torch.cuda.synchronize()
+    assert torch.isfinite(tilted).all()
+    assert not torch.equal(tilted, plain), "the tilt planes did not reach the row"
+
+
+class _DeviceBytes:
+    """A raw device range in the form torch.as_tensor takes."""
+
+    def __init__(self, pointer, nbytes):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (pointer, False),
+            "version": 2,
+        }
+
+
+def _hip_vmm_available():
+    try:
+        from aiter.jit.utils.hip_runtime import load_hip_runtime
+
+        return hasattr(load_hip_runtime(), "hipMemAddressReserve")
+    except (ImportError, OSError):
+        return False
+
+
+_END_OF_MAPPING_KEEP = []
+
+
+def _at_end_of_mapping(x, image_bytes):
+    """A copy of x's first image_bytes from its first element, ending at the last mapped byte of
+    a VMM mapping whose next granule is reserved and unmapped, so any read past it faults.
+    """
+    import ctypes
+
+    from aiter.dist.device_communicators import vmm_allocator as vmm
+    from aiter.jit.utils.hip_runtime import load_hip_runtime
+
+    hip = load_hip_runtime()
+    device = x.device.index or 0
+    granule = vmm._get_granularity(device)
+    size = -(-image_bytes // granule) * granule
+    physical, address = ctypes.c_void_p(), ctypes.c_void_p()
+    prop = vmm._make_prop(device)
+    vmm._check(hip.hipMemCreate(ctypes.byref(physical), size, ctypes.byref(prop), 0))
+    vmm._check(
+        hip.hipMemAddressReserve(
+            ctypes.byref(address), size + granule, granule, ctypes.c_void_p(0), 0
+        )
+    )
+    vmm._check(hip.hipMemMap(address, size, 0, physical, 0))
+    access = vmm._hipMemAccessDesc(vmm._DEVICE, device, vmm._READ_WRITE)
+    vmm._check(hip.hipMemSetAccess(address, size, ctypes.byref(access), 1))
+    # Left mapped: the child process exits after its last launch.
+    _END_OF_MAPPING_KEEP.append((physical, address))
+    source = torch.empty(0, dtype=torch.uint8, device=x.device)
+    source.set_(x.untyped_storage(), 0, (x.untyped_storage().nbytes(),))
+    start = x.storage_offset() * x.element_size()
+    placed = torch.as_tensor(
+        _DeviceBytes(address.value + size - image_bytes, image_bytes), device=x.device
+    )
+    placed.copy_(source[start : start + image_bytes])
+    out = torch.empty(0, dtype=x.dtype, device=x.device)
+    out.set_(placed.untyped_storage(), 0, x.shape, x.stride())
+    return out
+
+
+def _mxfp8_64x64_end_of_mapping_child(cases):
+    """For each (kv_blocks, kv_range_tokens) of cases, launch the 64x64 MXFP8 row with each pooled
+    K scale's whole allocation ending at the last mapped byte: sol_prepare's two with Jensen on,
+    then sol_tilt_planes' K-scale stack with the tilt. Prints `placed ...` before each launch, and
+    `done` after the last; a read past an allocation is a fault, which ends the process.
+    """
+    for kv_blocks, kv_range_tokens in cases:
+        operands, plan = _mxfp8_64x64_plan(kv_blocks)
+        planes, stacked = _mxfp8_64x64_tilt(operands, plan, rank=2)
+        launches = {
+            "mean_k_scale": (plan, None),
+            "mean_k_var_scale": (plan, None),
+            "tilt mean_k_scale": (stacked, planes),
+        }
+        for label, (tensors, tilt) in launches.items():
+            name = label.split()[-1]
+            launch = functools.partial(
+                _mxfp8_64x64_launch,
+                operands,
+                planes=tilt,
+                jensen=tilt is None,
+                kv_range_tokens=kv_range_tokens,
+            )
+            reference = launch(tensors)
+            torch.cuda.synchronize()
+            x = tensors[name]
+            whole = x.untyped_storage().nbytes() - x.storage_offset() * x.element_size()
+            print(
+                f"placed {label} at {kv_blocks} blocks, range {kv_range_tokens}",
+                flush=True,
+            )
+            out = launch({**tensors, name: _at_end_of_mapping(x, whole)})
+            torch.cuda.synchronize()
+            assert torch.equal(
+                out, reference
+            ), f"{label} changed the output where placed"
+    print("done", flush=True)
+
+
+@skipif(not _hip_vmm_available(), reason="HIP virtual memory management")
+@_requires_sol_row(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE)
+def test_mha_v4_mxfp8_sol_64x64_pooled_k_scale_reads_stay_in_their_allocation():
+    """The 64x64 MXFP8 row's pooled K-scale reads end inside what their producers allocate: each
+    allocation, placed whole at the end of a mapping, leaves the output as it was. A ragged, a
+    whole and a long last scale tile, and KV ranges where the row has them; a read past the
+    mapping faults, which ends the process, so the cases run in one child."""
+    cases = [
+        (8, 0),
+        (SOL_ATTN_TS_KV, 0),
+        (SOL_ATTN_TS_KV + 8, 0),
+        (8 * SOL_ATTN_TS_KV, 0),
+    ]
+    if _sol_attn_row_declares(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE, "kv_range"):
+        cases.append((SOL_ATTN_TS_KV, 32 * _MHA_V4_FINE_TILE[1]))
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child = (
+        "from op_tests.test_mha_v4_sparse import _mxfp8_64x64_end_of_mapping_child; "
+        f"_mxfp8_64x64_end_of_mapping_child({cases!r})"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    placed = [line for line in result.stdout.splitlines() if line.startswith("placed")]
+    assert (
+        result.returncode == 0 and "done" in result.stdout.splitlines()
+    ), f"stopped with {placed[-1:]} at the end of a mapping:\n{result.stderr[-3000:]}"
 
 
 def test_mha_v4_sol_rejects_recipes_without_a_manifest_row():

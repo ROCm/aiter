@@ -78,6 +78,16 @@ inline constexpr bool wide_decode_geometry(int64_t tokens,
     return min_rows && rows >= min_rows && tokens > 0 && tokens <= INT32_MAX &&
            prefix == tokens * 512 && extend == tokens * 128;
 }
+inline constexpr bool supports_raw_wide_decode(const FusedNormRopeAttnRopeCastArgs& a, bool apply_q_rope)
+{
+    return apply_q_rope &&
+           !a.q_norm && a.sink && !a.lse && !a.max_logits && !a.debug_out && a.prefix && a.extend &&
+           a.extend_indptr &&
+           wide_decode_geometry(a.tokens, a.prefix_capacity, a.extend_capacity, a.cache.num_rows,
+                                a.cache.data_row_stride, a.cache.scale_row_stride,
+                                a.extend_cache.data_row_stride, a.extend_cache.scale_row_stride);
+}
+
 inline constexpr int h64_staged_workers = 512;
 inline constexpr int h64_worklist_tail_capacity = 128;
 // Inclusive upper bound of each captured-T interval. The plan is chosen at
@@ -94,7 +104,7 @@ inline constexpr H64PlanRoute h64_plan_routes[] = {
     {640, 2, 512, H64Path::staged},     // 601..640
     {768, 1,   0, H64Path::ordered},    // 641..768
 };
-// make_items places one unsplit record per prefix query before any tail records.
+// The worklist places one unsplit record per prefix query before any tail records.
 static_assert([] {
     int first = 144;
     for(auto route : h64_plan_routes)
@@ -145,8 +155,17 @@ inline int fixed_words(int t)
     const int parts = fixed_parts(t), base = planned_tail_base(t, parts);
     return worklist_range_offset(t, t - base, parts) + 4 * t;
 }
+// An explicitly compact H32 workspace describes only the queries beyond the
+// last complete 256-CTA wave on MI355X. Full-size scratch retains ordinary split-KV.
+inline constexpr int h32_compact_tail_base(int tokens, int splits)
+{
+    return splits == 4 && tokens % 256 != 0 ? tokens - tokens % 256 : 0;
+}
 hipError_t launch_workers32(const FusedNormRopeAttnRopeCastArgs&, const int*, hipStream_t);
 struct FusedNormRopeAttnRopeCastParams;
+hipError_t launch_h32_wide(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
+hipError_t launch_h32_compact_tail(const FusedNormRopeAttnRopeCastParams&, int bulk, hipStream_t);
+hipError_t reduce_h32_compact_tail(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
 hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
 hipError_t prepare_fixed_plan(const int*, const int*, int*, int, hipStream_t);
 hipError_t launch_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
@@ -284,8 +303,23 @@ constexpr bool prefer_32head_tile(int tokens, int heads, int64_t capacity)
     return blocks >= 96 && blocks <= 128 && !has_capacity(tokens, capacity, 768);
 }
 
-constexpr bool prefer_h128_shared_kv(int tokens, int64_t capacity)
+constexpr bool prefer_h128_shared_kv(const FusedNormRopeAttnRopeCastArgs& a, bool apply_q_rope)
 {
+    if(a.heads != 128 || !apply_q_rope)
+        return false;
+    const int tokens = a.tokens;
+    // With Q normalization, one workgroup per query wins on these two full-CU
+    // grids with 512 compressed and 128 window slots per query.
+    if(a.q_norm)
+        return (tokens == 256 || tokens == 512) && a.prefix_capacity == tokens * 512 &&
+               a.extend_capacity == tokens * 128;
+
+    // Wide, output-only decode amortizes the shared loads even in the first
+    // half of the third 256-query band. Keep the 64-head tile on smaller pools.
+    if(tokens > 512 && tokens <= 640 && supports_raw_wide_decode(a, apply_q_rope))
+        return true;
+
+    const int64_t capacity = int64_t(a.prefix_capacity) + a.extend_capacity;
     // The latter half of each 256-token band amortizes the 8-wave CTA tail.
     // Larger grids amortize the shared-KV pipeline for raw BF16 Q.
     const bool token_band =

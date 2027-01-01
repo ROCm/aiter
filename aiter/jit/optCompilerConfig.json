@@ -261,6 +261,21 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_ar_2shot_rms_gfx1250": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/ar_2shot_rms_gfx1250_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/ar_2shot_rms_gfx1250.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-DENABLE_CK=0'"
+        ],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_custom_all_reduce_gfx1250": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/custom_all_reduce_gfx1250_pybind.cu'",
@@ -986,20 +1001,6 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
-    "module_norm": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/py_itfs_ck/norm_kernels.cu'",
-            "f'{AITER_CSRC_DIR}/pybind/norm_pybind.cu'"
-        ],
-        "flags_extra_cc": [],
-        "flags_extra_hip": [],
-        "extra_ldflags": "None",
-        "extra_include": [
-            "f'{CK_DIR}/example/ck_tile/02_layernorm2d'"
-        ],
-        "verbose": "False",
-        "blob_gen_cmd": "f'{CK_DIR}/example/ck_tile/02_layernorm2d/generate.py --api fwd --gen_blobs --working_path {{}}'"
-    },
     "module_pos_encoding": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/pos_encoding_pybind.cu'",
@@ -1297,6 +1298,32 @@
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/dsv4_rotate_quant_pybind.cu'",
             "f'{AITER_CSRC_DIR}/kernels/dsv4_rotate_quant.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_gemm_a8w8_bpreshuffle_fused_quant": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/gemm_a8w8_bpreshuffle_fused_quant_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/gemm_a8w8_bpreshuffle_fused_quant.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_dsv41_indexer_query": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/dsv41_indexer_query_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/dsv41_indexer_query.cu'"
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [],
@@ -1865,7 +1892,7 @@
         "verbose": "False",
         "hip_clang_path": "os.environ.get('MHA_HIP_CLANG_PATH')",
         "blob_gen_cmd": [
-            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd --receipt 600 --output_dir {{}}'"
+            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd --receipt 600 --output_dir {{}}{_ck_targets_flag()}'"
         ]
     },
     "module_mha_varlen_fwd": {
@@ -1892,8 +1919,8 @@
         "verbose": "False",
         "hip_clang_path": "os.environ.get('MHA_HIP_CLANG_PATH')",
         "blob_gen_cmd": [
-            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd --receipt 600 --output_dir {{}}'",
-            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd_splitkv --receipt 600 --output_dir {{}}'"
+            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd --receipt 600 --output_dir {{}}{_ck_targets_flag()}'",
+            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd_splitkv --receipt 600 --output_dir {{}}{_ck_targets_flag()}'"
         ]
     },
     "module_mha_batch_prefill": {
@@ -1997,7 +2024,7 @@
         "verbose": "False",
         "hip_clang_path": "os.environ.get('MHA_HIP_CLANG_PATH')",
         "blob_gen_cmd": [
-            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d bwd --receipt 600 --output_dir {{}}'",
+            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d bwd --receipt 600 --output_dir {{}}{_ck_targets_flag()}'",
             "f'{AITER_META_DIR}/hsa/codegen.py -m fmha_bwd --output_dir {{}}'"
         ]
     },
@@ -2021,7 +2048,7 @@
         "verbose": "False",
         "hip_clang_path": "os.environ.get('MHA_HIP_CLANG_PATH')",
         "blob_gen_cmd": [
-            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d bwd --receipt 600 --output_dir {{}}'",
+            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d bwd --receipt 600 --output_dir {{}}{_ck_targets_flag()}'",
             "f'{AITER_META_DIR}/hsa/codegen.py -m fmha_bwd --output_dir {{}}'"
         ]
     },
@@ -2046,8 +2073,8 @@
         "is_standalone": "False",
         "torch_exclude": "True",
         "blob_gen_cmd": [
-            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd --receipt 600 --output_dir {{}}'",
-            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd_splitkv --receipt 600 --output_dir {{}}'",
+            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd --receipt 600 --output_dir {{}}{_ck_targets_flag()}'",
+            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd_splitkv --receipt 600 --output_dir {{}}{_ck_targets_flag()}'",
             "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d batch_prefill --receipt 600 --output_dir {{}}'"
         ]
     },
@@ -2068,7 +2095,7 @@
         "is_standalone": "False",
         "torch_exclude": "True",
         "blob_gen_cmd": [
-            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d bwd --receipt 600 --output_dir {{}}'"
+            "f'{CK_DIR}/example/ck_tile/01_fmha/generate.py -d bwd --receipt 600 --output_dir {{}}{_ck_targets_flag()}'"
         ]
     },
     "module_rocsolgemm": {
@@ -2329,6 +2356,21 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_mega_mhc_rows_gfx942": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/mega_mhc_rows_gfx942_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/mega_mhc_rows_gfx942.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_mhc": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/mhc_pybind.cu'",
@@ -2389,6 +2431,44 @@
         "extra_include": [
             "f'{AITER_CSRC_DIR}/kernels/mha_native'"
         ],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_paged_prefill_gfx1201": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/paged_prefill_gfx1201_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/paged_prefill_gfx1201.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-O3'"
+        ],
+        "flags_extra_hip": [
+            "'-O3'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-mllvm -enable-post-misched=1'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_flash_attn_fwd_gfx1201": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/flash_attn_fwd_gfx1201_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/flash_attn_fwd_gfx1201.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-O3'"
+        ],
+        "flags_extra_hip": [
+            "'-O3'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-mllvm -enable-post-misched=1'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
         "verbose": "False",
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
