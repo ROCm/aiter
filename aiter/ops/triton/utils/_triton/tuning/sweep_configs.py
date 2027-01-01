@@ -196,11 +196,15 @@ def print_plan(plan_, shape):
     )
 
 
-def check_settings(out, args, cu_num=None):
+def check_settings(out, args, cu_num=None, paired=False):
     """Records can only be resumed when they were timed the same way, on the same CU count."""
     ready = [r for r in iter_records(out) if r["status"] == "ready"]
     if not ready:
         return
+    if any(r.get("paired", False) != paired for r in ready):
+        sys.exit(
+            f"{out} used different input layouts; use another --runs-dir or --fresh"
+        )
     recorded = (ready[0]["calls"], ready[0]["replays"], ready[0].get("cold_mb"))
     if recorded != (args.calls, args.replays, args.cold_mb):
         sys.exit(
@@ -452,7 +456,8 @@ def main(argv=None):
         out = results_path(args.runs_dir, plan_["arch"], backend, spec.name, shape)
         if args.fresh:
             discard(out)
-        check_settings(out, args, plan_.get("cu_num"))
+        paired = spec.time_both_layouts(backend, plan_["keys"])
+        check_settings(out, args, plan_.get("cu_num"), paired)
         print(f"  results: {out}", flush=True)
         candidates = [None] + plan_["configs"]  # None is the installed baseline
         sweep(spec, shape, backend, candidates, out, gpus, args)

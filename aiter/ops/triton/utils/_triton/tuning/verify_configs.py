@@ -7,7 +7,7 @@ import json
 import sys
 
 from _utils import add_shape_args, shape_from_args
-from harness import make_cold_copies, time_with_cuda_graph
+from harness import prepare_layouts, time_layouts
 from kernels import (
     check_backend,
     ensure_repo_on_path,
@@ -38,6 +38,7 @@ def main(argv=None):
     from aiter.ops.triton.utils._triton import arch_info
     from aiter.ops.triton.utils.config_utils import (
         get_config_cu_num,
+        load_config_json,
         resolve_config_dir,
     )
 
@@ -51,13 +52,21 @@ def main(argv=None):
     print(f"config: {json.dumps(config)}")
 
     call, inputs, _ = spec.setup(shape, backend)
-    copies = make_cold_copies(inputs, args.cold_mb)
-    median, low, high = time_with_cuda_graph(
-        call, None, copies, args.calls, args.replays
-    )
+    paired = False
+    if spec.token_major_key:
+        defaults = load_config_json(f"{config_dir}/DEFAULT.json")
+        paired = any(
+            spec.time_both_layouts(backend, entry)
+            for entry in defaults.values()
+            if isinstance(entry, dict)
+        )
+    layouts = prepare_layouts(spec, shape, backend, call, inputs, args.cold_mb, paired)
+    (median, low, high), times = time_layouts(layouts, None, args.calls, args.replays)
+    if times:
+        print(f"layout medians (us): {json.dumps(times)}")
     print(
         f"time: {median:.3f} us (min {low:.3f}, max {high:.3f}), {flops(shape) / median / 1e6:.1f} TFLOPS, "
-        f"{len(copies)} cold copies"
+        f"{len(layouts[0][1])} cold copies"
     )
     if args.expect_tuned and not is_tuned:
         print("expected a tuned config but the loader returned DEFAULT.json or 'any'")
