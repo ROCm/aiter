@@ -1612,6 +1612,31 @@ _FP8_CASES = _COMMON_CASES + [
         },
     ),
     ("mtp8-g8-page128", {"query_length": 8, "block_size": 128, "max_partitions": 7}),
+    # gfx1250 D128 page64 single tiles stage two pages per 128-token step,
+    # 32 tokens a wave, or on one-CTA grids such as this one four pages per
+    # 256-token step, a page a wave: lengths end inside each page and each
+    # wave's slice, and partitions start steps mid-sequence.
+    (
+        "page64-pair-tails",
+        {
+            "block_size": 64,
+            "lengths": (1, 31, 63, 64, 65, 97, 127, 129, 191, 193, 255, 257)
+            + (1000, 4097),
+            "max_partitions": 3,
+        },
+    ),
+    # A 4096-CTA grid stages page pairs through one buffer split between K
+    # and V.
+    (
+        "page64-wide-grid",
+        {
+            "kv_heads": 8,
+            "block_size": 64,
+            "lengths": (1, 63, 64, 65, 127, 129, 1000, 4097) * 2,
+            "max_partitions": 32,
+            "budget": 4096,
+        },
+    ),
 ]
 _BF16_CASES = _COMMON_CASES + [
     *_NONCAUSAL_CASES,
@@ -1909,6 +1934,23 @@ _PIPE_BASE = {
 }
 _NHD_BASE = {**_PIPE_BASE, "layout": "nhd"}
 _PIPE_CASES = [
+    # gfx1250 per-tensor FP8 D128 page64 pairs: a 768-CTA grid (16 rows x 12
+    # slots x 4 KV heads, three CTAs per CU) keeps double-buffered 128-token
+    # pairs, which smaller grids replace with four-page steps.
+    (
+        "fp8-page64-pair-grid",
+        {
+            "kv_dtype": "fp8",
+            "scale_mode": "per-tensor",
+            "trans_v": True,
+            "kv_heads": 4,
+            "block_size": 64,
+            "lengths": (1, 31, 63, 64, 65, 97, 127, 129, 255, 257, 1000, 4097)
+            + (4097, 2049, 513, 129),
+            "max_partitions": 12,
+            "budget": 768,
+        },
+    ),
     # At GQA 8, query length q gives 8 * q rows: one M-tile at 1 and 2 (1 pads
     # it), two at 3 and 4 (3 pads the second). Lengths put some row's causal
     # edge on a page or tile boundary, and lengths below q leave rows empty.
