@@ -62,6 +62,16 @@ WORKGROUPS_PER_CU = 4
 _TUNED = os.environ.get("AITER_M3_DECODE_INDEXER_TUNED", "1") != "0"
 _SCORE_TAIL = _TUNED
 _SELECT_TUNED = {"cut_rank": True, "compact": True} if _TUNED else {}
+# AITER_M3_SCORE_PLAN_WG_PER_CU=k (read at import, default 0: off): the scorer
+# cuts its splits for k workgroups a CU -- one dispatch round -- whenever the
+# split stays within the window; the grid stays score_programs(), sized for the
+# worst-case lengths, and its workgroups past the last split exit. At 26
+# requests x 145K (8192-block plane) the 1,696-workgroup grid gives 1,638 splits
+# of 18 blocks: 102 more than the 1,536 the CUs hold (6 a CU, LDS-bound), run
+# as a second round. The same blocks a split, the same math a block: the same
+# scores. The plan-reading layers (``score_plan_write=False``) read the records
+# and are unchanged.
+_PLAN_WG_PER_CU = int(os.environ.get("AITER_M3_SCORE_PLAN_WG_PER_CU", "0"))
 
 
 def _score_xcds() -> int:
@@ -236,13 +246,15 @@ def _launch_score(
             "score_plan: [score_programs(batch, blocks), PLAN_WORDS] int32 on the query's GPU"
         )
     x = _score_xcds()
+    plan_mode = 0 if plan is None else (1 if plan_write else 2)
     launch(
         compile_index_score_decode_nvfp4(
             heads=idx_q.shape[1],
             query_len=max_query_len,
             xcds=x if x > 1 else 0,
             tail=_SCORE_TAIL,
-            plan_mode=0 if plan is None else (1 if plan_write else 2),
+            plan_mode=plan_mode,
+            plan_groups=_PLAN_WG_PER_CU * get_cu_num() if plan_mode != 2 else 0,
         ),
         idx_q.device,
         ptr_arg(idx_q, fx.BFloat16),
