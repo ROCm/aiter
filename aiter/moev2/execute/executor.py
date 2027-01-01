@@ -12,21 +12,24 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
-import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.moe_limits import normalize_swiglu_limit
+from aiter.ops.moe_limits import kernel_swiglu_limit
 
 from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
-from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
+from ..segments.flydsl import (
+    _a16w4_flydsl_route,
+    _a16w4_route_takes_bias,
+    _a16w4_w1_layout_unsupported,
+)
 from ..segments.mxmoe import _is_mxfp4_inline_sort
 from ..shapes import _is_row_major_2d, get_inter_dim
 from .metadata import MOEMetadata
@@ -64,8 +67,10 @@ class Call:
 @dataclass(frozen=True)
 class Derived:
     """The part of `prologue` that reads only what `call_cache.signature` keys, so the
-    calls of one signature share it. `swiglu_limit`: the normalized SiLU limit the call
-    runs with, None where it keeps its own."""
+    calls of one signature share it. `swiglu_limit`: the limit the call runs with,
+    `moe_limits.kernel_swiglu_limit` of the caller's (a Swiglu one of None or 0 is 7.0,
+    a SiLU one of 0 or inf is None, any other activation's is None; a g1u0 call does
+    not clamp)."""
 
     activation: ActivationType
     swiglu_limit: float | None
@@ -83,15 +88,6 @@ class Derived:
 def derive(call, quant_remap) -> Derived:
     """The validation and derived values of `prologue` that read only keyed parts."""
     activation = ActivationType(call["activation"])
-    swiglu_limit = call["swiglu_limit"]
-    normalized = None
-    if (
-        activation == ActivationType.Silu
-        and swiglu_limit is not None
-        and swiglu_limit != 0
-        and swiglu_limit != math.inf
-    ):
-        normalized = normalize_swiglu_limit(swiglu_limit)
     quant_type = QuantType(call["quant_type"])
     gate_mode = GateMode(call["gate_mode"])
     block_size_M = call["block_size_M"]
@@ -106,6 +102,7 @@ def derive(call, quant_remap) -> Derived:
         inter_dim * 2,
     ], f"Invalid MoE weight: {w1.shape=} {w2.shape=}"
     isG1U1 = inter_dim != w1.shape[1]
+    swiglu_limit = kernel_swiglu_limit(activation, call["swiglu_limit"], isG1U1)
     dtype = call["hidden_states"].dtype if call["dtype"] is None else call["dtype"]
     assert dtype in [
         dtypes.fp16,
@@ -113,7 +110,7 @@ def derive(call, quant_remap) -> Derived:
     ], f"Fused_moe unsupported out dtype: {dtype}"
     return Derived(
         activation,
-        normalized,
+        swiglu_limit,
         quant_remap.get(quant_type, quant_type),
         gate_mode,
         block_size_M,
@@ -137,8 +134,7 @@ def prologue(call, quant_remap, *, prepare=True, derived=None) -> Call:
     """
     if derived is None:
         derived = derive(call, quant_remap)
-    if derived.swiglu_limit is not None:
-        call = {**call, "swiglu_limit": derived.swiglu_limit}
+    call = {**call, "swiglu_limit": derived.swiglu_limit}
     hidden_states = call["hidden_states"]
     M = call["topk_ids"].shape[0]
     if (
@@ -190,8 +186,7 @@ class Run:
     `block_size_M`: the caller's, else the plan's. `stage2_args`: what stage 1 took
     for stage 2 (`segments.stage`). `done`: set by a segment that has the answer early
     (a zero-token call, after the sort); the walk stops there. Before the first
-    segment, `c` may be replaced (a contiguous input); a segment may replace `metadata`
-    (`prequant`)."""
+    segment, `c` may be replaced (a contiguous input)."""
 
     c: Call
     metadata: MOEMetadata
@@ -279,48 +274,55 @@ def _check_written(plan, i, before, after, done=False):
 
 def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     """Why legacy `_fused_moe_impl` raises NotImplementedError for an a16w4 call (bf16
-    activations into MXFP4 weights, SiTUv2 or Swiglu re-routed to FlyDSL) before the
+    activations into MXFP4 weights: a FlyDSL route of `_a16w4_flydsl_route`) before the
     dispatch, or None."""
     w1, w2 = c["w1"], c["w2"]
-    is_situv2 = (
-        c.quant_type == QuantType.per_1x32
-        and w1.dtype == dtypes.fp4x2
-        and q_dtype_a == dtypes.bf16
-        and c.activation == ActivationType.Situv2
+    route = _a16w4_flydsl_route(
+        model_dim=c.model_dim,
+        inter_dim=c.inter_dim,
+        dtype=c.dtype,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=w1.dtype,
+        q_type=c.quant_type,
+        activation=c.activation,
+        is_shuffled=getattr(w1, "is_shuffled", False)
+        and getattr(w2, "is_shuffled", False),
+        use_g1u1=c.isG1U1,
+        doweight_stage1=c["doweight_stage1"],
+        gate_mode=c.gate_mode,
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        is_ep=c["expert_mask"] is not None,
     )
-    is_swiglu_rerouted = (
-        c.inter_dim % 256 != 0
-        and q_dtype_a == dtypes.bf16
-        and _can_reroute_mxfp4_to_flydsl(
-            model_dim=c.model_dim,
-            inter_dim=c.inter_dim,
-            dtype=c.dtype,
-            q_dtype_a=q_dtype_a,
-            q_dtype_w=w1.dtype,
-            q_type=c.quant_type,
-            activation=c.activation,
-            is_shuffled=getattr(w1, "is_shuffled", False)
-            and getattr(w2, "is_shuffled", False),
-            use_g1u1=c.isG1U1,
-            doweight_stage1=c["doweight_stage1"],
-            gate_mode=c.gate_mode,
-            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-        )
-    )
-    if not (is_situv2 or is_swiglu_rerouted):
+    if route is None:
         return None
+    arch = get_gfx_runtime()
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
+    layout_why = (
+        _a16w4_w1_layout_unsupported(
+            c.activation,
+            c.gate_mode,
+            getattr(w1, "gate_up_interleave", None),
+            getattr(c["w1_scale"], "gate_up_interleave", None),
+        )
+        if route == "SiTUv2"
+        else None
+    )
     for bad, why in (
         (
-            get_gfx() not in ("gfx942", "gfx950"),
-            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={get_gfx()!r})",
+            arch not in ("gfx942", "gfx950"),
+            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
         ),
-        (c["bias1"] is not None or c["bias2"] is not None, "per-expert bias"),
+        (
+            (c["bias1"] is not None or c["bias2"] is not None)
+            and not _a16w4_route_takes_bias(route, arch, c.gate_mode),
+            "per-expert bias",
+        ),
         (c["expert_mask"] is not None, "expert-parallel masking"),
         (
             not (is_shuffled and c.isG1U1 and not c["doweight_stage1"]),
             "non-preshuffled / non-g1u1 weights or doweight_stage1=True",
         ),
+        (layout_why is not None, layout_why),
     ):
         if bad:
             return why

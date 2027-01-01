@@ -171,8 +171,7 @@ def bench_fn(
             fn_kwargs = {"activation": activation}
             if y is not None:
                 # The fused kernels add to a given y by default; overwrite it, so
-                # that every timed call computes the result (with a zero fill of y
-                # when the config has more than one program along N).
+                # that every timed call computes the result.
                 fn_kwargs.update(y=y, accumulate=False)
             if b_up is not None:
                 fn_kwargs.update(b_up=b_up, b_down=b_down)

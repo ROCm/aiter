@@ -10,7 +10,8 @@ weights.
 FHMoE requires gfx950, SiLU, per-1x32 quantization, contiguous preshuffled
 weights/scales, all four shared tensors, and a dummy final routed row identified
 by ``shared_expert_id == E - 1``. Expert bias and expert-mask dispatch are not
-supported.
+supported. ``swiglu_limit`` reads as in ``fused_moe``: for SiLU, a positive finite
+value clamps and None, 0 and inf do not.
 
 MXFP8/FP8 rows in ``tuned_fhmoe.csv`` are selected from request geometry,
 dtypes, padding, and gate layout; model identity is not inferred.
@@ -27,6 +28,7 @@ from dataclasses import replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
+from aiter.aot.flydsl.call_warm_up import MOE_REPLAY, replayed_entry
 from aiter.fhmoe_contract import (
     FHMOE_BUFFER_MAX_BYTES,
 )
@@ -638,6 +640,14 @@ def _fhmoe_impl(
 
 
 @torch_compile_guard(gen_fake=fhmoe_fake)
+# As fused_moe_op: the entry of the op's real execution, for torch.compile.
+@replayed_entry(
+    "fhmoe_op",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    outermost=True,
+    **MOE_REPLAY,
+)
 def fhmoe_(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,

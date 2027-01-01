@@ -32,12 +32,20 @@ DT_<q>_<k>_<v>, e.g. DT_fp8_nvfp4_fp8 or DT_fp8_nvfp4_fp4pt, then that same chai
 SW is the keys a row can see, min(window, max_seqlen_k), and 0 with no window:
 SW_GEQ_<n> targets a window size, a bare SW matches any window, and a table
 may not mix SW_LEQ and SW_GEQ keys.
+KV (Triton only) bounds the KV rows a call reads, num_seqs * max_seqlen_k * KV
+heads: the work a split-KV launch can spread over the GPU.
+DV (Triton only) is the V head size. D is the wider of the Q/K and V heads, so
+D_EQ_192.DV_EQ_128 matches only Q/K head 192 with V head 128.
 
 A section with no axes, like reduce above, is just a config.
 
 Tile size and number of splits (segments) are derived from the following parameters:
 TILE_SIZE_MIN/MAX, and MIN_SEGMENTS/MAX_SEGMENTS/SEGMENTS_PER_CU, plus MFMA_DIM
 and the SPLIT_MIN_* floors; see compute_segment_params.
+SPLIT_PROGRAMS_PER_CU in a kv_split entry splits KV by each sequence's real length
+(bf16 Q, head size 64, up to 4 query heads per KV head). The split also needs
+its other SPLIT_* keys in the kv_split, attn_3d and reduce entries; see
+_length_aware_split.
 """
 
 import copy
@@ -56,7 +64,7 @@ from aiter.ops.triton.utils.config_utils import (
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 _CONFIG_NAME = "UNIFIED-ATTENTION"
-_OPS = ("attn_2d", "attn_3d", "reduce", "kv_split")
+_OPS = ("attn_2d", "attn_2d_deterministic", "attn_3d", "reduce", "kv_split")
 
 # Groups of RDNA GPUs have similar hardware. Use the same config file until further investigation shows they diverge.
 _ARCH_ALIAS = {
@@ -73,6 +81,8 @@ _AXIS_KIND = {
     "BS": "num",  # block_size, the KV page size
     "SW": "opt_num",  # keys a row can see, 0 when off; bare SW = any window
     "SKLT": "bool",  # max_seqlen_k < 2048
+    "KV": "num",  # Triton only: num_seqs * max_seqlen_k * KV heads
+    "DV": "num",  # Triton only: head_size_v, the V head size
     "SHUF": "bool",  # shuffled_kv_cache
     "DT": "enum",  # (q dtype tag, K cache dtype tag[, V cache dtype tag when it differs])
     # 2d programs per CU, rounded up to a power of 2, so P bounds must be powers of 2
@@ -217,6 +227,7 @@ def compute_segment_params(config: dict, params) -> dict:
         return config
     small_split_max = config.pop("SMALL_SPLIT_MAX", None)
     per_cu = config.pop("SEGMENTS_PER_CU")
+    split_per_cu = config.pop("SPLIT_SEGMENTS_PER_CU", None)
     lo = config.pop("MIN_SEGMENTS", 1)
     cap = config.pop("MAX_SEGMENTS", None)
     tile_lo = config.pop("SEGMENT_TILE_MIN", 1)
@@ -224,6 +235,7 @@ def compute_segment_params(config: dict, params) -> dict:
     mfma_dim = config.pop("MFMA_DIM", None)
     min_tiles = config.pop("SPLIT_MIN_TILES", 0)
     min_share = config.pop("SPLIT_MIN_SHARE", 0)
+    min_fill = config.pop("SPLIT_MIN_FILL", 0)
     fit_budget = config.pop("SPLIT_FIT_BUDGET", False)
     seqs_per_tile = config.pop("SPLIT_SEQS_PER_TILE", 0)
 
@@ -240,22 +252,28 @@ def compute_segment_params(config: dict, params) -> dict:
     if cap is not None:
         limit = min(cap, limit)
 
-    budget = params.num_sms * per_cu
-    prgms = max(1, params.num_2d_prgms)
-    # this is specific to gfx950 gluon as the num waves depends on mfma dim there
-    if mfma_dim:
-        num_waves = max(
-            1, triton.next_power_of_2(params.num_queries_per_kv) // mfma_dim
-        )
-        budget //= num_waves
-    share = triton.cdiv(budget, prgms)
-    if fit_budget:
-        share = 1 << ((budget // prgms).bit_length() - 1) if budget >= prgms else 0
-    if limit <= min_tiles or share < min_share or too_many_seqs:
-        segments = 1
-    else:
+    def num_segments(per_cu):
+        budget = params.num_sms * per_cu
+        prgms = max(1, params.num_2d_prgms)
+        # this is specific to gfx950 gluon as the num waves depends on mfma dim there
+        if mfma_dim:
+            num_waves = max(
+                1, triton.next_power_of_2(params.num_queries_per_kv) // mfma_dim
+            )
+            budget //= num_waves
+        share = triton.cdiv(budget, prgms)
+        if fit_budget:
+            share = 1 << ((budget // prgms).bit_length() - 1) if budget >= prgms else 0
+        too_full = budget < min_fill * prgms
+        if limit <= min_tiles or share < min_share or too_full or too_many_seqs:
+            return 1
         claim = max(min(lo, limit), min(limit, max(1, share)))
-        segments = triton.next_power_of_2(claim)
+        return triton.next_power_of_2(claim)
+
+    segments = num_segments(per_cu)
+    if split_per_cu is not None:
+        # the length-aware split's cap; NUM_SEGMENTS stays the uniform split
+        config["SPLIT_NUM_SEGMENTS"] = num_segments(split_per_cu)
     if small_split_max is None:
         config["NUM_SEGMENTS"] = segments
     elif segments <= min(small_split_max, limit):
@@ -338,6 +356,17 @@ def _prefill_axes(params) -> tuple:
     )
 
 
+def _extra_axes(op: str, params, backend: str) -> tuple:
+    if backend == "gluon":
+        return _prefill_axes(params) if op == "attn_2d" else ()
+    kv_rows = (
+        getattr(params, "num_seqs", 0)
+        * params.max_seqlen_k
+        * getattr(params, "num_kv_heads", 0)
+    )
+    return (("KV", kv_rows), ("DV", params.head_size_v))
+
+
 def _programs_per_cu(params) -> int:
     return triton.next_power_of_2(triton.cdiv(params.num_2d_prgms, params.num_sms))
 
@@ -416,7 +445,7 @@ def get_unified_attention_config(
     """Load the config for one op.
 
     Args:
-        op: attn_2d | attn_3d | reduce | kv_split.
+        op: attn_2d | attn_2d_deterministic | attn_3d | reduce | kv_split.
         params: the _UAParams for this call; every axis is read from it.
         backend: "triton" or "gluon". The two take disjoint config
             params, so a config from the wrong backend is not usable.
@@ -442,9 +471,7 @@ def get_unified_attention_config(
         arch,
         params.num_queries_per_kv,
         v_cache_dtype=getattr(params, "v_cache_dtype", None),
-        extra_axes=(
-            _prefill_axes(params) if op == "attn_2d" and backend == "gluon" else ()
-        ),
+        extra_axes=_extra_axes(op, params, backend),
     )
     # NUM_SEGMENTS is derived out here rather than in the cached lookup: it
     # reads the launch's program count, which is not part of the cache key.
@@ -466,9 +493,7 @@ def explain(op: str, params, backend: str = "triton", arch: str | None = None) -
         _programs_per_cu(params),
         params.num_queries_per_kv,
         v_dtype=getattr(params, "v_cache_dtype", None),
-        extra_axes=(
-            _prefill_axes(params) if op == "attn_2d" and backend == "gluon" else ()
-        ),
+        extra_axes=_extra_axes(op, params, backend),
     )
     key, config = _lookup(table, axes, values)
     derived = compute_segment_params(
