@@ -269,3 +269,108 @@ def test_op(
     if not is_x_blockscale and fused_quant:
         tri_y = (tri_y.float() * quant_static_scale).to(ref_y.dtype)
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
+
+
+@pytest.mark.parametrize(
+    "m, n, k, n_expts_tot, n_expts_act",
+    [
+        (16, 256, 256, 8, 2),
+        (4, 300, 256, 8, 2),
+    ],
+)
+@pytest.mark.parametrize("w_blockscale_n", [1, 128])
+@pytest.mark.parametrize("per_row_x_scale", [False, True])
+@pytest.mark.parametrize("apply_swiglu", [False, True])
+@pytest.mark.parametrize("do_gather, do_scatter", [(False, False), (True, True)])
+def test_w_blockscale_n_int8(
+    m,
+    n,
+    k,
+    n_expts_tot,
+    n_expts_act,
+    w_blockscale_n,
+    per_row_x_scale,
+    apply_swiglu,
+    do_gather,
+    do_scatter,
+    device="cuda",
+):
+    torch.manual_seed(0)
+    m, rdata, gindx, sindx = init_routing_data(
+        m, n_expts_tot, n_expts_act, do_gather, do_scatter, device=device
+    )
+    in_m = m * (n_expts_act if gindx is None else 1)
+    x_tri = torch.randint(-8, 8, (in_m, k), dtype=torch.int8, device=device)
+    w_tri = torch.randint(-8, 8, (n_expts_tot, k, n), dtype=torch.int8, device=device)
+    scale_m = (in_m + 127) // 128
+    scale_k = (k + 127) // 128
+    scale_n = (n + w_blockscale_n - 1) // w_blockscale_n
+    x_scales_tri = (
+        torch.rand((in_m if per_row_x_scale else scale_m, scale_k), device=device) * 0.1
+        + 0.01
+    )
+    w_scales_tri = (
+        torch.rand((n_expts_tot, scale_k, scale_n), device=device) * 0.1 + 0.01
+    )
+
+    x_ref = dequant_x_blockscale(
+        x_tri, x_scales_tri, per_row_x_scale, (128, 128, 128)
+    ).to(torch.float32)
+    w_ref = dequant_w_blockscale(w_tri, w_scales_tri, (128, w_blockscale_n, 128)).to(
+        torch.float32
+    )
+    ref_y = moe_gemm_torch(
+        x_ref, w_ref, None, rdata, gindx, sindx, None, apply_swiglu
+    ).to(torch.bfloat16)
+
+    tri_y = moe_gemm_a8w8_blockscale(
+        x_tri,
+        w_tri,
+        x_scales_tri,
+        w_scales_tri,
+        routing_data=rdata,
+        gather_indx=gindx,
+        scatter_indx=sindx,
+        out_dtype=torch.bfloat16,
+        apply_swiglu=apply_swiglu,
+        per_row_x_scale=per_row_x_scale,
+        w_blockscale_n=w_blockscale_n,
+    )
+    assert_close(ref_y, tri_y, maxtol=2e-1, rmstol=4e-2)
+
+
+@pytest.mark.parametrize("bad_w_blockscale_n", [0, -1, True])
+def test_w_blockscale_n_validation_bad_value(bad_w_blockscale_n, device="cuda"):
+    _m, rdata, _, _ = init_routing_data(4, 4, 2, False, False, device=device)
+    x = torch.zeros((8, 128), dtype=torch.int8, device=device)
+    w = torch.zeros((4, 128, 128), dtype=torch.int8, device=device)
+    x_scales = torch.ones((1, 1), dtype=torch.float32, device=device)
+    w_scales = torch.ones((4, 1, 1), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="w_blockscale_n"):
+        moe_gemm_a8w8_blockscale(
+            x,
+            w,
+            x_scales,
+            w_scales,
+            routing_data=rdata,
+            out_dtype=torch.bfloat16,
+            w_blockscale_n=bad_w_blockscale_n,
+        )
+
+
+def test_w_blockscale_n_validation_shape_mismatch(device="cuda"):
+    _m, rdata, _, _ = init_routing_data(4, 4, 2, False, False, device=device)
+    x = torch.zeros((8, 128), dtype=torch.int8, device=device)
+    w = torch.zeros((4, 128, 256), dtype=torch.int8, device=device)
+    x_scales = torch.ones((1, 1), dtype=torch.float32, device=device)
+    w_scales = torch.ones((4, 1, 2), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="w_block_scales"):
+        moe_gemm_a8w8_blockscale(
+            x,
+            w,
+            x_scales,
+            w_scales,
+            routing_data=rdata,
+            out_dtype=torch.bfloat16,
+            w_blockscale_n=1,
+        )
