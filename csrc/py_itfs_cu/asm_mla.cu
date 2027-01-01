@@ -607,6 +607,13 @@ MlaAsmDecodeCfg mla_asm_decode_config(const std::string& arch_id,
             c.reason = ": unsupport Q dtype";
             return c;
         }
+        // The gfx950 kernels ignore s_log2_plen; see mla_decode_stage1_asm_fwd.
+        if(arch_id == "gfx950" && page_size != 1)
+        {
+            c.status = MlaAsmStatus::RemapReject;
+            c.reason = ": gfx950 asm MLA supports only page_size 1";
+            return c;
+        }
         c = mla_asm_decode_remap(arch_id,
                                  q_type,
                                  kv_type,
@@ -1351,6 +1358,13 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     }
 
     AITER_CHECK(kv_shuffled == 0, __func__, ": kv_shuffled requires gfx1250");
+    // The gfx950 asm MLA kernels ignore s_log2_plen: each KV token is read at its
+    // kv_page_indices entry times the page stride, so only page_size 1 reads the right rows.
+    AITER_CHECK(arch_id != "gfx950" || page_size == 1,
+                __func__,
+                ": gfx950 asm MLA supports only page_size 1 (one token per kv_page_indices entry), "
+                "got page_size ",
+                page_size);
 
     int stride_Q       = Q->stride(0) * Q->element_size() * max_seqlen_q;
     int stride_Page    = KV->stride(0) * KV->element_size();
@@ -1520,7 +1534,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                               persistent,
                               causal != 0,
                               lse != nullptr,
-                              g_kv_indptr != nullptr && g_kv_indptr->data_ptr() != nullptr);
+                              g_kv_indptr != nullptr && g_kv_indptr->data_ptr() != nullptr,
+                              false,
+                              page_size);
     AITER_CHECK(dcfg.status != MlaAsmStatus::RemapReject, __func__, dcfg.reason);
     AITER_CHECK(
         dcfg.max_q_x_kv_split == 0 || kv_split == 1 ||
@@ -1819,6 +1835,12 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         AITER_CHECK(false, __func__, ": unsupport KV dtype:", AiterDtype_to_str(kv_dtype));
 
     std::string arch_id = get_gpu_arch();
+    // As in mla_decode_stage1_asm_fwd: the gfx950 kernels ignore s_log2_plen.
+    AITER_CHECK(arch_id != "gfx950" || page_size == 1,
+                __func__,
+                ": gfx950 asm MLA supports only page_size 1 (one token per kv_page_indices entry), "
+                "got page_size ",
+                page_size);
     CFG* config_map = &cfg_mla_asm;
     static SynchronizedCache<std::string_view, AiterAsmKernel> impl_ptr_map;
     
