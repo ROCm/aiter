@@ -447,6 +447,29 @@ def test_fused_add_layernorm_row_strides(M=4, N=64, eps=1e-5):
     torch.testing.assert_close(out, y_torch, atol=1e-5, rtol=1e-5)
 
 
+def test_fused_add_layernorm_rounded_residual(M=8192, N=1000, eps=1e-5):
+    """fp32 inputs and an fp16 residual_out: out is what the stored sum gives.
+
+    Repeated, as a load of residual_out that does not wait for another warp's
+    store is only wrong in some launches.
+    """
+    torch.manual_seed(0)
+    x, res_in = (torch.randn(M, N, device="cuda") for _ in range(2))
+    w, b = (torch.rand(N, device="cuda") for _ in range(2))
+    total = x + res_in
+    stored = total.half()
+    centered = stored - total.mean(-1, keepdim=True)
+    var = centered.square().mean(-1, keepdim=True)
+    expected = centered * torch.rsqrt(var + eps) * w + b
+
+    out = torch.empty_like(x)
+    for _ in range(50):
+        res_out = torch.full_like(stored, 200.0)
+        layernorm2d_fwd_with_add(out, x, res_in, res_out, w, b, eps)
+        torch.testing.assert_close(res_out, stored, atol=0, rtol=0)
+        torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
+
+
 @pytest.mark.parametrize("quant", ["smoothquant", "dynamicquant"])
 def test_fused_add_layernorm_quant_row_strides(quant, M=4, N=64, eps=1e-5):
     # Same as test_fused_add_layernorm_row_strides, for the quantized kernel.
