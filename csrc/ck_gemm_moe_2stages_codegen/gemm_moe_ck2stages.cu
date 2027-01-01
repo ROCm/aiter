@@ -4,6 +4,7 @@
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include "gemm_moe_ck2stages_lookup.h"
+#include "gemm_moe_ck2stages_padk_lookup.h"
 #include "gemm_moe_ck2stages.h"
 #include "ck2stages_moe_stage1_heuristic_dispatch.hpp"
 #include "ck2stages_moe_stage2_heuristic_dispatch.hpp"
@@ -11,6 +12,7 @@
 #include "aiter_logger.h"
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 
 using MoeKernelMap = std::unordered_map<std::string, MoeKernel>;
 
@@ -67,6 +69,28 @@ MoeKernel moe_dispatch(std::string &kernelName, int block_m, int inter_dim, int 
     {
         return moe_stage2_heuristic_dispatch(block_m, inter_dim, model_dim, x_dtype, w_dtype, y_dtype, 0, quant_type, mul_routed_weight, is_shuffled);
     }
+}
+
+struct MoePadKTwin
+{
+    int n_per_block;
+    int k_per_block;
+    MoeKernelSig *kernel;
+};
+
+// Replaces an unpadded kernel with its PadK twin when N or K is not a multiple of its block
+// tile, whether the kernel came from a tuned name or from the heuristic.
+static MoeKernel moe_padk_dispatch(const MoeKernel &kernel, int N, int K)
+{
+    static const std::unordered_map<MoeKernelSig *, MoePadKTwin> twins = GENERATE_PADK_LOOKUP_TABLE();
+
+    auto fn = kernel.target<MoeKernelSig *>();
+    if (fn == nullptr)
+        return kernel;
+    auto it = twins.find(*fn);
+    if (it == twins.end() || (N % it->second.n_per_block == 0 && K % it->second.k_per_block == 0))
+        return kernel;
+    return it->second.kernel;
 }
 
 void ck_moe_stage1(torch::Tensor &hidden_states,     // [m, k], input token
@@ -153,6 +177,7 @@ void ck_moe_stage1(torch::Tensor &hidden_states,     // [m, k], input token
     activation = map_activation_to_ck_stage1(activation);
 
     auto kernel = moe_dispatch<1>(kernelName, MPerBlock, N, K, hidden_states.dtype().toScalarType(), w1.dtype().toScalarType(), out.dtype().toScalarType(), activation, quant_type, MulRoutedWeight, is_shuffled, clamp_enabled);
+    kernel = moe_padk_dispatch(kernel, N, K);
 
     // Narrow a finite positive limit to float without it becoming 0 (disabled)
     // or inf (rejected by CK).
@@ -225,6 +250,7 @@ void ck_moe_stage2(torch::Tensor &inter_states,      // [m, k], input token
 
     // stage2 does not apply an activation.
     auto kernel = moe_dispatch<2>(kernelName, MPerBlock, K, N, inter_states.dtype().toScalarType(), w1.dtype().toScalarType(), out.dtype().toScalarType(), activation, quant_type, MulRoutedWeight, is_shuffled);
+    kernel = moe_padk_dispatch(kernel, N, K);
 
     kernel(at::hip::getCurrentHIPStream(),
            tokens, sorted_size, N, K, topk,
