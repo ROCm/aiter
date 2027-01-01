@@ -65,8 +65,9 @@ __device__ __forceinline__ void block_reduce_sum(scalar_t val, scalar_t *smem, i
         if (tid == 0) smem[0] = val;
     }
 
-    // __syncthreads();
-    // sync not needed if only thread 0 reads from smem[0]
+    // compute_w_col_kernel reduces three times in the same buffer: the next round must not
+    // overwrite slots the first warp still reads.
+    __syncthreads();
 }
 
 // Kernel to compute Householder reflector (larfg) for a column vector
