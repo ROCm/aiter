@@ -58,6 +58,18 @@ void fused_qk_norm_mrope_3d_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
     int64_t v_token_stride_ = v_cache.dim() >= 2 ? v_cache.stride(1) : 0;
     int64_t k_head_stride_  = k_cache.dim() >= 3 ? k_cache.stride(2) : 0;
     int64_t v_head_stride_  = v_cache.dim() >= 3 ? v_cache.stride(2) : 0;
+    // A flat cache [num_slots, num_kv_heads, head_size] (block_size == 0) has no block
+    // dimension: dim 0 is the token slot and dim 1 the head.
+    if(block_size == 0 && k_cache.dim() == 3)
+    {
+        k_token_stride_ = k_cache.stride(0);
+        k_head_stride_  = k_cache.stride(1);
+    }
+    if(block_size == 0 && v_cache.dim() == 3)
+    {
+        v_token_stride_ = v_cache.stride(0);
+        v_head_stride_  = v_cache.stride(1);
+    }
     std::array<int64_t, 3> mrope_section;
     mrope_section[0] = mrope_section_[0];
     mrope_section[1] = mrope_section_[1];

@@ -923,6 +923,19 @@ def _default_cases():
         _case(
             fp8, 127, 32, 1, 128, [24, 20, 20], return_kv=False, use_strided_layout=True
         ),
+        # Two KV heads: a flat cache (the contiguous reference of the strided cases)
+        # then has different token and head strides.
+        _case(
+            bf16,
+            127,
+            32,
+            2,
+            128,
+            [24, 20, 20],
+            return_kv=False,
+            use_strided_layout=True,
+        ),
+        _case(bf16, 127, 32, 2, 128, None, return_kv=False, use_strided_layout=True),
         # Partial rotary RoPE / MRoPE (Qwen3.5: head_size=256, rotary_dim=64)
         _case(fp8, 1257, 32, 4, 256, None, rotary_dim=64),
         _case(bf16, 3, 8, 2, 128, None, rotary_dim=32, neox=False),

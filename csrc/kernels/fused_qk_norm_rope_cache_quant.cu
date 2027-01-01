@@ -3436,6 +3436,18 @@ void fused_qk_norm_rope_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
     int64_t k_cache_head_stride  = k_cache.stride(2);
     int64_t v_cache_token_stride = v_cache.stride(1);
     int64_t v_cache_head_stride  = v_cache.stride(2);
+    // A flat cache [num_slots, num_kv_heads, head_size] (block_size == 0) has no block
+    // dimension: dim 0 is the token slot and dim 1 the head.
+    if(block_size == 0 && k_cache.dim() == 3)
+    {
+        k_cache_token_stride = k_cache.stride(0);
+        k_cache_head_stride  = k_cache.stride(1);
+    }
+    if(block_size == 0 && v_cache.dim() == 3)
+    {
+        v_cache_token_stride = v_cache.stride(0);
+        v_cache_head_stride  = v_cache.stride(1);
+    }
     VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
         qkv_dtype, "fused_qk_norm_rope_cache_pts_quant_shuffle", [&] {
             using T = scalar_t;
