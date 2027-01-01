@@ -40,6 +40,7 @@ GFX_MAP = {
 # unlisted counts are not compiled. Extend this table when adding support for new
 # GPU targets or counts.
 GFX_CU_NUMS_MAP = {
+    "gfx908": (120,),  # MI100
     "gfx942": (304, 228, 80),  # MI300X/MI325X, MI300A, MI308X
     "gfx950": (256, 128),  # MI350X/MI355X, MI350P
     "gfx1100": (96,),  # Radeon RX 7900 XTX
