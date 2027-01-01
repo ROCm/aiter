@@ -14,6 +14,22 @@ def read_megakernel() -> bool:
     return os.environ.get("AITER_MEGAKERNEL", "0").strip() in ("1", "true", "True")
 
 
+def read_megakernel_min_experts() -> int:
+    raw = os.environ.get("AITER_MEGAKERNEL_MIN_EXPERTS", "").strip()
+    if not raw:
+        return 0
+    value = int(raw)
+    if value < 0:
+        raise ValueError(
+            f"AITER_MEGAKERNEL_MIN_EXPERTS must be non-negative, got {raw!r}"
+        )
+    return value
+
+
+def megakernel_admits_experts(num_experts: int) -> bool:
+    return int(num_experts) >= read_megakernel_min_experts()
+
+
 def route_weight_bits(w_bits, round_bf16=True):
     """A routing weight's f32 bits, rounded to bf16 precision (still f32 bits).
 
