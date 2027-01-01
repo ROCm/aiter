@@ -119,11 +119,12 @@ def _fhmoe_call(tokens=64, gate_mode=GateMode.INTERLEAVE, w_dtype=None):
     )
 
 
-def test_an_fhmoe_call_is_handed_back_over_the_table_it_reads(monkeypatch):
+def test_an_fhmoe_call_raises_over_the_legacy_table_it_reads(monkeypatch):
     """An FHMoE call without a dedicated table (`fhmoe.config_file`) reads the main
-    table, as legacy does: AITER_CONFIG_FMOE hands it back and AITER_CONFIG_FHMOE does
-    not; for a call with the dedicated table, the reverse. With
-    AITER_MOEV2_TUNED_TABLE set, raises instead, for the same variables only."""
+    table, as legacy does: AITER_CONFIG_FMOE makes v2 raise for it and AITER_CONFIG_FHMOE
+    does not; for a call with the dedicated table, the reverse. With
+    AITER_MOEV2_TUNED_TABLE set too, it raises naming both, for the same variables
+    only."""
     from aiter.moev2.migration import fhmoe
 
     monkeypatch.delenv("AITER_BYPASS_TUNE_CONFIG", raising=False)
@@ -147,7 +148,6 @@ def test_an_fhmoe_call_is_handed_back_over_the_table_it_reads(monkeypatch):
         paths.FMOE,
         paths.FHMOE,
     ]
-    monkeypatch.setattr(paths, "_warned_legacy_tables", set())
     for name in envs.LEGACY_TUNED_TABLES:
         monkeypatch.delenv(name, raising=False)
     envs.reload()
@@ -160,7 +160,8 @@ def test_an_fhmoe_call_is_handed_back_over_the_table_it_reads(monkeypatch):
         monkeypatch.setenv(name, "/legacy.csv")
         envs.reload()
         assert paths._unless_handed_back(path, unread) is path
-        assert paths._unless_handed_back(path, read) is None
+        with pytest.raises(ValueError, match=f"{name} set: .*AITER_MOEV2_TUNED_TABLE"):
+            paths._unless_handed_back(path, read)
         monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, "/user.csv")
         monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "override")
         envs.reload()
