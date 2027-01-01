@@ -53,13 +53,13 @@
             "num_stages": 1
         },
         "N=2304,C=3,D=2,H=16,W=16,K=1152,T=2,R=16,S=16,sd=2,sh=16,sw=16,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
-            "BLOCK_M": 32,
-            "BLOCK_N": 64,
+            "BLOCK_M": 64,
+            "BLOCK_N": 32,
             "BLOCK_K": 64,
-            "GROUP_SIZE_M": 16,
-            "num_warps": 2,
+            "GROUP_SIZE_M": 6,
+            "num_warps": 1,
             "num_stages": 2,
-            "waves_per_eu": 2
+            "waves_per_eu": 3
         }
     },
     "shapes_ndhwc": {
