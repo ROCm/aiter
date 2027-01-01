@@ -1,5 +1,7 @@
 # gfx1250 end-to-end test tree, 2026-12-23
 
+**Out of date.** This branch has moved on, use [../e2e_0101](../e2e_0101/README.md). `setup.sh` in this folder fits only commit e8d185f11.
+
 This branch = `omuhamma-experimental` (the AITER of the omk31-v37 image) + the BF16 GEMM kernels of `omuhamma/gfx1250-a16w16-ring-splitk`
 + the a4w4 MoE of `omuhamma-moe`. Use it for server runs; the other two branches are for review.
 

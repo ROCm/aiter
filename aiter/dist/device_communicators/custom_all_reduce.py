@@ -57,10 +57,16 @@ try:
         eligible_payload_bytes,
         overlap,
     )
+    from aiter.ops.flydsl.expert_reduce_norm import ExpertReduceNorm
     from aiter.ops.flydsl.ipc_heap import IpcHeap
+    from aiter.ops.flydsl.kernels.comm.expert_reduce_norm import expert_inbox_bytes
+    from aiter.ops.flydsl.kernels.comm.query_score_gather import (
+        query_score_inbox_bytes,
+    )
     from aiter.ops.flydsl.kernels.comm.row_exchange import row_inbox_bytes
     from aiter.ops.flydsl.kernels.comm.two_shot_allreduce import SENTINEL_FILL_BYTE
     from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduce
+    from aiter.ops.flydsl.query_score_gather import QueryScoreGather
     from aiter.ops.flydsl.two_shot_allreduce import (
         TWO_SHOT_RANGE,
         TwoShotAllReduce,
@@ -361,6 +367,11 @@ _FLY_ATTN_RES_MAX_ROWS = {2: 256, 4: 256}
 # Overrides the cap; it sizes the inbox, (3 * world_size + 5) * 16 KiB a row. 0
 # turns the kernel off.
 _FLY_ATTN_RES_MAX_ROWS_ENV = "AITER_CUSTOM_AR_ATTN_RES_MAX_ROWS"
+# Row cap of query_score_gather, a multiple of 8: 48 requests of 6 decode rows. It sizes
+# the inbox, 6 * world_size * 16 KiB a row.
+_QUERY_GATHER_MAX_ROWS = 288
+# The same for expert_reduce_norm, 3 * world_size * 16 KiB a row.
+_EXPERT_NORM_MAX_ROWS = 288
 
 
 def _resolve_lamport_ar_rms_max_size(
@@ -1659,6 +1670,8 @@ class CustomAllreduce:
         # The FlyDSL AR + AttnRes per row length, None where a rank could not build it.
         self._fly_attn_res = {}
         self._fly_attn_res_max_rows = self._fly_attn_res_cap()
+        self._fly_query_gather = {}  # one engine for query_score_gather
+        self._fly_expert_norm = {}  # per row length, for expert_reduce_norm
 
         # Rows a source the gfx1250 DCP merge takes, 0 where it does not run
         # (see custom_dcp_merge).
@@ -1770,6 +1783,13 @@ class CustomAllreduce:
     def _fly_attn_res_cap(self) -> int:
         """Rows the FlyDSL AR + AttnRes takes, 0 where it does not run."""
         plan = self._fly_attn_res_plan()
+        # Include the engine choice in the existing CPU plan vote. No extra collective.
+        self._fly_keys_in_gather = os.getenv("VLLM_K31_KEYS_IN_GATHER") == "1"
+        if isinstance(plan, dict):
+            if self._fly_keys_in_gather:
+                plan["keys_in_gather"] = True
+            if os.getenv("VLLM_K31_QUERY_GATHER") == "1":
+                plan["query_gather"] = True
         agreed = self._agree_on_fly_plan(plan, "FlyDSL AR + AttnRes")
         return plan["max_rows"] if agreed else 0
 
@@ -1787,7 +1807,16 @@ class CustomAllreduce:
         )
         if rows <= 0:
             return "no rows"
-        return {"flydsl": installed_flydsl_version, "max_rows": -(-rows // 8) * 8}
+        plan = {"flydsl": installed_flydsl_version, "max_rows": -(-rows // 8) * 8}
+        if os.environ.get("VLLM_K31_TAIL_NORM", "0") == "2":
+            # Require the same implementation and hardware route at initialization.
+            props = torch.cuda.get_device_properties(self.device)
+            plan["expert_norm_hip"] = (
+                self.world_size == 4
+                and props.gcnArchName.startswith("gfx1250")
+                and props.multi_processor_count >= 256
+            )
+        return plan
 
     def _no_fly_push(self) -> str | None:
         """Why the FlyDSL kernels that push into inboxes cannot run, or None."""
@@ -3004,6 +3033,136 @@ class CustomAllreduce:
             packs_per_thread,
         )
         return (out if scale is None else (out, scale)), ar_out
+
+    def should_expert_reduce_norm_hip(self, rows: int, hidden: int) -> bool:
+        """Whether expert_reduce_norm takes *rows* tokens of *hidden* values. The first
+        call with a row length builds its engine on every rank, not inside a graph
+        capture."""
+        if (
+            self.world_size != 4
+            or hidden != 3584
+            or not 0 < rows <= _EXPERT_NORM_MAX_ROWS
+            or getattr(self, "_fly_attn_res_max_rows", 0) == 0
+            or hidden % 512
+            or hidden > _LAMPORT_AR_RMS_MAX_HIDDEN
+        ):
+            return False
+        if hidden not in self._fly_expert_norm:
+            props = torch.cuda.get_device_properties(self.device)
+            if (
+                os.environ.get("VLLM_K31_TAIL_NORM", "0") != "2"
+                or not props.gcnArchName.startswith("gfx1250")
+                or props.multi_processor_count < 256
+            ):
+                return False
+            if torch.cuda.is_current_stream_capturing():
+                return False
+
+            def build(ptrs):
+                engine = ExpertReduceNorm(
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    inbox_ptrs=ptrs,
+                    hidden=hidden,
+                    max_rows=_EXPERT_NORM_MAX_ROWS,
+                    device=self.device,
+                )
+                engine.preload()
+                return engine
+
+            self._fly_expert_norm[hidden] = self._build_on_fly_inbox(
+                f"fly_expert_norm_{hidden}",
+                expert_inbox_bytes(self.world_size, _EXPERT_NORM_MAX_ROWS),
+                build,
+            )
+        engine = self._fly_expert_norm[hidden]
+        return engine is not None and engine.pays(rows)
+
+    def expert_reduce_norm(
+        self,
+        experts: torch.Tensor,
+        index: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        """The RMSNorm of the all-reduced sums of expert outputs, bf16 [tokens, hidden]:
+        token t adds the rows index[t], int32 [tokens, 16], of *experts*. Check
+        should_expert_reduce_norm_hip first."""
+        hidden = experts.shape[-1]
+        out = experts.new_empty((index.shape[0], hidden))
+        engine = self._fly_expert_norm[hidden]
+        norm_weight = _lamport_aligned(norm_weight)
+        engine(_lamport_aligned(experts), index, norm_weight, eps, out)
+        return out
+
+    def should_query_score_gather(
+        self, q_nope: torch.Tensor, q_pe: torch.Tensor, scores: torch.Tensor
+    ) -> bool:
+        """Whether query_score_gather takes this call. By shapes, so all ranks agree. The
+        first call builds its engine on every rank, not inside a graph capture."""
+        most = _QUERY_GATHER_MAX_ROWS
+        if (
+            not 0 < q_nope.shape[0] <= most
+            or getattr(self, "_fly_attn_res_max_rows", 0) == 0
+            or self.world_size not in (4, 8)
+        ):
+            return False
+        if most not in self._fly_query_gather:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+
+            def build(ptrs):
+                gather_cls = QueryScoreGather
+                if self._fly_keys_in_gather:
+                    from aiter.ops.flydsl.query_score_gather_keys import (
+                        QueryScoreGather as gather_cls,
+                    )
+                engine = gather_cls(
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    inbox_ptrs=ptrs,
+                    max_rows=most,
+                    device=self.device,
+                )
+                engine.preload()
+                return engine
+
+            self._fly_query_gather[most] = self._build_on_fly_inbox(
+                "fly_query_gather",
+                query_score_inbox_bytes(self.world_size, most),
+                build,
+            )
+        engine = self._fly_query_gather[most]
+        return engine is not None and engine.takes(q_nope, q_pe, scores)
+
+    def query_score_gather(
+        self,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        scores: torch.Tensor,
+        key: tuple[torch.Tensor, ...] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """k3_mla_640_q_pack of the queries and the all-gather of the records over the
+        heads and of *scores* over the last dimension. Check should_query_score_gather
+        first."""
+        engine = self._fly_query_gather[_QUERY_GATHER_MAX_ROWS]
+        if key is not None:
+            kv_c, k_pe, cache, slots = key
+            view = cache.unsqueeze(1) if cache.ndim == 2 else cache
+            if (
+                hasattr(engine, "takes_key")
+                and slots.numel() == q_nope.shape[0]
+                and kv_c.device == q_nope.device
+                and engine.takes_key(kv_c, k_pe, view, slots)
+            ):
+                return engine(q_nope, q_pe, scores, (kv_c, k_pe, view, slots))
+            # Local insert only. Keep the same exchange engine and call count.
+            from aiter.ops.triton.quant.fused_mxfp8_quant import (
+                k3_mla_640_concat_and_cache,
+            )
+
+            k3_mla_640_concat_and_cache(*key)
+        return engine(q_nope, q_pe, scores)
 
     def lamport_fused_ar_rms(
         self,
@@ -4910,9 +5069,10 @@ class CustomAllreduce:
         self._fly_pull = None
         _close_quietly(getattr(self, "_fly_two_shot", None))
         self._fly_two_shot = None
-        for engine in getattr(self, "_fly_attn_res", {}).values():
-            _close_quietly(engine)
-        self._fly_attn_res = {}
+        for name in ("_fly_attn_res", "_fly_query_gather", "_fly_expert_norm"):
+            for engine in getattr(self, name, {}).values():
+                _close_quietly(engine)
+            setattr(self, name, {})
         if getattr(self, "_ptr", 0):
             try:
                 self._ops_dispose(self._ptr)

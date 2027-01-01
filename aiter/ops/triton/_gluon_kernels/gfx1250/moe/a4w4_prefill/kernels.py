@@ -525,7 +525,6 @@ def get_moe_a4w4_layouts_decode(
     return layouts
 
 
-
 @gluon.jit
 def _kimi_roundup_fp4(x, BM: gl.constexpr, BN: gl.constexpr, NATIVE: gl.constexpr):
     # E8M0 per group of 32. Keep the SiTU result in FP32 until packing.
@@ -541,9 +540,12 @@ def _kimi_roundup_fp4(x, BM: gl.constexpr, BN: gl.constexpr, NATIVE: gl.constexp
         scaled = gl.reshape(groups * inverse, (BM, BN))
         mag = gl.abs(scaled)
         code = (
-            (mag > 0.25).to(gl.int32) + (mag >= 0.75).to(gl.int32)
-            + (mag > 1.25).to(gl.int32) + (mag >= 1.75).to(gl.int32)
-            + (mag > 2.5).to(gl.int32) + (mag >= 3.5).to(gl.int32)
+            (mag > 0.25).to(gl.int32)
+            + (mag >= 0.75).to(gl.int32)
+            + (mag > 1.25).to(gl.int32)
+            + (mag >= 1.75).to(gl.int32)
+            + (mag > 2.5).to(gl.int32)
+            + (mag >= 3.5).to(gl.int32)
             + (mag > 5.0).to(gl.int32)
         )
         sign = (scaled.to(gl.uint32, bitcast=True) >> 28) & 8
@@ -1299,8 +1301,15 @@ def _moe_gemm_a4w4_prefill(
         acc = acc + bias[None, :]
 
     # apply activation function
-    if KIMI_EPILOGUE == 1 or KIMI_EPILOGUE == 2 or KIMI_EPILOGUE == 4 or KIMI_EPILOGUE == 5:
-        gl.static_assert(HAS_MX_OUT and not APPLY_SWIGLU and ACTIVATION_REDUCTION_N == 2)
+    if (
+        KIMI_EPILOGUE == 1
+        or KIMI_EPILOGUE == 2
+        or KIMI_EPILOGUE == 4
+        or KIMI_EPILOGUE == 5
+    ):
+        gl.static_assert(
+            HAS_MX_OUT and not APPLY_SWIGLU and ACTIVATION_REDUCTION_N == 2
+        )
         out = _situ(acc, 4.0, 25.0)
         if KIMI_EPILOGUE == 4 or KIMI_EPILOGUE == 5:
             # Keep each octet adjacent on the same lane through packing and stores.
@@ -1338,11 +1347,18 @@ def _moe_gemm_a4w4_prefill(
     if KIMI_EPILOGUE == 3:
         # Audit only, retain full accumulators for an unfused FP32 SiTU launch.
         gl.static_assert(not APPLY_SWIGLU and not HAS_MX_OUT)
-        ref_m = block_id * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT))
-        ref_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, WMMA_LAYOUT))
+        ref_m = block_id * BLOCK_M + gl.arange(
+            0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT)
+        )
+        ref_n = pid_n * BLOCK_N + gl.arange(
+            0, BLOCK_N, layout=gl.SliceLayout(0, WMMA_LAYOUT)
+        )
         gl.store(
-            Y + (start_m + ref_m[:, None]).to(gl.int64) * stride_y_m + ref_n[None, :] * stride_y_n,
-            acc, mask=(ref_m[:, None] < M) & (ref_n[None, :] < N),
+            Y
+            + (start_m + ref_m[:, None]).to(gl.int64) * stride_y_m
+            + ref_n[None, :] * stride_y_n,
+            acc,
+            mask=(ref_m[:, None] < M) & (ref_n[None, :] < N),
         )
     elif HAS_MX_OUT:
         # MXFP4 emit. The consuming GEMM reads ACTIVATION scales unswizzled in
@@ -1358,7 +1374,12 @@ def _moe_gemm_a4w4_prefill(
         # Quant groups are 32 wide along N and OUT_BLOCK_N % 32 == 0, so every
         # group lies inside this tile: no cross-program reduction, and the
         # amax of a padding row can only ever affect that same padding row.
-        if KIMI_EPILOGUE == 1 or KIMI_EPILOGUE == 2 or KIMI_EPILOGUE == 4 or KIMI_EPILOGUE == 5:
+        if (
+            KIMI_EPILOGUE == 1
+            or KIMI_EPILOGUE == 2
+            or KIMI_EPILOGUE == 4
+            or KIMI_EPILOGUE == 5
+        ):
             packed, bs_e8m0 = _kimi_roundup_fp4(
                 out, BLOCK_M, OUT_BLOCK_N, KIMI_EPILOGUE != 2
             )
@@ -1585,6 +1606,8 @@ def _moe_gemm_a4w4_decode(
     KIMI_EPILOGUE: gl.constexpr = 0,
     GROUP_M: gl.constexpr = 1,
     SWIZZLE_ORDER: gl.constexpr = 0,
+    # cache hint of the weight loads: ".cs" = read once, do not keep them in the L2
+    W_CACHE: gl.constexpr = "",
 ):
     MX_PACK_DIVISOR: gl.constexpr = 32
     gl.static_assert(
@@ -1808,6 +1831,7 @@ def _moe_gemm_a4w4_decode(
             w_desc,
             [offs_w_n, 0],
             w_buffer.index(load_idx % NUM_BUFFERS),
+            cache_modifier=W_CACHE,
         )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
@@ -1825,6 +1849,7 @@ def _moe_gemm_a4w4_decode(
             w_scales_desc,
             [offs_w_n_scale, 0],
             w_scales_buffer.index(load_idx % NUM_BUFFERS),
+            cache_modifier=W_CACHE,
         )
         if X_SCALES_TDM:
             if GatherIndx is None:
@@ -1880,6 +1905,7 @@ def _moe_gemm_a4w4_decode(
             w_desc,
             [offs_w_n, 0],
             w_buffer.index(load_idx % NUM_BUFFERS),
+            cache_modifier=W_CACHE,
         )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
@@ -1897,6 +1923,7 @@ def _moe_gemm_a4w4_decode(
             w_scales_desc,
             [offs_w_n_scale, 0],
             w_scales_buffer.index(load_idx % NUM_BUFFERS),
+            cache_modifier=W_CACHE,
         )
         if X_SCALES_TDM:
             if GatherIndx is None:
@@ -1987,6 +2014,7 @@ def _moe_gemm_a4w4_decode(
             w_desc,
             [offs_w_n, 0],
             w_buffer.index(load_idx % NUM_BUFFERS),
+            cache_modifier=W_CACHE,
         )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
@@ -2004,6 +2032,7 @@ def _moe_gemm_a4w4_decode(
             w_scales_desc,
             [offs_w_n_scale, 0],
             w_scales_buffer.index(load_idx % NUM_BUFFERS),
+            cache_modifier=W_CACHE,
         )
         if X_SCALES_TDM:
             if GatherIndx is None:
@@ -2189,8 +2218,15 @@ def _moe_gemm_a4w4_decode(
         acc = acc + bias[None, :]
 
     # apply activation function
-    if KIMI_EPILOGUE == 1 or KIMI_EPILOGUE == 2 or KIMI_EPILOGUE == 4 or KIMI_EPILOGUE == 5:
-        gl.static_assert(HAS_MX_OUT and not APPLY_SWIGLU and ACTIVATION_REDUCTION_N == 2)
+    if (
+        KIMI_EPILOGUE == 1
+        or KIMI_EPILOGUE == 2
+        or KIMI_EPILOGUE == 4
+        or KIMI_EPILOGUE == 5
+    ):
+        gl.static_assert(
+            HAS_MX_OUT and not APPLY_SWIGLU and ACTIVATION_REDUCTION_N == 2
+        )
         out = _situ(acc, 4.0, 25.0)
         if KIMI_EPILOGUE == 4 or KIMI_EPILOGUE == 5:
             # Keep each octet adjacent on the same lane through packing and stores.
@@ -2228,11 +2264,18 @@ def _moe_gemm_a4w4_decode(
     if KIMI_EPILOGUE == 3:
         # Audit only, retain full accumulators for an unfused FP32 SiTU launch.
         gl.static_assert(not APPLY_SWIGLU and not HAS_MX_OUT)
-        ref_m = block_id * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT))
-        ref_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, WMMA_LAYOUT))
+        ref_m = block_id * BLOCK_M + gl.arange(
+            0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT)
+        )
+        ref_n = pid_n * BLOCK_N + gl.arange(
+            0, BLOCK_N, layout=gl.SliceLayout(0, WMMA_LAYOUT)
+        )
         gl.store(
-            Y + (start_m + ref_m[:, None]).to(gl.int64) * stride_y_m + ref_n[None, :] * stride_y_n,
-            acc, mask=(ref_m[:, None] < M) & (ref_n[None, :] < N),
+            Y
+            + (start_m + ref_m[:, None]).to(gl.int64) * stride_y_m
+            + ref_n[None, :] * stride_y_n,
+            acc,
+            mask=(ref_m[:, None] < M) & (ref_n[None, :] < N),
         )
     elif HAS_MX_OUT:
         # MXFP4 emit. The consuming GEMM reads ACTIVATION scales unswizzled in
@@ -2248,7 +2291,12 @@ def _moe_gemm_a4w4_decode(
         # Quant groups are 32 wide along N and OUT_BLOCK_N % 32 == 0, so every
         # group lies inside this tile: no cross-program reduction, and the
         # amax of a padding row can only ever affect that same padding row.
-        if KIMI_EPILOGUE == 1 or KIMI_EPILOGUE == 2 or KIMI_EPILOGUE == 4 or KIMI_EPILOGUE == 5:
+        if (
+            KIMI_EPILOGUE == 1
+            or KIMI_EPILOGUE == 2
+            or KIMI_EPILOGUE == 4
+            or KIMI_EPILOGUE == 5
+        ):
             packed, bs_e8m0 = _kimi_roundup_fp4(
                 out, BLOCK_M, OUT_BLOCK_N, KIMI_EPILOGUE != 2
             )

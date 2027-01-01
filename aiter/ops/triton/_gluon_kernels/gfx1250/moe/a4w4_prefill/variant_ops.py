@@ -324,6 +324,8 @@ def moe_gemm_a4w4(
     w2_buffer_store: bool = False,
     xcd_swizzle_override: int | None = None,
     allow_unsafe_kimi_pad: bool = False,
+    # cache hint of the weight loads in the decode kernel, ".cs" = read once
+    w_cache: str = "",
 ):
     """
     Y[:, :] = 0.
@@ -375,16 +377,29 @@ def moe_gemm_a4w4(
 
     if kimi_epilogue:
         if not (
-            kimi_epilogue in (1, 2, 3, 4, 5) and use_gluon and preshuffle_weights
-            and swizzle_mx_scale == "GFX1250_SCALE" and gather_indx is not None
-            and gammas is None and bias is None and scatter_indx is None
-            and ep_scatter is None and gate_valid is None and y_out is None
-            and not apply_swiglu and not unpadded_N and not unpadded_K
-            and K == 3584 and N == 1536 and routing_data.n_expts_act == 16
+            kimi_epilogue in (1, 2, 3, 4, 5)
+            and use_gluon
+            and preshuffle_weights
+            and swizzle_mx_scale == "GFX1250_SCALE"
+            and gather_indx is not None
+            and gammas is None
+            and bias is None
+            and scatter_indx is None
+            and ep_scatter is None
+            and gate_valid is None
+            and y_out is None
+            and not apply_swiglu
+            and not unpadded_N
+            and not unpadded_K
+            and K == 3584
+            and N == 1536
+            and routing_data.n_expts_act == 16
             and out_mx_quant == (kimi_epilogue != 3)
             and (kimi_epilogue != 3 or out_dtype == torch.float32)
         ):
-            raise ValueError("Kimi SiTUv2 requires grouped TP4 W13 and full non-EP routes")
+            raise ValueError(
+                "Kimi SiTUv2 requires grouped TP4 W13 and full non-EP routes"
+            )
     block_m = routing_data.block_m
     if unpadded_N and block_m == 16:
         N = unpadded_N
@@ -403,11 +418,21 @@ def moe_gemm_a4w4(
         # Kimi TP4 only. K=768 and K=3584 both divide into full 256-wide tiles.
         # The smaller N tile frees registers for a second buffered K tile.
         if not (
-            use_gluon and preshuffle_weights and swizzle_mx_scale == "GFX1250_SCALE"
-            and block_m in (16, 32, 64, 128) and routing_data.n_expts_act == 16
-            and ((kimi_epilogue and K == 3584 and N == 1536)
-                 or (not kimi_epilogue and K == 768 and N == 3584
-                     and scatter_indx is not None and gather_indx is None))
+            use_gluon
+            and preshuffle_weights
+            and swizzle_mx_scale == "GFX1250_SCALE"
+            and block_m in (16, 32, 64, 128)
+            and routing_data.n_expts_act == 16
+            and (
+                (kimi_epilogue and K == 3584 and N == 1536)
+                or (
+                    not kimi_epilogue
+                    and K == 768
+                    and N == 3584
+                    and scatter_indx is not None
+                    and gather_indx is None
+                )
+            )
         ):
             raise ValueError("Unsupported compact TP4 shape")
         if kimi_tile_mode == 4 and block_m == 16:
@@ -419,15 +444,24 @@ def moe_gemm_a4w4(
                 num_buffers=1 if kimi_epilogue else 2,
                 num_warps=4,
             )
+        elif kimi_tile_mode == 5 and block_m == 16 and kimi_epilogue:
+            # as mode 4 with a second K stage in flight
+            config = dict(config, block_n=128, block_k=512, num_buffers=2, num_warps=4)
         elif kimi_tile_mode in (1, 2, 3) and block_m == 64:
             # High-occupancy BM=64 prefill candidates (nw=8 halves acc/warp vs 314-VGPR nw=4).
             bn64 = 512 if kimi_tile_mode == 3 else 256
             nb64 = 3 if (kimi_tile_mode == 2 and kimi_epilogue) else 2
-            config = dict(config, block_n=bn64, block_k=256, num_buffers=nb64, num_warps=8)
+            config = dict(
+                config, block_n=bn64, block_k=256, num_buffers=nb64, num_warps=8
+            )
         else:
             config = dict(
                 config,
-                block_n=128 if (block_m <= 32 or (block_m == 128 and kimi_epilogue)) else 256,
+                block_n=(
+                    128
+                    if (block_m <= 32 or (block_m == 128 and kimi_epilogue))
+                    else 256
+                ),
                 block_k=256,
                 num_buffers=2,
                 num_warps=4 if block_m <= 64 else 8,
@@ -527,7 +561,9 @@ def moe_gemm_a4w4(
                 )
             if not kimi_epilogue or n_out != 768:
                 raise ValueError("Padded E8M0 output is only supported by Kimi W13")
-            y_scale = torch.empty((y.shape[-2], 32), dtype=torch.uint8, device=x.device)[:, :24]
+            y_scale = torch.empty(
+                (y.shape[-2], 32), dtype=torch.uint8, device=x.device
+            )[:, :24]
         else:
             y_scale = torch.empty(
                 (y.shape[-2], n_out // 32), dtype=torch.uint8, device=x.device
@@ -625,6 +661,7 @@ def moe_gemm_a4w4(
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
             num_warps=config["num_warps"],
+            W_CACHE=w_cache,
         )
     elif use_gluon:
         # layouts

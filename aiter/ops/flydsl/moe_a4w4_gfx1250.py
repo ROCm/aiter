@@ -15,6 +15,7 @@ later kernels read, zeros after a watchdog stop); above 256 rows every call has 
 """
 
 import functools
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -57,6 +58,24 @@ N_WG = 256
 FLY_MIN_M, FLY_MAX_M = 769, 32 * N_WG
 # GEMM1's dynamic tail from this many rows
 DYN_MIN_M = 2049
+# Router with few workgroups that publish tagged counts (see router.body()): (largest M, waves of
+# a workgroup, workgroups). Measured against 8 waves in 16 workgroups, above 128 rows in N_WG.
+ROUTE_TAGS = os.environ.get("VLLM_K31_ROUTER_TAGS", "0") == "1"
+# Expert GEMMs of the decode rows (up to 256): gate/up with K stages of 512 inputs in
+# place of 256, and up to ONCE_MAX_M rows the weights of both GEMMs are loaded with the
+# "read once" cache hint. Same values, no change of waits.
+EXPERT_STAGES = os.environ.get("VLLM_K31_EXPERT_STAGES", "0") == "1"
+ONCE_MAX_M = 160
+
+
+def _expert_plan(M):
+    # tile mode of gate/up and cache hint of the weight loads for M decode rows
+    if not EXPERT_STAGES:
+        return 0, ""
+    return 4 if 4 < M <= 16 else 5, ".cs" if M <= ONCE_MAX_M else ""
+
+
+ROUTE_GRIDS = ((40, 16, 8), (208, 16, 16))
 # Values the kernels implement
 SITU_BETA, SITU_LINEAR_BETA = 4.0, 25.0
 # GEMM1 rounds whose jobs come from a counter with dyn_tail=True
@@ -149,6 +168,16 @@ def _watch_router(st, dev, capturing):
         st["err_pending"] = True
 
 
+def _route_grid(M):
+    """(waves of a workgroup, workgroups, workgroups of a cluster, tagged counts) of the router."""
+    if ROUTE_TAGS:
+        for most, waves, n_wg in ROUTE_GRIDS:
+            if M <= most:
+                return waves, n_wg, n_wg, True
+    n_wg = 16 if M <= 128 else N_WG
+    return 8 if M <= 8 * n_wg else 16 if M <= 16 * n_wg else 32, n_wg, 16, False
+
+
 def _ptr(t):
     return _Ptr(t.data_ptr())
 
@@ -212,6 +241,14 @@ def _sizes(M, bm, fly):
     return bm_log2, c13, c2, nt, no, ntp, ep, sw, m0, p0, g0, ng, g0 + ng + nj
 
 
+def _expert_rows(y, scat, tokens):
+    if y.ndim == 3 and y.shape[0] == 1:
+        y = y.squeeze(0)
+    if y.ndim != 2 or y.shape[1] != D or y.shape[0] < tokens * TOPK:
+        raise ValueError("unexpected W2 output shape")
+    return y, scat.view(tokens, TOPK)
+
+
 def moe_a4w4_forward(
     hidden_states,
     router_logits,
@@ -225,6 +262,7 @@ def moe_a4w4_forward(
     pow2_scale=True,
     exact_situ=True,
     dyn_tail=True,
+    combine=True,
 ):
     """Routed MoE layer on gfx1250: sigmoid(+bias) top-16 routing with renorm (ties keep the
     lower expert id), MXFP4 activations, SiTU GEMM1, GEMM2 and the weighted sum over top_k.
@@ -235,7 +273,10 @@ def moe_a4w4_forward(
     dyn_tail=True (with exact_situ=True, above 2048 rows): GEMM1 runs the jobs of its last DYN_TAIL rounds in the order
     workgroups finish (a global counter) instead of the static list: same output values, faster on skewed routing.
     Supported: top_k=16, routed_scaling_factor=1.0, situ_beta=4.0, situ_linear_beta=25.0,
-    pow2_scale=True (MXFP4 scales are powers of two). Returns [M, 3584] bf16."""
+    pow2_scale=True (MXFP4 scales are powers of two). Returns [M, 3584] bf16.
+    combine=False, below FLY_MIN_M rows: returns the weighted outputs of the experts, [M * 16, 3584] bf16, and
+    their rows by token, [M, 16] int32, for a kernel that adds them up itself, as ExpertReduceNorm.
+    """
     M = hidden_states.shape[0]
     if top_k != TOPK:
         raise ValueError(f"moe_a4w4_forward supports top_k={TOPK}, got {top_k}")
@@ -285,13 +326,14 @@ def moe_a4w4_forward(
     st = _device_state(dev)
     x, lg = _dense(hidden_states), _dense(router_logits)
     bias = None if e_score_correction_bias is None else _dense(e_score_correction_bias)
+    if not combine and (M >= FLY_MIN_M or lg.dtype != torch.float32 or not st["fly"]):
+        raise ValueError(f"no separate expert outputs for {M} rows, {lg.dtype} logits")
     if M > FLY_MAX_M or lg.dtype != torch.float32 or not st["fly"]:
         return forward_routed_a4w4(x, lg, bias, weights)
     n = M * TOPK
     bm = 16 if M <= 256 else 32 if M <= 768 else 64 if M <= 3600 else 128
     fly = M >= FLY_MIN_M
-    n_wg = 16 if M <= 128 else N_WG
-    nw = 8 if M <= 8 * n_wg else 16 if M <= 16 * n_wg else 32
+    nw, n_wg, cs, tags = _route_grid(M)
     tree = M <= 256
 
     e = lambda shape, dt: torch.empty(shape, dtype=dt, device=dev)
@@ -340,8 +382,15 @@ def moe_a4w4_forward(
     if not fly:
         _run(
             di,
-            ("router", nw, False, tree, pz),
-            lambda: router.build(nw, jobs=False, decode_tree=tree, persist=pz),
+            ("router", nw, cs, False, tree, pz, tags),
+            lambda: router.build(
+                nw,
+                cs=cs,
+                jobs=False,
+                decode_tree=tree,
+                persist=pz,
+                tags=n_wg if tags else 0,
+            ),
             (*args, _ptr(st["err"]), s),
             capturing,
         )
@@ -361,11 +410,19 @@ def moe_a4w4_forward(
         )
         # the GEMMs and combine of forward_routed_a4w4 for this M
         if M <= 256:
-            mq, ms = k4.w13((hq, hs), weights, (rd, gath, scat), mode=5, xcd_swizzle=8)
+            tile, once = _expert_plan(M)
+            mq, ms = k4.w13(
+                (hq, hs), weights, (rd, gath, scat), mode=5, tile_mode=tile, xcd_swizzle=8,
+                w_cache=once,
+            )  # fmt: skip
             y = kv2.launch_w2_v2(
                 mq, ms, w2, s2, (rd, gath, scat), block_n=128, block_k=256, num_buffers=2, n_iters=1,
                 x_resident=False, num_warps=2, xcd_swizzle=8, use_decode=True, do_reduce=False,
+                w_cache=once,
             )  # fmt: skip
+            if not combine:
+                # launch_w2_v2 returns [1, rows, hidden]. Match reduce_v2.
+                return _expert_rows(y, scat, M)
             return rv2.launch_reduce_exact_split(
                 y, scat, n_split=7, num_warps=4, cache_mod=".cv"
             )
@@ -379,6 +436,8 @@ def moe_a4w4_forward(
             mq, ms, w2, s2, rf, bn=256, nw=4, n_tiles_per_wg=2, xcd=16, no_store_wait=3,
             store_cache=".cs", w_l2_pf=0, do_reduce=False,
         )  # fmt: skip
+        if not combine:
+            return _expert_rows(y, scat, M)
         nwarp = 1 if M >= 512 else 2
         return rv2.launch_reduce_exact_split(
             y, scat, n_split=14, num_warps=nwarp, cache_mod=".cv"

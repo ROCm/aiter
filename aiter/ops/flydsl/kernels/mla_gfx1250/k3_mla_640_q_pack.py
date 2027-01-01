@@ -20,6 +20,7 @@ from functools import reduce
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import rocdl as raw_rocdl
+from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -145,6 +146,23 @@ def _last_lines(lane, scales, rope_fp8):
     return fx.Vector.from_elements(words, fx.Int32)
 
 
+@ASTRewriter.transform
+def pack_records(lane, groups):
+    """(fp8 of the 8 NoPE rows, 8 bytes a lane each; the last 128 bytes of the 4 records)
+    of what a wave has loaded: 8 rows of NoPE, then the RoPE parts."""
+    packed = [_pack_group(v) for v in groups]
+    top = reduce(fx.max, [largest for largest, _, _ in packed])
+    scales = [scale for _, scale, _ in packed]
+    fp8 = [v for _, _, v in packed]
+    # FlyDSL has no typed ballot.
+    odd = fx.Int32(rocdl.ballot(T.i32, top >= fx.Uint32(_ODD)))
+    if unlikely(odd != fx.Int32(0)):
+        again = [_pack_odd_group(v) for v in groups]
+        scales = [scale for scale, _ in again]
+        fp8 = [v for _, v in again]
+    return fp8[:-1], _last_lines(lane, scales, fp8[-1])
+
+
 def make_k3_mla_640_q_pack_kernel():
     """Launcher ``(nope, rope, out, rope_stride, records, blocks, stream)``: addresses,
     the bytes from one RoPE part to the next, the numbers of records and of blocks."""
@@ -193,18 +211,7 @@ def make_k3_mla_640_q_pack_kernel():
         groups.append(fx.generic_load(_global_ptr(rope_at, T.i32, 4), count=4))
         rocdl.sched_barrier(0)
 
-        packed = [_pack_group(v) for v in groups]
-        top = reduce(fx.max, [largest for largest, _, _ in packed])
-        scales = [scale for _, scale, _ in packed]
-        fp8 = [v for _, _, v in packed]
-        # FlyDSL has no typed ballot.
-        odd = fx.Int32(rocdl.ballot(T.i32, top >= fx.Uint32(_ODD)))
-        if unlikely(odd != fx.Int32(0)):
-            again = [_pack_odd_group(v) for v in groups]
-            scales = [scale for scale, _ in again]
-            fp8 = [v for _, v in again]
-
-        last_lines = _last_lines(lane, scales, fp8[-1])
+        fp8, last_lines = pack_records(lane, groups)
         for i in range_constexpr(2 * RECORDS_PER_BLOCK):
             at = lane * fx.Int32(2) + fx.Int32((i % 2) * (NOPE // 8))
             _store(out, at, (i // 2) * RECORD, fp8[i])

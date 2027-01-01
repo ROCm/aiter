@@ -85,7 +85,7 @@ class AllReduceAttnRes(BoundedWaits):
             raise ValueError(f"no kernel for rows of {hidden} values")
         if not 0 < wait_trips < 1 << 31:
             raise ValueError(f"wait_trips must fit int32, got {wait_trips}")
-        owner = "AllReduceAttnRes"
+        owner = type(self).__name__
         index = _cuda_index(device, owner=owner)
         super().__init__(owner=owner, rank=rank, device_index=index)
         self.world_size = world_size

@@ -73,6 +73,18 @@ def S_ERR(NE):
     return NE + 96
 
 
+def TAGS_AT(NE, n_wg):
+    """First word of the tagged counts of a launch with *n_wg* workgroups: 256 words a workgroup, a region per grid, so
+    that every launch of a grid writes all of its region and only the launch before can have left something there.
+    """
+    return NE + 128 + 256 * (n_wg - 4)
+
+
+def TAGS_GEN(NE, n_wg):
+    """The number of the next launch of that grid, 0 to 2, in a line of its own."""
+    return NE + 128 + 256 * 28 + 32 * n_wg
+
+
 def state_words(NE):
     return NE + 128 + 256 * 640
 
@@ -91,7 +103,12 @@ def body(
     J=None,
     decode_tree=False,
     persist=False,
+    tags=0,
 ):
+    """*tags*: the number of workgroups, 4, 8 or 16, known here. Then a workgroup publishes its counts per expert as bytes,
+    6 bits count and 2 bits the number of the launch, and reads those of all others. So one trip instead of an atomic
+    that returns, a counter of who is done, a look at it and a load of the sums, and the routes of an expert stand in
+    the order of the rows. Nothing has to be cleared."""
     i1, i16, i32, i64, f32 = ir.IntegerType.get_signless(1), T.i16, T.i32, T.i64, T.f32
     v2i16, v4i, v4f, v8bf = V(2, i16), V(4, i32), V(4, f32), V(8, ir.BF16Type.get())
     p1, p3 = llvm.PointerType.get(address_space=1), llvm.PointerType.get(
@@ -109,6 +126,10 @@ def body(
     O_POS, O_Q, O_G = O_U, O_U + NW * 64, O_U + NW * 128
     O_STOP = O_U + NW * 192
     O_LAST = O_STOP + 4
+    O_GC = -(-(O_LAST + 4) // 128) * 128  # tags: counts of all workgroups
+    if tags:
+        assert J is None and persist and NE % 4 == 0 and NE // 4 <= NT and NW < 64
+        assert tags in (4, 8, 16) and NW * tags < 1 << 16
     O_T3 = O_LAST + 4  # jobs: wave totals of the tile scan (TR = 192)
     tid = fx.as_ir_value(fx.Int32(fx.thread_idx.x))
     wg = fx.as_ir_value(fx.Int32(fx.block_idx.x))
@@ -645,7 +666,26 @@ def body(
     for k in range((NE + NT - 1) // NT):
         e_ = add(tid, k * NT)
         IF(cmp("slt", e_, NE), {}, lambda _, e_=e_: lset(O_CNT, e_, c32(0)))
+    if tags:
+        IF(cmp("eq", tid, 0), {}, lambda _: lset(O_STOP, None, c32(0)))
     bar_ds()
+    if tags:
+        mine = cmp("slt", tid, NE // 4)  # four experts each
+        GN = {"g": c32(0)}
+
+        def ldg(GN):
+            GN["g"] = llvm.load(
+                i32,
+                llvm.getelementptr(
+                    p1, gp("state"), [c32(TAGS_GEN(NE, tags))], [-2147483648], i32, 0
+                ),
+                alignment=4,
+                ordering=llvm.AtomicOrdering.monotonic,
+                syncscope="agent",
+            )
+
+        IF(mine, GN, ldg)
+        gen = GN["g"]
     ids_r = make_rsrc("ids", mul(T_, NK * 2))
     K = {"e": c32(0), "rk": c32(0), "g": fcon(0.0)}
 
@@ -681,50 +721,68 @@ def body(
     def stp(i):
         return llvm.getelementptr(p1, ST, [i], [-2147483648], i32, 0)
 
-    # Two-pass pipelined global atomicAdds: overlap all CH chunks in flight before one s_wait_loadcnt(0) + L.base stores
-    cnts = []
-    for k in range(CH):
-        ex = add(tid, k * NT)
-        CC = {"c": c32(0)}
-        IF(
-            cmp("slt", ex, NE),
-            CC,
-            lambda CC, ex=ex: CC.__setitem__("c", lget(O_CNT, ex)),
-        )
-        cnts.append(CC["c"])
-    bases = []
-    for k in range(CH):
-        ex = add(tid, k * NT)
-        B = {"v": c32(0)}
+    if tags:
 
-        def a_(B, ex=ex, c=cnts[k]):
-            B["v"] = llvm.atomicrmw(
-                llvm.AtomicBinOp.add,
-                stp(ex),
-                c,
-                llvm.AtomicOrdering.monotonic,
+        def publish(_):
+            w = c32(0)
+            for j in range(4):
+                c = lget(O_CNT, add(mul(tid, 4), j))
+                w = bor(w, shl(bor(c, shl(add(gen, 1), 6)), 8 * j))
+            llvm.store(
+                w,
+                stp(add(add(c32(TAGS_AT(NE, tags)), mul(wg, 256)), tid)),
+                alignment=4,
+                ordering=llvm.AtomicOrdering.monotonic,
                 syncscope="agent",
             )
 
-        IF(arith.andi(cmp("slt", ex, NE), cmp("ne", cnts[k], 0)), B, a_)
-        bases.append(B["v"])
-    cb()
-    rocdl.s_wait_loadcnt(0)
-    for k in range(CH):
-        ex = add(tid, k * NT)
-        IF(cmp("slt", ex, NE), {}, lambda _, ex=ex, v=bases[k]: lset(O_BASE, ex, v))
-    bar_ds()
-    IF(
-        cmp("eq", tid, 0),
-        {},
-        lambda _: llvm.atomicrmw(
-            llvm.AtomicBinOp.add,
-            stp(c32(S_DONE(NE))),
-            c32(1),
-            llvm.AtomicOrdering.monotonic,
-            syncscope="agent",
-        ),
-    )
+        IF(mine, {}, publish)
+        cb()
+    else:
+        # Two-pass pipelined global atomicAdds: overlap all CH chunks in flight before one s_wait_loadcnt(0) + L.base stores
+        cnts = []
+        for k in range(CH):
+            ex = add(tid, k * NT)
+            CC = {"c": c32(0)}
+            IF(
+                cmp("slt", ex, NE),
+                CC,
+                lambda CC, ex=ex: CC.__setitem__("c", lget(O_CNT, ex)),
+            )
+            cnts.append(CC["c"])
+        bases = []
+        for k in range(CH):
+            ex = add(tid, k * NT)
+            B = {"v": c32(0)}
+
+            def a_(B, ex=ex, c=cnts[k]):
+                B["v"] = llvm.atomicrmw(
+                    llvm.AtomicBinOp.add,
+                    stp(ex),
+                    c,
+                    llvm.AtomicOrdering.monotonic,
+                    syncscope="agent",
+                )
+
+            IF(arith.andi(cmp("slt", ex, NE), cmp("ne", cnts[k], 0)), B, a_)
+            bases.append(B["v"])
+        cb()
+        rocdl.s_wait_loadcnt(0)
+        for k in range(CH):
+            ex = add(tid, k * NT)
+            IF(cmp("slt", ex, NE), {}, lambda _, ex=ex, v=bases[k]: lset(O_BASE, ex, v))
+        bar_ds()
+        IF(
+            cmp("eq", tid, 0),
+            {},
+            lambda _: llvm.atomicrmw(
+                llvm.AtomicBinOp.add,
+                stp(c32(S_DONE(NE))),
+                c32(1),
+                llvm.AtomicOrdering.monotonic,
+                syncscope="agent",
+            ),
+        )
     rowq = sel(on, row, 0)
 
     def qd(_):
@@ -798,7 +856,82 @@ def body(
         WHILE(Wt, wb, wa)
         lset(O_STOP, None, Wt["stop"])
 
-    IF(cmp("eq", tid, 0), {}, waiter)
+    def look(_):
+        """Until the counts of all workgroups have the number of this launch, then their sums"""
+        t0 = llvm.call_intrinsic(i64, "llvm.readsteadycounter", [], [], [])
+        want = mul(add(gen, 1), 0x40404040)
+        X = {f"x{j}": c32(0) for j in range(tags)}
+        X.update(i=c32(1), stop=c32(0))
+
+        def again(X):
+            wrong = c32(0)
+            for j in range(tags):
+                X[f"x{j}"] = llvm.load(
+                    i32,
+                    stp(add(c32(TAGS_AT(NE, tags) + 256 * j), tid)),
+                    alignment=4,
+                    ordering=llvm.AtomicOrdering.monotonic,
+                    syncscope="agent",
+                )
+            for j in range(tags):
+                seen = band(X[f"x{j}"], 0xC0C0C0C0 - (1 << 32))
+                wrong = bor(wrong, arith.xori(seen, want))
+            late = cmp("ne", ballot(cmp("ne", wrong, 0)), 0)
+
+            def chk(X):
+                now = llvm.call_intrinsic(i64, "llvm.readsteadycounter", [], [], [])
+
+                def to(X):
+                    for p in (stp(c32(S_ERR(NE))), gp("err")):
+                        llvm.store(
+                            c32(1),
+                            p,
+                            alignment=4,
+                            ordering=llvm.AtomicOrdering.monotonic,
+                            syncscope="agent",
+                        )
+                    IF(
+                        cmp("eq", lane, 0),
+                        {},
+                        lambda _: llvm.atomicrmw(
+                            llvm.AtomicBinOp._or,
+                            la(O_STOP),
+                            c32(1),
+                            llvm.AtomicOrdering.monotonic,
+                            syncscope="workgroup",
+                        ),
+                    )
+                    X["stop"] = c32(1)
+
+                over = arith.cmpi(
+                    arith.CmpIPredicate.ugt, arith.subi(now, t0), c64(TIMEOUT)
+                )
+                IF(over, X, to)
+
+            IF(arith.andi(late, cmp("eq", band(X["i"], 15), 0)), X, chk)
+            IF(late, {}, lambda _: rocdl.s_sleep(1))
+            X["i"] = add(X["i"], 1)
+            return arith.andi(late, cmp("eq", X["stop"], 0))
+
+        DO_WHILE_R(X, again)
+        # bytes 0 and 2, then 1 and 3, as two sums of 16 bits each
+        every, before = [c32(0)] * 2, [c32(0)] * 2
+        for j in range(tags):
+            c = band(X[f"x{j}"], 0x3F3F3F3F)
+            first = cmp("slt", c32(j), wg)
+            for h in range(2):
+                two = band(lshr(c, 8 * h), 0x00FF00FF)
+                every[h] = add(every[h], two)
+                before[h] = add(before[h], sel(first, two, c32(0)))
+        for j in range(4):
+            at = add(mul(tid, 4), j)
+            for off, v in ((O_GC, every[j % 2]), (O_BASE, before[j % 2])):
+                lset(off, at, lshr(v, 16) if j >= 2 else band(v, 0xFFFF))
+
+    if tags:
+        IF(mine, {}, look)
+    else:
+        IF(cmp("eq", tid, 0), {}, waiter)
     bar_ds()
     stop_ = lget(O_STOP)
     good = cmp("eq", stop_, 0)
@@ -808,6 +941,10 @@ def body(
         C = {"c": c32(0), "lc": c32(0)}
 
         def ldc(C, ex=ex):
+            if tags:
+                C["c"] = sel(cmp("ne", stop_, 0), 0, lget(O_GC, ex))
+                C["lc"] = lget(O_CNT, ex)
+                return
             c = llvm.load(
                 i32,
                 stp(ex),
@@ -824,9 +961,24 @@ def body(
         gown.append(bor(C["c"], shl(tiles, 18)))
         lown.append(C["lc"])
     # every wave's counter loads must have returned before tid 0 counts this workgroup as a reader (the last reader zeroes them)
-    cb()
-    rocdl.s_wait_loadcnt(0)
-    bar_ds()
+    if tags:
+        # every workgroup has read the number of this launch: workgroup 0 has seen it in all counts
+        nxt = sel(cmp("eq", gen, 2), c32(0), add(gen, 1))
+        IF(
+            arith.andi(cmp("eq", wg, 0), cmp("eq", tid, 0)),
+            {},
+            lambda _: llvm.store(
+                nxt,
+                stp(c32(TAGS_GEN(NE, tags))),
+                alignment=4,
+                ordering=llvm.AtomicOrdering.monotonic,
+                syncscope="agent",
+            ),
+        )
+    else:
+        cb()
+        rocdl.s_wait_loadcnt(0)
+        bar_ds()
 
     # Issue S_READERS atomic directly (bypassing LLVM's wave-atomic optimizer which would otherwise insert s_wait_loadcnt 0x0 + v_readfirstlane before wave_scan_inc);
     # keep return in VGPR and wait+store O_LAST at end of Seg 8 (~2,000 cycles later, hiding the ~800-cycle round-trip completely).
@@ -841,7 +993,8 @@ def body(
             has_side_effects=True,
         )
 
-    IF(cmp("eq", tid, 0), RD, rdl)
+    if not tags:
+        IF(cmp("eq", tid, 0), RD, rdl)
     cb()
     gs, ls_, tw, ts = [], [], [], []
     TR = 192  # rows per W13 / W2 tile of the job lists
@@ -1069,9 +1222,10 @@ def body(
         )
         lset(O_LAST, None, arith.extui(i32, cmp("eq", old_r, sub(n_wg, 1))))
 
-    IF(cmp("eq", tid, 0), {}, wr_last)
+    if not tags:
+        IF(cmp("eq", tid, 0), {}, wr_last)
     bar_ds()
-    last = lget(O_LAST)
+    last = None if tags else lget(O_LAST)
     n_local = sel(cmp("ne", stop_, 0), 0, mul(nr, NK))
     w_rot = arith.xori(wave, band(wg, (NW // 2) - 1))
     tid_rot = bor(shl(w_rot, 5), lane)
@@ -1129,7 +1283,8 @@ def body(
 
         IF(cmp("eq", tid, 0), {}, z)
 
-    IF(cmp("ne", last, 0), {}, clean)
+    if not tags:
+        IF(cmp("ne", last, 0), {}, clean)
     if J is not None:
         # O_CNT (0..3583 B) is untouched after Seg 7 barrier; emit job entries & zero tails in Seg 9 overlapped with gather/gate drain
         n_my = sel(
@@ -1270,8 +1425,8 @@ def DO_WHILE_R(S, body_fn):
     S.update(zip(keys, w.results))
 
 
-def lds_bytes(NE, NW):
-    return 12 * NE + 256 + NW * 192 + 8 + 128
+def lds_bytes(NE, NW, tags=0):
+    return 12 * NE + 256 + NW * 192 + 8 + 128 + (4 * NE + 128 if tags else 0)
 
 
 def build(
@@ -1282,13 +1437,16 @@ def build(
     decode_tree=False,
     count13=False,
     persist=False,
+    tags=0,
 ):
+    """*tags*: see body(), 0 or the number of workgroups of every launch."""
     # a cluster only groups the workgroups for the grid-wide wait: the router has no multicast load
     assert cs in (1, 2, 4, 8, 16), cs
     name = (
         f"k_route_fly_nw{NW}_i32"
         + ("_jobs" if jobs else "")
         + ("_tree0" if decode_tree else "")
+        + (f"_tags{tags}" if tags else "")
     )
 
     if jobs:
@@ -1461,7 +1619,7 @@ def build(
         err: fx.Pointer,
     ):
         shared = fx.SharedAllocator(static=True).allocate(
-            lds_bytes(NE, NW), alignment=256
+            lds_bytes(NE, NW, tags), alignment=256
         )
         lds = fx.as_ir_value(
             fx.Int32(fx.ptrtoint(object.__getattribute__(shared, "_ptr")))
@@ -1501,6 +1659,7 @@ def build(
             NW,
             decode_tree=decode_tree,
             persist=persist,
+            tags=tags,
         )
 
     @flyc.jit
