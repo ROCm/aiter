@@ -18,9 +18,16 @@ The MXFP8 output (``allreduce_rmsnorm_mxfp8``) is checked against the bf16 launc
 the same inputs followed by ``per_1x32_mx_quant_hip``: E4M3 codes, E8M0 scales and
 ``residual_out`` byte for byte, on every tier.
 
+The gated-residual epilogue (hidden 8192, ``AITER_FLY_AR_PULL_GATED_RESIDUAL=1``)
+is checked on its tier edges (1, 192, 193, 512 rows) and back-to-back in one graph.
+Outputs are compared across ranks bit for bit; against the torch reference they use
+rtol 1e-4 / atol 1e-5 for the fp32 residual gate and rtol 2e-2 / atol 1e-3 for the
+bf16 weighted norm, as the kernel's ``fmath.rsqrt`` and fp32 reduction order differ.
+
     python3 op_tests/multigpu_tests/test_flydsl_pull_allreduce_rmsnorm.py
 """
 
+import hashlib
 import os
 import sys
 
@@ -444,6 +451,195 @@ def test_pull_allreduce_rmsnorm_mxfp8_tp4():
     if get_gfx_runtime() != "gfx950":
         pytest.skip("the pull schedule needs gfx950")
     mp.spawn(_worker_mxfp8, args=(29500 + os.getpid() % 200,), nprocs=WORLD)
+
+
+GATED_HIDDEN = 8192
+GATED_EPS1 = 0.5
+GATED_EPS2 = 0.05
+GATED_ROWS = (1, 192, 193, 512)
+GATED_BACK_TO_BACK = (8, 256, 8, 512, 193, 1)
+
+
+def _gated_reference(xs, residual, alpha, beta, w2):
+    total = xs[0].float()
+    for r in range(1, WORLD):
+        total = total + xs[r].float()
+    xb = total.to(torch.bfloat16).float()
+    inv1 = torch.rsqrt((xb * xb).mean(-1, keepdim=True) + GATED_EPS1)
+    s2 = alpha * residual + beta * (xb * inv1)
+    inv2 = torch.rsqrt((s2 * s2).mean(-1, keepdim=True) + GATED_EPS2)
+    out2 = ((s2 * inv2) * w2.float()).to(torch.bfloat16)
+    return s2, out2
+
+
+def _gated_x(rows, seed, rank, device):
+    g = torch.Generator(device="cpu").manual_seed(seed * 100003 + rank * 131 + rows)
+    return (
+        (torch.randn(rows, GATED_HIDDEN, generator=g) * 2.0)
+        .to(torch.bfloat16)
+        .to(device)
+    )
+
+
+def _gated_shared(rows, device, seed=2026):
+    g = torch.Generator(device="cpu").manual_seed(seed + rows)
+    residual = torch.randn(rows, GATED_HIDDEN, generator=g).to(torch.float32).to(device)
+    alpha = (
+        (torch.randn(GATED_HIDDEN, generator=g) * 0.5 + 1.0)
+        .to(torch.float32)
+        .to(device)
+    )
+    beta = (torch.randn(GATED_HIDDEN, generator=g) * 0.5).to(torch.float32).to(device)
+    w2 = (torch.randn(GATED_HIDDEN, generator=g) * 0.3).to(torch.bfloat16).to(device)
+    return residual, alpha, beta, w2
+
+
+def _gated_digests(t):
+    view = t.cpu().view(torch.int16 if t.dtype is torch.bfloat16 else torch.int32)
+    return hashlib.sha256(view.numpy().tobytes()).hexdigest()
+
+
+def _check_gated(rank, group, xs, out_residual, out_norm, shared, bad, tag):
+    from aiter.test_common import checkAllclose
+
+    residual, alpha, beta, w2 = shared
+    ref_residual, ref_norm = _gated_reference(
+        [x.to(out_residual.device) for x in xs], residual, alpha, beta, w2
+    )
+    for name, got, want, rtol, atol in (
+        ("out_residual", out_residual, ref_residual, 1e-4, 1e-5),
+        ("out_norm", out_norm.float(), ref_norm.float(), 2e-2, 1e-3),
+    ):
+        err = checkAllclose(
+            got,
+            want,
+            rtol=rtol,
+            atol=atol,
+            tol_err_ratio=0,
+            msg=f"rank {rank} {tag} {name}",
+            printLog=False,
+        )
+        if err:
+            bad.append((tag, name, err))
+    digests = [None] * WORLD
+    dist.all_gather_object(
+        digests, (_gated_digests(out_residual), _gated_digests(out_norm)), group=group
+    )
+    if len(set(digests)) != 1:
+        bad.append((tag, "outputs differ across ranks"))
+
+
+def _worker_gated_residual(rank, port):
+    os.environ.update(
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT=str(port),
+        AITER_FLY_AR="1",
+        AITER_FLY_AR_PULL_GATED_RESIDUAL="1",
+    )
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("gloo", rank=rank, world_size=WORLD)
+    group = dist.group.WORLD
+    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+
+    ca = CustomAllreduce(group, device)
+    assert not ca.disabled, "custom allreduce is required"
+    assert getattr(ca, "_fly_pull", None) is not None, "pull engine is required"
+    assert ca._register_for_capturing_init, "registered capture path is required"
+    engine = ca._fly_pull._engine._registered_engine
+    assert engine.gated_residual_enabled, "gated-residual epilogue is required"
+
+    x = _gated_x(8, 1, rank, device)
+    shared = _gated_shared(8, device)
+    assert not ca.should_fly_pull_gated_residual_rmsnorm(x, *shared)
+    with pytest.raises(ValueError, match="gated-residual"):
+        ca.fly_pull_gated_residual_rmsnorm(x, *shared, GATED_EPS1, GATED_EPS2)
+
+    bad, graphs = [], []
+    with ca.capture():
+        for rows in GATED_ROWS:
+            x = _gated_x(rows, 1, rank, device)
+            shared = _gated_shared(rows, device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                assert ca.should_fly_pull_gated_residual_rmsnorm(x, *shared)
+                out_residual, out_norm = ca.fly_pull_gated_residual_rmsnorm(
+                    x, *shared, GATED_EPS1, GATED_EPS2
+                )
+            graphs.append((rows, x, shared, graph, out_residual, out_norm))
+    assert engine._filled == len(GATED_ROWS)
+    for rows, x, shared, graph, out_residual, out_norm in graphs:
+        x.copy_(_gated_x(rows, 10, rank, device))
+        torch.cuda.synchronize()
+        dist.barrier(group)
+        graph.replay()
+        torch.cuda.synchronize()
+        xs = [None] * WORLD
+        dist.all_gather_object(xs, x.cpu(), group=group)
+        _check_gated(
+            rank, group, xs, out_residual, out_norm, shared, bad, f"rows={rows}"
+        )
+
+    inputs, calls = [], []
+    with ca.capture():
+        for i, rows in enumerate(GATED_BACK_TO_BACK):
+            x = _gated_x(rows, 300 + i, rank, device)
+            shared = _gated_shared(rows, device, seed=2026 + i)
+            inputs.append((x, *shared))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for x, residual, alpha, beta, w2 in inputs:
+                assert ca.should_fly_pull_gated_residual_rmsnorm(
+                    x, residual, alpha, beta, w2
+                )
+                calls.append(
+                    ca.fly_pull_gated_residual_rmsnorm(
+                        x, residual, alpha, beta, w2, GATED_EPS1, GATED_EPS2
+                    )
+                )
+    for i, (x, *_) in enumerate(inputs):
+        x.copy_(_gated_x(x.shape[0], 400 + i, rank, device))
+    torch.cuda.synchronize()
+    dist.barrier(group)
+    graph.replay()
+    torch.cuda.synchronize()
+    for i, ((x, *shared), (out_residual, out_norm)) in enumerate(zip(inputs, calls)):
+        xs = [None] * WORLD
+        dist.all_gather_object(xs, x.cpu(), group=group)
+        _check_gated(
+            rank,
+            group,
+            xs,
+            out_residual,
+            out_norm,
+            shared,
+            bad,
+            f"back-to-back[{i}]",
+        )
+
+    ca.close()
+    dist.barrier(group)
+    dist.destroy_process_group()
+    assert not bad, f"rank {rank}: gated-residual parity failures {bad}"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < WORLD,
+    reason="the pull all-reduce check needs 4 gfx950 GPUs",
+)
+def test_pull_allreduce_rmsnorm_gated_residual_tp4():
+    """The hidden-8192 gated-residual epilogue through ``CustomAllreduce``:
+    the tier edges and a back-to-back graph crossing the tier edge."""
+    from aiter.dist.device_communicators.custom_all_reduce import (
+        _expandable_segments_enabled,
+    )
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the pull schedule needs gfx950")
+    if _expandable_segments_enabled():
+        pytest.skip("expandable_segments forces the copy-in capture path")
+    mp.spawn(_worker_gated_residual, args=(29600 + os.getpid() % 200,), nprocs=WORLD)
 
 
 if __name__ == "__main__":

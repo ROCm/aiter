@@ -2310,6 +2310,9 @@ def test_pull_digest_follows_window_and_rungs():
     assert base != _pull_digest(
         link=link, arch=arch, window=window, ladders={PULL_H: tuple(moved)}
     )
+    assert base != _pull_digest(
+        link=link, arch=arch, window=window, ladders=ladders, gated_residual=True
+    )
     # the platform ladders the other fused engines vote on carry the pull ones too
     assert P.fused_platform_ladders(**kw)[-1][0] == "pull"
 

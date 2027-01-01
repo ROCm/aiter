@@ -30,6 +30,7 @@ from ...allreduce_policy import SUPPORTED_ATOMS, SUPPORTED_SPLITS
 from .quick_allreduce_fusions import (
     ATOM_ELEMS,
     XCHG_LINE_BYTES,
+    LdsWindow,
     make_wave_partials,
     pack_bf16,
     padded_row_block,
@@ -124,21 +125,6 @@ def fused_atoms_for_block(hidden: int, block: int) -> int:
 
 
 # -- device helpers -----------------------------------------------------------
-
-
-class _LdsWindow:
-    """``base[offset + i]``: one colour's set of the per-wave LDS partials, in
-    the indexing ``block_reduce_add`` uses."""
-
-    def __init__(self, base, offset):
-        self.base = base
-        self.offset = offset
-
-    def __getitem__(self, i):
-        return self.base[self.offset + i]
-
-    def __setitem__(self, i, value):
-        self.base[self.offset + i] = value
 
 
 @flyc.jit
@@ -460,7 +446,7 @@ class _BoundOneShotRMSNorm:
             # One block covers one row, so there is a single row to reduce.
             lds = None
             if self.sq_lds is not None:
-                lds = _LdsWindow(self.sq_lds, color * fx.Int32(epi.n_waves))
+                lds = LdsWindow(self.sq_lds, color * fx.Int32(epi.n_waves))
             rstds = rms_rstd(
                 [accs], self.eps, epi.hidden, tid=self.tid, block=epi.block, lds=lds
             )
