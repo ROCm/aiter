@@ -10,6 +10,8 @@ import torch
 
 import aiter
 from aiter import dtypes, per_tensor_quant
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops import mha as mha_ops
 from aiter.ops.mha import (
     _flash_attn_forward,
     flash_attn_fp8_pertensor_func,
@@ -236,6 +238,42 @@ def test_flash_attn_output(
     benchmark["fwd_gb_per_sec"] = (fwd_num_bytes) / 1.0e3 / us_fwd
 
 
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("nheads, nheads_k", [(8, 8), (8, 2)])
+def test_flash_attn_output_triton(batch_size, nheads, nheads_k, causal):
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("checks the Triton route on gfx950")
+    torch.random.manual_seed(0)
+    seqlen_q, seqlen_k, d = 113, 203, 128
+
+    (q, q_descale), (k, k_descale), (v, v_descale) = (
+        per_tensor_quant(
+            torch.rand(batch_size, s, h, d, device="cuda", dtype=torch.bfloat16),
+            quant_dtype=dtypes.fp8,
+        )
+        for s, h in ((seqlen_q, nheads), (seqlen_k, nheads_k), (seqlen_k, nheads_k))
+    )
+
+    with pytest.MonkeyPatch.context() as mp:
+        # Select the Triton route, as on an install without CK and FlyDSL.
+        mp.setattr(mha_ops, "ENABLE_CK", False)
+        mp.setattr(mha_ops, "_FLYDSL_AVAILABLE", False)
+        out = flash_attn_fp8_pertensor_func(
+            q, k, v, q_descale, k_descale, v_descale, causal=causal
+        )
+    out_ref, _, _ = attention_ref(
+        q.float() * q_descale,
+        k.float() * k_descale,
+        v.float() * v_descale,
+        causal=causal,
+    )
+
+    max_diff = (out - out_ref).abs().max().item()
+    print(f"Output max diff: {max_diff}")
+    assert max_diff < 0.055
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -337,6 +375,11 @@ if __name__ == "__main__":
         args.lse,
     )
     collected.append(benchmark)
+
+    if get_gfx_runtime() == "gfx950":
+        for causal in (False, True):
+            for nheads_k in (8, 2):
+                test_flash_attn_output_triton(args.batch_size, 8, nheads_k, causal)
 
     df = pd.DataFrame(collected)
     aiter.logger.info(f"mha summary:\n{df}")
