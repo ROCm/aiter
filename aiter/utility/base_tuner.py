@@ -662,8 +662,25 @@ class TunerCommon:
             tunedf = pd.DataFrame(columns=columns)
         return self._normalize_tuned_csv(tunedf)
 
+    @staticmethod
+    def _count_tuned_target_rows(tunedf: "pd.DataFrame") -> "dict":
+        """Rows per (gfx, cu_num) target of a normalized tuned table, largest first."""
+        cols = [c for c in ("gfx", "cu_num") if c in tunedf.columns]
+        if not cols:
+            return {}
+        counts = tunedf.groupby(cols, dropna=False).size()
+        return counts.sort_values(ascending=False).to_dict()
+
     def _normalize_tuned_csv(self, tunedf: "pd.DataFrame") -> "pd.DataFrame":
         return self._normalize_tuned_identity(tunedf)
+
+    def _rows_for_device(self, tunedf: "pd.DataFrame") -> "pd.DataFrame":
+        """The rows of a normalized tuned table that run_config benchmarks here."""
+        if "gfx" in tunedf.columns:
+            tunedf = tunedf[tunedf["gfx"].astype(str) == str(self.get_gfx())]
+        if "cu_num" in tunedf.columns:
+            tunedf = tunedf[tunedf["cu_num"] == self.get_cu_num()]
+        return tunedf
 
     def _normalize_tuned_identity(self, tunedf: "pd.DataFrame") -> "pd.DataFrame":
         """Fill missing legacy gfx values; keep explicit ones."""
@@ -1160,7 +1177,7 @@ class TunerCommon:
         return old_val, old_rebuild
 
     def _restore_config_env(self, env_name, old_val, old_rebuild=0):
-        """Restore the config env var and AITER_REBUILD to original values."""
+        """Restore the config env and invalidate the temporary config lookups."""
         self._substituted_config = None
         if env_name is None:
             return
@@ -1172,6 +1189,8 @@ class TunerCommon:
             from aiter.jit import core as jit_core
 
             jit_core.AITER_REBUILD = old_rebuild
+            jit_core.AITER_CONFIGS.get_config_file.cache_clear()
+            self._clear_op_caches()
         except ImportError:
             pass
 
@@ -2011,14 +2030,9 @@ class TunerCommon:
         # --run_config without file: keep shapes from -i (pre_process), run default kernels.
         # --compare: always use untuned shapes from -i (pre_process).
         if args.run_config and run_config_file:
-            tunedf = self.get_tuned_gemm_list(run_config_file)
+            tunedf = all_tuned = self.get_tuned_gemm_list(run_config_file)
             if not tunedf.empty and self.keys[0] in tunedf.columns:
-                cu = self.get_cu_num()
-                gfx = self.get_gfx()
-                if "gfx" in tunedf.columns:
-                    tunedf = tunedf[tunedf["gfx"].astype(str) == str(gfx)]
-                if "cu_num" in tunedf.columns:
-                    tunedf = tunedf[tunedf["cu_num"] == cu]
+                tunedf = self._rows_for_device(tunedf)
                 self.untunedf = tunedf.drop_duplicates(subset=self.keys).reset_index(
                     drop=True
                 )
@@ -2031,7 +2045,16 @@ class TunerCommon:
         # --run_config: only run benchmark and exit (no tuning)
         if args.run_config:
             if self.untunedf.empty:
-                logger.info("No shapes to benchmark, nothing to run")
+                if run_config_file:
+                    # Exits 0 like any run_config; the warning is what says
+                    # nothing was checked.
+                    logger.warning(
+                        f"run_config: no tuned rows for {self.get_gfx()}/"
+                        f"cu{self.get_cu_num()}, nothing was benchmarked; "
+                        f"rows per target: {self._count_tuned_target_rows(all_tuned)}"
+                    )
+                else:
+                    logger.info("No shapes to benchmark, nothing to run")
                 return pd.DataFrame()
             if run_config_file:
                 defaults = self.get_arg_defaults()
@@ -2104,12 +2127,10 @@ class TunerCommon:
                         batch_header,
                         "Pre-tune",
                         report_file=compare_report_file,
-                        # A probe verifies the row the tuned CSV holds.
+                        # Compare against the table being updated, including
+                        # tuners without a selection probe.
                         config_file=(
-                            output_file
-                            if self.SELECTION_PROBE_MODULE
-                            and os.path.exists(output_file)
-                            else None
+                            output_file if os.path.exists(output_file) else None
                         ),
                         print_results=args.verbose,
                     )

@@ -10,20 +10,35 @@
 set -euo pipefail
 cd /flash-attention || exit 2
 export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE
-export FLASH_ATTENTION_TRITON_AMD_AUTOTUNE=0
+# These tests run the default, which is autotune off. Stop if autotune is on.
+python -c "from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import AUTOTUNE; assert AUTOTUNE == 'off', 'autotune is on: unset FLASH_ATTENTION_TRITON_AMD_AUTOTUNE'"
 V2=tests/test_flash_attn_triton_amd.py
 V3=hopper/test_flash_attn_triton_amd.py
 status=0
 # Triton 3.9: these fault or hang in bwd_kernel_fused_causal (LLVM miscompile, fix pending in
-# https://github.com/llvm/llvm-project/pull/226689). The alibi=True twins abort the same way
-# (dropout 0.17, d 128, causal, mha), and an abort ends the whole pytest line.
+# https://github.com/llvm/llvm-project/pull/226689). All are dropout 0.17, causal, mha, in pairs
+# over kvpacked: d 96 and 111 without alibi, d 128 with and without, d 160 and 192 with alibi.
+# An abort ends the whole pytest line.
 OUTPUT_KNOWN_FAIL=(
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-96-True-False-False-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-96-True-False-False-False-mha-dtype0-False]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-111-True-False-False-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-111-True-False-False-False-mha-dtype0-False]"
     --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-False-False-mha-dtype0-True]"
     --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-False-False-mha-dtype0-False]"
     --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-True-False-mha-dtype0-True]"
     --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-True-False-mha-dtype0-False]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-160-True-False-True-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-160-True-False-True-False-mha-dtype0-False]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-192-True-False-True-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-192-True-False-True-False-mha-dtype0-False]"
 )
 VARLEN_KNOWN_FAIL=(--deselect "test_flash_attn_triton_amd.py::test_flash_attn_varlen_output[0.0-0.17-1024-1024-32-True-False-True-False-mha-dtype0-False]")
+# The full suite hits the same miscompile at every seqlen and head dim, with and without alibi,
+# and a fault poisons the rest of its line, so it leaves out the whole family by pattern
+# (qkvpacked tests have no mha_type: all are mha).
+FULL_KNOWN_FAIL="0.17 and (True-False-True-False or True-False-False-False)"
+FULL_MHA_KNOWN_FAIL="-mha- and $FULL_KNOWN_FAIL"
 
 case "${1:-}" in
 v2-pr)
@@ -40,10 +55,10 @@ v2-pr-rdna3)
     pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_output -k "2048-2048 and not ($RDNA3_KNOWN_FAIL)" || status=1
     ;;
 v2-full)
-    pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_qkvpacked || status=1
-    pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_varlen_qkvpacked || status=1
-    pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_output "${OUTPUT_KNOWN_FAIL[@]}" || status=1
-    pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_varlen_output "${VARLEN_KNOWN_FAIL[@]}" || status=1
+    pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_qkvpacked -k "not ($FULL_KNOWN_FAIL)" || status=1
+    pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_varlen_qkvpacked -k "not ($FULL_KNOWN_FAIL)" || status=1
+    pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_output -k "not ($FULL_MHA_KNOWN_FAIL)" || status=1
+    pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_varlen_output -k "not ($FULL_MHA_KNOWN_FAIL)" || status=1
     pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_causal || status=1
     pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_varlen_causal || status=1
     pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_splitkv || status=1

@@ -61,6 +61,10 @@ on:
         description: 'Optional torch index URL override. Empty = auto-derive from builder image tag.'
         required: false
         default: ''
+      rocm_label:
+        description: 'ROCm tag in the wheel version (e.g. rocm10.3). Empty = the builder image tag.'
+        required: false
+        default: ''
   workflow_call:
     inputs:
       release_type:
@@ -130,6 +134,11 @@ on:
         type: string
         required: false
         default: ''
+      rocm_label:
+        description: 'ROCm tag in the wheel version (e.g. rocm10.3). Empty = the builder image tag.'
+        type: string
+        required: false
+        default: ''
     secrets:
       DOCKERHUB_USERNAME:
         required: false
@@ -149,8 +158,10 @@ jobs:
     uses: ./.github/workflows/ci-config.yaml
 
   build_whl_package:
+    name: py${{ matrix.python_version }} ${{ inputs.gpu_archs || github.event.inputs.gpu_archs }}
     needs: ci_config
-    runs-on: ${{ inputs.runner || github.event.inputs.runner }}
+    # A disabled Python version skips every step; keep it off the build runners.
+    runs-on: ${{ matrix.build_enabled && (inputs.runner || github.event.inputs.runner) || 'ubuntu-latest' }}
     permissions:
       id-token: write
       contents: read
@@ -175,6 +186,7 @@ jobs:
       USE_MANYLINUX: ${{ inputs.use_manylinux || github.event.inputs.use_manylinux || (startsWith(matrix.docker_image, 'pytorch/manylinux') && 'true') || 'false' }}
       TORCH_PIN: ${{ inputs.torch_pin || '' }}
       TORCH_INDEX_URL: ${{ inputs.torch_index_url || '' }}
+      ROCM_LABEL: ${{ inputs.rocm_label || '' }}
       DOCKER_USERNAME_SECRET: ${{ inputs.docker_login && needs.ci_config.outputs.docker_username_secret || '' }}
       DOCKER_PASSWORD_SECRET: ${{ inputs.docker_login && needs.ci_config.outputs.docker_password_secret || '' }}
       BUILD_REF: ${{ inputs.commit || github.event.inputs.commit || '' }}
@@ -184,7 +196,7 @@ jobs:
     steps:
       - name: Checkout aiter repo
         if: ${{ matrix.build_enabled }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0  # Fetch all history and tags for version generation
 
@@ -281,6 +293,10 @@ jobs:
           -w /workspace \
           aiter_build_${{ matrix.python_version }} \
           pip install --timeout=60 --retries=10 -r requirements.txt
+          docker exec \
+          -w /workspace \
+          aiter_build_${{ matrix.python_version }} \
+          pip install --timeout=60 --retries=10 --upgrade "pybind11>=3.0.1"
 
       - name: Pin setuptools_scm (legacy)
         if: ${{ matrix.build_enabled && env.USE_MANYLINUX != 'true' }}
@@ -412,6 +428,7 @@ jobs:
                 --extra-index-url https://rocm.frameworks-devreleases.amd.com/whl-staging/gfx942-gfx950/ \
                 -r requirements.txt
               ${PYBIN}/pip install --timeout=60 --retries=10 "setuptools_scm<10" ninja auditwheel patchelf
+              ${PYBIN}/pip install --timeout=60 --retries=10 --upgrade "pybind11>=3.0.1"
             '
 
       - name: Build Aiter (manylinux)
@@ -430,7 +447,7 @@ jobs:
           fi
           # Tag the wheel so it is unambiguously the manylinux build
           IMG="${BUILD_DOCKER_IMAGE}"
-          ROCM_TAG="${IMG##*:}"
+          ROCM_TAG="${ROCM_LABEL:-${IMG##*:}}"
           PRETEND_VER="${BASE_VER}+${ROCM_TAG}.manylinux_2_28"
           echo "SETUPTOOLS_SCM_PRETEND_VERSION=${PRETEND_VER}"
 
@@ -583,7 +600,7 @@ jobs:
 
       - name: Upload whl file as artifact
         if: ${{ matrix.build_enabled }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aiter-whl-packages-py${{ matrix.python_version }}${{ env.ARTIFACT_SUFFIX != '' && format('-{0}', env.ARTIFACT_SUFFIX) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/*.whl
@@ -607,22 +624,11 @@ jobs:
             ls -lh dist/*.whl | awk '{print "- " $9}' >> $GITHUB_STEP_SUMMARY || true
           fi
 
-      - name: Configure AWS credentials
+      - name: Setup AWS CLI
         if: ${{ matrix.build_enabled && env.RELEASE_TYPE != 'none' && github.repository_owner == 'ROCm' && !github.event.pull_request.head.repo.fork }}
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: ./.github/actions/setup-aws-cli
         with:
-          aws-region: us-east-1
           role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-${{ env.RELEASE_TYPE }}
-
-      - name: Install AWS CLI
-        if: ${{ matrix.build_enabled && env.RELEASE_TYPE != 'none' && github.repository_owner == 'ROCm' && !github.event.pull_request.head.repo.fork }}
-        run: |
-          if ! command -v aws &> /dev/null; then
-            curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-            unzip -q awscliv2.zip
-            sudo ./aws/install
-            rm -rf awscliv2.zip aws
-          fi
 
       - name: Upload wheels to S3 staging
         if: ${{ matrix.build_enabled && env.RELEASE_TYPE != 'none' && github.repository_owner == 'ROCm' && !github.event.pull_request.head.repo.fork }}
@@ -650,7 +656,7 @@ jobs:
       wheel_names: ${{ steps.collect-wheels.outputs.wheel_names }}
     steps:
       - name: Download all wheel artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         with:
           pattern: aiter-whl-packages-py*
