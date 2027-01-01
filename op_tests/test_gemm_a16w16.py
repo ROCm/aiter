@@ -661,6 +661,52 @@ def test_gemm_out():
     return rows
 
 
+def test_gemm_default_out():
+    """Check the gfx1250 BF16 default through the public GEMM entry point."""
+    opts = {"dtype": dtypes.bf16, "device": "cuda"}
+    m, n, k = 512, 7168, 7168
+    x = torch.ones((m, k), **opts)
+    w = torch.zeros((n, k), **opts)
+    w[:, :513] = 1
+    bias = torch.full((n,), -512.0, dtype=dtypes.fp32, device="cuda")
+    # Rounding 513 to BF16 before the bias addition changes the answer to zero.
+    for out in (None, torch.full((m, n), float("nan"), **opts)):
+        y = tgemm.mm(x, w, bias, otype=dtypes.bf16, out=out)
+        assert out is None or y.data_ptr() == out.data_ptr()
+        assert y.shape == (m, n) and y.dtype == dtypes.bf16
+        assert (y == 1).all(), f"FP32 bias, out={out is not None}"
+
+    def check_strides(out, k):
+        m, n = out.shape
+        x = out.new_zeros((m, k))
+        w = out.new_zeros((n, k))
+        i = torch.arange(m, device=out.device)
+        j = torch.arange(n, device=out.device)
+        x[:, 0], x[:, 1] = i % 17 - 8, i % 13 - 6
+        w[:, 0], w[:, 1] = j % 11 - 5, j % 7 - 3
+        y = tgemm.mm(x, w, otype=dtypes.bf16, out=out)
+        assert y.data_ptr() == out.data_ptr()
+        # The two nonzero columns give exact BF16 results without a second large C.
+        for start in range(0, m, 128):
+            rows = x[start : start + 128]
+            expected = rows[:, 0, None] * w[None, :, 0]
+            expected += rows[:, 1, None] * w[None, :, 1]
+            assert torch.equal(out[start : start + 128], expected), (
+                out.stride(),
+                start,
+            )
+
+    check_strides(torch.full((n, m), float("nan"), **opts).T, k)
+    sliced = torch.full((m, 2 * n), float("nan"), **opts)
+    check_strides(sliced[:, ::2], k)
+    assert sliced[:, 1::2].isnan().all()
+
+    # The dense result fits below 4 GiB, but the row padding crosses that limit.
+    padded = torch.full((14080, 180224), float("nan"), **opts)
+    check_strides(padded[:, :151936], 4096)
+    assert padded[:, 151936:].isnan().all()
+
+
 def test_gemm_empty_m():
     """M == 0 returns an empty ``[*lead, N]`` result on every tuned shape.
 
@@ -831,12 +877,13 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
-    default=["normal", "asm_4g"],
+    choices=["normal", "skinny", "out", "default_out", "empty", "compile", "asm_4g"],
+    default=["normal", "default_out", "asm_4g"],
     help="""Select test to run.
-    e.g.: -t normal asm_4g    # default
+    e.g.: -t normal default_out asm_4g    # default
           or -t skinny
           or -t out    # tgemm.mm(out=) on every backend
+          or -t default_out    # strided out= and FP32 bias on 256-CU gfx1250
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
@@ -928,6 +975,11 @@ for test in args.test:
         df += ret
     elif test == "out":
         df += test_gemm_out()
+    elif test == "default_out":
+        if get_gfx() == "gfx1250" and get_cu_num() == 256:
+            test_gemm_default_out()
+        else:
+            aiter.logger.info("Skipping default_out: requires a 256-CU gfx1250")
     elif test == "empty":
         df += test_gemm_empty_m()
     elif test == "compile":
