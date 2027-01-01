@@ -87,6 +87,74 @@ def test_muse_post_expert_combine_token_counts():
     assert run(_STAGED_MIN_TOKENS + 3) == large_launchers
 
 
+def test_muse_post_expert_combine_rows():
+    """Reading grouped rows through a route map equals the slot combine."""
+    from aiter.ops.flydsl import (
+        flydsl_muse_post_expert_combine,
+        flydsl_muse_post_expert_combine_rows,
+    )
+
+    topk, width = 8, 4096
+    device = torch.device("cuda", torch.cuda.current_device())
+    weight = (1 + 0.125 * torch.randn(width, device=device)).bfloat16()
+    for tokens, valid in (
+        (1, None),
+        (61, None),
+        (1027, 1000),
+        (4099, 0),
+        (16384, None),
+    ):
+        routes = tokens * topk
+        grouped = torch.randn((routes + 37, width), dtype=torch.bfloat16, device=device)
+        # A slot names a distinct grouped row, or none (another rank's expert).
+        row_map = torch.randperm(routes + 37, device=device)[:routes].int()
+        row_map[torch.rand(routes, device=device) < 0.7] = -1
+        scores = torch.rand((tokens, topk), device=device)
+        scores /= scores.sum(-1, keepdim=True)
+        live = row_map >= 0
+        slots = torch.zeros((routes, width), dtype=torch.bfloat16, device=device)
+        slots[live] = grouped[row_map[live].long()]
+        expected = flydsl_muse_post_expert_combine(
+            slots.view(tokens, topk, width), scores, weight, 1e-8
+        )
+        limit = None
+        if valid is not None:
+            # Past the bound the map is unwritten: garbage that must not be read.
+            row_map.view(tokens, topk)[valid:] = 2**30
+            expected[valid:] = 0
+            limit = torch.tensor([valid], dtype=torch.int32, device=device)
+        actual = flydsl_muse_post_expert_combine_rows(
+            grouped, row_map, scores, weight, 1e-8, num_valid_tokens=limit
+        )
+        assert torch.equal(
+            actual.view(torch.int16), expected.view(torch.int16)
+        ), f"{tokens} tokens: rows combine differs from the slot combine"
+        _, slot_us = run_perftest(
+            flydsl_muse_post_expert_combine,
+            slots.view(tokens, topk, width),
+            scores,
+            weight,
+            1e-8,
+            use_cuda_event=True,
+        )
+        _, rows_us = run_perftest(
+            flydsl_muse_post_expert_combine_rows,
+            grouped,
+            row_map,
+            scores,
+            weight,
+            1e-8,
+            limit,
+            use_cuda_event=True,
+        )
+        aiter.logger.info(
+            "Muse combine from rows, %d tokens: slots %.1f us, rows %.1f us",
+            tokens,
+            slot_us,
+            rows_us,
+        )
+
+
 def main():
     if get_gfx_runtime() not in ("gfx950", "gfx1250"):
         aiter.logger.warning("Muse's expert combine requires gfx950 or gfx1250")
@@ -97,6 +165,7 @@ def main():
     torch.manual_seed(20261203)
     rows = [test_muse_post_expert_combine(tokens) for tokens in args.batch]
     test_muse_post_expert_combine_token_counts()
+    test_muse_post_expert_combine_rows()
     aiter.logger.info(
         "Muse expert combine\n%s", pd.DataFrame(rows).to_markdown(index=False)
     )
