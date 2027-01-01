@@ -388,6 +388,51 @@ def flydsl_grouped_gemm_a8w4_masked(
                 f"keep the scale plane cache-line aligned, got N={N}"
             )
     ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
+    # On the EP path scatter bypasses C. Only an inline compact plan can
+    # guarantee fresh markers, including on every graph replay. All other
+    # launchers keep their ordinary tensor-counter barriers and output.
+    kernel_c = out
+    scatter_stripes = 0
+    if (
+        enable_ep_scatter
+        and stage2_scatter.compact_markers is not None
+        and stage2_scatter.compact_layout
+        and stage2_scatter.stage1_gemm1 is not None
+        and stage2_scatter.world_size == 4
+        and not stage2_scatter.combine_quant_bits
+        and (N, K, n_experts) == (5120, 2304, 128)
+        and (tile_m, tile_n, tile_k) == (256, 256, 256)
+        and (m_warp, n_warp, waves_per_tensor_tdm) == (4, 2, 2)
+        and cluster_m == 1
+        and cluster_n in (1, 2, 4)
+        and persistent_workers == 256
+        and num_buffers == 3
+        and a_is_fp4
+        and a_preshuffled
+        and not out_is_f16
+        and _select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)
+        and not _select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)
+        and not (b_placed or loc_sched or shared is not None or post_gemm2_rmsnorm)
+        and not (rolled_drain or persistent_contiguous_chunks or reuse_resident_b)
+        and not (defer_output_store_wait or m_align or has_bias)
+        and k_waves == 1
+    ):
+        from .kernels.mega_moe_gfx1250.types import (
+            PLAN_MARKER_LINES,
+            PLAN_MARKER_STRIDE,
+        )
+
+        markers = stage2_scatter.compact_markers
+        if (
+            markers.device != out.device
+            or markers.dtype != torch.uint8
+            or markers.shape != (PLAN_MARKER_LINES, PLAN_MARKER_STRIDE)
+            or not markers.is_contiguous()
+            or markers.data_ptr() % PLAN_MARKER_STRIDE
+        ):
+            raise ValueError("invalid compact-plan GEMM2 marker buffer")
+        kernel_c = markers
+        scatter_stripes = 16 if _select_bool_env("AITER_EP_GEMM2_MIX", 0) else 1
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # True and 1 differ, so each has one type whatever the caller passed.
     gemm_spec = (
@@ -454,7 +499,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     )
     _run_compiled(
         launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
-        ptr_arg(out, out_dtype),
+        ptr_arg(kernel_c, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
         ptr_arg(a_scales, fx.Int32),
@@ -482,6 +527,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         shared_spec,
         *shared_args,
         fx.Int32(shared.x.shape[0] if shared_spec else 0),
+        scatter_stripes,
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -493,6 +539,7 @@ def flydsl_grouped_gemm_a8w4_masked(
             moe_spec,
             # Warmup passes meta tensors on the target device's current stream.
             shared_spec,
+            scatter_stripes,
             torch.cuda.current_device() if out.is_meta else out.device.index,
         ),
     )

@@ -1576,3 +1576,36 @@ def test_s1f_uses_bound_ep_group_only(monkeypatch):
     cfg.geometry.world_size = 1
     assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
     assert calls == [(1, group)]
+
+
+def test_s1f_four_buffers_only_for_packed_flash_ep4(monkeypatch):
+    geometry = dataclasses.replace(_geometry(4, 5120, 6, 16384, 128), inter_dim=2304)
+    config = MM.MegaMoEConfig(
+        recipe=MM.MegaMoERecipe(
+            dispatch=D.COMPACT,
+            combine=C.FUSED_SCATTER,
+            dispatch_wire="fp4",
+            combine_wires=("bf16",),
+        ),
+        geometry=geometry,
+    )
+    buffers = s1f_ctl._s1f_num_buffers
+    monkeypatch.delenv("AITER_MEGA_S1F_WARPS", raising=False)
+    monkeypatch.delenv("AITER_S1F_M256_NUM_BUFFERS", raising=False)
+    assert buffers(config, 256, 0, 0, ()) == 3
+    monkeypatch.setenv("AITER_S1F_M256_NUM_BUFFERS", "4")
+    assert buffers(config, 256, 0, 0, ()) == 4
+    assert buffers(config, 128, 0, 0, ()) == 3
+    assert buffers(config, 256, 1, 0, ()) == 3
+    assert buffers(config, 256, 0, 1, ()) == 3
+    assert buffers(config, 256, 0, 0, (1,)) == 3
+    for change in ({"experts": 384}, {"topk": 7}, {"inter_dim": 2048}):
+        other = dataclasses.replace(
+            config, geometry=dataclasses.replace(geometry, **change)
+        )
+        assert buffers(other, 256, 0, 0, ()) == 3
+    monkeypatch.setenv("AITER_MEGA_S1F_WARPS", "1x4")
+    assert buffers(config, 256, 0, 0, ()) == 3
+    monkeypatch.setenv("AITER_S1F_M256_NUM_BUFFERS", "5")
+    with pytest.raises(ValueError, match="must be 3 or 4"):
+        buffers(config, 256, 0, 0, ())

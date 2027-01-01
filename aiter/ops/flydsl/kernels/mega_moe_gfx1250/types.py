@@ -22,6 +22,12 @@ COMBINE_SCALE_BLOCK = 32
 COMBINE_CHUNK = 256
 COMBINE_SCALE_LINE = 128
 
+# Reserve the first cache line for the four original barrier words.
+# One line per wave of each resident GEMM2 workgroup.
+PLAN_MARKER_OFFSET = 128
+PLAN_MARKER_STRIDE = 128
+PLAN_MARKER_LINES = 256 * 8
+
 
 def combine_chunk_bytes(quant_bits: int) -> int:
     """Wire bytes of one chunk: its payload, then its scale line."""
@@ -116,6 +122,8 @@ class Stage2ScatterContext:
     stage1_gemm1: object = None
     # Prepared local FP8 shared FFNs: gate/up in S1F, down beside GEMM2.
     shared_experts: object = None
+    # Per-slot scratch cleared by the S1F quantizing compact plan.
+    compact_markers: torch.Tensor | None = None
 
     def __post_init__(self):
         if self.combine_quant_bits not in (0, 8, 4):
