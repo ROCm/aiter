@@ -510,7 +510,7 @@ def _fused_qkv_split_qk_norm_rope_cache_kernel(
         safe_slots = tl.where(valid_slot, slots, 0)
 
         b_idx = safe_slots % BLOCK_SIZE
-        t_slot_idx = safe_slots // BLOCK_SIZE
+        t_slot_idx = (safe_slots // BLOCK_SIZE).to(tl.int64)
 
         cache_mask = x_mask & valid_slot[:, None]
 

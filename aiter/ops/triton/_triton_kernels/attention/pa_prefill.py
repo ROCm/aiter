@@ -136,7 +136,7 @@ def _fwd_kernel(
         )  # [N]
         # [D,N]
         off_k = (
-            bn[None, :] * stride_k_cache_bs
+            bn[None, :].to(tl.int64) * stride_k_cache_bs
             + cur_kv_head * stride_k_cache_h
             + (offs_d[:, None] // x) * stride_k_cache_d
             + ((start_n + offs_n[None, :]) % block_size) * stride_k_cache_bl
@@ -144,7 +144,7 @@ def _fwd_kernel(
         )
         # [N,D]
         off_v = (
-            bn[:, None] * stride_v_cache_bs
+            bn[:, None].to(tl.int64) * stride_v_cache_bs
             + cur_kv_head * stride_v_cache_h
             + offs_d[None, :] * stride_v_cache_d
             + (start_n + offs_n[:, None]) % block_size * stride_v_cache_bl
@@ -425,14 +425,14 @@ def _fwd_kernel_alibi(
             other=0,
         )
         off_k = (
-            bn[None, :] * stride_k_cache_bs
+            bn[None, :].to(tl.int64) * stride_k_cache_bs
             + cur_kv_head * stride_k_cache_h
             + (offs_d[:, None] // x) * stride_k_cache_d
             + ((start_n + offs_n[None, :]) % block_size) * stride_k_cache_bl
             + (offs_d[:, None] % x) * stride_k_cache_x
         )
         off_v = (
-            bn[:, None] * stride_v_cache_bs
+            bn[:, None].to(tl.int64) * stride_v_cache_bs
             + cur_kv_head * stride_v_cache_h
             + offs_d[None, :] * stride_v_cache_d
             + (start_n + offs_n[:, None]) % block_size * stride_v_cache_bl

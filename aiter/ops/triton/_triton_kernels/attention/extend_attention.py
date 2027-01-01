@@ -157,7 +157,7 @@ def _fwd_kernel(
 
         # load k in transposed way
         offs_buf_k = (
-            offs_kv_loc[None, :] * stride_buf_kbs
+            offs_kv_loc[None, :].to(tl.int64) * stride_buf_kbs
             + cur_kv_head * stride_buf_kh
             + offs_d[:, None]
         )
@@ -168,7 +168,7 @@ def _fwd_kernel(
         qk = tl.dot(q.to(k.dtype), k)
         if BLOCK_DPE > 0:
             offs_kpe = (
-                offs_kv_loc[None, :] * stride_buf_kbs
+                offs_kv_loc[None, :].to(tl.int64) * stride_buf_kbs
                 + cur_kv_head * stride_buf_kh
                 + offs_dpe[:, None]
             )
@@ -204,7 +204,7 @@ def _fwd_kernel(
         deno = deno * re_scale + tl.sum(p, 1)
 
         offs_buf_v = (
-            offs_kv_loc[:, None] * stride_buf_vbs
+            offs_kv_loc[:, None].to(tl.int64) * stride_buf_vbs
             + cur_kv_head * stride_buf_vh
             + offs_dv[None, :]
         )

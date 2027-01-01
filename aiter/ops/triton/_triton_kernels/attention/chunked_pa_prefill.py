@@ -115,7 +115,9 @@ def _kernel_paged_attention_2d(
     # iterate through tiles
     for j in range(num_blocks):
 
-        physical_block_idx = tl.load(block_tables_ptr + block_table_offset + j)
+        physical_block_idx = tl.load(block_tables_ptr + block_table_offset + j).to(
+            tl.int64
+        )
 
         offs_n = tl.arange(0, BLOCK_SIZE)
         offs_d = tl.arange(0, HEAD_SIZE_PADDED)
