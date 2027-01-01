@@ -488,6 +488,18 @@ def _gather_nm_fp8(nope_scale, rope, block_table, bs, nope_dim, n_groups):
     return g_nope, g_sc, g_pe
 
 
+def _check_fp8_group_ref(fly_sc, ref_sc, ref_deq, msg):
+    """The reference must quantize in the device fp8 format: no NaN, and the same
+    e8m0 group scale byte as the kernel. A reference using the other fp8 format's
+    max picks a scale one exponent off."""
+    assert torch.isfinite(ref_deq).all(), f"{msg}: reference dequant has NaN/Inf"
+    diff = fly_sc != ref_sc
+    assert not diff.any(), (
+        f"{msg}: e8m0 scale bytes differ in {int(diff.sum())} of {diff.numel()} "
+        f"groups (kernel - reference: {sorted(set((fly_sc.int() - ref_sc.int())[diff].tolist()))})"
+    )
+
+
 @benchmark()
 def test_flydsl_hca_fp8(bs, ratio=128, D=512, RD=64, G=64):
     """FP8 HCA validation (consolidated from test_fused_hca_compress_norm_rope_group_quant):
@@ -609,10 +621,7 @@ def test_flydsl_hca_fp8(bs, ratio=128, D=512, RD=64, G=64):
         tol_err_ratio=0.05,
         msg=f"{msg} nope(fp8 deq)",
     )
-    # e8m0 group scale: reference mirrors the kernel's RoundUp e8m0, expect +-1 step.
-    checkAllclose(
-        fly_sc.float(), ref_sc.float(), atol=1.0, rtol=0.0, msg=f"{msg} scale(e8m0 +-1)"
-    )
+    _check_fp8_group_ref(fly_sc, ref_sc, ref_deq, msg)
     checkAllclose(
         fly_pe.float(), ref_pe.float(), atol=0.02, rtol=0.02, msg=f"{msg} rope(bf16)"
     )
@@ -725,9 +734,7 @@ def test_flydsl_csa_nm_asm_fp8(bs, mtp=0):
     e_nope = checkAllclose(
         fly_deq, ref_deq, atol=0.05, rtol=0.02, tol_err_ratio=0.05, msg=f"{msg} nope"
     )
-    checkAllclose(
-        fly_sc.float(), ref_sc.float(), atol=1.0, rtol=0.0, msg=f"{msg} scale(e8m0 +-1)"
-    )
+    _check_fp8_group_ref(fly_sc, ref_sc, ref_deq, msg)
     checkAllclose(
         fly_pe.float(), ref_pe.float(), atol=0.02, rtol=0.02, msg=f"{msg} rope(bf16)"
     )
