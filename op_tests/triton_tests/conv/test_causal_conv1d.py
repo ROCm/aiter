@@ -405,5 +405,7 @@ def test_causal_conv1d_varlen(
     [(32, 6144, 1), (128, 8192, 1), (256, 8192, 1), (384, 4096, 4)],
 )
 @pytest.mark.parametrize("channel_last", [True, False])
-def test_causal_conv1d_update_bf16(batch, dim, seqlen, channel_last):
-    _check_update(batch, dim, 4, seqlen, False, True, torch.bfloat16, channel_last)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_causal_conv1d_update_tuned(batch, dim, seqlen, channel_last, width, dtype):
+    _check_update(batch, dim, width, seqlen, False, True, dtype, channel_last)
