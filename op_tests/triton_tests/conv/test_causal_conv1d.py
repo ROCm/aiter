@@ -154,6 +154,12 @@ def causal_conv1d_opcheck_fn(
 def test_causal_conv1d_update(
     batch, dim, width, seqlen, has_bias, silu_activation, itype
 ):
+    _check_update(batch, dim, width, seqlen, has_bias, silu_activation, itype)
+
+
+def _check_update(
+    batch, dim, width, seqlen, has_bias, silu_activation, itype, channel_last=False
+):
     device = "cuda"
     rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (3e-3, 5e-3)
     if itype == torch.bfloat16:
@@ -163,6 +169,8 @@ def test_causal_conv1d_update(
     x = torch.randn(batch, dim, seqlen, device=device, dtype=itype)
     x_ref = x.clone()
     conv_state = torch.randn(batch, dim, width - 1, device=device, dtype=itype)
+    if channel_last:
+        conv_state = conv_state.transpose(1, 2).contiguous().transpose(1, 2)
 
     weight = torch.randn(dim, width, device=device, dtype=itype)
     bias = torch.randn(dim, device=device, dtype=itype) if has_bias else None
@@ -388,3 +396,8 @@ def test_causal_conv1d_varlen(
     )
     unpadded_out = out[:, : out_ref_tensor.shape[-1]]
     assert torch.allclose(unpadded_out, out_ref_tensor, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("batch", [128, 256])
+def test_causal_conv1d_update_bf16(batch):
+    _check_update(batch, 8192, 4, 1, False, True, torch.bfloat16, channel_last=True)

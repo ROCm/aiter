@@ -1,0 +1,16 @@
+{
+    "shapes": {
+        "B=128,D=8192,T=1,W=4,torch.bfloat16": {
+            "BLOCK_N": 512,
+            "num_warps": 2
+        },
+        "B=256,D=8192,T=1,W=4,torch.bfloat16": {
+            "BLOCK_N": 512,
+            "num_warps": 2
+        }
+    },
+    "any": {
+        "BLOCK_N": 256,
+        "num_warps": 4
+    }
+}

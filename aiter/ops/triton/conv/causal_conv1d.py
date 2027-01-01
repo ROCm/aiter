@@ -8,6 +8,7 @@ from aiter.ops.triton._triton_kernels.conv.causal_conv1d import (
     _causal_conv1d_fwd_kernel,
     _causal_conv1d_update_kernel,
 )
+from aiter.ops.triton.utils.conv_config_utils import get_conv_config
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -350,6 +351,12 @@ def causal_conv1d_update(
         state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
 
+    # Only use shape-specific tiles for channel-contiguous input and state.
+    shape_key = None
+    if conv_state.stride(1) == 1 and x.stride(1) == 1 and num_accepted_tokens is None:
+        shape_key = f"B={batch},D={dim},T={seqlen},W={width},{x.dtype}"
+    config = get_conv_config("CAUSAL_CONV1D_UPDATE", shape_key=shape_key)
+
     def grid(META):
         return (
             batch,
@@ -411,8 +418,8 @@ def causal_conv1d_update(
         IS_SPEC_DECODING=num_accepted_tokens is not None,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
+        **config,
     )
     if unsqueeze:
         out = out.squeeze(-1)
