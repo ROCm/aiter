@@ -205,9 +205,12 @@ def run_preshuffle_gemm_a8_gfx1250(
         False,  # k_tail
     )
     stream = _fx.Stream(torch.cuda.current_stream(device=XQ.device))
+    # One pointer object for the output and for the grouped operands, which
+    # this launch does not read.
+    out_ptr = _ptr_arg(gemm_out)
     _run_compiled(
         gemm_a8w8_launcher.lazy(),
-        _ptr_arg(gemm_out),
+        out_ptr,
         _ptr_arg(XQ),
         _ptr_arg(WQ),
         _ptr_arg(sa),
@@ -223,6 +226,8 @@ def run_preshuffle_gemm_a8_gfx1250(
         1,  # batch (runtime)
         *gemm_spec[14:],
         _ptr_arg(Out),  # arg_scale_out
+        out_ptr,  # arg_psum, grouped only
+        out_ptr,  # arg_bias, grouped only
         specialization_key=gemm_spec,
     )
     if partials is not None and not defer_reduce:

@@ -598,8 +598,11 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     gemm_out = Out if partials is None else partials
     out_is_f16 = 1 if out_dtype == "f16" else 0
 
+    # One pointer object for the output and for the grouped operands, which
+    # this launch does not read.
+    out_ptr = _ptr_arg(gemm_out)
     launch_args = (
-        _ptr_arg(gemm_out),
+        out_ptr,
         _ptr_arg(XQ),
         _ptr_arg(WQ),
         _ptr_arg(a_scale),
@@ -682,12 +685,19 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             False,  # fuse_act_mul
             0.0,  # act_limit
             l2_prefetch,
+            0,  # grouped
+            False,  # swiglu
+            7.0,  # swiglu_limit
+            0,  # m_align
+            0,  # has_bias
         )
         _run_compiled(
             _gemm_a8w8_compute_bound_launcher.lazy(),
             *runtime_args,
             _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
             cluster_m,
+            out_ptr,  # arg_psum, grouped only
+            out_ptr,  # arg_bias, grouped only
             *specialization,
             batch,
             *tail,
@@ -717,6 +727,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,  # b_scale_32x32
             False,  # k_tail
             _ptr_arg(Out),  # arg_scale_out
+            out_ptr,  # arg_psum, grouped only
+            out_ptr,  # arg_bias, grouped only
             False,  # fuse_quant_out
             0,  # k_pipe
             False,  # b_nt

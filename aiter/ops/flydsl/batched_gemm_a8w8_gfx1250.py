@@ -792,9 +792,12 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         cfg["pipelined"],
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
+    # One pointer object for the output and for the operands that this
+    # launch does not read.
+    out_ptr = _ptr_arg(Out)
     _run_compiled(
         gemm_a8w8_launcher.lazy(),
-        _ptr_arg(Out),
+        out_ptr,
         _ptr_arg(XQ),
         _ptr_arg(WQ),
         _ptr_arg(x_scale),
@@ -825,7 +828,9 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         False,  # a_scale_preshuffled
         bool(w_scale_32x32),
         k_tail,
-        _ptr_arg(y_scale_out) if fused else _ptr_arg(Out),  # arg_scale_out
+        _ptr_arg(y_scale_out) if fused else out_ptr,  # arg_scale_out
+        out_ptr,  # arg_psum, grouped only
+        out_ptr,  # arg_bias, grouped only
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
@@ -908,9 +913,12 @@ def run_bmm_a8w8_mxfp8_128_gfx1250(
         False,  # a_preshuffle
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
+    # One pointer object for the output and for the operands that this
+    # launch does not read.
+    out_ptr = _ptr_arg(Out)
     _run_compiled(
         gemm_a8w8_launcher.lazy(),
-        _ptr_arg(Out),
+        out_ptr,
         _ptr_arg(XQ),
         _ptr_arg(WQ),
         _ptr_arg(x_scale),
@@ -941,7 +949,9 @@ def run_bmm_a8w8_mxfp8_128_gfx1250(
         False,  # a_scale_preshuffled
         False,  # b_scale_32x32
         False,  # k_tail
-        _ptr_arg(Out),  # arg_scale_out
+        out_ptr,  # arg_scale_out
+        out_ptr,  # arg_psum, grouped only
+        out_ptr,  # arg_bias, grouped only
         specialization_key=bmm_spec,
     )
     return Out
@@ -1324,9 +1334,12 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
             limit,
             False,  # l2_prefetch
         )
+        # One pointer object for the output and for the operands that this
+        # launch does not read.
+        out_ptr = _ptr_arg(Out)
         _run_compiled(
             _gemm_a8w8_compute_bound_launcher.lazy(),
-            _ptr_arg(Out),
+            out_ptr,
             _ptr_arg(XQ),
             _ptr_arg(WQ),
             _ptr_arg(x_scale),
@@ -1340,6 +1353,8 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
             inter,  # ldc
             _ptr_arg(y_scale_out),
             cm,
+            out_ptr,  # arg_psum, grouped only
+            out_ptr,  # arg_bias, grouped only
             tile_m,
             tile_n,
             tile_k,
@@ -1386,9 +1401,12 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
         b_nt,
         limit,
     )
+    # One pointer object for the output and for the operands that this
+    # launch does not read.
+    out_ptr = _ptr_arg(Out)
     _run_compiled(
         gemm_a8w8_launcher.lazy(),
-        _ptr_arg(Out),
+        out_ptr,
         _ptr_arg(XQ),
         _ptr_arg(WQ),
         _ptr_arg(x_scale),
@@ -1420,6 +1438,8 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
         True,  # b_scale_32x32
         False,  # k_tail
         _ptr_arg(y_scale_out),
+        out_ptr,  # arg_psum, grouped only
+        out_ptr,  # arg_bias, grouped only
         True,  # fuse_quant_out
         k_pipe,
         b_nt,

@@ -106,9 +106,12 @@ class SharedExperts:
         tile = (64, 128, 128, 2, 2, 0, nb, 1, 1, True, 32, 1, False, 0)
         layout = (False, False, not self.w_scale_1x32, False)
         epilogue = (True, 0, False, True, float(limit), bool(oai))
+        # One pointer object for the output and for the operands that this
+        # launch does not read.
+        out_ptr = ptr_arg(self.a2[expert])
         _run_compiled(
             gemm_a8w8_launcher.lazy(),
-            ptr_arg(self.a2[expert]),
+            out_ptr,
             ptr_arg(self.x),
             ptr_arg(self.w1[expert]),
             ptr_arg(self.x_scale),
@@ -124,6 +127,8 @@ class SharedExperts:
             1,  # batch
             *layout,
             ptr_arg(self.a2_scale[expert]),
+            out_ptr,  # arg_psum, grouped only
+            out_ptr,  # arg_bias, grouped only
             *epilogue,
             specialization_key=(self.x.device, tile, layout, epilogue),
         )
