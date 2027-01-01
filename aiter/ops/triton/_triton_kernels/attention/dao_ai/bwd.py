@@ -15,7 +15,11 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
 )
 from aiter.ops.triton.utils.common_utils import needs_int64_offsets
 from aiter.ops.triton.utils.device_info import get_num_xcds
-from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.ops.triton.utils.tuned_config_utils import (
+    autotune_configs,
+    get_tuned_kernel_config,
+    get_tuned_kernel_config_by_leq,
+)
 
 PREPROCESS_AUTOTUNE_KEYS = [
     "max_seqlen_q",
@@ -770,9 +774,17 @@ def get_bwd_configs(mode: AutotuneMode):
     _bwd_causal_cfgs,
     _bwd_noncausal_cfgs,
 ) = get_bwd_configs(AUTOTUNE)
+_tuned_preprocess_cfg = get_tuned_kernel_config(
+    "attention",
+    "DAO_AI_BWD",
+    "preprocess",
+    fallback=_bwd_preprocess_cfgs[0],
+    warn_on_miss=False,
+)
 preprocess_autotune_configs = autotune_configs(
     "FLASH_ATTN",
     _bwd_preprocess_cfgs,
+    default_config=_tuned_preprocess_cfg,
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
 )
 causal_autotune_configs = autotune_configs(
@@ -2526,6 +2538,38 @@ DEBUG_TRITON: bool = DEBUG >= 1
 DEBUG_TRITON_DETAIL: bool = DEBUG >= 2
 
 
+_TUNED_BWD_KERNELS: dict[tuple, object] = {}
+
+
+def _select_bwd_kernel(causal: bool, head_dim: int):
+    """Return an autotuned backward kernel for the device's tuned head-dim bucket."""
+    entry = get_tuned_kernel_config_by_leq(
+        "attention",
+        "DAO_AI_BWD",
+        "causal" if causal else "noncausal",
+        head_dim,
+        prefix="D_LEQ_",
+    )
+    if entry is None:
+        return bwd_kernel_fused_causal if causal else bwd_kernel_fused_noncausal
+    selected_cfg, all_cfgs = entry
+    # triton.Config compares by identity, so key the cache on the selected tile's values.
+    cache_key = (causal, tuple(sorted(selected_cfg.all_kwargs().items())))
+    kernel = _TUNED_BWD_KERNELS.get(cache_key)
+    if kernel is None:
+        base = bwd_kernel_fused_causal if causal else bwd_kernel_fused_noncausal
+        keys = CAUSAL_AUTOTUNE_KEYS if causal else NONCAUSAL_AUTOTUNE_KEYS
+        cfgs = autotune_configs(
+            "FLASH_ATTN",
+            all_cfgs,
+            default_config=selected_cfg,
+            env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
+        )
+        kernel = triton.autotune(configs=cfgs, key=keys)(base.fn)
+        _TUNED_BWD_KERNELS[cache_key] = kernel
+    return kernel
+
+
 def attention_backward_triton_impl(
     *,
     do: torch.Tensor,
@@ -2922,7 +2966,7 @@ def attention_backward_triton_impl(
 
         if DEBUG_TRITON:
             print(f"bwd_kernel: grid = {grid}")
-        bwd_kernel_fused_causal[grid](
+        _select_bwd_kernel(True, max(ACTUAL_HEAD_DIM_QK, ACTUAL_HEAD_DIM_V))[grid](
             q,
             k,
             v,
@@ -3012,7 +3056,7 @@ def attention_backward_triton_impl(
             NUM_XCD=num_xcd,
         )
     else:
-        bwd_kernel_fused_noncausal[grid](
+        _select_bwd_kernel(False, max(ACTUAL_HEAD_DIM_QK, ACTUAL_HEAD_DIM_V))[grid](
             q,
             k,
             v,
