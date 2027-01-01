@@ -453,7 +453,7 @@ def _parse_args(argv=None):
         default=[4096],
         help="Lengths include query tokens; supply one for all rows or one per row.",
     )
-    parser.add_argument("--block-size", type=int, choices=(16, 64, 128), default=128)
+    parser.add_argument("--block-size", type=int, choices=(1, 16, 64, 128), default=128)
     parser.add_argument("--kv-dtype", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--query-dtype", choices=("bf16", "fp16"), default="bf16")
     parser.add_argument(
@@ -465,7 +465,7 @@ def _parse_args(argv=None):
         "--layout",
         choices=("packed", "nhd"),
         default="packed",
-        help="nhd: [pages, 64, KV heads, 256] FP8 K/V; implies --trans-v 0.",
+        help="nhd: [pages, 1 or 64, KV heads, 256] FP8 K/V; implies --trans-v 0.",
     )
     parser.add_argument("--trans-v", type=int, choices=(0, 1))
     parser.add_argument("--sliding-window", type=int, default=0)
@@ -497,11 +497,17 @@ def _parse_args(argv=None):
     if args.layout == "nhd":
         if args.trans_v == 1:
             parser.error("--layout nhd requires --trans-v 0")
-        if (args.kv_dtype, args.head_dim, args.block_size) != ("fp8", 256, 64):
+        if (args.kv_dtype, args.head_dim) != ("fp8", 256) or args.block_size not in (
+            1,
+            64,
+        ):
             parser.error(
-                "--layout nhd requires --kv-dtype fp8 --head-dim 256 --block-size 64"
+                "--layout nhd requires --kv-dtype fp8 --head-dim 256 and "
+                "--block-size 1 or 64"
             )
         args.trans_v = 0
+    elif args.block_size == 1:
+        parser.error("--block-size 1 requires --layout nhd")
     elif args.trans_v is None:
         args.trans_v = 1
     if args.scale_mode is None:
