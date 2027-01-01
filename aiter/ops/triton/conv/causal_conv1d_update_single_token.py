@@ -104,7 +104,10 @@ def causal_conv1d_update_single_token(
         state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
 
-    config = get_conv_config("CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN")
+    config = get_conv_config(
+        "CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN",
+        shape_key=f"B={batch},D={dim},T={seqlen},W={width},{x.dtype}",
+    )
 
     def grid(META):
         return (batch, triton.cdiv(dim, META["BLOCK_N"]))

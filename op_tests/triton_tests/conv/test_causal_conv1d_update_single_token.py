@@ -590,3 +590,20 @@ def test_causal_conv1d_update_single_token_config_per_arch(
         assert cfg["num_warps"] == expected_warps
     finally:
         ccu._get_conv_config_cached.cache_clear()
+
+
+@cuda_ok
+@pytest.mark.parametrize("batch", [128, 256])
+def test_causal_conv1d_update_single_token_bf16(batch):
+    torch.manual_seed(0)
+    kwargs = {"device": "cuda", "dtype": torch.bfloat16}
+    x = torch.randn(batch, 8192, **kwargs)
+    weight = torch.randn(8192, 4, **kwargs)
+    state = torch.randn(batch, 3, 8192, **kwargs).transpose(1, 2)
+    window = torch.cat((state, x.unsqueeze(-1)), dim=-1)
+    expected = torch.nn.functional.silu((window.float() * weight.float()).sum(-1))
+
+    out = causal_conv1d_update_single_token(x, state, weight, activation="silu")
+
+    torch.testing.assert_close(out, expected.bfloat16(), rtol=1e-2, atol=6e-2)
+    torch.testing.assert_close(state, window[..., 1:], rtol=0, atol=0)
