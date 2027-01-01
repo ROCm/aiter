@@ -75,12 +75,50 @@
       {
         "causal": false,
         "min_head_dim_v": 128
+      },
+      {
+        "causal": false,
+        "max_seqlen_k": 320,
+        "config": "mid_head"
+      },
+      {
+        "causal": false,
+        "min_head_dim_v": 96,
+        "max_seqlen_k": 384,
+        "min_programs": 32,
+        "config": "mid_head_preload"
+      },
+      {
+        "causal": false,
+        "max_seqlen_k": 704,
+        "config": "mid_head"
+      },
+      {
+        "causal": false,
+        "min_programs": 192,
+        "config": "mid_head"
+      },
+      {
+        "causal": false,
+        "min_head_dim_v": 96,
+        "max_seqlen_k": 768,
+        "min_programs": 64,
+        "config": "mid_head_preload"
       }
     ],
     "mid_head_128x64": {
       "BLOCK_M": 128,
       "BLOCK_N": 64,
       "PRELOAD_V": false,
+      "waves_per_eu": 1,
+      "num_warps": 8,
+      "num_ctas": 1,
+      "num_stages": 1
+    },
+    "mid_head_preload": {
+      "BLOCK_M": 128,
+      "BLOCK_N": 32,
+      "PRELOAD_V": true,
       "waves_per_eu": 1,
       "num_warps": 8,
       "num_ctas": 1,
