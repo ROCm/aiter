@@ -23,7 +23,7 @@ from flydsl.expr.typing import T
 from .act import silu_mul_batch
 from .gemm_a16w16_gfx950_utils import BlockSwizzle
 from .gemm_a16w16_kernel_gfx1250 import CPOL_DEV
-from .gemm_common_gfx1250 import prefetch_kernel_code
+from .gemm_common_gfx1250 import prefetch_code_end, prefetch_kernel_code
 
 WAVE_SIZE = 32
 LDS_PAD = 8
@@ -1144,10 +1144,26 @@ RING_PITCH = (
     RING_K * 2 + 16
 )  # the 16 B pad keeps the rows of a fragment on different banks
 RING_STRIP = 16  # M tiles of a strip of the tile order
+# Options of a ring plan. wave: wave scheduling mode 1. single: every workgroup has one tile, the caller checks that.
+# edge: the 256-row windows of neighbours overlap by 16 rows, a wave computes 7 block rows and 4 blocks of the shared
+# ones. edge4: the same for the four windows of a cluster alone, 976 rows, and 5 of the shared blocks. strip32: strips of 32 M tiles. nt: non-temporal stores, they leave the L2 to the inputs. early: the stores of
+# the last tile go out as soon as their data is there.
+RING_OPTS = frozenset(("wave", "single", "edge", "edge4", "strip32", "nt", "early"))
+EDGE4_ROWS = 4 * 240 + 16
+# edge4, for (cx, wm): the first shared block, counted over both ends of the window, and the count, both waves together
+EDGE4_BLOCKS = ((0, 10), (10, 10), (6, 8), (14, 7), (7, 10), (17, 7), (10, 10), (20, 8))
+# and for (cx, wm, wn) the 7 columns of the wave as hex digits, the ones of its shared blocks first
+EDGE4_COLUMNS = (
+    *(0x01234AB, 0x56789CD, 0xAB01267, 0xCD34589, 0x6789012, 0xABCD345),
+    *(0x0123789, 0x456ABCD, 0x789AB34, 0xCD01256, 0x3456012, 0x789ABCD),
+    *(0xAB01267, 0xCD34589, 0x6789012, 0xABCD345),
+)
 RING_SLOTS = 7  # most slots of a tile: tensor loads are bound by requests in flight
 RING_LDS = 320 * 1024
 RING_SETTLE = 10  # WMMAs between LDS work and the barrier signal that makes it visible
 RING_DROP = 0xE0000000 - (1 << 32)  # i32 offset past every output: the store is dropped
+GATED_STEPS = 20  # of _gated_activation
+GATED_PACE = 5  # of them after a WMMA
 LINE_PITCH = 144  # scratch row of a multi-output kernel: a 128-byte line and the pad
 WG_BARRIER = -1
 CLUSTER_BARRIER = -3
@@ -1168,19 +1184,45 @@ class TdmRingPlan:
         residual,
         ldy,
         multi_out=False,
-        tuned=False,
+        opts=(),
+        gated=False,
     ):
         self.n, self.tm, self.tn = n, tile_m, tile_n
-        # tuned: the schedule for 7680 <= M <= 7744. `single`: every workgroup has one tile. `edge`: the 256-row
-        # windows of neighbours overlap by 16 rows, a wave computes 7 block rows and 4 blocks of the shared ones.
-        self.tuned, self.single = tuned, tuned and (residual or y_bytes == 4)
-        tile = (tile_m, tile_n, cluster_m, cluster_n)
-        self.edge = tuned and not self.single and tile == (256, 224, 4, 4)
-        self.yb, self.residual, self.row_bytes = y_bytes, residual, ldy * y_bytes
+        self.opts = opts = frozenset(opts)
+        if not opts <= RING_OPTS:
+            raise ValueError(f"unknown ring options {sorted(opts - RING_OPTS)}")
+        self.single, self.edge, self.early_stores = (
+            o in opts for o in ("single", "edge", "early")
+        )
+        self.edge4 = "edge4" in opts
+        if self.edge4 and (self.edge or gated):
+            raise ValueError("edge4 is instead of edge, and splits pairs of columns")
+        self.edge |= self.edge4
+        if self.edge and (
+            (tile_m, tile_n, cluster_m, cluster_n) != (256, 224, 4, 4)
+            or self.single
+            or residual
+            or y_bytes != 2
+        ):
+            raise ValueError(
+                "overlapping rows need BF16 output and the 256x224 tile in a 4x4 cluster"
+            )
+        if self.early_stores and (multi_out or residual):
+            raise ValueError("early stores need a plain output")
+        if gated and (residual or y_bytes != 2 or multi_out or n % 32):
+            raise ValueError(
+                "a gated output is BF16 and takes pairs of 16 gate and 16 up columns"
+            )
+        self.strip = 32 if "strip32" in opts else RING_STRIP
+        self.residual, self.row_bytes, self.gated = residual, ldy * y_bytes, gated
+        # Output bytes of a column of W: a gate and an up column make one output column
+        self.yb = y_bytes // 2 if gated else y_bytes
         self.ob = 4 if residual else y_bytes  # element size in the scratch
         self.cm, self.cn, self.cs = cluster_m, cluster_n, cluster_m * cluster_n
         self.mr, self.nr = tile_m // 32, tile_n // 32  # 16x16 blocks of a wave
-        self.nw = nw = self.mr * self.nr - 3 * self.edge  # WMMAs per K step
+        self.nw = nw = (
+            self.mr * self.nr - (3 - self.edge4) * self.edge
+        )  # WMMAs per K step
         self.nf = self.mr + self.nr + self.edge  # fragments per K step
         self.ks = k // RING_K  # stages of a tile
         self.slot = (tile_m + tile_n) * RING_PITCH
@@ -1188,11 +1230,13 @@ class TdmRingPlan:
         # If the half tile of a wave does not end on a 128-byte line, the two waves of a row share the scratch and
         # each of them stores 8 whole rows of the tile: lines that are written in parts cost energy (3% of the time).
         self.pieces = self.nr * self.ob // 2
-        split_lines = y_bytes == 2 and self.nr % 4 != 0 and self.nr < 8
+        split_lines = (
+            y_bytes == 2 and self.nr % (8 if gated else 4) != 0 and self.nr < 8
+        )
         for waves in (2, 1) if split_lines else (1,):
             self.shared = waves == 2
             self.pitch = waves * self.nr * 16 * self.ob + 16
-            self.seg = waves * self.nr * y_bytes
+            self.seg = waves * self.nr * self.yb
             self.rps = 1 << max(1, 32 // self.seg).bit_length() - 1
             self.nst = 16 // waves // self.rps
             block_bytes = 64 // waves * self.pitch  # of a block row of all waves
@@ -1201,6 +1245,8 @@ class TdmRingPlan:
             self.q = min(4, self.mr, (RING_LDS - self.slots * self.slot) // block_bytes)
             if self.q > 1 or self.ks > 4 * self.mr:
                 break
+        if gated and not self.shared and self.nr % 2:
+            raise ValueError("a gate and its up columns must be in one scratch row")
         if multi_out:
             # A finished tile goes from the registers through 16 rows of one line per wave: no store plan
             self.shared, self.q, block_bytes = False, 1, 64 * LINE_PITCH
@@ -1268,8 +1314,14 @@ class TdmRingPlan:
         )
         # The stores of the previous tile, one buffer store per `pace` WMMAs; big tiles need the registers back sooner
         pace = 4 if nw >= 56 or self.edge else (2 if nw < 8 else 7)
-        self.stores = {}
-        if fits and not multi_out:
+        if self.edge4:
+            pace = 3  # 4 spills registers
+        # A gated tile of a long K leaves in a loop, one block row per ring turn: unrolled, the activations of a tile
+        # do not fit the instruction cache together with the rest of the kernel
+        self.stores, self.row_turns = {}, {}
+        if fits and gated and not self.edge and not self.single:
+            self.row_turns = self._row_plan(pace, latency + 2)
+        elif fits and not multi_out:
             self.stores = self._store_plan(pace, latency + 2)
         last = max(self.stores, default=0)
         if not fits or last >= (self.ks - 1) * stage:
@@ -1281,6 +1333,12 @@ class TdmRingPlan:
         self.tail = self.slots + self.rem
         turn = stage * self.slots
         self.head = min(-(-(last + 1) // turn) * self.slots, self.ks - self.tail)
+        if self.row_turns:
+            self.head = self.mr * self.slots
+            if self.head > self.ks - self.tail:
+                raise ValueError(
+                    f"no TDM ring schedule for N={n} K={k} {tile_m=} {tile_n=}"
+                )
         self.tail_stores = last >= self.head * stage
         self.turns = (self.ks - self.tail - self.head) // self.slots
         # The old values of Y are read in the first tail stage: early enough for the stores of a last tile
@@ -1311,7 +1369,7 @@ class TdmRingPlan:
 
     def columns(self, a):
         """Blocks of block row `a` of a wave."""
-        return 4 if self.edge and a == 7 else self.nr
+        return 4 + self.edge4 if self.edge and a == 7 else self.nr
 
     def a_fragment(self, a, b):
         """Fragment of X for block (a, b); the edge row takes its two halves from both ends of the window."""
@@ -1356,7 +1414,7 @@ class TdmRingPlan:
         end = self.ks * RING_STEPS * self.nw - 1
 
         def place(t, kind, block, i):
-            while t in used or self._busy(t, kind != "B"):
+            while t in used or self._busy(t, kind in "SL"):
                 t += 1
             used.add(t)
             plan.setdefault(t, []).append((kind, block, i))
@@ -1370,10 +1428,42 @@ class TdmRingPlan:
             t_l = self._visible(t_s - 1)
             for i in range(self.nst):
                 t_l = place(max(t_l, t_b - latency - 3), "L", block, i) + 1
-                t = place(max(t_b, t_l + latency), "B", block, i)
+                t = max(t_b, t_l + latency)
+                for part in range(GATED_STEPS // GATED_PACE if self.gated else 0):
+                    t = place(t, "A", block, (i, part)) + 1
+                t = place(t, "B", block, i)
                 plan.setdefault(min(t + hold, end), []).append(("P", block, i))
                 t_b = t + pace
             free[block] = self._visible(t_l - 1)
+        return plan
+
+    def _row_plan(self, pace, latency, hold=10):
+        """WMMA of a ring turn -> steps as in _store_plan that store one block row of the last tile."""
+        plan, used = {}, set()
+        turn = self.slots * RING_STEPS * self.nw
+
+        def place(t, kind, i):
+            while t in used or self._busy(t, kind in "SL"):
+                t += 1
+            used.add(t)
+            plan.setdefault(t, []).append((kind, 0, i))
+            return t
+
+        t = self.l0 + self.nld - 1
+        for i in range(self.pieces):
+            t = place(t + 1, "S", i)
+        t_l = self._visible(t)
+        t = 0
+        for i in range(self.nst):
+            t_l = place(t_l, "L", i) + 1
+            t = max(t, t_l + latency)
+            for part in range(GATED_STEPS // GATED_PACE):
+                t = place(t, "A", (i, part)) + 1
+            t = place(t, "B", i)
+            plan.setdefault(min(t + hold, turn - 1), []).append(("P", 0, i))
+            t_l = max(t_l, t - latency)
+        if t >= turn or self._visible(t_l) > turn + self.l0 + self.nld:
+            raise ValueError("a block row does not leave in one ring turn")
         return plan
 
     def _last_plan(self, rows, pace, latency=10, lead=40, stores=True):
@@ -1402,7 +1492,9 @@ class TdmRingPlan:
             if sub == RING_STEPS - 1:
                 done[a, b] = t + 4
         for b in range(self.columns(7), self.nr):
-            done[7, b] = done.get((7, 3))  # the free places of the edge row
+            done[7, b] = done.get(
+                (7, self.columns(7) - 1)
+            )  # the free places of the edge row
         self.loads, t = {}, 0
         for f in sorted(
             (f for f in first_use if f[0] >= self.depth), key=first_use.get
@@ -1561,19 +1653,15 @@ def ring_workgroups(m, n, tile_m, tile_n, cluster_m, cluster_n):
 
 
 def _gated_activation(gate, up, gate_beta, up_beta):
-    """b tanh(g / b) sigmoid(g) * c tanh(u / c) of eight BF16 gate and up values, as BF16.
+    """b tanh(g / b) sigmoid(g) * c tanh(u / c) of eight BF16 gate and up values, at most 1 ulp from exact rounding.
 
-    The FP32 operations of torch.compile's code, in pairs where they have a packed form. 1 / d is the FMA chain
-    of its division without the scaling steps, which only d >= 2^126 needs (g < -87, a result below 1e-35): d is
-    limited instead. Raw operations: FlyDSL has none on pairs of FP32 values."""
-    f32, v8f = T.f32, _vec(8, T.f32)
-    v2f, v4f = _vec(2, f32), _vec(4, f32)
+    A generator of GATED_STEPS steps of about four operations, for a schedule that puts them between WMMAs. The last
+    step yields the BF16 result. b c sigmoid(g) is 1 / (2^(-g log2(e) - log2(b c)) + 1 / (b c)).
+    Raw operations: FlyDSL has none on pairs of FP32 values."""
+    f32, v2f, v2b, v4b = T.f32, _vec(2, T.f32), _vec(2, T.bf16), _vec(4, T.bf16)
 
-    constants = 1.0, 2.0**125, -math.log2(math.e), 1 / gate_beta, 1 / up_beta
-    one, limit, minus_log2_e, gate_scale, up_scale, gate_beta, up_beta = (
-        vector.from_elements(v2f, [arith.constant(f32, v)] * 2)
-        for v in (*constants, gate_beta, up_beta)
-    )
+    def const(v):
+        return vector.from_elements(v2f, [arith.constant(f32, v)] * 2)
 
     def each(name, v):
         parts = (vector.extract(v, [], [i]) for i in range(2))
@@ -1581,27 +1669,40 @@ def _gated_activation(gate, up, gate_beta, up_beta):
         parts = [llvm.call_intrinsic(f32, name, [part], [], []) for part in parts]
         return vector.from_elements(v2f, parts)
 
-    gate, up = arith.extf(v8f, gate), arith.extf(v8f, up)
-    out = []
-    for i in range(0, 8, 2):
-        g, u = (llvm.shufflevector(v2f, v, v, [i, i + 1]) for v in (gate, up))
-        d = arith.addf(each("exp2", arith.mulf(g, minus_log2_e)), one)
-        d = arith.minnumf(d, limit)
-        r, neg = each("rcp", d), arith.negf(d)
-        r = mmath.fma(mmath.fma(neg, r, one), r, r)
-        q = mmath.fma(mmath.fma(neg, r, one), r, r)
-        q = mmath.fma(mmath.fma(neg, q, one), r, q)
-        g = each("tanh", arith.mulf(g, gate_scale))
-        u = each("tanh", arith.mulf(u, up_scale))
-        g = arith.mulf(arith.mulf(g, gate_beta), q)
-        out.append(arith.mulf(arith.mulf(u, up_beta), g))
-    halves = [llvm.shufflevector(v4f, *out[i : i + 2], [0, 1, 2, 3]) for i in (0, 2)]
-    out = llvm.shufflevector(v8f, *halves, list(range(8)))
-    return arith.truncf(_vec(8, T.bf16), out)
+    def pair(v, i):
+        return arith.extf(v2f, llvm.shufflevector(v2b, v, v, [2 * i, 2 * i + 1]))
+
+    scale, pairs = gate_beta * up_beta, range(4)
+    u, d, tg, tu, out = ([None] * 4 for _ in range(5))
+    for i in pairs:
+        v = pair(gate, i)
+        d[i] = mmath.fma(v, const(-math.log2(math.e)), const(-math.log2(scale)))
+        tg[i] = arith.mulf(v, const(1 / gate_beta))
+        yield
+    for i in pairs:
+        d[i] = each("exp2", d[i])
+        u[i] = pair(up, i)
+        yield
+    for i in pairs:
+        d[i] = arith.addf(d[i], const(1 / scale))
+        tg[i] = each("tanh", tg[i])
+        tu[i] = arith.mulf(u[i], const(1 / up_beta))
+        yield
+    for i in pairs:
+        d[i] = each("rcp", d[i])
+        tu[i] = each("tanh", tu[i])
+        yield
+    for i in pairs:
+        out[i] = arith.mulf(arith.mulf(tg[i], tu[i]), d[i])
+        out[i] = arith.truncf(v2b, out[i])
+        if i < 3:
+            yield
+    halves = [llvm.shufflevector(v4b, *out[i : i + 2], [0, 1, 2, 3]) for i in (0, 2)]
+    yield llvm.shufflevector(_vec(8, T.bf16), *halves, list(range(8)))
 
 
 def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
-    if p.tuned:
+    if "wave" in p.opts:
         # No fx op sets the wave scheduling mode.
         llvm.inline_asm(
             None,
@@ -1642,7 +1743,8 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         cq, cc = i32(fx.block_idx.x), i32(0)
     cx = cc % p.cm if p.cm > 1 else i32(0)
     cy = cc // p.cm if p.cn > 1 else i32(0)
-    rows_m = _udiv(m + p.tm * p.cm - 1, p.tm * p.cm)
+    cluster_rows = EDGE4_ROWS if p.edge4 else p.tm * p.cm
+    rows_m = _udiv(m + cluster_rows - 1, cluster_rows)
     cols_n = -(-p.n // (p.tn * p.cn))
     total = rows_m * cols_n
     many = total >= clusters
@@ -1655,7 +1757,7 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
     )
     u0 = many.select(u0 + (cq >> 3), cq)
     rounds = many.select(_udiv(end - u0 + step - 1, step), i32(1))
-    strip = max(1, RING_STRIP // p.cm)
+    strip = max(1, p.strip // p.cm)
     full = _udiv(rows_m, strip) * strip
     low = fx.max(rows_m - full, i32(1))  # rows of the last strip, if it is not full
     inv_low = _udiv(
@@ -1676,6 +1778,16 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         # are split between the neighbours, every element has one writer.
         track = (u0 & 1) * 4 + cx
         phase = track * 2 + wave * 4
+        if p.edge4:  # the cluster alone covers 976 rows
+
+            def pick(values, i):
+                out = i32(values[0])
+                for j, v in enumerate(values[1:], 1):
+                    out = (i == j).select(i32(v), out)
+                return out
+
+            own = pick(EDGE4_COLUMNS, cx * 4 + wm * 2 + wn)
+            edge_base, edge_count = (pick(v, cx * 2 + wm) for v in zip(*EDGE4_BLOCKS))
 
     def tile(u):
         """Tensor load address and valid rows of this wave, output offset and columns left of tile u."""
@@ -1684,7 +1796,11 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         whole = s * strip < full
         col = whole.select(_udiv(v, strip), (v * inv_low) >> 16)
         row = s * strip + v - col * whole.select(i32(strip), low)
-        mt = (row >> 1) * 1936 + track * 240 if p.edge else (row * p.cm + cx) * p.tm
+        mt = (row * p.cm + cx) * p.tm
+        if p.edge:
+            mt = (row >> 1) * 1936 + track * 240
+        if p.edge4:
+            mt = row * EDGE4_ROWS + cx * 240
         nt = (col * p.cn + cy) * p.tn
         start = is_b.select(nt, mt) + half * rows
         valid = fx.max(
@@ -1718,8 +1834,12 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         return vector.from_elements(v4i, [raw(v) for v in words])
 
     def tensor_load(g0, g1):
+        # gfx1250 context-save workaround. The next issued instruction must be V_NOP.
+        rocdl.sched_barrier(0)
         rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=0)
-        rocdl.s_nop(0)  # gfx1250: no branch or label may directly follow a TDM issue
+        rocdl.sched_barrier(0)
+        llvm.inline_asm(None, [], "v_nop", "", has_side_effects=True)
+        rocdl.sched_barrier(0)
 
     # ---- the first requests go out before anything else
     first_tile = tile(u0)
@@ -1730,7 +1850,9 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         tensor_load(group0(dst0[s], first_tile[0], s), g1)
     order()
     # the hardware loads the first 32 KB of the code before the waves start; after other kernels the rest comes line by line
-    prefetch_kernel_code(4)
+    code = prefetch_kernel_code(4, code_span=True)
+    if p.gated and not p.single:
+        prefetch_code_end(code, 4, 4)  # the way from a tile to the next one
     order()
 
     # ---- LDS addresses of this lane: fragments of X and W, output scratch
@@ -1739,10 +1861,14 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
     if p.edge:
         # 7 x 7 blocks inside and 4 of the edge rows. The other wave of the pair has the other 7 columns.
         cols = [(phase + b + (4 - wn if b >= 4 else 0)) % 14 for b in range(7)]
+        ends = (phase + b < 14 for b in (0, 2))
+        if p.edge4:
+            cols = [(own >> (24 - 4 * b)) & 15 for b in range(7)]
+            ends = (edge_base + (cols[b] + 28 - edge_base) % 14 < 14 for b in (0, 2))
         w_at = [v * (16 * RING_PITCH) for v in cols]
         inner = 1 + wm * 7
         rows_x = [inner + a for a in range(7)]
-        rows_x += [(phase + b < 14).select(i32(0), i32(15)) for b in (0, 2)]
+        rows_x += [first.select(i32(0), i32(15)) for first in ends]
         x_at = [v * (16 * RING_PITCH) for v in rows_x]
         px0 = [_fence(s + lane_k) for s in slot0]
         pw0 = [_fence(s + p.tm * RING_PITCH + lane_k) for s in slot0]
@@ -1760,13 +1886,18 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
     inside = row < p.rps
     seg_bytes = 16 * p.ob // p.yb  # of an output segment in the scratch
     row = inside.select(row, i32(0)) + (wn * 8 if p.shared else 0)
-    get = _fence(scratch + row * p.pitch + seg * seg_bytes)
+    at_seg = (seg >> 1) * 64 + (seg & 1) * 16 if p.gated else seg * seg_bytes
+    get = _fence(scratch + row * p.pitch + at_seg)
     out0 = _fence(inside.select(row * row_bytes + seg * 16, i32(RING_DROP)))
     if p.edge:  # which segments of the shared rows are ours, and at which end
-        edge_base = 2 * track + wm * 8
-        edge_col = ((seg >> 1) + 28 - edge_base) % 14
+        if not p.edge4:
+            edge_base, edge_count = 2 * track + wm * 8, 8
+        block = (
+            (seg >> 1) * 2 if p.gated else seg >> 1
+        )  # a pair of columns has one owner
+        edge_col = (block + 28 - edge_base) % 14
         edge_at = edge_base + edge_col
-        keep_edge = (edge_col < 8) & (edge_at < 28)
+        keep_edge = (edge_col < edge_count) & (edge_at < 28)
         edge_row = (edge_at < 14).select(i32(0), i32(15))
     size = i64(m) * row_bytes
     rsrc = rocdl.get_buffer_rsrc(rocdl.make_buffer_ptr(y, num_records_bytes=size))
@@ -1799,6 +1930,9 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         return arith.addi(raw(bases[at_edge]), to, overflow_flags=nuw)
 
     no_flags = ir.IntegerAttr.get(T.i32, 0)
+    store_flags = (
+        ir.IntegerAttr.get(T.i32, 1) if "nt" in p.opts else no_flags
+    )  # TH_STORE_NT
 
     def add_y(sums, y_old):
         """BF16 segment of Y + the FP32 sums, rounded once."""
@@ -1845,7 +1979,8 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
                     if p.ob != 2:
                         values = [arith.truncf(v8b, v) for v in values]
                     if kind == "gated":
-                        values = [_gated_activation(*values, *betas)]
+                        *_, v = _gated_activation(*values, *betas)
+                        values = [v]
                     ds_store(*values, to)
                 count = len(part) * pieces  # buffer stores, each of 16 / count rows
                 seg, line_row = lane % (2 * count), lane // (2 * count)
@@ -1896,13 +2031,24 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         elif kind == "L":
             to = i * p.rps * p.pitch
             segs[block, i] = ds_load(get + (at + to))
-            if p.residual:
-                segs[block, i] = (segs[block, i], ds_load(get + (at + to + 16)))
+            if p.residual or p.gated:
+                other = 32 if p.gated else 16
+                segs[block, i] = (segs[block, i], ds_load(get + (at + to + other)))
+        elif kind == "A":
+            i = i[0]
+            if isinstance(segs[block, i], tuple):
+                segs[block, i] = _gated_activation(*segs[block, i], *p.gated)
+            for _ in range(GATED_PACE):
+                last = next(segs[block, i])
+            if last is not None:
+                segs[block, i] = last
         elif kind == "B":
             if p.residual:
                 segs[block, i] = add_y(segs[block, i], y_old[block * p.nst + i])
+            if p.gated and isinstance(segs[block, i], tuple):
+                *_, segs[block, i] = _gated_activation(*segs[block, i], *p.gated)
             v, to = llvm.bitcast(v4i, raw(segs[block, i])), y_address(block, i, out)
-            raw_rocdl.raw_ptr_buffer_store(v, rsrc, to, raw(offset), aux=no_flags)
+            raw_rocdl.raw_ptr_buffer_store(v, rsrc, to, raw(offset), aux=store_flags)
         else:
             _pin(segs.pop((block, i)))
 
@@ -1934,10 +2080,17 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         fragments = [0, p.nr] + [f for f in fragments if f not in (0, p.nr)]
 
     def stages(first, count, st, refill, wait_next, stores=None, begin=0):
-        """Stages first + begin .. first + count - 1 of a tile (first None: a turn of the middle loop)."""
+        """Stages first + begin .. first + count - 1 of a tile (first None: a turn of the middle loop, or of the
+        loop over the block rows of the last tile if there are stores)."""
+        plan = p.row_turns if p.gated and p.row_turns else p.stores
+        start = (
+            0
+            if first is None and stores
+            else None if first is None else first * RING_STEPS * p.nw
+        )
         acc, h, segs = st["acc"], st["h"], st["segs"]
         issue, held, loads, slot_loads, issued = None, {}, 0, 0, []
-        last_store = max(p.stores) if stores and p.shared else -1
+        last_store = max(plan) if stores and p.shared else -1
         end = count * RING_STEPS * p.nw - 1
         for s, sub in itertools.product(range(begin, count), range(RING_STEPS)):
             slot, stage = s % p.slots, None if first is None else first + s
@@ -1951,9 +2104,7 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
             for i in range(p.nw):
                 pos, t = sub * p.nw + i, (s * RING_STEPS + sub) * p.nw + i
                 # LDS work that a barrier signal at this point makes visible to the other waves
-                storing = (
-                    first is not None and first * RING_STEPS * p.nw + t <= last_store
-                )
+                storing = start is not None and start + t <= last_store
                 settled = (
                     issued[-p.settle] if storing and len(issued) >= p.settle else 0
                 )
@@ -1987,31 +2138,9 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
                     rocdl.s_barrier_wait(WG_BARRIER)
                 # Keep the cluster peers in step
                 syncs = p.cs > 1 and slot % p.sync == 0
-                early_test = p.tuned and not p.residual
-                if syncs and early_test and pos == p.syn1 - 4:
-                    # The compare goes 4 WMMAs ahead of its branch: next to each other they stall for 10 clocks.
-                    # fx and LLVM cannot keep SCC across the WMMAs.
-                    order()
-                    llvm.inline_asm(
-                        None,
-                        [raw(wave)],
-                        "s_cmp_lg_u32 $0, 0",
-                        "s",
-                        has_side_effects=True,
-                    )
-                    order()
                 if syncs and pos == p.syn1:
                     order()
-                    if early_test:
-                        llvm.inline_asm(
-                            None,
-                            [],
-                            "s_cbranch_scc1 1f\n\ts_barrier_signal -3\n1:",
-                            "",
-                            has_side_effects=True,
-                        )
-                    else:
-                        signal_cluster()
+                    signal_cluster()
                     order()
                 if syncs and pos == p.syn2:
                     order()
@@ -2029,7 +2158,7 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
                         if ahead == RING_STEPS - 1:
                             slot_loads = loads
                     q = q_end
-                tile_t = None if first is None else first * RING_STEPS * p.nw + t
+                tile_t = None if start is None else start + t
                 if tile_t in p.y_loads:
                     block, n = p.y_loads[tile_t]
                     to, offset = y_address(block, n, st["to_y"][1]), st["to_y"][0]
@@ -2038,9 +2167,10 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
                     )
                     st["y_old"][block * p.nst + n] = old_y
                 if stores:
-                    for kind, block, n in p.stores.get(tile_t, ()):
+                    for kind, block, n in plan.get(tile_t, ()):
                         store_step(kind, block, n, st["out"], segs, *stores)
-                        loads += 2 if kind == "L" and p.residual else kind in "SL"
+                        two = kind == "L" and (p.residual or p.gated)
+                        loads += 2 if two else kind in "SL"
                 issued.append(loads)
                 ending = [frag[f] for f in last_use.get(i, ())]
                 held.setdefault(min(t + 4, end), []).extend(ending)
@@ -2057,7 +2187,7 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
             segs[block, i] = add_y(segs[block, i], old_y)
         for block, i in steps:
             v, to = llvm.bitcast(v4i, raw(segs[block, i])), y_address(block, i, out)
-            raw_rocdl.raw_ptr_buffer_store(v, rsrc, to, raw(offset), aux=no_flags)
+            raw_rocdl.raw_ptr_buffer_store(v, rsrc, to, raw(offset), aux=store_flags)
         return [segs[step] for step in steps]
 
     def last_stage(slot, st):
@@ -2065,6 +2195,17 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         acc, res, segs = st["acc"], st["res"], {}
         frag = {(d, f): join(v) for d, h in enumerate(st["h"]) for f, v in enumerate(h)}
         n, held, late, loads, issued = len(p.order), {}, [], 0, []
+        # Issue finished output stores in parallel with later scratch work.
+        # Preserve the original LDS schedule, barriers and VGPR lifetimes.
+        early = {}
+        if p.early_stores:
+            loaded, previous = {}, -1
+            for at, (kind, block, i) in sorted(p.last_stores.items()):
+                if kind == "L":
+                    loaded[block, i] = at
+                elif kind == "B":
+                    previous = min(at, max(loaded[block, i] + 10, previous + 1))
+                    early[previous] = (block, i, at)
         waiting = []  # segments of Y: 8 at a time are added, then stored
         for t in range(max(n, max(p.last_stores, default=0) + 1)):
             if t < n:
@@ -2102,8 +2243,11 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
                 )
             if outputs is None and t in p.last_stores:
                 kind, block, i = p.last_stores[t]
-                loads += 2 if kind == "L" and p.residual else kind in "SL"
-                if kind == "B" and p.single and p.residual:
+                two = kind == "L" and (p.residual or p.gated)
+                loads += 2 if two else kind in "SL"
+                if kind == "B" and p.early_stores:
+                    pass  # issued separately below
+                elif kind == "B" and p.single and p.residual:
                     waiting.append((block, i))
                     if len(waiting) == 8:
                         late += store_sums(waiting, segs, st)
@@ -2113,6 +2257,11 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
                     if kind == "B":
                         group = held.setdefault(t + 10, []) if t + 10 < n else late
                         group.append(segs[block, i])
+            if t in early:
+                block, i, at = early[t]
+                store_step("B", block, i, res, segs, *st["to_y"], st["y_old"])
+                group = held.setdefault(at + 10, []) if at + 10 < n else late
+                group.append(segs[block, i])
             issued.append(loads)
             for v in held.pop(t, ()):
                 _pin(v)
@@ -2186,8 +2335,38 @@ def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
         old = None
         if not outputs and not p.single:
             old = (old_offset, output_bases(old_out), y_before)
-        if p.head:
+        if p.row_turns:
+
+            def row_turn(turn, regs):
+                regs, rows = regs[:-blocks], regs[-blocks:]
+                turn_st = dict(
+                    st, acc=_rows(regs[:blocks], p.nr), h=history(regs[blocks:])
+                )
+                turn_st |= {"out": _rows(rows, p.nr), "segs": {}}
+                at = base + i64(turn) * (p.slots * RING_K * 2)
+
+                def refill(s, slot):
+                    g0 = group0(to[slot], at, s + p.slots)
+                    return lambda: tensor_load(g0, g1)
+
+                def wait_next(s):
+                    rocdl.s_wait_tensorcnt(p.open)
+
+                to_y = old_offset + turn * (16 * row_bytes), *old[1:]
+                stages(None, p.slots, turn_st, refill, wait_next, to_y)
+                regs = _flat(turn_st["acc"]) + _flat(_flat(turn_st["h"]))
+                return regs + rows[p.nr :] + nothing[: p.nr]
+
+            regs = [zero] * blocks + _flat(_flat(st["h"])) + _flat(st["out"])
+            regs = _for(p.mr, regs, row_turn)
+            st["acc"], st["h"] = _rows(regs[:blocks], p.nr), history(
+                regs[blocks:-blocks]
+            )
+        elif p.head:
             stages(0, p.head, st, *hooks(0), old)
+        if p.gated and not p.single:
+            # The last tile needs no head any more, but the end of the code: a gated kernel is longer than the cache
+            _if(go(), lambda: None, lambda: prefetch_code_end(code, 32, 4))
         if p.turns:
 
             def middle(turn, regs):
@@ -2262,11 +2441,14 @@ def build_gemm_tdm_ring_gfx1250(
     fp32_out: bool,
     add_residual: bool,
     ldy: int,
-    tuned: bool = False,
+    opts: tuple = (),
+    gated: tuple = (),
     device_id: int = 0,
 ):
     tile = (tile_m, tile_n, cluster_m, cluster_n)
-    p = TdmRingPlan(n, k, *tile, 4 if fp32_out else 2, add_residual, ldy, tuned=tuned)
+    p = TdmRingPlan(
+        n, k, *tile, 4 if fp32_out else 2, add_residual, ldy, opts=opts, gated=gated
+    )
 
     @fx.struct
     class SharedStorage:
@@ -2306,7 +2488,7 @@ def build_gemm_tdm_ring_gfx1250(
         f"hgemm_tdmring_bf16_n{n}_k{k}_t{tile_m}x{tile_n}x{RING_K}x{p.slots}"
         f"_c{cluster_m}x{cluster_n}{'_fp32' if fp32_out else ''}"
         f"{'_residual' if add_residual else ''}{f'_ldy{ldy}' if ldy != n else ''}"
-        f"{'_tuned' if tuned else ''}"
+        f"{''.join('_' + o for o in sorted(opts))}{'_gated' if gated else ''}"
     )
     launch.compile_hints["waves_per_eu"] = 1  # all 1024 VGPRs
     launch.compile_hints["llvm_options"] = {
@@ -2499,6 +2681,19 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
     signal_cluster()
     cl, rank = i32(rocdl.cluster_id_x(T.i32)), i32(rocdl.cluster_workgroup_id_x())
     # ---- place of this workgroup: K peer, row group, column group
+    # Two projection shapes have fewer column blocks than K peers. Keep
+    # the cluster schedule and the same seven-way FP32 reduction order.
+    seven = (p.k, p.s, p.cm, p.cn, p.ph, p.pairs, p.yb) == (
+        7168,
+        7,
+        1,
+        2,
+        2,
+        0,
+        2,
+    ) and (p.cols, p.nb, p.own, p.extra, p.groups) == (16, 7, 1, 0, 1)
+    four = seven and p.n == 2048 and p.mr == 1
+    six = seven and p.n == 3072 and p.mr == 2
     peer, rest = rank % p.s, _udiv(rank, p.s)
     row_peer, col_peer = rest % p.cm, _udiv(rest, p.cm)
     row0 = ((cl % p.groups) * p.cm + row_peer) * (64 * p.mr) + wave * (16 * p.mr)
@@ -2511,11 +2706,23 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
 
     def column(t):
         """Is there a t-th block, and its first column."""
-        kind, r, i = p.step(t)
-        if kind == "extra":
-            b = i32(p.own * p.s + i)
+        if four:
+            # Four valid blocks per column group. Slots 0..2 are the next three
+            # owners. Senders 4..6 also send to their modulo-four owner at slot 3.
+            if t < 3:
+                b = (peer + (1 + t)) & 3
+            elif t == 3:
+                b = (peer >= 4).select(peer & 3, i32(4))
+            elif t < 6:
+                b = i32(4)
+            else:
+                b = peer
         else:
-            b = r * p.s + (wrap(peer + (1 + i)) if kind == "other" else peer)
+            kind, r, i = p.step(t)
+            if kind == "extra":
+                b = i32(p.own * p.s + i)
+            else:
+                b = r * p.s + (wrap(peer + (1 + i)) if kind == "other" else peer)
         col = ((start + b) * p.cn + col_peer) * 16
         return (b < count) & (col < p.n), col
 
@@ -2536,7 +2743,7 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         for h in range(p.ph)
     ]
 
-    def tensor_load(dst, addr, mask, width, valid, rows):
+    def tensor_load(dst, addr, mask, width, valid, rows, policy=0):
         words = [
             mask,
             width << 16,
@@ -2552,8 +2759,12 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         hi = i32(arith.trunci(T.i32, arith.shrui(raw(addr), raw(i64(32)))))
         words = (i32(1), dst, lo, (hi & 0x01FFFFFF) | i32(-(1 << 31)))
         g0 = vector.from_elements(v4i, [raw(v) for v in words])
-        rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=0)
-        rocdl.s_nop(0)  # gfx1250: no branch or label may directly follow a TDM issue
+        rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=policy)
+        # Keep a vector no-op adjacent to every gfx1250 tensor issue. It takes the descriptors, so that none of their
+        # registers gets free, and is loaded again, between the two.
+        rocdl.sched_barrier(0)
+        llvm.inline_asm(None, [g0, g1], "v_nop", "s,s", has_side_effects=True)
+        rocdl.sched_barrier(0)
 
     # a multicast goes to the peers with the same K range and the same rows (X) or columns (W)
     bit = lambda cm, cn: 1 << (p.s * (cm + p.cm * cn))
@@ -2602,6 +2813,7 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
                 widths[h],
                 inside.select(i32(16), i32(0)),
                 16,
+                int(p.groups == 1),  # TH_LOAD_NT if no other cluster reads this W
             )
 
         _if(wave == u % 4, load)
@@ -2669,6 +2881,8 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         ]
 
     def w_fragment(u, j):
+        if four and p.schedule[u][1] in (4, 5):
+            return None
         b, i = divmod(w_slot(u), per_reg)
         return fragment(w_regs[b], i * p.tile + j * 64)
 
@@ -2684,7 +2898,18 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
     sums_at = ((cl * p.cm + row_peer) * p.cn + col_peer) * p.group_bytes + wave * (
         p.mr * 1024
     )
-    lane_sums = _fence(lane * 16)
+    # Group 4 has one 16-row chunk per wave. In group 6, suppress
+    # transfers for each missing 16-row chunk and absent column.
+    if four:
+        lane_sums = _fence((row0 < m).select(lane * 16, i32(RING_DROP)))
+        lane_rx = _fence(((row0 < m) & (peer < 4)).select(lane * 16, i32(RING_DROP)))
+    elif not six:
+        lane_sums = lane_rx = _fence(lane * 16)
+
+    def sum_lane(t, a):
+        valid = (row0 + a * 16 < m) & column(t)[0]
+        return _fence(valid.select(lane * 16, i32(RING_DROP)))
+
     lane_y = _fence((lane & 15) * ldy + (lane >> 4) * (8 * p.yb))
     # LLVM otherwise keeps the add instead of an instruction offset
     nuw = arith.IntegerOverflowFlags.nuw
@@ -2709,7 +2934,10 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
             raw_rocdl.raw_ptr_buffer_store(
                 split(acc[a], h),
                 sums_rsrc,
-                add(lane_sums, t * p.s * p.sum_bytes + a * 1024 + h * 512),
+                add(
+                    sum_lane(t, a) if six else lane_sums,
+                    t * p.s * p.sum_bytes + a * 1024 + h * 512,
+                ),
                 send_at,
                 aux=policy(CPOL_DEV | 3),
             )
@@ -2721,7 +2949,7 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
             raw_rocdl.raw_ptr_buffer_load(
                 v4i,
                 sums_rsrc,
-                add(lane_sums, a * 1024 + h * 512),
+                add(sum_lane(p.nb - 1, a) if six else lane_rx, a * 1024 + h * 512),
                 raw(at),
                 aux=policy(CPOL_DEV),
             )
@@ -2776,7 +3004,10 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
             rx_extra_plans[t] = (have, a_own_s, at)
         for t in range(p.extra, p.sends):
             _, r, i = p.step(t)
-            rx_other_at[r][i] = _local(slot(t, wrap(peer + (p.s - 1 - i))))
+            sender = wrap(peer + (p.s - 1 - i))
+            # Same source order as the branch and the same FP32 additions.
+            ticket = ((peer - sender + 7) & 3) if four else t
+            rx_other_at[r][i] = _local(slot(ticket, sender))
 
     def issue_receive():
         """Issue extra loads first, then other loads grouped by (own block r, row block a)."""
@@ -2951,14 +3182,16 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
                 order()
                 finish(half, got)
                 half = got = None
-            f = join(regs.pop((u, j)))
-            for a in range(p.blocks):
-                accs[t][a] = raw_rocdl.wmma_f32_16x16x32_bf16_(
-                    v8f, f, xs_cur[a][j], accs[t][a]
-                )
-            held.append(f)
-            if len(held) > p.hold:
-                _pin(held.pop(0))
+            fragments = regs.pop((u, j))
+            if fragments is not None:
+                f = join(fragments)
+                for a in range(p.blocks):
+                    accs[t][a] = raw_rocdl.wmma_f32_16x16x32_bf16_(
+                        v8f, f, xs_cur[a][j], accs[t][a]
+                    )
+                held.append(f)
+                if len(held) > p.hold:
+                    _pin(held.pop(0))
             nj = (u, j + p.ahead) if j + p.ahead < p.ks else (u + 1, j + p.ahead - p.ks)
             if nj[0] < u_split:
                 regs[nj] = w_fragment(*nj)
@@ -2967,7 +3200,7 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
             if p.pairs:
                 give_half(t)
                 half = t
-            elif p.step(t)[0] != "own":
+            elif p.step(t)[0] != "own" and (not four or t < 4):
                 ready = t
             order()
 
@@ -3037,7 +3270,8 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         while held_post:
             _pin(held_post.pop(0))
         order()
-    _pin(lane_sums)
+    if not six:
+        _pin(lane_sums)
 
     for t in range(p.extra):
         add_up_extra(t)

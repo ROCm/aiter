@@ -188,7 +188,18 @@ def _kernel_code_span(func_index):
     return fx.Int64(pc) - 4, fx.Int32(size)
 
 
-def prefetch_kernel_code(num_waves, func_index=0):
+def _prefetch_lines(address, lines):
+    """Prefetch lines + 1 instruction cache lines of 128 B, at most 32."""
+    # FlyDSL has no s_prefetch_inst wrapper
+    ptr = llvm_dialect.IntToPtrOp(
+        llvm_dialect.PointerType.get(address_space=1), address.ir_value()
+    ).result
+    llvm_dialect.call_intrinsic(
+        None, "llvm.amdgcn.s.prefetch.inst.p1", [ptr, lines.ir_value()], [], []
+    )
+
+
+def prefetch_kernel_code(num_waves, func_index=0, code_span=False):
     """Prefetch this kernel's code into the instruction cache; each wave takes every num_waves-th 4 KiB.
 
     Code that another large kernel evicted from the CU is otherwise refetched line by line in the prologue and
@@ -196,8 +207,12 @@ def prefetch_kernel_code(num_waves, func_index=0):
     if it is the first of its program on the WGP, so set it first.
 
     ``func_index`` is the kernel's position among the functions of its module, in definition order.
+
+    Returns the operands of the prefetches. The wave waits for the translation of their addresses where one of
+    these registers gets another value.
+    With ``code_span`` it returns (entry address, code bytes) instead, for ``prefetch_code_end``.
     """
-    # FlyDSL has no s_setreg or s_prefetch_inst wrapper, so these are the LLVM intrinsics.
+    # FlyDSL has no s_setreg wrapper, so this is the LLVM intrinsic.
     mode_en = fx.Int32(_HWREG_MODE_SCALAR_PREFETCH_EN).ir_value()
     llvm_dialect.call_intrinsic(
         None, "llvm.amdgcn.s.setreg", [mode_en, fx.Int32(1).ir_value()], [], []
@@ -208,6 +223,7 @@ def prefetch_kernel_code(num_waves, func_index=0):
     last_line = ((span - 1) >> 7) << 7
     wave = fx.Int32(rocdl.wave_id())
     chunks = KERNEL_PREFETCH_MAX_BYTES >> _PREFETCH_CHUNK_SHIFT
+    operands = []
     for i in range_constexpr(-(-chunks // num_waves)):
         off = (fx.Int32(i * num_waves) + wave) << _PREFETCH_CHUNK_SHIFT
         off = (off < last_line).select(
@@ -215,13 +231,23 @@ def prefetch_kernel_code(num_waves, func_index=0):
         )  # chunks past the end repeat the last line
         lines = (span - off + 127) >> 7
         lines = (lines < 32).select(lines, fx.Int32(32)) - 1
-        ptr = llvm_dialect.IntToPtrOp(
-            llvm_dialect.PointerType.get(address_space=1),
-            (start + fx.Int64(off)).ir_value(),
-        ).result
-        llvm_dialect.call_intrinsic(
-            None, "llvm.amdgcn.s.prefetch.inst.p1", [ptr, lines.ir_value()], [], []
-        )
+        addr = start + fx.Int64(off)
+        operands += [addr, lines]
+        _prefetch_lines(addr, lines)
+    return (start, size) if code_span else operands
+
+
+def prefetch_code_end(code, kbytes, num_waves):
+    """Prefetch the last ``kbytes`` KiB of a kernel that is longer than the instruction cache, a part per wave.
+
+    ``code`` is what prefetch_kernel_code returned with ``code_span``.
+    """
+    start, size = code
+    part = min(kbytes * 1024 // num_waves, 1 << _PREFETCH_CHUNK_SHIFT)
+    for i in range_constexpr(kbytes * 1024 // (part * num_waves)):
+        back = (fx.Int32(rocdl.wave_id()) + (i * num_waves + 1)) * part
+        off = size - (size > back).select(back, size)
+        _prefetch_lines(start + fx.Int64(off), fx.Int32(part // 128 - 1))
 
 
 def _lds_ptr(lds_base_idx, byte_offset, element_type, alignment):

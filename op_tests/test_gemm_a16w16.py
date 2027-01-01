@@ -732,13 +732,16 @@ def test_gemm_compile_packed_params(m=256, n=512, k=1024, layers=3):
 
 
 def test_gemm_tdm():
-    """FlyDSL ring and split-K GEMM through the public op, at rows of the gfx1250 tables.
+    """FlyDSL direct, split, ring and split-K GEMM through the public op, at rows of the gfx1250 tables.
 
     Bucket edges and partly filled row groups and tiles, in the output dtype each
     table serves. The output lies between two guard rows, and a second launch must
     repeat the first.
     """
-    from aiter.ops.flydsl.gemm_a16w16_tdm import gemm_a16w16_tdm_ring
+    from aiter.ops.flydsl.gemm_a16w16_tdm import (
+        gemm_a16w16_tdm_few_rows,
+        gemm_a16w16_tdm_ring,
+    )
     from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
     from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 
@@ -750,19 +753,42 @@ def test_gemm_tdm():
         (3584, 7168, bf16),
         (3072, 7168, bf16),
         (5184, 7168, bf16),
+        (5344, 7168, bf16),
         (7168, 8448, bf16),
         (896, 7168, fp32),
     )
     for n, k, dtype in shapes:
         w = torch.randn(n, k, dtype=dtypes.bf16, device="cuda") * 0.05
-        for m in (65, 100, 128, 129, 200, 256, 1707, 4096):
+        for m in (
+            1,
+            5,
+            8,
+            16,
+            65,
+            100,
+            128,
+            129,
+            200,
+            256,
+            1100,
+            1707,
+            3105,
+            4096,
+            4999,
+        ):
             config, _ = get_gemm_config(
                 "GEMM-A16W16", m, n, k, backend="gluon", layout="TN"
             )
             ring = next((r for r in config.get("TDM_RING", ()) if m <= r[0]), ())
-            if len(ring) < 5:  # Gluon
+            if len(ring) < 2:  # Gluon
                 continue
-            kind = "split-K" if len(ring) > 5 else "ring"
+            options = [v for v in ring if isinstance(v, str)]
+            kind = (
+                "ring " + ",".join(options)
+                if len(ring) - len(options) == 5
+                else "split-K"
+            )
+            kind = options[0] if options in (["direct"], ["split"]) else kind
             x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
             ref = x.float() @ w.float().T
             block = torch.full((m + 2, n), 7.0, dtype=dtype, device="cuda")
@@ -789,28 +815,81 @@ def test_gemm_tdm():
                 ), f"{case}: BF16 rounding off by {rounding} ulp"
             rows.append({"case": case, "err": err})
 
-    # The tuned large-M schedule must give the same bits as the default one
+    # Every schedule option must give the same bits as the default schedule, also where the host leaves it out
+    sets = (
+        ("wave",),
+        ("wave", "early", "nt"),
+        ("wave", "single", "early", "nt"),
+        ("wave", "edge"),
+        ("strip32",),
+    )
     for n, k, dtype, residual in (
         (12448, 7168, bf16, False),
         (3072, 7168, bf16, False),
+        (7168, 3072, bf16, False),
         (896, 7168, fp32, False),
         (1792, 3584, bf16, True),
     ):
         w = torch.randn(n, k, dtype=bf16, device="cuda") * 0.05
-        for m in (7680, 7722, 7744):
+        for m, tile in (
+            (1000, (128, 224, 4, 4)),
+            (4000, (256, 224, 4, 4)),
+            (7722, (256, 224, 4, 4)),
+            (7770, (256, 224, 4, 4)),  # the windows overlap inside their cluster
+        ):
+            tile = (128, 224, 4, 4) if residual or dtype == fp32 else tile
             x = torch.randn(m, k, dtype=bf16, device="cuda")
             wide = torch.randn(m, 4 * n if residual else n, device="cuda").to(dtype)
-            outs = [wide.clone(), wide.clone()]
-            for tuned, out in enumerate(outs):
+            want = None
+            for options in ((), *sets):
+                out = wide.clone()
                 y = out[:, n : 2 * n] if residual else out
-                tile = (128, 224, 4, 4)
                 done = gemm_a16w16_tdm_ring(
-                    x, w, y, dtype, *tile, add_residual=residual, tuned=bool(tuned)
+                    x, w, y, dtype, *tile, add_residual=residual, options=options
                 )
-                assert done is not None, (n, k, m, tuned)
-            case = f"tuned N={n} K={k} M={m} {dtype}"
-            rows.append({"case": case, "err": int(not torch.equal(*outs))})
-    assert all(r["err"] == 0 for r in rows), rows
+                assert done is not None, (n, k, m, options)
+                want = out if want is None else want
+                case = f"options {','.join(options)} N={n} K={k} M={m} {dtype}"
+                rows.append({"case": case, "err": int(not torch.equal(want, out))})
+
+    # The kernels for few rows: all row counts of a plan, between guard rows, and no plan for one row more
+    for n, k, dtype, residual, plan in (
+        (3584, 7168, bf16, False, ("direct", 8, 14, 4)),
+        (3072, 7168, bf16, False, ("direct", 8, 12, 4)),
+        (7168, 3072, bf16, False, ("direct", 16, 28, 4)),
+        (7168, 1536, bf16, False, ("direct", 48, 28, 4)),
+        (4608, 1536, bf16, False, ("direct", 16, 18, 4)),
+        (6144, 512, bf16, False, ("direct", 64, 24, 4)),
+        (896, 7168, fp32, False, ("direct", 8, 4, 4)),
+        (1792, 3584, bf16, True, ("direct", 8, 8, 4)),
+        (2048, 7168, bf16, False, ("split", 16, 8)),
+        (3072, 7168, bf16, False, ("split", 32, 8)),
+    ):
+        w = torch.randn(n, k, dtype=bf16, device="cuda") * 0.05
+        for m in range(1, plan[1] + 1):
+            x = torch.randn(m, k, dtype=bf16, device="cuda")
+            wide = torch.randn(m + 2, 4 * n if residual else n, device="cuda").to(dtype)
+            out = wide.clone()
+            part = slice(n, 2 * n) if residual else slice(0, n)
+            y, old = out[1:-1, part], wide[1:-1, part]
+            assert (
+                gemm_a16w16_tdm_few_rows(x, w, y, dtype, *plan, add_residual=residual)
+                is y
+            )
+            ref = x.float() @ w.float().T + (old.float() if residual else 0)
+            case = f"{plan[0]} N={n} K={k} M={m} {dtype}"
+            assert (y.float() - ref).abs().max() <= 0.05 + 0.02 * ref.abs().max(), case
+            y.copy_(old)
+            rows.append(
+                {"case": case, "err": int(not torch.equal(out, wide))}
+            )  # nothing else was written
+        more = torch.zeros(plan[1] + 1, k, dtype=bf16, device="cuda")
+        assert gemm_a16w16_tdm_few_rows(more, w, None, bf16, *plan) is None
+    assert all(
+        r["err"] == 0
+        for r in rows
+        if r["case"].startswith(("options", "direct", "split "))
+    ), rows
     return rows
 
 
@@ -922,7 +1001,7 @@ parser.add_argument(
           or -t out    # tgemm.mm(out=) on every backend
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
-          or -t tdm    # FlyDSL ring and split-K GEMM of the gfx1250 tables
+          or -t tdm    # FlyDSL direct, ring and split-K GEMM of the gfx1250 tables
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
                           # an allocation with a 1-row last tile""",
 )

@@ -395,7 +395,20 @@ def body(lds, exact, dyn_tail=0):
                 arith.trunci(i32, arith.shrui(ga, c64(32))),
             ],
         )
-        rocdl.tensor_load_to_lds(g0, g1, i0, i1_, z8, cache_policy=cp)
+        # one piece of code: a context save can drop a tensor load that has no v_nop directly behind it
+        g = [g0, g1] if isinstance(kind, int) else [g0, g1, i0, i1_]
+        sb()
+        llvm.inline_asm(
+            None,
+            g,
+            "s_wait_tensorcnt 10\n\ttensor_load_to_lds "
+            + ", ".join(f"${i}" for i in range(len(g)))
+            + {0: "", 1: " th:TH_LOAD_NT"}[cp]
+            + "\n\tv_nop",
+            ",".join("s" * len(g)) + ",~{memory}",
+            has_side_effects=True,
+        )
+        sb()
 
     def tstore(d, ga, rowb, pitch, rows, stride):
         g0 = vec(

@@ -290,6 +290,27 @@ AOT_CACHES = {
         "sources": _GFX1250_A16W16_TDM_GEMM,
         "env": _GFX1250_GEMM_ENV,
     },
+    "gemm_a16w16_tdm_direct_gfx1250": {
+        "sources": (
+            "kernels/gemm_a16w16_direct_gfx1250.py",
+            *_GFX1250_A16W16_TDM_GEMM,
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "gemm_a16w16_tdm_split_gfx1250": {
+        "sources": (
+            "kernels/gemm_a16w16_split_gfx1250.py",
+            *_GFX1250_A16W16_TDM_GEMM,
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "gemm_a16w16_tdm_packed_k7168_gfx1250": {
+        "sources": (
+            "kernels/gemm_a16w16_packed_gfx1250.py",
+            *_GFX1250_A16W16_TDM_GEMM,
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
     "gemm_a16w16_tdm_splitk_gfx1250": {
         "sources": _GFX1250_A16W16_TDM_GEMM,
         "env": _GFX1250_GEMM_ENV,

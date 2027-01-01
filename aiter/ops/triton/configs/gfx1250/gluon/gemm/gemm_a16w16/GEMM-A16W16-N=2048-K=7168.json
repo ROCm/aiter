@@ -5,7 +5,10 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 7,
         "num_warps": 1,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [4, 8, 8, 4, "direct"]
+        ]
     },
     "M_LEQ_8": {
         "BLOCK_M": 16,
@@ -15,7 +18,7 @@
         "num_warps": 1,
         "kernel_type": "compute_bound",
         "TDM_RING": [
-            [8, 64, 16, 1, 2, 7, 2, 0]
+            [8, 8, 8, 4, "direct"]
         ]
     },
     "M_LEQ_16": {
@@ -26,7 +29,7 @@
         "num_warps": 1,
         "kernel_type": "compute_bound",
         "TDM_RING": [
-            [16, 64, 16, 1, 2, 7, 2, 0]
+            [16, 16, 8, "split"]
         ]
     },
     "M_LEQ_32": {

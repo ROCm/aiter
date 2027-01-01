@@ -99,15 +99,13 @@ def _batched_body(x, w, y, args, lds, p):
         lo = i32(arith.trunci(T.i32, raw(addr)))
         hi = i32(arith.trunci(T.i32, arith.shrui(raw(addr), raw(i64(32)))))
         words = (i32(1), at, lo, (hi & 0x01FFFFFF) | i32(-(1 << 31)))
-        op(
-            vector.from_elements(v4i, [raw(v) for v in words]),
-            g1,
-            z4,
-            z4,
-            z8,
-            cache_policy=0,
-        )
-        rocdl.s_nop(0)  # a branch or label must not directly follow a tensor operation
+        g0 = vector.from_elements(v4i, [raw(v) for v in words])
+        rocdl.sched_barrier(0)
+        op(g0, g1, z4, z4, z8, cache_policy=0)
+        # gfx1250 context-save & branch-after-TDM workaround: immediate V_NOP keeping g0/g1 live.
+        rocdl.sched_barrier(0)
+        llvm.inline_asm(None, [g0, g1], "v_nop", "s,s", has_side_effects=True)
+        rocdl.sched_barrier(0)
 
     def meet():
         """Everything this wave did in the LDS is done before any wave goes on."""

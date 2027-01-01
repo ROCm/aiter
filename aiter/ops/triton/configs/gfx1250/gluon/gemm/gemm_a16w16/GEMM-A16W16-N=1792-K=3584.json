@@ -7,7 +7,10 @@
         "NUM_BUFFERS": 5,
         "num_warps": 2,
         "waves_per_eu": 1,
-        "kernel_type": "bandwidth_bound"
+        "kernel_type": "bandwidth_bound",
+        "TDM_RING": [
+            [1, 8, 8, 4, "direct"]
+        ]
     },
     "M_LEQ_2": {
         "BLOCK_M": 16,
@@ -16,7 +19,10 @@
         "NUM_BUFFERS": 5,
         "num_warps": 2,
         "waves_per_eu": 1,
-        "kernel_type": "bandwidth_bound"
+        "kernel_type": "bandwidth_bound",
+        "TDM_RING": [
+            [2, 8, 8, 4, "direct"]
+        ]
     },
     "M_LEQ_4": {
         "BLOCK_M": 16,
@@ -25,7 +31,10 @@
         "NUM_BUFFERS": 5,
         "num_warps": 2,
         "waves_per_eu": 1,
-        "kernel_type": "bandwidth_bound"
+        "kernel_type": "bandwidth_bound",
+        "TDM_RING": [
+            [4, 8, 8, 4, "direct"]
+        ]
     },
     "M_LEQ_8": {
         "BLOCK_M": 16,
@@ -36,7 +45,10 @@
         "num_warps": 8,
         "waves_per_eu": 0,
         "CLUSTER_M": 1,
-        "CLUSTER_N": 8
+        "CLUSTER_N": 8,
+        "TDM_RING": [
+            [8, 8, 8, 4, "direct"]
+        ]
     },
     "M_LEQ_16": {
         "BLOCK_M": 16,
@@ -135,7 +147,7 @@
         "kernel_type": "compute_bound",
         "TDM_RING": [
             [1728, 96, 128, 2, 2],
-            [2048, 128, 128, 4, 2]
+            [2048, 128, 128, 4, 2, "single", "wave"]
         ]
     },
     "M_LEQ_4096": {
@@ -167,6 +179,8 @@
             [4608, 128, 128, 4, 2],
             [5760, 160, 128, 2, 2],
             [6912, 192, 128, 4, 2],
+            [7168, 224, 224, 4, 4, "single", "wave"],
+            [7744, 256, 224, 4, 4, "single", "wave"],
             [8192, 128, 224, 4, 4]
         ]
     },

@@ -5,6 +5,7 @@ replayed with new inputs; then the time per M in a graph beside that of the thre
 activation."""
 
 import argparse
+import statistics
 
 import torch
 
@@ -16,7 +17,9 @@ from aiter.test_common import assertAllclose, run_perftest
 BF16 = torch.bfloat16
 D, EXPERTS, LATENT, K = 1536, 896, 3584, 7168
 SPLITS = (2 * D, EXPERTS, LATENT)
-M_LIST = (1, 64, 100, 128, 192, 256, 384, 512, 768, 1024, 1500, 2048, 4096, 7168)
+# one launch, or three with the activation inside the GEMM of the shared experts (3072, 4096, 6000, 7168 and more)
+M_LIST = (1, 64, 100, 128, 192, 256, 384, 512, 768, 1024, 1500, 2048)
+M_LIST += (3072, 4096, 5000, 6000, 7168, 7681, 8192)
 
 
 @torch.compile
@@ -43,11 +46,15 @@ def outputs(m, dev):
 
 def check(x, w, out, msg):
     """No value may be out of tolerance. FP32 and FP64 sums may round a gate or up value at a BF16 tie differently:
-    an activated value is compared with the closer one of both roundings."""
+    an activated value is compared with the closest one of the four roundings of the two.
+    """
     gate_up, router, latent = (x.double() @ w.double().T).split(SPLITS, 1)
     tie, y = 4e-6 * gate_up.abs().max(), out[0].float()
-    low, high = (activation((gate_up + d).to(BF16)).float() for d in (-tie, tie))
-    shared = torch.where((y - low).abs() < (y - high).abs(), low, high)
+    is_up = torch.arange(2 * D, device=x.device) // 16 % 2 == 1
+    shared = torch.full_like(y, torch.inf)
+    for up, gate in ((-tie, -tie), (-tie, tie), (tie, -tie), (tie, tie)):
+        ref = activation((gate_up + torch.where(is_up, up, gate)).to(BF16)).float()
+        shared = torch.where((y - ref).abs() < (y - shared).abs(), ref, shared)
     refs = (shared, router, latent.to(BF16))
     for name, ref, y in zip(("shared", "router", "latent"), refs, out):
         ref, y, name = ref.float(), y.float().nan_to_num(1e9), f"{msg} {name}"
@@ -55,14 +62,19 @@ def check(x, w, out, msg):
         assertAllclose(ref, y, tol_err_ratio=0, msg=name, max_abs_delta=limit)
 
 
-def graph_time(func, *args, calls=20):
-    """us per call in a CUDA graph. Few replays: under a load of 60 ms and more the GPU lowers its clock"""
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        kept = [func(*args) for _ in range(calls)]
-    _, us = run_perftest(graph.replay, num_iters=5, use_cuda_event=True)
-    del graph, kept
-    return us / calls
+def graph_times(*cases, calls=5, rounds=9):
+    """us per call of every (func, *args) in a CUDA graph, median of replays in turns: a warm GPU lowers its clock, so
+    that the case that runs first looks faster"""
+    graphs, kept, times = [], [], [[] for _ in cases]
+    for func, *args in cases:
+        graphs.append(torch.cuda.CUDAGraph())
+        with torch.cuda.graph(graphs[-1]):
+            kept.append([func(*args) for _ in range(calls)])
+    for _ in range(rounds):
+        for graph, t in zip(graphs, times):
+            _, us = run_perftest(graph.replay, num_iters=1, use_cuda_event=True)
+            t.append(us / calls)
+    return [statistics.median(t) for t in times]
 
 
 def test_m(m, dev):
@@ -78,7 +90,7 @@ def test_m(m, dev):
     graph.replay()
     check(x, w, out, f"M {m} graph")
     del graph
-    return graph_time(three_gemms, x, w), graph_time(moe_front_gemm, x, w, *out)
+    return graph_times((three_gemms, x, w), (moe_front_gemm, x, w, *out))
 
 
 def main():

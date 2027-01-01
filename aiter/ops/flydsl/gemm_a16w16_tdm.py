@@ -12,6 +12,8 @@ from aiter.utility.graph_alloc import persistent_alloc
 
 from .aot_launch import aot_factory
 
+EDGE_ROWS = 7744  # 32 tiles of 256 rows that overlap by 16, in 4 strips
+EDGE4_ROWS = 976  # 4 tiles of 256 rows that overlap by 16, the tiles of one cluster
 TUNED_CONFIG = Path(__file__).parent / "configs/gemm/gemm_a16w16_tdm_tuned_gfx1250.json"
 
 
@@ -32,6 +34,24 @@ def _tdm_ring_launcher(device: torch.device, *config):
     from .kernels.gemm_a16w16_tdm_gfx1250 import build_gemm_tdm_ring_gfx1250
 
     return build_gemm_tdm_ring_gfx1250(*config, device_id=device.index)
+
+
+@aot_factory("gemm_a16w16_tdm_direct_gfx1250")
+@functools.cache  # an evicted launcher would break the CUDA graphs that captured it
+def _tdm_direct_launcher(device: torch.device, *config):
+    """``build_gemm_tdm_direct_gfx1250(*config)`` for ``device``, as in ``_tdm_launcher``."""
+    from .kernels.gemm_a16w16_direct_gfx1250 import build_gemm_tdm_direct_gfx1250
+
+    return build_gemm_tdm_direct_gfx1250(*config, device_id=device.index)
+
+
+@aot_factory("gemm_a16w16_tdm_split_gfx1250")
+@functools.cache  # an evicted launcher would break the CUDA graphs that captured it
+def _tdm_split_launcher(device: torch.device, *config):
+    """``build_gemm_tdm_split_gfx1250(*config)`` for ``device``, as in ``_tdm_launcher``."""
+    from .kernels.gemm_a16w16_split_gfx1250 import build_gemm_tdm_split_gfx1250
+
+    return build_gemm_tdm_split_gfx1250(*config, device_id=device.index)
 
 
 @aot_factory("gemm_a16w16_tdm_splitk_gfx1250")
@@ -82,15 +102,57 @@ def _splitk_workspace_bytes(*config):
 
 
 @functools.lru_cache(maxsize=1024)
-def _has_ring_plan(*config):
+def _has_ring_plan(*config, opts=(), gated=False):
     """A tile tuned for BF16 can lack a schedule for FP32 or residual output."""
     from .kernels.gemm_a16w16_tdm_gfx1250 import TdmRingPlan
 
     try:
-        TdmRingPlan(*config)
+        TdmRingPlan(*config, opts=opts, gated=gated)
     except ValueError:
         return False
     return True
+
+
+@functools.lru_cache(maxsize=1024)
+def _few_rows_plan(kind, *config):
+    """The plan of a kernel for few rows, None if there is none for the shape."""
+    if kind == "direct":
+        from .kernels.gemm_a16w16_direct_gfx1250 import DirectPlan as Plan
+    else:
+        from .kernels.gemm_a16w16_split_gfx1250 import SplitPlan as Plan
+    try:
+        return Plan(*config)
+    except ValueError:
+        return None
+
+
+def _ring_options(options, m, n, tile, output, tuned, gated=False):
+    """The options of a ring plan that hold for this call, in one order for the launcher key.
+
+    An option is a faster schedule for the same result. One that needs something the call does not have is left out:
+    ``single`` a CU for every tile, ``early`` a plain output. ``edge`` makes windows overlap, so that they cover fewer
+    rows: exactly four strips of 240 new rows per window, else ``edge4``, 976 rows per cluster, else no overlap, always
+    with the row clusters of the plain tile.
+    """
+    tile_m, tile_n, cluster_m, cluster_n = tile
+    options = set(options)
+    if tuned:
+        options |= {"wave", "edge"} if output == "bf16" else {"wave", "single"}
+    row_clusters = -(-m // (tile_m * cluster_m))
+    groups = row_clusters * cluster_m * (-(-n // (tile_n * cluster_n)) * cluster_n)
+    if groups > 256:
+        options.discard("single")
+    if options & {"edge", "edge4"}:
+        options -= {"edge", "edge4"}
+        plain = output == "bf16" and not gated and "single" not in options
+        if tile == (256, 224, 4, 4) and plain:
+            if row_clusters == 8 and m <= EDGE_ROWS:
+                options.add("edge")
+            elif row_clusters == -(-m // EDGE4_ROWS):
+                options.add("edge4")
+    if output == "residual":
+        options.discard("early")
+    return tuple(sorted(options))
 
 
 @functools.cache
@@ -117,6 +179,8 @@ def gemm_a16w16_tdm_ring(
     pairs: bool = False,
     add_residual: bool = False,
     tuned: bool = False,
+    options: tuple[str, ...] = (),
+    gated: tuple[float, float] | None = None,
 ) -> torch.Tensor | None:
     """Y[M,N] = X[M,K] @ W[N,K]^T (Y += with ``add_residual``), or None if the
     call does not fit the kernel.
@@ -133,6 +197,13 @@ def gemm_a16w16_tdm_ring(
 
     ``tuned`` takes the schedule and the tile of the tuned config instead, for the
     shapes and the M that it lists. Other calls run as without it.
+
+    ``options`` are the schedules of a ring plan (``RING_OPTS`` of the kernel).
+    They change the time, not the result.
+
+    ``gated`` (beta, linear_beta): the rows of W are pairs of 16 gate and 16 up
+    rows, Y[M,N/2] BF16 is beta tanh(gate / beta) sigmoid(gate) * linear_beta
+    tanh(up / linear_beta). It needs a ring plan without ``tuned``.
     """
     import flydsl.expr as fx
 
@@ -157,34 +228,36 @@ def gemm_a16w16_tdm_ring(
     n = w.shape[0]
     dtype = y.dtype if y is not None else dtype or x.dtype
     out = {torch.bfloat16: fx.BFloat16, torch.float32: fx.Float32}.get(dtype)
-    ldy = n if y is None else y.stride(0)
+    width = n // 2 if gated else n
+    ldy = width if y is None else y.stride(0)
     size = 4 if dtype is torch.float32 else 2
     if (
         out is None
         or x.dtype is not torch.bfloat16
         or w.dtype is not torch.bfloat16
         or (add_residual and (y is None or dtype is not torch.bfloat16))
+        or (gated and (size != 2 or n % 32 or add_residual or tuned or split_k > 1))
         or n <= 0
         or k <= 0
         or w.shape[1] != k
         or w.device != x.device
         # the kernel writes all M rows of Y: a shorter or foreign Y is not ours to write
-        or (y is not None and (y.shape != (m, n) or y.device != x.device))
+        or (y is not None and (y.shape != (m, width) or y.device != x.device))
         or (split_k > 1 and n % 16)
         or k % RING_K
-        or n * size % 16
+        or width * size % 16
         or (
             split_k <= 1 and n > 256 * tile_n * cluster_n
         )  # 16-bit reciprocals of the ring tile order
-        or ldy < n
+        or ldy < width
         or ldy * size % 16
         or not 0 < m * ldy * size < 0xE0000000  # stores past it are dropped
         or get_gfx_runtime() != "gfx1250"
         or torch.cuda.get_device_properties(x.device).multi_processor_count != RING_CUS
     ):
         return None
+    output = "residual" if add_residual else "f32" if size == 4 else "bf16"
     if tuned:
-        output = "residual" if add_residual else "f32" if size == 4 else "bf16"
         tile = _tuned_tile(m, n, k, output, ldy) if split_k == 1 else None
         tuned = tile is not None
         if tuned:
@@ -200,7 +273,7 @@ def gemm_a16w16_tdm_ring(
     ) * size > 0x20000000:
         return None
     if y is None:
-        y = torch.empty((m, n), dtype=dtype, device=x.device)
+        y = torch.empty((m, width), dtype=dtype, device=x.device)
     if (
         not x.is_contiguous()
         or not w.is_contiguous()
@@ -229,9 +302,12 @@ def gemm_a16w16_tdm_ring(
             )
         return y
     tile = (tile_m, tile_n, cluster_m, cluster_n)
-    if not _has_ring_plan(n, k, *tile, size, add_residual, ldy, False, tuned):
+    opts = _ring_options(options, m, n, tile, output, tuned, bool(gated))
+    gated = tuple(gated or ())
+    plan = (n, k, *tile, size, add_residual, ldy)
+    if not _has_ring_plan(*plan, opts=opts, gated=bool(gated)):
         return None
-    config = (n, k, *tile, dtype is torch.float32, add_residual, ldy, tuned)
+    config = (n, k, *tile, dtype is torch.float32, add_residual, ldy, opts, gated)
     with torch.cuda.device(x.device):
         _run_compiled(
             _tdm_ring_launcher.lazy(x.device, *config),
@@ -259,6 +335,7 @@ def gemm_a16w16_tdm_ring_plan(
     pairs: bool = False,
     add_residual: bool = False,
     tuned: bool = False,
+    options: tuple[str, ...] = (),
 ):
     """``launch(x, w, y)`` for more calls like one that ``gemm_a16w16_tdm_ring`` has run.
 
@@ -269,26 +346,31 @@ def gemm_a16w16_tdm_ring_plan(
     """
     if split_k > 1:
         return None
+    from .kernels.gemm_a16w16_tdm_gfx1250 import ring_workgroups
+
+    (m, k), n = x.shape, w.shape[0]
+    dtype = y.dtype if y is not None else dtype or x.dtype
+    fp32 = dtype is torch.float32
+    ldy = n if y is None else y.stride(0)
+    output = "residual" if add_residual else "f32" if fp32 else "bf16"
+    tile = (tile_m, tile_n, cluster_m, cluster_n)
+    if tuned:
+        tuned_tile = _tuned_tile(m, n, k, output, ldy)
+        tile, tuned = tuned_tile or tile, tuned_tile is not None
+    opts = _ring_options(options, m, n, tile, output, tuned)
+    config = (n, k, *tile, fp32, add_residual, ldy, opts, ())
+    launcher = _tdm_ring_launcher.lazy(x.device, *config)
+    return _again(launcher, x.device, dtype, m, n, ring_workgroups(m, n, *tile))
+
+
+def _again(launcher, device, dtype, m, n, *groups):
+    """``launch(x, w, y)`` of a launcher with all other arguments bound."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
 
-    from .kernels.gemm_a16w16_tdm_gfx1250 import ring_workgroups
     from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
-    device, (m, k), n = x.device, x.shape, w.shape[0]
-    dtype = y.dtype if y is not None else dtype or x.dtype
-    fp32 = dtype is torch.float32
-    out = fx.Float32 if fp32 else fx.BFloat16
-    ldy = n if y is None else y.stride(0)
-    tile = (tile_m, tile_n, cluster_m, cluster_n)
-    if tuned:
-        output = "residual" if add_residual else "f32" if fp32 else "bf16"
-        tuned_tile = _tuned_tile(m, n, k, output, ldy)
-        tile, tuned = tuned_tile or tile, tuned_tile is not None
-    launcher = _tdm_ring_launcher.lazy(
-        device, n, k, *tile, fp32, add_residual, ldy, tuned
-    )
-    groups = ring_workgroups(m, n, *tile)
+    out = fx.Float32 if dtype is torch.float32 else fx.BFloat16
 
     def launch(x, w, y):
         px, pw = x.data_ptr(), w.data_ptr()
@@ -303,12 +385,127 @@ def gemm_a16w16_tdm_ring_plan(
                 flyc.from_c_void_p(fx.BFloat16, pw),
                 flyc.from_c_void_p(out, y.data_ptr()),
                 m,
-                groups,
+                *groups,
                 current_stream_arg(device),
             )
         return y
 
     return launch
+
+
+def gemm_a16w16_tdm_few_rows(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    y: torch.Tensor | None,
+    dtype: torch.dtype | None,
+    kind: str,
+    rows: int,
+    part: int,
+    share: int = 1,
+    add_residual: bool = False,
+) -> torch.Tensor | None:
+    """``gemm_a16w16_tdm_ring`` for at most ``rows`` rows, with one pass over W.
+
+    ``kind`` "direct": a workgroup makes ``part`` columns of all rows, without an exchange between workgroups. ``share``
+    neighbours get X with one multicast.
+    ``kind`` "split": ``part`` workgroups share K and add up their FP32 sums; it needs an unpadded output.
+    """
+    import flydsl.expr as fx
+
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from .kernels.gemm_a16w16_tdm_gfx1250 import RING_CUS
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+    m, k = x.shape
+    n = w.shape[0]
+    dtype = y.dtype if y is not None else dtype or x.dtype
+    out = {torch.bfloat16: fx.BFloat16, torch.float32: fx.Float32}.get(dtype)
+    ldy = n if y is None else y.stride(0)
+    size = 4 if dtype is torch.float32 else 2
+    if (
+        out is None
+        or kind not in ("direct", "split")
+        or any(type(v) is not int or v <= 0 for v in (rows, part, share))
+        or not 1 <= m <= rows  # more rows would alias the first ones
+        or x.dtype is not torch.bfloat16
+        or w.dtype is not torch.bfloat16
+        or w.shape[1] != k
+        or w.device != x.device
+        or (add_residual and (y is None or dtype is not torch.bfloat16))
+        or (
+            y is not None
+            and (y.shape != (m, n) or y.device != x.device or y.stride(1) != 1)
+        )
+        or ldy < n
+        or ldy * size % 16
+        or (rows * ldy + n) * size
+        > 0x10000000  # a dropped store keeps its offset below 2^32
+        or (kind == "split" and (add_residual or ldy != n))
+        or not x.is_contiguous()
+        or not w.is_contiguous()
+        or any(t.data_ptr() % 16 for t in (x, w) + (() if y is None else (y,)))
+        or get_gfx_runtime() != "gfx1250"
+        or torch.cuda.get_device_properties(x.device).multi_processor_count != RING_CUS
+    ):
+        return None
+    if kind == "direct":
+        plan = _few_rows_plan(kind, n, k, rows, part, size, add_residual, ldy, share)
+    else:
+        plan = _few_rows_plan(kind, n, k, rows, part, size)
+    if plan is None:
+        return None
+    if y is None:
+        y = torch.empty((m, n), dtype=dtype, device=x.device)
+    with torch.cuda.device(x.device):
+        args = [ptr_arg(x, fx.BFloat16), ptr_arg(w, fx.BFloat16), ptr_arg(y, out)]
+        if kind == "direct":
+            launcher = _tdm_direct_launcher.lazy(
+                x.device, n, k, rows, part, size == 4, add_residual, ldy, share
+            )
+        else:
+            launcher = _tdm_split_launcher.lazy(x.device, n, k, rows, part, size == 4)
+            args.append(ptr_arg(_sums_workspace(plan.workspace, x.device), fx.Float32))
+        _run_compiled(
+            launcher, *args, m, fx.Stream(torch.cuda.current_stream().cuda_stream)
+        )
+    return y
+
+
+def gemm_a16w16_tdm_row(x, w, y, dtype, row, add_residual=False):
+    """Run one ``TDM_RING`` row of a GEMM config, without its largest M: the numbers of the plan, then its options.
+
+    ``[rows, cols, share, "direct"]`` and ``[rows, split_k, "split"]`` are the kernels for few rows, everything else is a ring or
+    split-K plan.
+    """
+    plan = [v for v in row if not isinstance(v, str)]
+    options = tuple(v for v in row if isinstance(v, str))
+    if options in (("direct",), ("split",)):
+        return gemm_a16w16_tdm_few_rows(
+            x, w, y, dtype, *options, *plan, add_residual=add_residual
+        )
+    return gemm_a16w16_tdm_ring(
+        x, w, y, dtype, *plan, add_residual=add_residual, options=options
+    )
+
+
+def gemm_a16w16_tdm_row_plan(x, w, y, dtype, row, add_residual=False):
+    """``launch(x, w, y)`` for more calls like one that ``gemm_a16w16_tdm_row`` has run, None if the kernel takes a
+    workspace for every launch."""
+    plan = [v for v in row if not isinstance(v, str)]
+    options = tuple(v for v in row if isinstance(v, str))
+    if options == ("split",):
+        return None
+    if options != ("direct",):
+        return gemm_a16w16_tdm_ring_plan(
+            x, w, y, dtype, *plan, add_residual=add_residual, options=options
+        )
+    (m, k), n = x.shape, w.shape[0]
+    rows, part, share = (*plan, 1)[:3]
+    dtype = y.dtype if y is not None else dtype or x.dtype
+    ldy = n if y is None else y.stride(0)
+    config = (n, k, rows, part, dtype is torch.float32, add_residual, ldy, share)
+    return _again(_tdm_direct_launcher.lazy(x.device, *config), x.device, dtype, m, n)
 
 
 def gemm_a16w16_tdm(
@@ -574,3 +771,98 @@ def _overlaps(out_lo, out_hi, tensor):
         )
     )
     return out_lo < hi and lo < out_hi
+
+
+@aot_factory("gemm_a16w16_tdm_packed_k7168_gfx1250")
+@functools.cache
+def _packed_k7168_launcher(device: torch.device, *config):
+    from .kernels.gemm_a16w16_packed_gfx1250 import build_gemm_tdm_splitk_gfx1250
+
+    return build_gemm_tdm_splitk_gfx1250(*config, device_id=device.index)
+
+
+def pack_bf16_k7168_weight(w: torch.Tensor) -> torch.Tensor:
+    """Prepare a fixed [N,7168] BF16 matrix once, before capture.
+
+    Returns a separate 9-D layout. Keep it alive for all graph replays and
+    repack it if the original matrix changes.
+    """
+    if (
+        w.ndim != 2
+        or w.shape[0] not in (2048, 3072, 3584)
+        or w.shape[1] != 7168
+        or w.dtype is not torch.bfloat16
+        or not w.is_contiguous()
+    ):
+        raise ValueError(
+            "expected contiguous BF16 weight with K=7168 and N in (2048,3072,3584)"
+        )
+    return (
+        w.view(16, w.shape[0] // 512, 2, 16, 7, 32, 2, 2, 8)
+        .permute(0, 4, 1, 2, 5, 6, 7, 3, 8)
+        .contiguous()
+    )
+
+
+def gemm_bf16_packed_k7168(
+    x: torch.Tensor, packed: torch.Tensor, y: torch.Tensor | None = None
+):
+    """Optional dense projection for M=9..16. Return None for the regular path on unsupported calls.
+
+    The regular path is faster for M=1..8 and needs no packed copy.
+    """
+    import flydsl.expr as fx
+
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+    if packed.ndim != 9 or packed.shape[2] not in (4, 6, 7):
+        return None
+    n = packed.shape[2] * 512
+    if (
+        x.ndim != 2
+        or x.shape[1] != 7168
+        or not 9 <= x.shape[0] <= 16
+        or not x.is_cuda
+        or packed.shape != (16, 7, n // 512, 2, 32, 2, 2, 16, 8)
+        or (y is not None and y.shape != (x.shape[0], n))
+    ):
+        return None
+    args = (x, packed) if y is None else (x, packed, y)
+    if any(
+        t.dtype is not torch.bfloat16
+        or t.device != x.device
+        or not t.is_contiguous()
+        or t.data_ptr() % 16
+        for t in args
+    ):
+        return None
+    if y is not None:
+        lo, hi = _storage_span(y)
+        if any(_overlaps(lo, hi, t) for t in (x, packed)):
+            return None
+    m = x.shape[0]
+    config = (n, 7168, 1, 64, 1, 2, 7, 2, False)
+    with torch.cuda.device(x.device):
+        if (
+            get_gfx_runtime() != "gfx1250"
+            or torch.cuda.get_device_properties(x.device).multi_processor_count != 256
+        ):
+            return None
+        count = _splitk_workspace_bytes(*config, 2)
+        if count != 5505024:
+            return None
+        if y is None:
+            y = torch.empty((m, n), dtype=x.dtype, device=x.device)
+        sums = _sums_workspace(count, x.device)
+        _run_compiled(
+            _packed_k7168_launcher.lazy(x.device, *config, False, 16),
+            ptr_arg(x, fx.BFloat16),
+            ptr_arg(packed, fx.BFloat16),
+            ptr_arg(y, fx.BFloat16),
+            ptr_arg(sums, fx.Float32),
+            m,
+            fx.Stream(torch.cuda.current_stream().cuda_stream),
+        )
+    return y

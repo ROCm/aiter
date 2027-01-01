@@ -624,19 +624,21 @@ def _gemm_a16w16_native(
 
         # "TDM_RING": [[largest M, tile_m, tile_n, cluster_m, cluster_n], ...] gives the tile of
         # the FlyDSL ring kernel for the M where it is faster; an entry without a tile means Gluon.
-        # More fields, split_k, phases and pairs, select its split-K plan for small M.
+        # More fields, split_k, phases and pairs, select its split-K plan for small M. Names at the
+        # end are options of the ring schedule. [largest M, rows, cols, share, "direct"] and
+        # [largest M, rows, split_k, "split"] are the kernels for few rows.
         ring = next((r[1:] for r in config.pop("TDM_RING", ()) if M <= r[0]), None)
         if ring and layout == "TN" and bias is None and activation is None:
             from aiter.ops.flydsl.gemm_a16w16_tdm import (
-                gemm_a16w16_tdm_ring,
-                gemm_a16w16_tdm_ring_plan,
+                gemm_a16w16_tdm_row,
+                gemm_a16w16_tdm_row_plan,
             )
 
-            args = (x, w, y, dtype, *ring)
-            out = gemm_a16w16_tdm_ring(*args, add_residual=add_residual)
+            args = (x, w, y, dtype, ring)
+            out = gemm_a16w16_tdm_row(*args, add_residual=add_residual)
             if out is not None:  # None: a call that it does not support
                 if key is not None:
-                    plan = gemm_a16w16_tdm_ring_plan(*args, add_residual=add_residual)
+                    plan = gemm_a16w16_tdm_row_plan(*args, add_residual=add_residual)
                     _keep_plan(key, plan)
                 return out
             key = None  # maybe only these pointers do not fit: no plan

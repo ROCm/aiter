@@ -1,5 +1,5 @@
 {
-  "_comment": "[d, experts, latent, K]: [[largest M, tile_m, tile_n, cluster_m, cluster_n], ...], read by moe_front_gemm.py",
+  "_comment": "[d, experts, latent, K]: [[largest M, tile_m, tile_n, cluster_m, cluster_n, options...], ...], read by moe_front_gemm.py. gated: three launches, the tile is that of the shared experts",
   "1536,896,3584,7168": [
     [64, 64, 64, 1, 4],
     [128, 64, 64, 2, 4],
@@ -20,7 +20,7 @@
     [2688, 224, 128, 4, 4],
     [3072, 256, 128, 4, 4],
     [3200, 160, 128, 4, 4],
-    [3584, 224, 128, 4, 4],
+    [3584, 224, 192, 2, 4, "early", "nt", "single", "wave", "gated"],
     [3840, 160, 192, 4, 4],
     [4096, 128, 192, 4, 4],
     [4480, 224, 128, 4, 4],
@@ -29,10 +29,11 @@
     [5376, 224, 128, 4, 4],
     [5632, 128, 192, 4, 4],
     [5760, 160, 192, 4, 4],
-    [6144, 256, 128, 4, 4],
+    [6144, 128, 192, 4, 4, "early", "nt", "wave", "gated"],
     [6272, 224, 128, 4, 4],
     [6400, 160, 128, 4, 4],
-    [7040, 160, 192, 4, 4],
-    [7168, 256, 128, 4, 4]
+    [7168, 224, 192, 2, 4, "early", "nt", "wave", "gated"],
+    [7680, 160, 192, 4, 4, "early", "nt", "wave", "gated"],
+    [8192, 256, 192, 4, 4, "early", "nt", "wave", "gated"]
   ]
 }

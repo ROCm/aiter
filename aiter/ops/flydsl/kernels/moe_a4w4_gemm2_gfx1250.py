@@ -30,6 +30,7 @@ from .moe_a4w4_gemm1_gfx1250 import (
     ext,
     ld4,
     ld16,
+    lds_ptr,
     lshr,
     mul,
     opq,
@@ -113,12 +114,13 @@ def slot(v, h):
     return 0 if SQ[v][h] == 4 else 3 if SQ[v][h] > 4 else 4 + SQ[v][h] // 2
 
 
-def body(lds):
+def body(lds, dyn_tail):
     D = KS - 3
     i8, i32, i64, f32 = T.i8, T.i32, T.i64, T.f32
     v4i, v2f, v16f = V(4, i32), V(2, f32), V(16, f32)
     v2bf = V(2, ir.BF16Type.get())
     p4 = llvm.PointerType.get(address_space=4)
+    p1 = llvm.PointerType.get(address_space=1)
     llvm.inline_asm(None, [lds], "", "s", has_side_effects=True)
     tid = fx.as_ir_value(fx.Int32(fx.thread_idx.x))
     bid = fx.as_ir_value(fx.Int32(fx.block_idx.x))
@@ -144,6 +146,20 @@ def body(lds):
     def zx(v):
         return arith.extui(i64, v)
 
+    def unit_pos(ix):
+        """plain list position ix -> (q, u), the raw entry is ix - q + u (unit_pos of GEMM1)"""
+        q = band(ix, 255)
+        r = band(q, 127)
+        u = add(
+            mul(lshr(r, 2), 8),
+            sel(
+                cmp("eq", lshr(q, 7), 0),
+                sel(cmp("eq", band(r, 3), 0), 0, add(band(r, 3), 4)),
+                add(band(r, 3), 1),
+            ),
+        )
+        return q, u
+
     z4 = vec(i32, 4, [0] * 4)
     z8 = vec(i32, 8, [0] * 8)
 
@@ -168,7 +184,16 @@ def body(lds):
                 0,
             ],
         )
-        rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=0)
+        # one piece of code: a context save can drop a tensor load that has no v_nop directly behind it
+        sb()
+        llvm.inline_asm(
+            None,
+            [g0, g1],
+            "s_wait_tensorcnt 10\n\ttensor_load_to_lds $0, $1\n\tv_nop",
+            "s,s,~{memory}",
+            has_side_effects=True,
+        )
+        sb()
 
     def tstore(d, ga, rows):
         g0 = vec(
@@ -355,9 +380,11 @@ def body(lds):
 
         IF(cmp("ne", S[f"lt{k - 3}"], 0), S, go)
 
-    def step(k, S):
+    def step(k, S, give=None):
         """step k: wait for the others, load the next job into what they released, wait for my loads of step k + 1, signal"""
         bwait()
+        if give:
+            give()
         nxt = S["nxt"]
 
         def nx_loads(S):
@@ -457,11 +484,63 @@ def body(lds):
         )
         # the whole code into the instruction cache, behind the first loads (a kernel before this one evicted it)
         prefetch_kernel_code(8)
-        S["nn"] = job(2)
+        # job entries are asked for one job ahead with vector loads; behind the list the last entry is read (rows 0)
+        jb = opq(K("jobs"), False, "=v,0")
+        jl = opq(K("n_jobs"), False, "=v,0")
+        S["jp"] = opq(add(bid, 512), False, "=v,0")
+        # the router writes the job count into word 0 of the last entry (plain position n_jobs - 1 = raw entry n_jobs - 4)
+        j2n = llvm.load(
+            i32,
+            llvm.getelementptr(
+                p4, K("jobs", p4), [sub(K("n_jobs"), 4)], [-2147483648], v4i, 0
+            ),
+            alignment=16,
+            invariant=True,
+        )
+        r_stat = sub(lshr(add(j2n, 255), 8), dyn_tail)
+        r_stat = sel(cmp("sgt", r_stat, 2), r_stat, 2)
+        cut = mul(r_stat, 256)
         S["njob"] = c32(0)
 
         def job_body(S):
             cur, nxt = S["cur"], S["nxt"]
+            ji = sel(cmp("slt", S["jp"], jl), S["jp"], sub(jl, 4))
+            J = {}
+
+            def ask(ji):
+                a = arith.addi(jb, arith.muli(zx(ji), c64(16)))
+                return llvm.load(v4i, llvm.inttoptr(p1, a), alignment=16)
+
+            dyn_on = cmp("sge", add(S["njob"], 2), r_stat)
+            B = {"off": c32(0)}
+
+            def book(B):
+                # lane 0 of wave 0 books the index of job njob + 2 and does not wait. The address is in a vector register,
+                # else LLVM reads the result back at once
+                a = opq(arith.addi(K("dbg", i64), c64(4)), False, "=v,0")
+                B["off"] = llvm.atomicrmw(
+                    llvm.AtomicBinOp.add,
+                    llvm.inttoptr(p1, a),
+                    c32(1),
+                    llvm.AtomicOrdering.monotonic,
+                    syncscope="agent",
+                    alignment=4,
+                )
+
+            IF(arith.andi(cmp("eq", tid, 0), dyn_on), B, book)
+            S["jp"] = add(S["jp"], 256)
+
+            def give():
+                # step 3, between barrier wait and signal: the index to LDS, all waves read it in step 4
+                IF(
+                    arith.andi(cmp("eq", tid, 0), dyn_on),
+                    {},
+                    lambda _: (
+                        llvm.store(add(cut, B["off"]), lds_ptr(LDS_B), alignment=4),
+                        wait_ds(0),
+                    ),
+                )
+
             S["mx"] = arith.extui(
                 i32,
                 arith.andi(
@@ -509,7 +588,12 @@ def body(lds):
                 axs = opq(add(vxs, X * 8))
                 for h in range(2):
                     k = 2 * X + h
-                    step(k, S)
+                    step(k, S, give if k == 3 else None)
+                    if k == 4:
+                        ix = rocdl.readfirstlane(i32, ld4(LDS_B))
+                        q, u = unit_pos(ix)
+                        ix = sel(cmp("ult", ix, j2n), add(sub(ix, q), u), sub(jl, 4))
+                        J["v"] = ask(opq(sel(dyn_on, ix, ji), False, "=v,0"))
                     le = k >= D
                     aw = opq(
                         add(vw, k * S_B)
@@ -852,10 +936,11 @@ def body(lds):
 
             def adv(S):
                 S["cur"] = S["nxt"]
-                S["nxt"] = S["nn"]
+                S["nxt"] = vec(
+                    i32, 4, [rocdl.readfirstlane(i32, ext(J["v"], q)) for q in range(4)]
+                )
                 S["nx"] = S["mx"]
                 S["njob"] = add(S["njob"], 1)
-                S["nn"] = job(add(S["njob"], 2))
 
             adv(S)
             return go_on
@@ -868,7 +953,10 @@ def body(lds):
     IF(cmp("ne", ext(cur0, 2), 0), {}, main)
 
 
-def build():
+def build(dyn_tail=5):
+    """dyn_tail: the jobs of the last dyn_tail rounds come from a counter in dbg word 1, not from the fixed order"""
+    assert dyn_tail >= 1, dyn_tail
+
     @flyc.kernel(name="k_w2_fly_no3")
     def k_w2(
         x: fx.Pointer,
@@ -882,11 +970,11 @@ def build():
         n_wg: fx.Int32,
         dbg: fx.Pointer,
     ):
-        shared = fx.SharedAllocator(static=True).allocate(LDS_B, alignment=256)
+        shared = fx.SharedAllocator(static=True).allocate(LDS_B + 16, alignment=256)
         lds = fx.as_ir_value(
             fx.Int32(fx.ptrtoint(object.__getattribute__(shared, "_ptr")))
         )
-        body(lds)
+        body(lds, dyn_tail)
 
     @flyc.jit
     def launch(

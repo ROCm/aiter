@@ -22,7 +22,7 @@ from .allreduce_policy import (
     resolve_link,
 )
 from .ipc_heap import IpcHeap
-from .kernels.tensor_shim import _preload_compiled
+from .kernels.tensor_shim import _preload_compiled, _run_compiled
 
 logger = logging.getLogger("aiter")
 
@@ -82,7 +82,7 @@ class BoundedWaits:
         self._owner = owner
         self.rank = rank
         self._device_index = device_index
-        self._host_error = torch.zeros(1, dtype=torch.int32).pin_memory()
+        self._host_error = torch.zeros(1, dtype=torch.int32, device="cpu").pin_memory()
         # The same memory, read without a torch operator.
         self._host_error_word = self._host_error.numpy()
         self._closed = threading.Event()
@@ -90,7 +90,7 @@ class BoundedWaits:
     def _new_state(self, size_i32: int, host_error_at: int) -> torch.Tensor:
         """The kernels' state buffer: zeros, and at *host_error_at* the address of
         the host's copy of the error word."""
-        state = torch.zeros(size_i32, dtype=torch.int32)
+        state = torch.zeros(size_i32, dtype=torch.int32, device="cpu")
         at = slice(host_error_at, host_error_at + 2)
         state[at].view(torch.int64)[0] = self._host_error.data_ptr()
         return state.to(f"cuda:{self._device_index}")
@@ -193,7 +193,9 @@ class _StEngine:
             except Exception as e:  # noqa: BLE001
                 error = e
 
-        ok = torch.tensor([0 if error is not None else 1], dtype=torch.int32)
+        ok = torch.tensor(
+            [0 if error is not None else 1], dtype=torch.int32, device="cpu"
+        )
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
         if error is not None or not ok.item():
             self.close()
@@ -531,6 +533,18 @@ def check_launch_outside_capture(launch, *, owner: str) -> None:
             "neither can run under HIP graph capture; call preload(hidden) on "
             "every rank before the capture"
         )
+
+
+def launch_preloaded(launch, *args, owner: str) -> None:
+    """Launch *launch* as ``_run_compiled`` does, but without its lookups once it is
+    compiled. Raises where :func:`check_launch_outside_capture` does.
+    """
+    run = getattr(launch, "_cf", None)
+    if run is not None:
+        run(*args)
+        return
+    check_launch_outside_capture(launch, owner=owner)
+    _run_compiled(launch, *args)
 
 
 def payload_probes(floors, lo: int, hi: int) -> tuple[int, ...]:

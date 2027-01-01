@@ -26,7 +26,7 @@ which had ended call ``c - 1``.
 """
 
 from dataclasses import dataclass
-from functools import reduce
+from functools import partial, reduce
 from operator import or_
 
 import flydsl.expr as fx
@@ -162,6 +162,47 @@ def lds_barrier():
     fence()
 
 
+@ASTRewriter.transform
+def await_late(loads, got, patience, awaited=None):
+    """(*got*, patience) once all of it has arrived. *loads*: functions that load a part
+    of it again, a list of vectors each. *awaited*: a mask per part, 0 for one nobody
+    fills. *patience*: trips the wait may take, returned as 0 if it ran out."""
+
+    def _late(got):
+        late = [_late_lanes(vecs) for vecs in got]
+        if const_expr(awaited is not None):
+            late = [a & b for a, b in zip(late, awaited)]
+        return late
+
+    def _again(load, vecs, late):
+        if late != fx.Int32(0):
+            vecs = load()
+        return vecs
+
+    left = patience
+    late = _late(got)
+    while (reduce(or_, late) != fx.Int32(0)) & (left > fx.Int32(0)):
+        rocdl.s_sleep(1)
+        fence()
+        got = [_again(*part) for part in zip(loads, got, late)]
+        late = _late(got)
+        left = left - fx.Int32(1)
+    return got, (left > fx.Int32(0)).select(patience, fx.Int32(0))
+
+
+@ASTRewriter.transform
+def report_timeout(state, error_at, who, failed, patience):
+    """The first wait that ran out, for later calls and for the host. *error_at*: of the
+    error word in *state*, the address of the host's copy is two words behind it."""
+    if (patience == fx.Int32(0)) & (failed == fx.Int32(0)):
+        word = fx.Vector.from_elements([who], fx.Int32)
+        _buffer_store(state, error_at, word, _SCOPE_DEV)
+        host = _buffer_load(state, error_at + fx.Int32(2), 2, fx.Int32)
+        host = host.bitcast(fx.Int64)[0]
+        if host != fx.Int64(0):
+            store_i32_global_system_monotonic(host, who)
+
+
 def _sized(there, size):
     """*size*, 0 unless *there*. A descriptor of 0 bytes: loads give 0, stores are
     dropped."""
@@ -260,17 +301,9 @@ class RowExchange:
         word = fx.Vector.from_elements([call], fx.Int32)
         _buffer_store(line, self.tid, word, _SCOPE_DEV)
 
-    @ASTRewriter.transform
     def _report(self, failed, patience):
-        """The first wait that ran out, for later calls and for the host."""
-        if (patience == fx.Int32(0)) & (failed == fx.Int32(0)):
-            who = self.block + fx.Int32(1)
-            word = fx.Vector.from_elements([who], fx.Int32)
-            _buffer_store(self.state, self.error_at, word, _SCOPE_DEV)
-            host = _buffer_load(self.state, self.error_at + fx.Int32(2), 2, fx.Int32)
-            host = host.bitcast(fx.Int64)[0]
-            if host != fx.Int64(0):
-                store_i32_global_system_monotonic(host, who)
+        who = self.block + fx.Int32(1)
+        report_timeout(self.state, self.error_at, who, failed, patience)
 
     # Slots of the inboxes
 
@@ -321,33 +354,12 @@ class RowExchange:
             self.store(buf, vecs, 0, _SCOPE_SYS)
         rocdl.sched_barrier(0)
 
-    @ASTRewriter.transform
     def _await(self, slots, patience, n, awaited=None):
         """The *n* packs in each of *slots*, (buffer, offset) pairs, once they have
-        all arrived. *awaited*: a mask per slot, 0 for one nobody fills."""
-
-        def _late(got):
-            late = [_late_lanes(vecs) for vecs in got]
-            if const_expr(awaited is not None):
-                late = [a & b for a, b in zip(late, awaited)]
-            return late
-
-        def _again(buf, off, vecs, late):
-            if late != fx.Int32(0):
-                vecs = self.load(buf, off, _SCOPE_SYS, n)
-            return vecs
-
+        all arrived."""
+        loads = [partial(self.load, *slot, _SCOPE_SYS, n) for slot in slots]
         fence()
-        got = [self.load(buf, off, _SCOPE_SYS, n) for buf, off in slots]
-        left = patience
-        late = _late(got)
-        while (reduce(or_, late) != fx.Int32(0)) & (left > fx.Int32(0)):
-            rocdl.s_sleep(1)
-            fence()
-            got = [_again(*slot, *old) for slot, *old in zip(slots, got, late)]
-            late = _late(got)
-            left = left - fx.Int32(1)
-        return got, (left > fx.Int32(0)).select(patience, fx.Int32(0))
+        return await_late(loads, [load() for load in loads], patience, awaited)
 
     def _sum(self, own, got):
         """fp32 sum of the packs of every rank in rank order, one rounding."""

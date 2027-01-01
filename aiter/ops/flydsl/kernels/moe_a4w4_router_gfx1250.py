@@ -1193,9 +1193,20 @@ def body(
                     vec(i32, 4, [sel(good, J13n, c32(0)), c32(0), c32(0), c32(0)]),
                 ),
             )
+        # the J2 job count for GEMM2's dynamic tail: word 0 of the last J2 entry (rows stay 0), the zero fill stops before it
+        end2 = sub(J["cap2"], 1)
+        IF(
+            arith.andi(cmp("eq", wg, 0), cmp("eq", tid, 0)),
+            {},
+            lambda _: put(
+                J2p,
+                end2,
+                vec(i32, 4, [sel(good, mul(tall, 7), c32(0)), c32(0), c32(0), c32(0)]),
+            ),
+        )
         FOR_S(
-            sel(good, add(mul(tall, 7), g0_), J["cap2"]),
-            J["cap2"],
+            sel(good, add(mul(tall, 7), g0_), end2),
+            end2,
             None,
             {},
             lambda i, _: put(J2p, i, z4_),

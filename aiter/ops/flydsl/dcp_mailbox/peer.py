@@ -4,6 +4,8 @@
 # Source files: atom/mono/runtime/peer_memory.py and atom/mono/runtime/consensus.py.
 """Uncached symmetric peer memory for DCP mailbox kernels."""
 
+from contextlib import contextmanager
+
 import torch
 import torch.distributed as dist
 
@@ -23,8 +25,26 @@ class _DeviceBytes:
         }
 
 
+@contextmanager
+def agreed(group, what: str):
+    """Run a local step of a collective setup, and raise on every rank if it failed on
+    one: a rank that raised at once would leave its peers waiting in the next collective
+    until the process group times out. ``group`` is None for a rank without peers."""
+    failure = None
+    try:
+        yield
+    except Exception as err:  # noqa: BLE001
+        failure = err
+    if not _all_ok(failure is None, group):
+        raise RuntimeError(
+            f"{what} failed on {'this' if failure else 'another'} TP rank"
+        ) from failure
+
+
 class PeerBuffer:
-    """Map one uncached buffer from each rank and expose their addresses."""
+    """Map one uncached buffer from each rank and expose their addresses.
+
+    Every byte of it is ``fill`` before a peer can write."""
 
     def __init__(
         self,
@@ -33,53 +53,40 @@ class PeerBuffer:
         rank: int,
         npes: int,
         device: torch.device,
+        *,
+        fill: int = 0,
     ):
         self.device = device
         self.rank = rank
+        self.bytes = self.addresses = None
         self._opened: list[int] = []
-        self.local, handle, failure = 0, None, None
+        self.local, handles = 0, [None]
+        group = group if npes > 1 else None
         try:
-            self.local = IpcHeap.alloc_uncached(nbytes)
+            with agreed(group, "peer memory allocation"), torch.cuda.device(device):
+                self.local = IpcHeap.alloc_uncached(nbytes)
+                if npes > 1:
+                    handles = [IpcHeap.get_mem_handle_bytes(self.local)]
             if npes > 1:
-                handle = IpcHeap.get_mem_handle_bytes(self.local)
-        except RuntimeError as err:  # every rank must still reach the agreement
-            failure = err
-        # Agree before the broadcast: a rank that raised here would leave its
-        # peers waiting in it until the process group times out.
-        if not _all_ok(failure is None, group if npes > 1 else None):
-            self.close()
-            raise RuntimeError(
-                "peer memory allocation failed on "
-                f"{'this' if failure else 'another'}"
-                " TP rank"
-            ) from failure
-        # a view, not an owner: close() frees the memory under it
-        self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
-        addresses = [self.local]
-        if npes > 1:
-            handles = IpcHeap.gather_object_list_via_broadcast(group, handle)
-            addresses, failure = [], None
-            try:
+                handles = IpcHeap.gather_object_list_via_broadcast(group, handles[0])
+            with agreed(group, "peer memory handshake"), torch.cuda.device(device):
+                addresses = []
                 for peer, handle in enumerate(handles):
                     if peer == rank:
                         addresses.append(self.local)
                     else:
-                        base = IpcHeap.open_mem_handle(handle)
-                        self._opened.append(base)
-                        addresses.append(base)
-            except RuntimeError as err:  # every rank must still reach the agreement
-                failure = err
-            if not _all_ok(failure is None, group):
-                self.close()
-                raise RuntimeError(
-                    "peer memory handshake failed on "
-                    f"{'this' if failure else 'another'}"
-                    " TP rank"
-                ) from failure
-        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
-        self.bytes.zero_()
-        torch.cuda.synchronize(device)
-        dist.barrier(group=group)
+                        self._opened.append(IpcHeap.open_mem_handle(handle))
+                        addresses.append(self._opened[-1])
+                self.addresses = torch.tensor(
+                    addresses, dtype=torch.int64, device=device
+                )
+                # a view, not an owner: close() frees the memory under it
+                view = _DeviceBytes(self.local, nbytes)
+                self.bytes = torch.as_tensor(view, device=device).fill_(fill)
+                torch.cuda.synchronize(device)
+        except Exception:
+            self.close()
+            raise
 
     def close_peers(self) -> None:
         """Close the mappings of every peer buffer."""
@@ -102,9 +109,9 @@ class PeerBuffer:
 
 
 def _all_ok(ok: bool, group) -> bool:
-    """Return true when every rank mapped all peer buffers."""
+    """Return true when *ok* is true on every rank."""
     if group is None:
         return ok
-    flag = torch.tensor([int(ok)], dtype=torch.int32)
+    flag = torch.tensor([int(ok)], dtype=torch.int32, device="cpu")
     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
     return bool(flag.item())

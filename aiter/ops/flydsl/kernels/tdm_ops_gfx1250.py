@@ -17,6 +17,7 @@ from flydsl.expr.typing import as_ir_value
 
 TDMDescriptor2D = _tdm_ops.TDMDescriptor2D
 tensor_load_2d = _tdm_ops.tensor_load_2d
+tensor_store_2d = _tdm_ops.tensor_store_2d
 tensor_wait = _tdm_ops.tensor_wait
 update_tensor_descriptor_2d_addr64 = _tdm_ops.update_tensor_descriptor_2d_addr64
 
@@ -28,10 +29,12 @@ __all__ = [
     "clamp_tensor_descriptor_2d_inner_extent",
     "make_tensor_descriptor_2d",
     "tensor_load_2d",
+    "tensor_store_2d",
     "tensor_wait",
     "update_tensor_descriptor_2d_addr64",
     "update_tensor_descriptor_2d_lds_addr",
     "update_tensor_descriptor_2d_pred",
+    "update_tensor_descriptor_2d_rows",
 ]
 
 
@@ -159,4 +162,20 @@ def update_tensor_descriptor_2d_pred(desc: TDMDescriptor2D, pred) -> TDMDescript
     return TDMDescriptor2D(
         dgroup0=Vec.from_elements([pred, g0[1], g0[2], g0[3]], fx.Int32).ir_value(),
         dgroup1=desc.dgroup1,
+    )
+
+
+@dsl_loc_tracing
+def update_tensor_descriptor_2d_rows(desc: TDMDescriptor2D, rows) -> TDMDescriptor2D:
+    """Return a 2-D descriptor for *rows* rows, 1 or more, a runtime number. For
+    stores: rows behind a runtime bound are left out only by loads."""
+    words = [fx.Uint32(Vec(desc.dgroup1)[i]) for i in range(8)]
+    rows = fx.Uint32(rows)
+    # tensor_dim1 in sgpr2[31:16] and sgpr3[15:0], tile_dim1 in sgpr4[15:0]
+    words[2] = (words[2] & 0xFFFF) | (rows << 16)
+    words[3] = words[3] & fx.Uint32(0xFFFF0000)
+    words[4] = rows
+    return TDMDescriptor2D(
+        dgroup0=desc.dgroup0,
+        dgroup1=Vec.from_elements(words, fx.Uint32).ir_value(),
     )

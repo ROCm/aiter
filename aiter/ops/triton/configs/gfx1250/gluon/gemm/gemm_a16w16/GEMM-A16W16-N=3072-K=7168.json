@@ -16,7 +16,10 @@
         "SLICED_K": 0,
         "CLUSTER_M": 1,
         "CLUSTER_N": 2,
-        "SPLIT_TAIL": 0
+        "SPLIT_TAIL": 0,
+        "TDM_RING": [
+            [8, 8, 12, 4, "direct"]
+        ]
     },
     "M_LEQ_32": {
         "BLOCK_M": 32,
@@ -34,7 +37,10 @@
         "SLICED_K": 1,
         "CLUSTER_M": 1,
         "CLUSTER_N": 1,
-        "SPLIT_TAIL": 0
+        "SPLIT_TAIL": 0,
+        "TDM_RING": [
+            [32, 32, 8, "split"]
+        ]
     },
     "M_LEQ_64": {
         "BLOCK_M": 32,
@@ -112,6 +118,7 @@
         "B2B_WMMA": 1,
         "TDM_STORE": 1,
         "TDM_RING": [
+            [320, 64, 64, 1, 4, "single", "wave"],
             [512, 64, 96, 4, 4]
         ]
     },
@@ -140,8 +147,10 @@
         "GROUP_SIZE_M": 8,
         "TDM_STORE": 1,
         "TDM_RING": [
-            [1280, 128, 128, 2, 2],
+            [1280, 160, 96, 4, 4, "single", "wave"],
             [1536, 96, 192, 4, 4],
+            [1600, 160, 128, 2, 4, "single", "wave"],
+            [1792, 128, 192, 4, 4, "early", "nt", "single", "strip32", "wave"],
             [2048, 128, 192, 4, 4]
         ]
     },
@@ -187,10 +196,14 @@
         "waves_per_eu": 1,
         "SPLIT_TAIL": 1,
         "TDM_RING": [
-            [6144, 128, 192, 4, 4],
-            [7168, 224, 192, 2, 4],
-            [7680, 160, 192, 4, 4],
-            [8192, 256, 192, 2, 4]
+            [5376, 256, 256, 1, 4, "single", "wave"],
+            [5632, 352, 192, 4, 4, "early", "nt", "single", "wave"],
+            [5760, 288, 256, 4, 4, "single", "wave"],
+            [6144, 384, 192, 4, 4, "single", "wave"],
+            [7168, 224, 192, 2, 4, "early", "nt", "wave"],
+            [7680, 160, 192, 4, 4, "early", "nt", "wave"],
+            [7744, 256, 192, 2, 4, "wave"],
+            [8192, 256, 192, 2, 4, "early", "nt", "wave"]
         ]
     },
     "any": {

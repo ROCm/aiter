@@ -61,6 +61,8 @@ DYN_MIN_M = 2049
 SITU_BETA, SITU_LINEAR_BETA = 4.0, 25.0
 # GEMM1 rounds whose jobs come from a counter with dyn_tail=True
 DYN_TAIL = 2
+# the same for GEMM2: below and from DYN_MIN_M rows (5 rounds cost 1 us at 800 to 1,000 rows, 2 rounds give half the gain at 7,770)
+DYN_TAIL2 = (2, 5)
 
 _compiled = {}
 _state = {}
@@ -390,6 +392,7 @@ def moe_a4w4_forward(
         e((n, D), torch.int16),
     )
     d13 = DYN_TAIL if dyn_tail and exact_situ and M >= DYN_MIN_M else 0
+    d2 = DYN_TAIL2[M >= DYN_MIN_M]
     # the job-list router has 16 or 32 waves per workgroup
     nw = max(nw, 16)
     _run(
@@ -406,7 +409,7 @@ def moe_a4w4_forward(
          _ptr(yq), _ptr(ys), c13, M, N_WG, hq.stride(0), hs.stride(0), at(sw + ep), s), capturing,
     )  # fmt: skip
     _run(
-        di, ("gemm2",), lambda: gemm2.build(),
+        di, ("gemm2", d2), lambda: gemm2.build(dyn_tail=d2),
         (_ptr(yq), _ptr(ys), _ptr(weights["w2"]), _ptr(weights["w2_scale"]), at(g0), j2,
          _ptr(o), c2, N_WG, at(sw + ep), s), capturing,
     )  # fmt: skip

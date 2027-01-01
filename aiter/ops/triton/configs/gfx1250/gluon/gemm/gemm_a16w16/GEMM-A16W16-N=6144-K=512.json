@@ -6,7 +6,10 @@
         "NUM_BUFFERS": 2,
         "num_warps": 2,
         "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "TDM_RING": [
+            [8, 16, 24, 4, "direct"]
+        ]
     },
     "M_LEQ_16": {
         "BLOCK_M": 16,
@@ -18,7 +21,10 @@
         "waves_per_eu": 0,
         "num_ctas": 1,
         "GROUP_SIZE_M": 0,
-        "TDM_STORE": 0
+        "TDM_STORE": 0,
+        "TDM_RING": [
+            [16, 16, 24, 4, "direct"]
+        ]
     },
     "M_LEQ_32": {
         "NUM_BUFFERS": 3,
@@ -27,7 +33,10 @@
         "BLOCK_M": 32,
         "BLOCK_N": 32,
         "BLOCK_K": 256,
-        "kernel_type": "bandwidth_bound"
+        "kernel_type": "bandwidth_bound",
+        "TDM_RING": [
+            [32, 64, 24, 4, "direct"]
+        ]
     },
     "M_LEQ_64": {
         "BLOCK_K": 256,
@@ -36,7 +45,10 @@
         "NUM_BUFFERS": 3,
         "kernel_type": "bandwidth_bound",
         "num_warps": 4,
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "TDM_RING": [
+            [64, 64, 24, 4, "direct"]
+        ]
     },
     "M_LEQ_128": {
         "BLOCK_K": 256,
