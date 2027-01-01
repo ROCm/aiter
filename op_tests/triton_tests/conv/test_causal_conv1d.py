@@ -400,5 +400,7 @@ def _check_varlen(
 
 @pytest.mark.parametrize("dim", [4096, 8192, 16384])
 @pytest.mark.parametrize("seqlen", [64, 2048])
-def test_causal_conv1d_prefill_bf16(dim, seqlen):
-    _check_varlen(1, False, dim, seqlen, 4, False, True, torch.bfloat16)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_causal_conv1d_prefill_tuned(dim, seqlen, width, dtype):
+    _check_varlen(1, False, dim, seqlen, width, False, True, dtype)
