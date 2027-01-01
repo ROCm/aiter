@@ -6503,6 +6503,38 @@ def test_a4w4_run_warns_then_dispatches_the_fallback_key(monkeypatch, caplog):
     assert caplog.messages == [] and prepares == [False]
 
 
+def test_a8w4_flydsl_refuses_another_block_size_before_running(monkeypatch):
+    # As legacy: the a8w4 FlyDSL stage 1 reads the sort in blocks of its tile, so
+    # another block_size_M is refused before the plan runs; a call without tokens
+    # runs no stage 1.
+    from aiter.moev2.migration import a8w4, local
+
+    c = _FallbackCall()
+    stage1 = functools.partial(
+        lambda: None, kernelName="flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w4_bnt0_gui"
+    )
+    metadata = types.SimpleNamespace(block_m=64, run_1stage=False, stage1=stage1)
+    resolution = types.SimpleNamespace(metadata=metadata, plan=None)
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(local, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(local.executor, "prologue", lambda call, remap, **kw: c)
+    monkeypatch.setattr(local.executor, "a16w4_unsupported", lambda c, q: None)
+    monkeypatch.setattr(local, "call_facts", lambda call: CallFacts())
+    monkeypatch.setattr(local.api, "dispatch_key", lambda c, *_: ((), {}, None))
+    monkeypatch.setattr(a8w4.LOCAL, "mxfp4_fallbacks", lambda *key: [])
+    monkeypatch.setattr(a8w4.LOCAL, "dispatch", lambda *a, **kw: (resolution, None))
+    monkeypatch.setattr(local.executor, "run", lambda *a, **kw: "ran")
+    for block_size_M in (None, 64):
+        c.block_size_M = block_size_M
+        assert a8w4.LOCAL.run({}) == "ran"
+    c.block_size_M = 128
+    match = r"a8w4 block_size_M=128 does not match the stage-1 kernel tile 64\b"
+    with pytest.raises(ValueError, match=match):
+        a8w4.LOCAL.run({})
+    c["hidden_states"] = torch.empty(0, 1)
+    assert a8w4.LOCAL.run({}) == "ran"
+
+
 def test_a4w4_mxmoe_fallback_key_resolves_without_the_row(monkeypatch):
     from aiter.moev2.migration import a4w4, local
 

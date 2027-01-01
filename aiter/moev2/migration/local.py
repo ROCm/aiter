@@ -713,6 +713,19 @@ class LocalDispatch:
                 f"{resolution.metadata.block_m}; moe_sorting and both gemm tiles "
                 "share this size"
             )
+        if (
+            str(stage1 or "").startswith("flydsl_moe1_afp8_wfp4_")
+            and c.block_size_M is not None
+            and c["hidden_states"].shape[0] > 0
+            and int(c.block_size_M) != int(resolution.metadata.block_m)
+        ):
+            # The a8w4 FlyDSL stage 1 reads the sort in blocks of its tile, block_m;
+            # a call without tokens runs no stage 1.
+            raise ValueError(
+                f"a8w4 block_size_M={c.block_size_M} does not match the stage-1 kernel "
+                f"tile {resolution.metadata.block_m}; the FlyDSL stage 1 reads the sort "
+                "in blocks of its tile"
+            )
         plan, metadata = resolution.plan, resolution.metadata
         if problem is not None:
             if dispatched is primary and decision.plan is not None:
