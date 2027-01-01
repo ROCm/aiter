@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import math
 import os
 import random
 
@@ -92,18 +93,70 @@ def is_shape_tuned(
 
 
 def reference_gemm(
-    x, weight, x_scale, w_scale, bias=None, dtype=dtypes.bf16, quant_mode="per-token"
+    x,
+    weight,
+    x_scale,
+    w_scale,
+    bias=None,
+    dtype=dtypes.bf16,
+    quant_mode="per-token",
+    acc_dtype=dtypes.fp32,
 ):
     # MXFP8 reference scales are unswizzled E8M0, one per 32 elements along K.
     if quant_mode in ("mxfp8-unswizzled", "mxfp8-swizzled"):
         x_scale = e8m0_to_f32(x_scale).repeat_interleave(32, dim=1)
         w_scale = e8m0_to_f32(w_scale).repeat_interleave(32, dim=1)
-    x = x.to(dtypes.fp32) * x_scale
-    weight = weight.to(dtypes.fp32) * w_scale
+    x = x.to(acc_dtype) * x_scale
+    weight = weight.to(acc_dtype) * w_scale
     out = F.linear(x, weight)
     if bias is not None:
         out = out.to(bias) + bias
     return out.to(dtype)
+
+
+def gemm_error_bound(x, weight, x_scale, w_scale, ref):
+    """Allowed |out - ref| per element of out = x @ w.T, and its common part.
+
+    Assumes fp32 accumulation and scaling and round-to-nearest output, as the fp8
+    per-token kernels do. Each element may err by the probabilistic inner-product
+    bound (Higham and Mary 2019, Thm 3.1, lambda = 10) on the operand mass
+    sum_k |x_k w_k|, plus the scale roundings and output rounding. The scale
+    roundings are shared by whole rows and columns, so they may have one sign
+    everywhere: that is the common part.
+    """
+    xd = x.float() * x_scale
+    wd = weight.float() * w_scale
+    k = xd.shape[-1]
+    u_acc = torch.finfo(torch.float32).eps / 2
+    u_out = torch.finfo(ref.dtype).eps / 2
+    tiny = torch.finfo(ref.dtype).tiny * torch.finfo(ref.dtype).eps
+    mass = 2 * (1 + u_out) * (xd.abs() @ wd.abs().t())
+    common = 2 * u_acc / (1 - 2 * u_acc) * mass
+    accumulate = math.expm1(10 * math.sqrt(k) * u_acc + k * u_acc**2 / (1 - u_acc))
+    output = 2 * u_out / (1 - u_out) * ref.abs().float() + tiny
+    return accumulate * mass + common + output, common
+
+
+def check_gemm_error(ref, out, bound, msg=""):
+    """Fail when any element exceeds gemm_error_bound, or the errors lean one way.
+
+    Independent errors add in quadrature (Hoeffding, delta = 1e-16); the common
+    part adds in full. Returns the larger of the two ratios to their limits.
+    """
+    total, common = bound
+    signed = (out.double() - ref.double()).masked_fill(out == ref, 0)
+    ratio = (signed.abs() / total).nan_to_num(nan=math.inf)
+    worst = ratio.max().item()
+    assert worst <= 1, (
+        f"{msg}error {worst:.3g} of the bound, "
+        f"{int((ratio > 1).sum())} of {ratio.numel()} elements over"
+    )
+    drift = (signed * ref.double().sign()).sum().item()
+    spread = (total.double() ** 2).sum().item()
+    limit = math.sqrt(2 * math.log(2 / 1e-16) * spread) + common.double().sum().item()
+    bias = abs(drift) / limit if math.isfinite(drift) else math.inf
+    assert bias <= 1, f"{msg}bias {bias:.3g} of the rounding limit"
+    return max(worst, bias)
 
 
 @gemm_perftest
@@ -255,7 +308,28 @@ def test_gemm(
     # print(f"{x_pad.shape=}{x_pad.stride()}")
 
     # Correctness sweeps need one reference output, not a reference benchmark.
-    a = reference_gemm(x, weight, x_scale, w_scale, bias, dtype, quant_mode=quant_mode)
+    # Not on gfx950, whose fp8 MFMA truncates products in a way the bound does
+    # not model, so known-good outputs exceed it.
+    strict = (
+        quantDtype == dtypes.fp8 and quant_mode == "per-token" and get_gfx() == "gfx942"
+    )
+    # An fp32 reference has its own accumulation bias at large K.
+    a = reference_gemm(
+        x,
+        weight,
+        x_scale,
+        w_scale,
+        bias,
+        dtype,
+        quant_mode=quant_mode,
+        acc_dtype=torch.float64 if strict else dtypes.fp32,
+    )
+    if strict:
+        bound = gemm_error_bound(x, weight, x_scale, w_scale, a)
+
+    def strict_check(out, msg):
+        return check_gemm_error(a, out, bound, msg)
+
     # skip_ck bypasses gemm_a8w8_CK (module_gemm_a8w8) only.
     # run_gemm_ck_bpreshuffle is gated by quantDtype/quant_mode below.
     if skip_ck or quant_mode != "per-token":
@@ -265,7 +339,9 @@ def test_gemm(
         shape_is_tuned = (quantDtype == dtypes.fp8) and is_shape_tuned(
             m, n, k, quantDtype
         )
-        if shape_is_tuned:
+        if strict:
+            err_b = strict_check(b, "ck (tuned): " if shape_is_tuned else "ck: ")
+        elif shape_is_tuned:
             err_b = checkAllclose(
                 a,
                 b,
@@ -300,9 +376,17 @@ def test_gemm(
             dtype,
             benchmark_iters=bpreshuffle_iters,
         )
-        err_c = checkAllclose(
-            a, c, msg="ck bpreshuffle: ", rtol=1e-2, atol=1e-2, catastrophic_check=True
-        )
+        if strict:
+            err_c = strict_check(c, "ck bpreshuffle: ")
+        else:
+            err_c = checkAllclose(
+                a,
+                c,
+                msg="ck bpreshuffle: ",
+                rtol=1e-2,
+                atol=1e-2,
+                catastrophic_check=True,
+            )
     else:
         avg_c = None
         err_c = None
@@ -345,14 +429,17 @@ def test_gemm(
             quant_mode=quant_mode,
             bpreshuffle=False,
         )
-        err_hipb = assertAllclose(
-            a,
-            hipb,
-            msg=f"hipmm {quant_mode}: ",
-            rtol=1e-2,
-            atol=1e-2,
-            catastrophic_check=True,
-        )
+        if strict:
+            err_hipb = strict_check(hipb, f"hipmm {quant_mode}: ")
+        else:
+            err_hipb = assertAllclose(
+                a,
+                hipb,
+                msg=f"hipmm {quant_mode}: ",
+                rtol=1e-2,
+                atol=1e-2,
+                catastrophic_check=True,
+            )
 
     avg_gelu = None
     err_gelu = None
@@ -376,14 +463,17 @@ def test_gemm(
             bpreshuffle=True,
         )
         # e = e + bias
-        err_e = checkAllclose(
-            a,
-            e,
-            msg="hipmm bpreshuffle: ",
-            rtol=1e-2,
-            atol=1e-2,
-            catastrophic_check=True,
-        )
+        if strict:
+            err_e = strict_check(e, "hipmm bpreshuffle: ")
+        else:
+            err_e = checkAllclose(
+                a,
+                e,
+                msg="hipmm bpreshuffle: ",
+                rtol=1e-2,
+                atol=1e-2,
+                catastrophic_check=True,
+            )
 
         if should_test_hipb_gelu(dtype, m, n, k, quantDtype):
             hipb_bias = torch.rand([n], dtype=dtype, device="cuda") * 10
