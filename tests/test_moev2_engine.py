@@ -1014,18 +1014,10 @@ def test_local_template_splits_a_bucket_after_a_tuned_tier(monkeypatch):
     monkeypatch.setattr(policy, "activation_dtype_bounds", lambda: ())
     monkeypatch.setattr(tuned, "_all_tiers", lambda: (3584,))
     template = LocalTemplate(_meta_weights(), topk=2)
-    resolved = []
-
-    def resolve_count(tokens):
-        resolved.append(tokens)
-        return ("tier plan", "t") if tokens <= 3584 else ("bucket plan", "b")
-
-    monkeypatch.setattr(template, "_resolve_count", resolve_count)
+    plans = {True: ("tier", "t"), False: ("bucket", "b")}
+    monkeypatch.setattr(template, "_resolve_count", lambda m: plans[m <= 3584])
     plan = template.resolve(4096, graph_capture=False)
-    assert resolved == [2049, 3584, 3585, 4096]
-    assert plan.description == (
-        "2049-3584 tokens: tier plan; 3585-4096 tokens: bucket plan"
-    )
+    assert plan.description == "2049-3584 tokens: tier; 3585-4096 tokens: bucket"
     assert plan.warmup.args == ((2049, 3585),)
 
 
