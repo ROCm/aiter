@@ -22,6 +22,7 @@ from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
     get_unified_attention_config,
+    has_unified_attention_config,
 )
 
 # gfx1250
@@ -1685,6 +1686,35 @@ def _unified_attention_2d_triton(params: _UAParams):
     )
 
 
+def _decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) -> bool:
+    """Check the input limits of the two-head constexpr mode."""
+    k, v = params.k, params.v
+    return (
+        params.all_decode
+        and params.num_seqs <= 65535
+        and num_segments > 1
+        and params.q_dtype in (torch.bfloat16, e4m3_dtype)
+        and params.num_queries_per_kv == 8
+        and params.num_kv_heads % 2 == 0
+        and params.head_size == params.head_size_v == 64
+        and params.block_size == tile_size == 64
+        and not params.shuffled_kv_cache
+        and params.sliding_window <= 0
+        and not params.softcap
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and not params.bidirectional_query_block
+        and params.output_scale is None
+        and params.kv_cache_dtype == params.v_cache_dtype == e4m3_dtype
+        and params.q.stride(-1) == 1
+        and k.shape == v.shape
+        and k.stride(3) == 1
+        and k.stride(2) == 64
+        and v.stride(3) == 1
+        and v.stride(2) == 64
+    )
+
+
 def _unified_attention_3d_triton(
     params: _UAParams,
     segm_output,
@@ -1709,6 +1739,16 @@ def _unified_attention_3d_triton(
             config["num_warps"] = decode_config["SPLIT_DECODE_NUM_WARPS"]
         if pipelined:
             config["num_stages"] = decode_config["SPLIT_DECODE_NUM_STAGES"]
+    # the length-aware split maps programs to segments its own way
+    pack_two_kv_heads = (
+        split is None
+        and has_unified_attention_config("attn_decode_2h", backend="triton")
+        and _decode_2h_supported(params, TILE_SIZE, NUM_SEGMENTS)
+    )
+    if pack_two_kv_heads:
+        config.update(
+            get_unified_attention_config("attn_decode_2h", params, backend="triton")
+        )
     if params.bidirectional_query_block:
         config["SPLIT_UNMASKED_LOOP"] = False
     split_runs_per_xcd = config.pop("SPLIT_RUNS_PER_XCD", None)
@@ -1728,7 +1768,10 @@ def _unified_attention_3d_triton(
         total_num_q_blocks = params.num_seqs
     else:
         total_num_q_blocks = params.num_tokens // config["BLOCK_Q"] + params.num_seqs
-    grid = (total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)
+    if pack_two_kv_heads:
+        grid = (params.num_kv_heads // 2, params.num_seqs, NUM_SEGMENTS)
+    else:
+        grid = (total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)
     length_aware = {}
     if split is not None and params.all_decode:
         group = 2 * NUM_SEGMENTS // split.decode_segments
@@ -1817,6 +1860,7 @@ def _unified_attention_3d_triton(
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
         GRID_3D=True,
+        PACK_TWO_KV_HEADS=pack_two_kv_heads,
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),
