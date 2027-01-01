@@ -313,6 +313,7 @@ def _row_strided_quant_input(hidden_states, quant_type, q_dtype_a) -> bool:
 
 
 def _stage1_a1_from(
+    *,
     prequantized,
     metadata,
     bf16_x_stage1,
@@ -6892,19 +6893,19 @@ def fused_moe_2stages(
         and getattr(metadata.stage1, "func", metadata.stage1) is _flydsl_stage1_wrapper
     )
     a1_from = _stage1_a1_from(
-        prequantized_a1 is not None,
-        metadata,
-        _is_a8w4_g942 and _s1_params.get("x_layout") == "bf16",
-        _is_a16w4_port,
-        quant_type,
-        dtype,
-        w1.dtype,
-        q_dtype_a,
-        activation,
-        gate_mode,
-        is_shuffled,
-        hidden_states.dtype,
-        a1_scale is not None,
+        prequantized=prequantized_a1 is not None,
+        metadata=metadata,
+        bf16_x_stage1=_is_a8w4_g942 and _s1_params.get("x_layout") == "bf16",
+        a16w4_port=_is_a16w4_port,
+        quant_type=quant_type,
+        dtype=dtype,
+        w1_dtype=w1.dtype,
+        q_dtype_a=q_dtype_a,
+        activation=activation,
+        gate_mode=gate_mode,
+        is_shuffled=is_shuffled,
+        hidden_dtype=hidden_states.dtype,
+        has_a1_scale=a1_scale is not None,
     )
     # Only the MXFP4 quant + sort reads a row-strided activation as it is: both
     # its kernels take the row stride.

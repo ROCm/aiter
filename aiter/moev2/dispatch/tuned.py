@@ -289,7 +289,7 @@ def _tier_keys():
                 if (
                     not _is_tier_token(token)
                     or (row.get("_tag") or "") == FLYDSL_FALLBACK_TAG
-                    or _flag(row.get("intermediate_pad") or "")
+                    or _pad(row.get("intermediate_pad")) != 0
                 ):
                     continue
                 cu_num = int(float(row["cu_num"]))
@@ -301,6 +301,14 @@ def _tier_keys():
                 flags = tuple(_flag(row[c]) for c in INDEX_COLUMNS[12:])
                 keys.add((gfx, cu_num, token, *dims, *names, *flags))
     return keys
+
+
+def _pad(text) -> int:
+    """An intermediate_pad cell as `read_table` reads it: not a number reads 0."""
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _flag(text) -> bool:
