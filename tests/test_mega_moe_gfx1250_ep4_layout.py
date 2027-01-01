@@ -146,6 +146,21 @@ def test_ep8_ep16_slots_steps(monkeypatch, placed, world, experts, steps):
 
 
 @pytest.mark.parametrize("placed", [False, True])
+@pytest.mark.parametrize("world", [4, 8, 16])
+@pytest.mark.parametrize("experts", [384, 448])
+def test_rolled_drain_follows_the_ep8_helper(monkeypatch, placed, world, experts):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    if placed:
+        monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    out = mk.compact_variants(_config(16384, world=world, experts=experts))
+    assert world != 8 or any("ep4" in tile for _, _, tile, _ in out)
+    for _, _, tile, _ in out:
+        want = world in mk.ROLLED_DRAIN_WORLDS and "ep4" in tile
+        assert bool(tile.get("rolled_drain")) == want
+
+
+@pytest.mark.parametrize("placed", [False, True])
 def test_late_g2_claim(monkeypatch, placed):
     monkeypatch.setenv("AITER_MEGAKERNEL", "1")
     monkeypatch.setenv("AITER_MOE_LOC", "0")

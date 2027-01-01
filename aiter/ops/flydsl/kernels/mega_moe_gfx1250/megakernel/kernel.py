@@ -107,6 +107,7 @@ def make_megakernel(
     weight_th=None,
     short_rows=None,
     late_g2=0,
+    rolled_drain=0,
     shared_experts=(),
     seg_cols=4,
     ep4=None,
@@ -180,6 +181,8 @@ def make_megakernel(
     ``short_rows``: override GEMM_SHORT_ROWS for this step's tile only.
     ``late_g2``: claim the next item after a GEMM2 item's body, not before it
     (config.LATE_G2_TOKENS).
+    ``rolled_drain``: both GEMMs drain their stages in a loop, which needs fewer
+    VGPRs and spills less (config.ROLLED_DRAIN_WORLDS).
     """
     COMPACT = layout == "compact"
     if layout not in ("slots", "compact"):
@@ -467,7 +470,7 @@ def make_megakernel(
     if ep4 and SE and COMPACT:
         # Without the helper exchange the late claim costs up to 1.3% here
         # (EP8, 960-1280 tokens a rank).
-        late_g2 = 0
+        late_g2 = rolled_drain = 0
     IS_EP4 = EP4 and npes == 4
     IS_EP8 = EP4 and npes == 8
     IS_EP16 = EP4 and npes == 16
@@ -689,6 +692,7 @@ def make_megakernel(
             ("cl", CLOC, 0),
             ("ep", EARLY, 1),
             ("lg2", int(bool(late_g2)), 0),
+            ("rd", int(bool(rolled_drain)), 0),
             ("rr", int(RUN_RESERVE), 0),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
@@ -845,7 +849,7 @@ def make_megakernel(
             tdm_b_th=0,
             lds_soa_load_interleave=0,
             persistent_workers=G,
-            rolled_drain=int(bool(MV1 or MV2)),
+            rolled_drain=int(bool(MV1 or MV2 or rolled_drain)),
             a_preshuffled=0,
             m_align=0,
             explicit_tile=1,

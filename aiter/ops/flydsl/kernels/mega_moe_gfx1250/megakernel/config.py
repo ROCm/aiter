@@ -133,6 +133,12 @@ EP8_LATE_G2_SLOTS_TOKENS = 384
 #: 223.3 -> 216.8, 1280 209.4 -> 207.1 and 246.5 -> 243.3; 4096 419.0 ->
 #: 426.1 and 506.1 -> 505.6. With copies it starts later and gains nothing.
 EP8_LATE_G2_HELPER_TOKENS = 1280
+#: World sizes whose helper-protocol kernels use the builder's ``rolled_drain``.
+#: EP8, two nodes, IOD-placed weights, us a layer, uniform and Zipf(1): 1024
+#: tokens 180.0 -> 176.4 and 209.7 -> 209.3, 2048 253.3 -> 249.0 and 296.9 ->
+#: 292.4, 8192 740.5 -> 733.1 and 968.0 -> 959.4. Plain weights alike with 384
+#: experts, level with 448. EP4's helper is level, and so are EP8's others.
+ROLLED_DRAIN_WORLDS = (8,)
 #: World sizes whose slots kernels also reserve in batches when the shared
 #: experts run in the megakernel; EP2 is not measured. One FP8 shared expert,
 #: plain weights, us a layer, one atomic a route -> batches. EP4: recorded
@@ -998,6 +1004,10 @@ def compact_variants(config) -> list:
                 out[-1] = (lo, cut, tile, ctas)
                 out.append((cut, hi, dict(tile), ctas))
             out[-1][2]["ep4"] = "iod" if placed else "plain"
+    if config.world_size in ROLLED_DRAIN_WORLDS:
+        for _, _, tile, _ in out:
+            if "ep4" in tile:
+                tile["rolled_drain"] = 1
     return _split_g2_early(config, _split_late_g2(config, out))
 
 
