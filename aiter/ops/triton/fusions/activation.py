@@ -4,26 +4,24 @@ from typing import Literal
 import torch
 import triton
 
-import aiter
 from aiter.ops.triton._triton_kernels.fusions.activation import (
     _act_mul_and_dynamic_fp8_group_quant_kernel,
     _act_mul_and_dynamic_mxfp4_quant_kernel,
     _silu_and_mul_backward_kernel,
     fused_silu_mul_kernel,
 )
+from aiter.ops.triton.quant.quant import _MXFP4_SCALING_MODES
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
     select_leq_config,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
+from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 
-fp8_dtype = aiter.dtypes.fp8
+fp8_dtype = get_fp8_e4m3_dtype()
 
 _LOGGER = AiterTritonLogger()
-
-# scaling_mode -> SCALING_MODE of _mxfp4_quant_op.
-_MXFP4_SCALING_MODES = {"even": 0, "ceil": 1, "roundup": 2}
 
 
 def _get_silu_and_mul_backward_config(n_cols: int) -> dict:
@@ -194,8 +192,8 @@ def act_mul_and_fp8_group_quant(
         A tuple of (x_fp8, scales). x_fp8 has the shape (M, N // 2). scales is fp32 with
         the shape (M, cdiv(N // 2, group_size)).
 
-    On gfx942, ``M_LEQ_*`` entries select ``BLOCK_SIZE_N`` and the launch options.
-    Other architectures use one group for each program.
+    On gfx942 and gfx950, ``M_LEQ_*`` entries select ``BLOCK_SIZE_N`` and the launch
+    options. Other architectures use one group for each program.
     """
     _LOGGER.info(
         "ACT_MUL_FP8_GROUP_QUANT: x=%s activation=%s", tuple(x.shape), activation

@@ -18,6 +18,7 @@ from aiter.ops.triton.attention.mha_v3 import (
     flash_attn_with_kvcache,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from aiter.test_mha_common import (
     attention_ref as _mha_common_attention_ref,
 )
@@ -490,6 +491,57 @@ def test_flash_attn_kvcache_sliding_window(
     )
 
 
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("softmax_scale", [None, 1.0])
+def test_flash_attn_kvcache_fp8_softmax_scale(d, softmax_scale):
+    """The FP8 kvcache path applies softmax_scale to the scores, not to the FP8 Q.
+
+    A Q multiplied by softmax_scale * log2(e) and rounded back to FP8 moves every
+    score. With the default scale and a Q of 1, -5.2 in log2 units becomes -5.41
+    (d = 64) or -5.10 (d = 128); with a scale of 1, the largest FP8 value times
+    log2(e) does not fit in FP8 at all. Each query has one score of 0 and 32 of
+    -5.2; with V = 0 at the peak and 1 elsewhere the output is the share of those
+    32. The operands themselves are exact in FP8.
+    """
+    if not _supports_fp8:
+        pytest.skip(f"FP8 not supported on {_arch}")
+
+    fp8 = get_fp8_e4m3_dtype()
+    heads, seqlen_q, seqlen_k = 2, 16, 33
+    scale = d**-0.5 if softmax_scale is None else softmax_scale
+    q_value = 1.0 if softmax_scale is None else torch.finfo(fp8).max
+    q = torch.zeros((1, seqlen_q, heads, d), dtype=torch.float32, device="cuda")
+    k = torch.zeros((1, seqlen_k, heads, d), dtype=torch.float32, device="cuda")
+    v = torch.ones((1, seqlen_k, heads, d), dtype=torch.float32, device="cuda")
+    q[..., 0] = q_value
+    k[:, 1:, :, 0] = -1.0
+    v[:, 0] = 0.0
+    # score = q8 . k8 * q_descale * k_descale * scale = -5.2 * ln(2) off the peak
+    q_descale = torch.full(
+        (1, heads),
+        5.2 * math.log(2.0) / (q_value * scale),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    ones = torch.ones((1, heads), dtype=torch.float32, device="cuda")
+
+    out = flash_attn_with_kvcache(
+        q.to(fp8),
+        k.to(fp8),
+        v.to(fp8),
+        cache_seqlens=seqlen_k,
+        causal=False,
+        softmax_scale=softmax_scale,
+        q_descale=q_descale,
+        k_descale=ones,
+        v_descale=ones,
+    )
+
+    tail = (seqlen_k - 1) * 2.0**-5.2
+    expected = torch.full_like(out.float(), tail / (1.0 + tail))
+    torch.testing.assert_close(out.float(), expected, atol=0.01, rtol=0.0)
+
+
 @pytest.mark.parametrize("mha_type", ["mha", "gqa"])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("paged_kv_block_size", [16, 256])
@@ -908,6 +960,135 @@ def test_mha_fp8(
     torch_out, _, _ = _mha_common_attention_ref(q, k, v, causal=CAUSAL)
 
     fp8_assert_close(triton_out, torch_out.to(triton_out.dtype))
+
+
+def _fp8_attention(PATH: str, q, k, v, **scales):
+    """q, k and v cast to FP8, through the prefill or the kvcache kernel."""
+    fp8 = get_fp8_e4m3_dtype()
+    q, k, v = q.to(fp8), k.to(fp8), v.to(fp8)
+    if PATH == "prefill":
+        return flash_attn_func(q, k, v, causal=False, **scales)
+    return flash_attn_with_kvcache(
+        q, k, v, cache_seqlens=k.shape[1], causal=False, **scales
+    )
+
+
+@pytest.mark.parametrize("PATH", ["prefill", "kvcache"])
+@pytest.mark.parametrize("SEQLEN_K", [4096, 4117])
+@pytest.mark.parametrize("PEAK", ["first", "last"])
+@pytest.mark.parametrize("CONSTANT_V", [False, True])
+def test_mha_fp8_small_probabilities(
+    PATH: str, SEQLEN_K: int, PEAK: str, CONSTANT_V: bool
+):
+    """Many small probabilities must survive the FP8 cast of P (#6137).
+
+    Each query has one score of 0 and SEQLEN_K - 1 scores of -8. exp(-8) is below
+    half the smallest e4m3 subnormal, so an unscaled cast drops every one of them
+    from the numerator, and together they outweigh the peak. With V = 0 at the peak
+    and 1 elsewhere the output is the tail's share, tail / (1 + tail); with a
+    constant V it is 1. Every operand is exact in FP8, so no quantizer is involved.
+
+    PEAK "first" puts the small probabilities after the row maximum, where the cast
+    must keep exp(-8); "last" puts SEQLEN_K - 1 probabilities of 1 before it, which
+    the scaled cast must not overflow.
+    """
+    if not _supports_fp8:
+        pytest.skip(f"FP8 not supported on {_arch}")
+
+    # 32 heads: the kvcache path then runs 256 keys per split; each split has its own
+    # running maximum, so only the peak's split can lose its small probabilities.
+    heads, seqlen_q = 32, 96
+    peak = 0 if PEAK == "first" else SEQLEN_K - 1
+    q = torch.zeros((1, seqlen_q, heads, 128), dtype=torch.float32, device="cuda")
+    k = torch.zeros((1, SEQLEN_K, heads, 128), dtype=torch.float32, device="cuda")
+    v = torch.ones((1, SEQLEN_K, heads, 128), dtype=torch.float32, device="cuda")
+    q[..., 0] = 1.0
+    k[..., 0] = -1.0
+    k[:, peak] = 0.0
+    if not CONSTANT_V:
+        v[:, peak] = 0.0
+    # score = q8 . k8 * q_descale * k_descale * softmax_scale = -8 off the peak.
+    # softmax_scale = ln 2 keeps Q exact in the kvcache kernel, which multiplies the
+    # FP8 Q by softmax_scale * log2(e) before the dot.
+    ones = torch.ones((1, heads), dtype=torch.float32, device="cuda")
+    out = _fp8_attention(
+        PATH,
+        q,
+        k,
+        v,
+        softmax_scale=math.log(2.0),
+        q_descale=ones * (8.0 / math.log(2.0)),
+        k_descale=ones,
+        v_descale=ones,
+    )
+
+    tail = (SEQLEN_K - 1) * math.exp(-8.0)
+    expected = 1.0 if CONSTANT_V else tail / (1.0 + tail)
+    torch.testing.assert_close(
+        out.float(), torch.full_like(out.float(), expected), atol=0.01, rtol=0.0
+    )
+
+
+@pytest.mark.parametrize("PATH", ["prefill", "kvcache"])
+@pytest.mark.parametrize("SCORE_EXP", [20, 27])
+def test_mha_fp8_large_constant_scores(PATH: str, SCORE_EXP: int):
+    """The scaled cast of P must not depend on the size of the scores.
+
+    Every score is 2**SCORE_EXP * ln 2 and V alternates between 1 and 0, so the
+    output is 0.5. A headroom folded into the row maximum is rounded with it: at
+    2**27 the peak leaves the FP8 range, and at 2**20 it is no longer 128, which FP8
+    holds exactly.
+    """
+    if not _supports_fp8:
+        pytest.skip(f"FP8 not supported on {_arch}")
+
+    heads, seqlen_q, seqlen_k = 2, 16, 256
+    q = torch.zeros((1, seqlen_q, heads, 128), dtype=torch.float32, device="cuda")
+    k = torch.zeros((1, seqlen_k, heads, 128), dtype=torch.float32, device="cuda")
+    v = torch.zeros((1, seqlen_k, heads, 128), dtype=torch.float32, device="cuda")
+    q[..., 0] = 1.0
+    k[..., 0] = 1.0
+    v[:, ::2] = 1.0
+    ones = torch.ones((1, heads), dtype=torch.float32, device="cuda")
+    out = _fp8_attention(
+        PATH,
+        q,
+        k,
+        v,
+        softmax_scale=math.log(2.0),
+        q_descale=ones * 2.0**SCORE_EXP,
+        k_descale=ones,
+        v_descale=ones,
+    )
+
+    torch.testing.assert_close(
+        out.float(), torch.full_like(out.float(), 0.5), atol=1e-3, rtol=0.0
+    )
+
+
+@pytest.mark.parametrize("PATH", ["prefill", "kvcache"])
+def test_mha_fp8_float16_descale(PATH: str):
+    """float16 descale factors keep their range.
+
+    All scores are 0 and V is 64 * 2**-20 everywhere, which is then the output.
+    2**-20 is a float16 subnormal, so the 1/128 that undoes the scaled P cannot be
+    applied to it in float16.
+    """
+    if not _supports_fp8:
+        pytest.skip(f"FP8 not supported on {_arch}")
+
+    heads, seqlen_q, seqlen_k = 2, 16, 256
+    q = torch.zeros((1, seqlen_q, heads, 128), dtype=torch.float32, device="cuda")
+    k = torch.zeros((1, seqlen_k, heads, 128), dtype=torch.float32, device="cuda")
+    v = torch.full((1, seqlen_k, heads, 128), 64.0, dtype=torch.float32, device="cuda")
+    ones = torch.ones((1, heads), dtype=torch.float16, device="cuda")
+    out = _fp8_attention(
+        PATH, q, k, v, q_descale=ones, k_descale=ones, v_descale=ones * 2.0**-20
+    )
+
+    torch.testing.assert_close(
+        out.float(), torch.full_like(out.float(), 64.0 * 2.0**-20), atol=0.0, rtol=1e-3
+    )
 
 
 @pytest.mark.parametrize("BATCH", [1, 4])

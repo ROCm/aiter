@@ -1,31 +1,10 @@
-import torch
 import triton
 import triton.language as tl
 
+from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
-
-# =====================================================================
-# Utility
-# =====================================================================
-
-
-def _get_lds_limit():
-    """Return the per-CU LDS limit in bytes for the current GPU.
-
-    gfx942 (MI300X): 64 KB = 65536 bytes
-    gfx950 (MI355X): 160 KB = 163840 bytes
-    """
-    if torch.cuda.is_available():
-        prop = torch.cuda.get_device_properties(0)
-        gcn_arch = getattr(prop, "gcnArchName", "")
-        if "gfx950" in gcn_arch:
-            return 163840
-    return 65536
-
-
-_LDS_LIMIT = _get_lds_limit()
-
 
 # ---------------------------------------------------------------------------
 # Ragged-index preparation kernels
@@ -236,12 +215,13 @@ def _exp(x, USE_EXP2: tl.constexpr):
 
 def _prefill_prune_configs(configs, named_args, **kwargs):
     BLOCK_D = kwargs.get("BLOCK_D", named_args.get("BLOCK_D"))
+    lds_capacity = get_lds_capacity_bytes(arch_info.get_arch())
     pruned = []
     for cfg in configs:
         bk = cfg.kwargs["BLOCK_K"]
         ns = cfg.num_stages
         kv_lds = BLOCK_D * bk * 2 * ns
-        if kv_lds <= _LDS_LIMIT:
+        if kv_lds <= lds_capacity:
             pruned.append(cfg)
     if not pruned:
         pruned.append(configs[0])

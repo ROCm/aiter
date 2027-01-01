@@ -15,7 +15,12 @@ else:
     )  # develop mode
 sys.path.insert(0, AITER_CORE_DIR)
 
-from chip_info import get_gfx
+from chip_info import (
+    _detect_native,
+    get_gfx,
+    get_gfx_list,
+    get_lds_capacity_bytes,
+)
 
 DEFAULT_PIPELINE = "flatmm_v1"
 
@@ -109,6 +114,88 @@ class kernelInstance:
 
 
 BLOCK_PER_CU_MAX = 4
+
+
+def flatmm_lds_bytes(kernel, gfx):
+    """LDS bytes for this FP8/BF16 flatmm_v1 tuning composition on gfx94/950.
+
+    Mirror CK's FlatmmPipelineAGmemBGmemCRegV1Policy A descriptor and
+    CShuffleEpilogue (row-major, 16-bit output). FlatmmKernel reuses the same
+    allocation, so its size is max(pipeline, epilogue), not their sum.
+    This checks LDS, not other template constraints or compiler failures.
+    """
+    # The pipeline always uses two A buffers, irrespective of the config's
+    # sDoubleSmemBuffer flag. Non-16x16 warps pad between K packs.
+    a_space = kernel.MTile * kernel.KTile
+    if (kernel.MWTile, kernel.NWTile) != (16, 16):
+        k_pack = min(kernel.MWTile * kernel.KWTile // 64, 16)
+        a_space += kernel.KTile - k_pack
+    pipeline = 2 * a_space  # sizeof(fp8) == 1
+
+    # CShuffleEpilogueProblem uses its default vector width and shuffle dtype
+    # (BF16). Eight-wave layouts shuffle the whole N tile per iteration.
+    m_wave = kernel.MWTile * kernel.MWarp
+    n_wave = kernel.NWTile * kernel.NWarp
+    vector_c = min(n_wave, 8)
+    elems_per_thread = kernel.MWTile * kernel.NWTile // 64
+    m_shuffle = 1
+    if elems_per_thread > vector_c:
+        m_shuffle = min(elems_per_thread // vector_c, kernel.MTile // m_wave)
+        if m_wave * m_shuffle * n_wave * 2 > get_lds_capacity_bytes(gfx):
+            m_shuffle = 1
+    m_shuffle *= m_wave
+    n_shuffle = kernel.NTile if kernel.MWarp * kernel.NWarp == 8 else n_wave
+    if kernel.MTile % m_shuffle or kernel.NTile % n_shuffle:
+        m_shuffle, n_shuffle = m_wave, n_wave
+
+    epilogue = m_shuffle * n_shuffle * 2
+    if gfx == "gfx950":
+        # 64 banks, 4 bytes/bank. Pad even bank-word strides by one word
+        # (or by the C vector width when the MFMA C layout is transposed).
+        m_layer = max(1, 64 * 4 // n_shuffle // 2)
+        pad = (
+            (vector_c if kernel.sTransposeC else 2)
+            if (n_shuffle * m_layer // 2) % 2 == 0
+            else 0
+        )
+        epilogue += (m_shuffle // m_layer - 1) * pad * 2
+    return max(pipeline, epilogue)
+
+
+def filter_lds_kernels(kernels_dict, gfx=None, *, verbose=False):
+    """Prune oversized flatmm tuning tiles without renumbering IDs."""
+    targets = (gfx or os.environ.get("GPU_ARCHS") or get_gfx()).split(";")
+    targets = [target.strip().split(":")[0].lower() for target in targets]
+    # get_gfx() follows GPU_ARCHS and can return an explicit build target.
+    targets = [
+        _detect_native()[0] if target == "native" else target for target in targets
+    ]
+    limits = {
+        target: get_lds_capacity_bytes(target)
+        for target in targets
+        if target in ("gfx942", "gfx950")
+    }
+    if not limits:
+        return dict(kernels_dict)
+    # A single tune module compiled for multiple targets must fit all of them.
+    kept = {}
+    for kernel_id, kernel in kernels_dict.items():
+        if kernel.sPipeline != DEFAULT_PIPELINE:
+            kept[kernel_id] = kernel
+            continue
+        for target, limit in limits.items():
+            required = flatmm_lds_bytes(kernel, target)
+            if required > limit:
+                if verbose:
+                    print(
+                        f"Skipping CK-Tile tuning candidate {kernel_id} ({kernel.name}): "
+                        f"LDS requires {required} bytes, limit {limit} bytes for {target}",
+                        file=sys.stderr,
+                    )
+                break
+        else:
+            kept[kernel_id] = kernel
+    return kept
 
 
 def expand_blockpercu(base_dict, max_bpc=BLOCK_PER_CU_MAX, field_name="BlockPerCu"):
@@ -487,12 +574,15 @@ def append_expanded(base_expanded, extra):
     return out
 
 
-arch = get_gfx()
 _expanded_942 = expand_blockpercu(kernels_list_942)
 _expanded_950 = append_expanded(
     expand_blockpercu(kernels_list_950), kernels_list_950_rowcol_wp_v2
 )
-if arch == "gfx942":
+# Every target counts: get_gfx() is only the last GPU_ARCHS entry.
+# Unlike blockscale and MoE, the gfx950 lists are the default here, and only a
+# gfx942 build uses the gfx942 ones. Checking for gfx950 instead would change the
+# kernels of builds for gfx90a or gfx1250 alone.
+if all(arch == "gfx942" for arch in get_gfx_list()):
     kernels_list = _expanded_942
     default_kernels_dict = default_kernels_dict_942
 else:
@@ -500,9 +590,9 @@ else:
     default_kernels_dict = default_kernels_dict_950
 
 # Name-based reverse lookup for get_tune_dict() — built once at import time
-# Must include kernels from ALL arches, not just the current get_gfx() arch.
-# In a multi-target build (GPU_ARCHS=gfx942;gfx950), get_gfx() returns only the
-# last entry, but build_tune_dict processes CSV rows for all build targets.
+# Must include kernels from ALL arches, not just the list above. In a
+# multi-target build (GPU_ARCHS=gfx942;gfx950) that is the gfx950 one, but
+# build_tune_dict processes CSV rows for all build targets.
 # Note: cannot use {**a, **b} merge — both arches use overlapping integer IDs,
 # which would drop entries. Collect values from both dicts instead.
 kernels_by_name = {

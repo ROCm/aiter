@@ -226,7 +226,7 @@ def _mxfp4_scale_from_amax(amax):
     # A biased value of 255 is E8M0 NaN, so 254 is the largest finite scale.
     scale_e8m0_unbiased = tl.clamp(scale_e8m0_unbiased, min=-127, max=127)
 
-    bs_e8m0 = scale_e8m0_unbiased.to(tl.uint8) + 127
+    bs_e8m0 = (scale_e8m0_unbiased + 127).to(tl.uint8)
     quant_scale = tl.exp2(-scale_e8m0_unbiased)
     return bs_e8m0, quant_scale
 
@@ -676,6 +676,7 @@ def _dynamic_mxfp4_quant_kernel(
             x_ptr.type.element_ty == tl.float32 or x_ptr.type.element_ty == tl.bfloat16
         )
         tl.static_assert(BLOCK_SIZE_N % MXFP4_QUANT_BLOCK_SIZE == 0)
+        tl.static_assert(SCALING_MODE == 0, "USE_SR needs SCALING_MODE=0")
 
     pid_m = tl.program_id(0)
     start_n = tl.program_id(1) * NUM_ITER
@@ -746,7 +747,7 @@ def _dynamic_mxfp4_quant_kernel(
                 )
 
             out_tensor, bs_e8m0 = _mxfp4_quant_op(
-                x, BLOCK_SIZE_N, BLOCK_SIZE_M, MXFP4_QUANT_BLOCK_SIZE
+                x, BLOCK_SIZE_N, BLOCK_SIZE_M, MXFP4_QUANT_BLOCK_SIZE, SCALING_MODE
             )
 
         out_offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)

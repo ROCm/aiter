@@ -281,6 +281,12 @@ def lamportAllReduce(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def lamportAllReduceAdd(
+    _fa: int, inp: torch.Tensor, other: torch.Tensor, out: torch.Tensor, kernel: int
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def register_input_buffer(
     _fa: int, self_ptr: int, ipc_handle_ptrs: list[int], offsets: list[int]
 ) -> None: ...
@@ -438,6 +444,7 @@ def fused_allreduce_rmsnorm_lamport_gfx1250(
 
 # The same with the per-token FP8 quant of fused_allreduce_rmsnorm_quant_gfx1250:
 # out FP8, one fp32 scale a row, and the bf16/fp16 output at bf16_out_ptr unless 0.
+# An E8M0 scale_out (rows x hidden / 32) asks for MXFP8 instead (bf16_out_ptr 0).
 @compile_ops(
     GFX1250_MD_NAME, fc_name="fused_allreduce_rmsnorm_quant_lamport", develop=True
 )
@@ -467,13 +474,15 @@ def allreduce_add_lamport_gfx1250(
 
 
 # Lamport all-reduce of inp, on the same inbox as the fused AR + RMSNorm above:
-# one-shot, or with two_shot a reduce-scatter and an all-gather (fp16/bf16).
+# one-shot (fp16/bf16), or with two_shot a reduce-scatter and an all-gather
+# (fp16/bf16/fp32), one lane a pack, or with split in wave groups a step.
 @compile_ops(GFX1250_MD_NAME, fc_name="allreduce_lamport", develop=True)
 def allreduce_lamport_gfx1250(
     _fa: int,
     inp: torch.Tensor,
     out: torch.Tensor,
     two_shot: bool,
+    split: bool = False,
 ) -> None: ...
 
 
@@ -744,3 +753,35 @@ def launch_fused_allreduce_mhc_post_split(
         reg_ptr=reg_ptr,
         reg_bytes=reg_bytes,
     )
+
+
+# ---- gfx1250 pushed two-shot all-reduce + residual add + RMSNorm (prefill sizes) ----
+# Every rank allocates one buffer (cached, IPC; a fixed ring whose size does not
+# bound the input), maps every rank's buffer, calls init_ar2s_rms_gfx1250 once
+# and barriers before the first call.
+AR2S_MD_NAME = "module_ar_2shot_rms_gfx1250"
+
+
+@compile_ops(AR2S_MD_NAME, fc_name="init_ar2s_rms", develop=True)
+def init_ar2s_rms_gfx1250(
+    rank: int, buf_ptrs: list[int], buffer_bytes: int, grid: int
+) -> int: ...
+
+
+@compile_ops(AR2S_MD_NAME, fc_name="ar2s_rms_max_rows", develop=True)
+def ar2s_rms_max_rows_gfx1250(ctx: int, hidden: int) -> int: ...
+
+
+@compile_ops(AR2S_MD_NAME, fc_name="ar2s_rms", develop=True)
+def ar2s_rms_gfx1250(
+    ctx: int,
+    inp: int,
+    res_inp: int,
+    w: int,
+    out: int,
+    res_out: int,
+    rows: int,
+    hidden: int,
+    eps: float,
+    gemma_norm: bool,
+) -> None: ...

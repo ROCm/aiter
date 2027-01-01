@@ -205,7 +205,9 @@ def _inverse_rope_group_quant_native(
     _inverse_rope_group_quant_kernel(
         o,
         x_fp8,
-        x_scale,
+        # The kernel reads a uint8 scale as the same E8M0 one; an E8M0 tensor
+        # here would fail torch.compile, as in fused_qk_rmsnorm_group_quant.
+        x_scale.view(dtypes.u8) if x_scale.dtype == dtypes.fp8_e8m0 else x_scale,
         positions,
         cos_cache,
         sin_cache,

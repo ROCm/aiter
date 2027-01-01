@@ -5,6 +5,7 @@ import argparse
 import ast
 import inspect
 import itertools
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -12,10 +13,18 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import (
+    get_gfx,
+    get_gfx_runtime,
+    get_gfx_runtime_for_device,
+)
 from aiter.ops import mha as mha_ops
+from aiter.ops.flash_attn_fwd_gfx1201 import (
+    flash_attn_fwd_gfx1201,
+    flash_attn_fwd_gfx1201_supported,
+)
 from aiter.ops.mha import fmha_fwd_bf16_opus_fwd
-from aiter.test_common import benchmark, run_perftest
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.test_mha_common import (
     attention_ref,
     attn_bias_from_alibi_slopes,
@@ -692,6 +701,205 @@ def test_flash_attn_seq_padding(
     assert diff <= out_tol
 
 
+def _make_hip_dense_inputs(b, sq, sk, hq, hkv, layout="bshd", seed=0, k_ramp=0.0):
+    """BF16 q [b, sq, hq, 128] and k/v [b, sk, hkv, 128] views in the requested memory layout.
+
+    bshd: contiguous; bhsd: k/v stored [b, h, s, d] and viewed transposed (token stride 128);
+    packed: q is a [b * sq, hq, 128] buffer viewed as [b, sq, hq, 128]. k_ramp > 0 scales the
+    keys up along the sequence so the row maxima keep rising (exercises the rescale)."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+
+    def rnd(*shape):
+        return torch.randn(*shape, generator=g, device="cuda", dtype=torch.float32)
+
+    if layout == "packed":
+        q = rnd(b * sq, hq, 128).view(b, sq, hq, 128)
+    else:
+        q = rnd(b, sq, hq, 128)
+    if layout in ("bhsd", "packed"):
+        k = rnd(b, hkv, sk, 128).transpose(1, 2)
+        v = rnd(b, hkv, sk, 128).transpose(1, 2)
+    else:
+        k = rnd(b, sk, hkv, 128)
+        v = rnd(b, sk, hkv, 128)
+    if k_ramp:
+        ramp = 1.0 + k_ramp * torch.arange(sk, device="cuda") / max(sk - 1, 1)
+        k = k * ramp.view(1, sk, 1, 1)
+    return q.bfloat16(), k.bfloat16(), v.bfloat16()
+
+
+def _hip_dense_ref(q, k, v, scale, causal):
+    # attention_ref supplies 1/sqrt(D) and returns LSE in its input dtype.
+    qf = q.float() * (scale * q.shape[-1] ** 0.5)
+    out, _, lse = attention_ref(qf, k.float(), v.float(), causal=causal)
+    return out, lse
+
+
+def _check_hip_dense(q, k, v, causal, scale=None):
+    out, lse = flash_attn_fwd_gfx1201(q, k, v, softmax_scale=scale, causal=causal)
+    ref_out, ref_lse = _hip_dense_ref(
+        q, k, v, 128**-0.5 if scale is None else scale, causal
+    )
+    assert out.shape == q.shape and out.dtype == torch.bfloat16
+    assert (
+        lse.shape == (q.shape[0], q.shape[2], q.shape[1]) and lse.dtype == torch.float32
+    )
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+    # the forward contract of test_mha_dao_ai: BF16 output against the FP32 reference
+    torch.testing.assert_close(out, ref_out.bfloat16(), atol=1e-2, rtol=1e-2)
+    # P is BF16 (truncated), so the normalizer is off by at most about 2^-8 relative
+    torch.testing.assert_close(lse, ref_lse, atol=1e-2, rtol=0)
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None
+    or not torch.cuda.is_available()
+    or get_gfx_runtime_for_device() != "gfx1201",
+    reason="gfx1201 HIP kernel",
+)
+class TestGfx1201DenseForward:
+    @pytest.mark.parametrize("token_stride", [0, 8])
+    def test_overlapping_out(self, token_stride):
+        q, k, v = _make_hip_dense_inputs(1, 8, 8, 2, 2)
+        out = q.new_empty_strided(q.shape, (2048, token_stride, 128, 1))
+        with patch(
+            "aiter.ops.flash_attn_fwd_gfx1201._flash_attn_fwd_gfx1201"
+        ) as launch:
+            with pytest.raises(ValueError, match="out"):
+                flash_attn_fwd_gfx1201(q, k, v, out)
+            launch.assert_not_called()
+
+    @pytest.mark.parametrize("causal", [False, True])
+    @pytest.mark.parametrize(
+        "b, sq, sk, hq, hkv",
+        [
+            (1, 128, 128, 2, 2),  # one full block, full key tiles
+            (2, 200, 200, 3, 3),  # partial query block and key tile
+            (1, 100, 333, 8, 2),  # GQA 4, seqlen_q < seqlen_k (bottom-right causal)
+            (1, 1, 77, 2, 1),  # single query row
+            (1, 400, 1000, 4, 4),  # several blocks, partial first causal block
+            (1, 3600, 3600, 2, 2),  # 16-row last block (bench c2 sequence length)
+        ],
+    )
+    def test_shapes(self, b, sq, sk, hq, hkv, causal):
+        q, k, v = _make_hip_dense_inputs(b, sq, sk, hq, hkv)
+        _check_hip_dense(q, k, v, causal)
+
+    @pytest.mark.parametrize("causal", [False, True])
+    @pytest.mark.parametrize("layout", ["bhsd", "packed"])
+    def test_strided_layouts(self, layout, causal):
+        # the bench_017 layout: q from a [b * s, h, d] buffer, k/v [b, h, s, d] viewed transposed
+        q, k, v = _make_hip_dense_inputs(2, 333, 333, 4, 4, layout=layout, seed=1)
+        _check_hip_dense(q, k, v, causal)
+
+    @pytest.mark.parametrize("causal", [False, True])
+    @pytest.mark.parametrize("scale", [0.02, 0.3])
+    def test_scale_and_rising_max(self, scale, causal):
+        # keys grow along the sequence: the row max rises past the lazy-rescale threshold repeatedly
+        q, k, v = _make_hip_dense_inputs(1, 300, 1500, 2, 2, seed=2, k_ramp=6.0)
+        _check_hip_dense(q, k, v, causal, scale=scale)
+
+    def test_short_keys(self):
+        q, k, v = _make_hip_dense_inputs(2, 64, 1, 2, 2, seed=3)
+        _check_hip_dense(q, k, v, causal=False)
+        q, k, v = _make_hip_dense_inputs(1, 1, 1, 2, 2, seed=4)
+        _check_hip_dense(q, k, v, causal=True)
+
+    def test_out_in_place(self):
+        q, k, v = _make_hip_dense_inputs(1, 160, 160, 2, 2, seed=5)
+        out = torch.empty_like(q)
+        res, _ = flash_attn_fwd_gfx1201(q, k, v, out, causal=True)
+        assert res.data_ptr() == out.data_ptr()
+        ref_out, _ = _hip_dense_ref(q, k, v, 128**-0.5, True)
+        torch.testing.assert_close(out, ref_out.bfloat16(), atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.parametrize("requires_grad", [False, True])
+    def test_triton_fa3_does_not_dispatch_to_hip(self, monkeypatch, requires_grad):
+        from aiter.ops.triton.attention.mha_v3 import flash_attn_func
+
+        q, k, v = _make_hip_dense_inputs(1, 100, 333, 4, 2, layout="bhsd", seed=7)
+        assert flash_attn_fwd_gfx1201_supported(q, k, v, causal=True)
+        monkeypatch.setenv("AITER_FLASH_ATTN_HIP", "1")
+        with patch(
+            "aiter.ops.flash_attn_fwd_gfx1201._flash_attn_fwd_gfx1201",
+            side_effect=AssertionError("Triton FA3 dispatched to HIP"),
+        ):
+            out = flash_attn_func(q.requires_grad_(requires_grad), k, v, causal=True)
+        ref, _ = _hip_dense_ref(q.detach(), k, v, 128**-0.5, True)
+        torch.testing.assert_close(out, ref.bfloat16(), atol=1e-2, rtol=1e-2)
+
+    def test_output_layout(self):
+        q, k, v = _make_hip_dense_inputs(1, 64, 64, 2, 2)
+        padded = q.new_empty((*q.shape[:-1], 128 + 8))
+        out = padded[..., :128]
+        res, _ = flash_attn_fwd_gfx1201(q, k, v, out, causal=True)
+        assert res.data_ptr() == out.data_ptr()
+        ref, _ = _hip_dense_ref(q, k, v, 128**-0.5, True)
+        torch.testing.assert_close(out, ref.bfloat16(), atol=1e-2, rtol=1e-2)
+        for out in (
+            q.new_empty((*q.shape[:-1], 128 + 1))[..., :128],
+            padded[..., 1 : 128 + 1],
+            q.new_empty((*q.shape[:-1], 128 * 2))[..., ::2],
+            torch.empty_like(q[:, :-1]),
+            torch.empty_like(q, dtype=torch.float16),
+        ):
+            with pytest.raises(ValueError, match="out"):
+                flash_attn_fwd_gfx1201(q, k, v, out)
+
+    @pytest.mark.parametrize("name", ["q", "k", "v", "out"])
+    @pytest.mark.parametrize("other_gpu", [False, True], ids=["cpu", "other_gpu"])
+    def test_wrong_device(self, name, other_gpu):
+        if other_gpu and torch.cuda.device_count() < 2:
+            pytest.skip("requires a second GPU")
+        q, k, v = _make_hip_dense_inputs(1, 64, 64, 2, 2)
+        tensors = {"q": q, "k": k, "v": v, "out": torch.empty_like(q)}
+        device = (
+            torch.device("cuda", 1 if q.device.index == 0 else 0)
+            if other_gpu
+            else "cpu"
+        )
+        tensors[name] = tensors[name].to(device)
+        with patch(
+            "aiter.ops.flash_attn_fwd_gfx1201._flash_attn_fwd_gfx1201"
+        ) as launch:
+            with pytest.raises(ValueError, match="device"):
+                flash_attn_fwd_gfx1201(**tensors)
+            launch.assert_not_called()
+        if name != "out":
+            assert not flash_attn_fwd_gfx1201_supported(
+                tensors["q"], tensors["k"], tensors["v"]
+            )
+
+    def test_unsupported(self):
+        q, k, v = _make_hip_dense_inputs(1, 64, 64, 2, 2, seed=7)
+        assert flash_attn_fwd_gfx1201_supported(q, k, v)
+        k3 = k[:, :, :1].expand(1, 64, 3, 128)
+        v3 = v[:, :, :1].expand(1, 64, 3, 128)
+        bad = [
+            ((q.half(), k.half(), v.half()), {}),  # dtype
+            ((q[..., :64], k[..., :64], v[..., :64]), {}),  # head size
+            (
+                (q, k[:, :32], v[:, :32]),
+                {"causal": True},
+            ),  # causal, seqlen_q > seqlen_k
+            ((q, k3, v3), {}),  # heads_q not a multiple of heads_kv
+            ((q, k, v), {"softmax_scale": 0.0}),
+            ((q, k, v), {"softmax_scale": -0.1}),
+            ((q, k, v), {"window_size": (16, 0)}),
+            ((q, k, v), {"softcap": 30.0}),
+            ((q, k, v), {"dropout_p": 0.1}),
+        ]
+        for tensors, kw in bad:
+            assert not flash_attn_fwd_gfx1201_supported(*tensors, **kw)
+        with pytest.raises(ValueError):
+            flash_attn_fwd_gfx1201(q.half(), k.half(), v.half())
+        with pytest.raises(ValueError):
+            flash_attn_fwd_gfx1201(q, k, v, softmax_scale=-1.0)
+        # rows must be 16-byte aligned: an odd token stride is rejected
+        buf = torch.randn(1, 64, 2, 128 + 1, device="cuda").bfloat16()
+        assert not flash_attn_fwd_gfx1201_supported(buf[..., :128], k, v)
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -887,9 +1095,14 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 # Sink backward tests (mha_bwd with sink / d_sink)
 #
-# Reference formula (derived from kernel block_fmha_bwd_dot_do_o.hpp):
+# `sink` is a learnable per-head softmax offset: a virtual extra logit column
+# that enters the softmax denominator but contributes nothing to the output
+# (its V row is zero).  It therefore has shape [H] -- one scalar per Q head,
+# shared by every batch entry -- and its gradient d_sink has the same shape.
+#
+# Reference formula:
 #   D[b, h, q]      = sum_j(dout[b, q, h, j] * out[b, q, h, j]) * p_undrop
-#   P_sink[b, h, q] = exp(sink[b, h] - lse_fwd[b, h, q])
+#   P_sink[b, h, q] = exp(sink[h] - lse[b, h, q])
 #   d_sink[h]       = sum_{b, q} (-P_sink[b, h, q] * D[b, h, q])
 # ---------------------------------------------------------------------------
 
@@ -911,8 +1124,15 @@ def _sink_make_qkvo(
     return q, k, v, dout
 
 
-def _sink_run_fwd(q, k, v, softmax_scale, causal):
-    """Run mha_fwd and return (out, lse)."""
+def _sink_run_fwd(q, k, v, softmax_scale, causal, sink=None):
+    """
+    Run mha_fwd and return (out, lse).
+    When `sink` is given it is forwarded as `sink_ptr`, so the returned LSE is
+    log(exp(lse_without_sink) + exp(sink)) and `out` is normalised by that same
+    denominator.  Feeding a sink-free LSE to the backward instead would make
+    P_sink = exp(sink - lse) unbounded, i.e. a softmax state no forward pass can
+    produce; the pair (out, lse) produced here is the physically reachable one.
+    """
     out, lse, _, _ = aiter.mha_fwd(
         q,
         k,
@@ -925,6 +1145,7 @@ def _sink_run_fwd(q, k, v, softmax_scale, causal):
         sink_size=0,
         return_softmax_lse=True,
         return_dropout_randval=False,
+        sink_ptr=sink,
     )
     return out, lse
 
@@ -935,13 +1156,13 @@ def _sink_reference_d_sink(dout, out, lse, sink, p_undrop=1.0):
 
     dout : [B, Sq, H, Dv]
     out  : [B, Sq, H, Dv]
-    lse  : [B, H, Sq]       (forward LSE without sink)
-    sink : [B, H]
+    lse  : [B, H, Sq]       (forward LSE, sink included in the denominator)
+    sink : [H]
     returns d_sink : [H]
     """
     D_bsh = (dout.float() * out.float()).sum(dim=-1) * p_undrop  # [B, Sq, H]
     D_bhs = D_bsh.permute(0, 2, 1)  # [B, H, Sq]
-    sink_bhs = sink.unsqueeze(-1)  # [B, H, 1]
+    sink_bhs = sink.view(1, -1, 1)  # [1, H, 1], shared across the batch
     p_sink = torch.exp(sink_bhs.float() - lse.float())  # [B, H, Sq]
     d_sink = (-p_sink * D_bhs).sum(dim=(0, 2))  # [H]
     return d_sink.float()
@@ -970,10 +1191,9 @@ def test_mha_bwd_sink_dsink(
     q, k, v, dout = _sink_make_qkvo(
         batch, seqlen_q, seqlen_k, nhead, nhead_k, hdim, hdim_v, dtype, device
     )
-    out, lse = _sink_run_fwd(q.detach(), k.detach(), v.detach(), softmax_scale, causal)
-
-    sink = torch.empty(batch, nhead, device=device, dtype=torch.float32).uniform_(
-        30.0, 60.0
+    sink = torch.empty(nhead, device=device, dtype=torch.float32).uniform_(-1.0, 1.0)
+    out, lse = _sink_run_fwd(
+        q.detach(), k.detach(), v.detach(), softmax_scale, causal, sink
     )
     d_sink = torch.zeros(nhead, device=device, dtype=torch.float32)
 
@@ -995,13 +1215,12 @@ def test_mha_bwd_sink_dsink(
     )
 
     assert d_sink.abs().max() > 0, "d_sink was not updated by mha_bwd"
-
     d_sink_ref = _sink_reference_d_sink(dout, out, lse, sink)
     torch.testing.assert_close(
         d_sink,
         d_sink_ref,
-        rtol=0.02,
-        atol=0.5,
+        rtol=1e-3,
+        atol=1e-3,
         msg=f"d_sink mismatch for dtype={dtype}, causal={causal}, B={batch}, Sq={seqlen_q}, H={nhead}",
     )
 
@@ -1020,7 +1239,11 @@ def test_mha_bwd_with_sink_dq_dk_dv(
     q, k, v, dout = _sink_make_qkvo(
         batch, seqlen_q, seqlen_k, nhead, nhead_k, hdim, hdim_v, dtype, device
     )
-    out, lse = _sink_run_fwd(q.detach(), k.detach(), v.detach(), softmax_scale, causal)
+    sink_small = torch.full((nhead,), -1000.0, device=device, dtype=torch.float32)
+
+    out, lse = _sink_run_fwd(
+        q.detach(), k.detach(), v.detach(), softmax_scale, causal, sink_small
+    )
 
     common_bwd_args = {
         "dropout_p": 0.0,
@@ -1035,7 +1258,6 @@ def test_mha_bwd_with_sink_dq_dk_dv(
         dout, q.detach(), k.detach(), v.detach(), out, lse, **common_bwd_args
     )
 
-    sink_small = torch.full((batch, nhead), -1000.0, device=device, dtype=torch.float32)
     d_sink = torch.zeros(nhead, device=device, dtype=torch.float32)
 
     dq_sink, dk_sink, dv_sink, _ = aiter.mha_bwd(
@@ -1133,6 +1355,22 @@ _OPUS_BATCH_IDS = [
 ]
 
 
+def _select_opus_for_test(monkeypatch):
+    """Test OPUS capability independently of the MI355X performance policy."""
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    monkeypatch.delenv("AITER_DISABLE_FMHA_OPUS", raising=False)
+    monkeypatch.setattr(mha_ops, "_gfx950_bf16_fwd_backend", lambda *a, **kw: "opus")
+
+
+def _check_public_opus_lse(lse, opus_lse, seqlen_kv):
+    # The CK-free public API preserves Triton's zero for empty KV. The
+    # direct OPUS API always returns the true log denominator.
+    if seqlen_kv == 0 and not mha_ops.ENABLE_CK:
+        assert lse.count_nonzero() == 0
+    else:
+        torch.testing.assert_close(lse, opus_lse)
+
+
 def _opus_sink(nheads, enabled, hi=False):
     """One learned fp32 logit per query head, or None.
 
@@ -1196,14 +1434,13 @@ def _run_opus_batch_case(
             return_attn_probs=False,
             sink_ptr=sink,
         )
-        # The dispatch chain tries several backends before OPUS; without this the
-        # checks below could be validating a different kernel.
-        out_opus = fmha_fwd_bf16_opus_fwd(
+        out_opus, opus_lse = fmha_fwd_bf16_opus_fwd(
             q,
             k,
             v,
             softmax_scale=d_qk**-0.5,
             causal=causal,
+            return_lse=True,
             window_size_left=window_size_left,
             sink=sink,
         )
@@ -1241,7 +1478,8 @@ def _run_opus_batch_case(
     no_key = opus_ref_lse(q, k, causal, window_size_left=window_size_left)
     lse_ref = torch.logaddexp(no_key, sink.view(1, nheads, 1)) if with_sink else no_key
     assert tuple(lse.shape) == (batch_size, nheads, seqlen_q), f"lse {tuple(lse.shape)}"
-    opus_check_lse(tag, lse, lse_ref)
+    _check_public_opus_lse(lse, opus_lse, seqlen_kv)
+    opus_check_lse(tag, opus_lse, lse_ref)
 
     dead = torch.isneginf(no_key)  # rows that see no keys -> O must be exactly 0
     if dead.any():
@@ -1264,9 +1502,9 @@ def test_flash_attn_func_opus(
     Env-gated (AITER_ENABLE_FMHA_OPUS=1); monkeypatched scoped to this test so the
     other cases keep exercising the default v3/CK dispatch.
     """
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         pytest.skip("opus D=128 kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, 128, 128, causal
     )
@@ -1279,14 +1517,12 @@ def test_flash_attn_func_opus(
     ids=_OPUS_BATCH_IDS,
 )
 def test_flash_attn_func_opus_d192_v128(
-    batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, causal
+    batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, causal, monkeypatch
 ):
-    """OPUS gfx950 dense D_QK=192/D_V=128 forward through flash_attn_func, with LSE.
-
-    Enabled by default (no env), so no monkeypatch.
-    """
-    if get_gfx() != "gfx950":
+    """Exercise all supported OPUS D192/V128 shapes independently of tuning."""
+    if get_gfx_runtime() != "gfx950":
         pytest.skip("opus D=192 kernel requires gfx950")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, 192, 128, causal
     )
@@ -1338,9 +1574,9 @@ def test_flash_attn_func_opus_swa(
     window selects the kernel's LOCAL instance, a different mask path: the no-window
     cases never reach it, and the reference has to bound the scores on the left too.
     """
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         pytest.skip("opus D=128 kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size,
         seqlen_q,
@@ -1370,7 +1606,7 @@ def test_flash_attn_func_opus_d64(
     """
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus D=64 kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, 64, 64, causal
     )
@@ -1410,7 +1646,7 @@ def test_flash_attn_func_opus_sink(
     """
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus symmetric kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, d, d, causal, with_sink=True
     )
@@ -1429,7 +1665,7 @@ def test_flash_attn_func_opus_sink_dominant(
     """A dominant sink must remain finite by becoming the softmax reference max."""
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus symmetric kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size,
         seqlen_q,
@@ -1450,7 +1686,7 @@ def test_flash_attn_func_opus_sink_posinf(causal, d, monkeypatch):
     """A +inf sink receives all probability: O is zero and LSE is +inf."""
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus symmetric kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     torch.manual_seed(0)
     nheads, nheads_k = 8, 2
     q = torch.randn(2, 64, nheads, d, device="cuda", dtype=dtypes.bf16)
@@ -1478,7 +1714,7 @@ def test_flash_attn_func_opus_sink_below_sentinel(seqlen_kv, d, monkeypatch):
     key still get LSE = sink and O = 0; elsewhere the sink is negligible."""
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus symmetric kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     torch.manual_seed(0)
     nheads, nheads_k = 8, 2
     # Causal with seqlen_q > seqlen_kv: the top rows are fully masked inside non-empty KV.
@@ -1490,27 +1726,32 @@ def test_flash_attn_func_opus_sink_below_sentinel(seqlen_kv, d, monkeypatch):
         out, lse = aiter.flash_attn_func(
             q, k, v, causal=True, return_lse=True, sink_ptr=sink
         )
-        out_opus = fmha_fwd_bf16_opus_fwd(
-            q, k, v, softmax_scale=d**-0.5, causal=True, sink=sink
+        out_opus, opus_lse = fmha_fwd_bf16_opus_fwd(
+            q, k, v, softmax_scale=d**-0.5, causal=True, sink=sink, return_lse=True
         )
         out_nosink = fmha_fwd_bf16_opus_fwd(q, k, v, softmax_scale=d**-0.5, causal=True)
     assert torch.equal(out, out_opus), "did not route to the OPUS kernel"
     no_key = opus_ref_lse(q, k, True)
     dead = torch.isneginf(no_key)
     assert dead.any()
+    _check_public_opus_lse(lse, opus_lse, seqlen_kv)
     torch.testing.assert_close(
-        lse[dead], sink.view(1, nheads, 1).expand_as(lse)[dead], rtol=1e-6, atol=0
+        opus_lse[dead],
+        sink.view(1, nheads, 1).expand_as(opus_lse)[dead],
+        rtol=1e-6,
+        atol=0,
     )
-    opus_check_lse(f"opus-d{d}-sink-below-sentinel", lse[~dead], no_key[~dead])
+    opus_check_lse(f"opus-d{d}-sink-below-sentinel", opus_lse[~dead], no_key[~dead])
     torch.testing.assert_close(out, out_nosink)
 
 
 @pytest.mark.parametrize("grad_on", ["qkv", "sink"])
 @pytest.mark.parametrize("d", [64, 128])
-def test_flash_attn_func_sink_requires_grad_rejected(d, grad_on):
-    """The public dense API rejects sinks until its backward implements them."""
+def test_flash_attn_func_sink_requires_grad(d, grad_on):
+    """Dense FlyDSL differentiates the sink. Other backends retain their guard."""
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU to build q/k/v")
+    torch.manual_seed(42)
     nheads, nheads_k = 8, 2
     qkv_kw = {
         "device": "cuda",
@@ -1523,8 +1764,261 @@ def test_flash_attn_func_sink_requires_grad_rejected(d, grad_on):
     sink = torch.randn(
         nheads, device="cuda", dtype=torch.float32, requires_grad=grad_on == "sink"
     )
-    with pytest.raises(NotImplementedError, match="sink"):
-        aiter.flash_attn_func(q, k, v, sink_ptr=sink)
+    if mha_ops._supports_dense_flydsl(q, v):
+        out = aiter.flash_attn_func(q, k, v, sink_ptr=sink)
+        ref = attention_ref(q.float(), k.float(), v.float(), sink=sink)[0]
+        inputs = (q, k, v) if grad_on == "qkv" else (sink,)
+        dout = torch.randn_like(out) * 0.25
+        actual = torch.autograd.grad(out, inputs, dout)
+        expected = torch.autograd.grad(ref, inputs, dout.float())
+        for grad, target in zip(actual, expected):
+            torch.testing.assert_close(grad, target, atol=0.01, rtol=0.02)
+    else:
+        with pytest.raises(NotImplementedError, match="sink"):
+            aiter.flash_attn_func(q, k, v, sink_ptr=sink)
+
+
+@pytest.mark.parametrize("enable_ck", [False, True])
+@pytest.mark.parametrize("with_sink", [False, True])
+@pytest.mark.parametrize(
+    "d,dv,enable_opus",
+    [(80, 80, False), (128, 128, False), (128, 128, True), (192, 128, False)],
+)
+def test_dense_empty_kv_gfx950(d, dv, enable_opus, with_sink, enable_ck, monkeypatch):
+    """Check the public compatibility values, direct API and analytic gradients."""
+    if get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE:
+        pytest.skip("requires gfx950 dense FlyDSL")
+    monkeypatch.setattr(mha_ops, "ENABLE_CK", enable_ck)
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", str(int(enable_opus)))
+    monkeypatch.delenv("AITER_DISABLE_FMHA_OPUS", raising=False)
+    q = torch.randn(2, 8, 4, d, device="cuda", dtype=dtypes.bf16, requires_grad=True)
+    k = q.new_empty((2, 0, 2, d), requires_grad=True)
+    v = q.new_empty((2, 0, 2, dv), requires_grad=True)
+    sink = (
+        torch.linspace(-1, 1, 4, device=q.device, requires_grad=True)
+        if with_sink
+        else None
+    )
+    out, lse = aiter.flash_attn_func(
+        q, k, v, causal=True, sink_ptr=sink, return_lse=True
+    )
+    assert out.shape == (2, 8, 4, dv) and out.count_nonzero() == 0
+    assert lse.shape == (2, 4, 8) and lse.dtype == torch.float32
+    sink_only = enable_ck and enable_opus and with_sink
+    if not enable_ck:
+        assert lse.count_nonzero() == 0
+    elif sink_only:
+        torch.testing.assert_close(lse, sink[None, :, None].expand_as(lse))
+    elif enable_opus or (d == 192 and not with_sink):
+        assert torch.isneginf(lse).all()
+    else:
+        assert torch.isposinf(lse).all()
+
+    dlse = torch.randn_like(lse)
+    torch.autograd.backward((out, lse), (torch.ones_like(out), dlse))
+    for x in (q, k, v):
+        assert x.grad is not None and x.grad.count_nonzero() == 0
+    if with_sink:
+        expected = dlse.sum((0, 2)) if sink_only else torch.zeros_like(sink)
+        torch.testing.assert_close(sink.grad, expected)
+
+    direct, direct_lse, _, _ = aiter.mha_fwd(
+        q.detach(),
+        k.detach(),
+        v.detach(),
+        0.0,
+        d**-0.5,
+        True,
+        -1,
+        -1,
+        0,
+        True,
+        False,
+        sink_ptr=None if sink is None else sink.detach(),
+    )
+    assert direct.count_nonzero() == 0 and torch.isposinf(direct_lse).all()
+
+
+@pytest.mark.parametrize("enable_ck", [False, True])
+def test_dense_masked_rows_and_fp8_empty_kv_gfx950(enable_ck, monkeypatch):
+    if get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE:
+        pytest.skip("requires gfx950 dense FlyDSL")
+    monkeypatch.setattr(mha_ops, "ENABLE_CK", enable_ck)
+    q, k, v = torch.randn(3, 1, 8, 4, 64, device="cuda", dtype=dtypes.bf16)
+    for sink in (None, torch.linspace(-1, 1, 4, device=q.device)):
+        # Nonempty KV with bottom-right causal masking hides the first five rows.
+        out, lse = aiter.flash_attn_func(
+            q, k[:, :3], v[:, :3], causal=True, return_lse=True, sink_ptr=sink
+        )
+        assert out[:, :5].count_nonzero() == 0
+        assert lse[:, :, 5:].isfinite().all()
+        if sink is None:
+            assert torch.isneginf(lse[:, :, :5]).all()
+        else:
+            torch.testing.assert_close(
+                lse[:, :, :5], sink[None, :, None].expand(1, 4, 5)
+            )
+
+    scale = torch.tensor([0.25], device=q.device)
+    out, lse = aiter.flash_attn_func(
+        q.to(dtypes.fp8),
+        k[:, :0].to(dtypes.fp8),
+        v[:, :0].to(dtypes.fp8),
+        return_lse=True,
+        q_descale=scale,
+        k_descale=scale,
+        v_descale=scale,
+    )
+    assert out.count_nonzero() == 0 and torch.isneginf(lse).all()
+
+
+def test_dense_fp8_ck_disabled_output(monkeypatch):
+    """The CK-free per-tensor interface preserves its FP32 accumulator."""
+    if get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE:
+        pytest.skip("requires gfx950 dense FlyDSL")
+    monkeypatch.setattr(mha_ops, "ENABLE_CK", False)
+    torch.manual_seed(42)
+    scales = [torch.tensor([x], device="cuda") for x in (0.125, 0.25, 0.0625)]
+    qkv = [
+        (torch.randn(2, s, h, 64, device="cuda") / scale).to(dtypes.fp8)
+        for (s, h), scale in zip(((17, 4), (33, 2), (33, 2)), scales)
+    ]
+    out = mha_ops.flash_attn_fp8_pertensor_func(*qkv, *scales)
+    ref = attention_ref(*(x.float() * s for x, s in zip(qkv, scales)))[0]
+    assert out.dtype == torch.float32
+    assert checkAllclose(ref, out, atol=0.005, rtol=0.01) == 0
+
+
+@pytest.mark.parametrize("enable_ck", [True, False])
+@pytest.mark.parametrize(
+    "feature",
+    [
+        "mha",
+        "gqa",
+        "dropout",
+        "sink",
+        "bias",
+        "broadcast_bias",
+        "alibi",
+        "causal_alibi",
+        "window",
+    ],
+)
+def test_dense_autograd_gfx950(feature, enable_ck, monkeypatch):
+    """Compare output-only, LSE-only and combined gradients with FP32 autograd."""
+    if get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE:
+        pytest.skip("requires gfx950 dense FlyDSL")
+    from aiter.ops.flydsl import fmha_kernels as fm
+    from aiter.ops.flydsl.kernels import fmha_dense_bwd_gfx950 as general
+
+    monkeypatch.setattr(mha_ops, "ENABLE_CK", enable_ck)
+    torch.manual_seed(42)
+    # Aligned D64 uses the tiled implementation. Odd lengths and unequal
+    # head dimensions exercise the general backward and its tail masks.
+    tiled = feature in ("mha", "gqa", "dropout")
+    b, h, hk = 2, 4, 4 if feature == "mha" else 2
+    sq, sk, d, dv = (32, 96, 64, 64) if tiled else (17, 23, 32, 24)
+    causal = feature in ("causal_alibi", "broadcast_bias")
+    window = (4, 2) if feature == "window" else (-1, -1)
+    dropout = 0.25 if feature == "dropout" else 0.0
+
+    def tensor(*shape, dtype=torch.float32):
+        return (torch.randn(*shape, device="cuda", dtype=dtype) * 0.5).requires_grad_()
+
+    q = tensor(b, sq, h, d, dtype=torch.bfloat16)
+    k = tensor(b, sk, hk, d, dtype=torch.bfloat16)
+    v = tensor(b, sk, hk, dv, dtype=torch.bfloat16)
+    params = {}
+    if feature == "sink":
+        params["sink_ptr"] = tensor(h)
+    elif feature == "bias":
+        params["bias"] = tensor(b, h, sq, sk)
+    elif feature == "broadcast_bias":
+        params["bias"] = tensor(sq, sk)
+    elif feature in ("alibi", "causal_alibi"):
+        shape = (h,) if causal else (b, h)
+        params["alibi_slopes"] = (
+            torch.linspace(0.01, 0.1, b * h if not causal else h, device="cuda")
+            .view(shape)
+            .requires_grad_()
+        )
+
+    out, lse, scores = aiter.flash_attn_func(
+        q,
+        k,
+        v,
+        dropout_p=dropout,
+        causal=causal,
+        window_size=window,
+        return_lse=True,
+        return_attn_probs=True,
+        **params,
+    )
+    mask = None
+    if dropout:
+        if enable_ck:
+            assert scores.dtype == torch.uint8
+            mask = ck_randval_to_dropout_mask(scores, dropout) >= 0
+        else:
+            assert scores.dtype == torch.float32
+            mask = ~torch.signbit(scores)
+        assert mask.any() and not mask.all()
+    elif not enable_ck:
+        assert scores is None
+
+    inputs = [q, k, v, *params.values()]
+    refs = [x.detach().float().requires_grad_() for x in inputs]
+    ref_params = dict(zip(params, refs[3:]))
+    bias = ref_params.get("bias")
+    if "alibi_slopes" in ref_params:
+        slopes = ref_params["alibi_slopes"].expand(b, h)
+        # CK's vertical ALiBi uses the absolute key index. Shifting
+        # every row by a constant would change LSE and its gradient.
+        if causal:
+            bias = slopes[:, :, None, None] * torch.arange(sk, device=q.device)
+        else:
+            bias = attn_bias_from_alibi_slopes(slopes, sq, sk)
+    ref_out, _, ref_lse = attention_ref(
+        *refs[:3],
+        attn_bias=bias,
+        sink=ref_params.get("sink_ptr"),
+        causal=causal,
+        window_size=window,
+        dropout_p=dropout,
+        dropout_mask=mask,
+    )
+    torch.testing.assert_close(out.float(), ref_out, atol=0.01, rtol=0.02)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-4)
+
+    dout = torch.randn_like(out) * 0.25
+    dlse = torch.randn_like(lse) * 0.25
+
+    def losses(o, l):
+        output_loss = (o.float() * dout).sum()
+        lse_loss = (l * dlse).sum()
+        return output_loss, lse_loss, output_loss + lse_loss
+
+    module, name = (fm, "_dense_tiled_bwd") if tiled else (general, "build_dense_bwd")
+    for mode, loss, ref_loss in zip(
+        ("out", "lse", "both"), losses(out, lse), losses(ref_out, ref_lse)
+    ):
+        with patch.object(module, name, wraps=getattr(module, name)) as backend:
+            grads = torch.autograd.grad(loss, inputs, retain_graph=True)
+            assert backend.called
+        targets = torch.autograd.grad(
+            ref_loss, refs, retain_graph=True, allow_unused=True
+        )
+        for param, grad, target in zip(("q", "k", "v", *params), grads, targets):
+            if mode == "lse" and param == "v":
+                assert target is None and grad.count_nonzero() == 0
+                continue
+            assert target is not None
+            assert (
+                checkAllclose(
+                    target, grad.float(), atol=0.005, rtol=0.02, msg=f"{mode} d{param}"
+                )
+                == 0
+            )
 
 
 @pytest.mark.parametrize("grad_on", ["qkv", "sink"])
@@ -1552,7 +2046,7 @@ def test_flash_attn_varlen_func_sink_requires_grad_rejected(d, grad_on):
 
 # ---------------------------------------------------------------------------
 # Sink forward dispatch: the fmha_v3_fwd ASM kernels take no sink arguments,
-# so any call with sink_ptr or sink_size must route to CK (mha_fwd) instead.
+# so sink_ptr and sink_size must route to the dense fallback (mha_fwd).
 # ---------------------------------------------------------------------------
 
 
@@ -1595,7 +2089,7 @@ _SINK_DISPATCH_CASES = [
 
 @pytest.mark.parametrize("sink,window", _SINK_DISPATCH_CASES)
 def test_flash_attn_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
-    """BF16 D128 calls that qualify for fmha_v3_fwd must go to CK with a sink.
+    """BF16 D128 calls that qualify for fmha_v3_fwd must bypass it with a sink.
 
     `sink="none"` is the control proving the shape takes the ASM path. A window
     covering the whole sequence is normalized to -1, so it is not SWA and does
@@ -1604,6 +2098,9 @@ def test_flash_attn_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
     if get_gfx() not in ("gfx942", "gfx950"):
         pytest.skip("fmha_v3_fwd ASM kernels require gfx942/gfx950")
     batch_size, seqlen, nheads, nheads_k, hdim = 2, 256, 8, 2, 128
+    if mha_ops._use_dense_flydsl():
+        # Use a causal D128 shape in the ASM region of the gfx950 router.
+        seqlen, nheads, nheads_k = 2048, 32, 8
     sink_size = 4 if sink == "sink_size" else 0
     left = -1 if window == "unbounded" else seqlen
     window_size = (left, 0, sink_size)

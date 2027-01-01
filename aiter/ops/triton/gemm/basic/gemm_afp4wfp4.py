@@ -115,7 +115,7 @@ def gemm_afp4wfp4_fake_tensor(
     return_y_pp = num_ksplit > 1 and skip_reduce
     if return_y_pp:
         if _USE_GEMM_SPLITK_BF16:
-            y_pp = torch.empty((num_ksplit, M, N), dtype=y.dtype, device=x.device)
+            y_pp = torch.empty((num_ksplit, M, N), dtype=dtype, device=x.device)
         else:
             y_pp = torch.empty((num_ksplit, M, N), dtype=torch.float32, device=x.device)
         return y_pp
@@ -168,10 +168,10 @@ def gemm_afp4wfp4_(
     ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
 
     # Archs without native FP4 instructions can lower this Triton dot_scaled
-    # kernel, see is_sw_emulated_fp4_avail(). Other FP4 entry points need their
+    # kernel, see is_sw_emulated_afp4wfp4_avail(). Other FP4 entry points need their
     # own configs and validation before they can run on these targets.
     assert arch_info.is_fp4_avail() or (
-        backend == "triton" and arch_info.is_sw_emulated_fp4_avail()
+        backend == "triton" and arch_info.is_sw_emulated_afp4wfp4_avail()
     ), "MXFP4 is not available on your device"
 
     if backend == "gluon":
@@ -658,7 +658,9 @@ def gemm_afp4wfp4_preshuffle(
 
         if _USE_GEMM_SPLITK_BF16:
             y_pp = torch.empty(
-                (config["NUM_KSPLIT"], M, N), dtype=y.dtype, device=x_fp4.device
+                (config["NUM_KSPLIT"], M, N),
+                dtype=y.dtype if y is not None else dtype,
+                device=x_fp4.device,
             )
         else:
             y_pp = torch.empty(

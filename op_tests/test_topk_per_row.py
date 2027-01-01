@@ -23,7 +23,6 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, wave_size_of
 from aiter.ops.flydsl.kernels.topk import (
     topk_per_row_decode_adaptive as adaptive_kernel,
 )
-from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 from aiter.ops.flydsl.topk import topk_per_row as flydsl_decode_host
 from aiter.ops.flydsl.topk.topk_per_row import _FLYDSL_TOPK_ONE_BLOCK_ARCHES
 from aiter.ops.topk import _FLYDSL_TOPK_DECODE_GATES
@@ -1630,7 +1629,6 @@ def test_adaptive_control_concurrent_replays(card, stable):
 def test_adaptive_forced_takeover(card):
     """Parts past a narrowed grid never start, so the running workgroups must take
     them over: every row stays exact, ordered or not, down to one workgroup."""
-    device = torch.cuda.current_device()
     cells = (
         (1, 1 << 16, 2048, True),
         (1, 1 << 20, 2048, True),
@@ -1640,7 +1638,7 @@ def test_adaptive_forced_takeover(card):
     n = 0
     for rows, width, top_k, stable in cells:
         launcher, scratch_slots, launch = flydsl_decode_host._adaptive_plan(
-            rows, width, top_k, stable, card[1], False, device
+            rows, width, top_k, stable, card[1], False
         )
         grid, parts = launch[:2]
         assert parts > 2 and grid >= parts, (rows, width, top_k, stable, launch)
@@ -1898,12 +1896,9 @@ def test_adaptive_scratch_two_streams(card):
 
 def test_adaptive_plan(card):
     """The cached plan holds what `decode_adaptive_config` and the kernel factory
-    give for the shape, on this card's CU count and on others, with a launcher of
-    its own per GPU. The further GPU is an id nothing is launched on."""
+    give for the shape, on this card's CU count and on others."""
     plan = flydsl_decode_host._adaptive_plan
     plan.cache_clear()
-    dev = torch.cuda.current_device()
-    other = dev + 4096
     cells = itertools.product(
         sorted({card[1], 80, 256, 304}),
         (1, 2, 3, 4, 7, 8, 16, 31, 32, 33, 64, 128, 256, 512),
@@ -1917,16 +1912,12 @@ def test_adaptive_plan(card):
         cfg = adaptive_kernel.decode_adaptive_config(
             rows, seq, k, ordered=ordered, cu_count=cu
         )
-        got = plan(rows, seq, k, ordered, cu, packed, dev)
+        got = plan(rows, seq, k, ordered, cu, packed)
         cell = f"cu={cu} rows={rows} seq={seq} k={k} ordered={ordered} packed={packed}"
         exe = adaptive_kernel.create_topk_per_row_decode_adaptive_kernel(
             top_k=k, packed_rows=packed, **cfg.kw
         )
-        assert got[0] is _launcher_on(exe, dev), cell
-        on_other = plan(rows, seq, k, ordered, cu, packed, other)
-        assert on_other[0] is _launcher_on(exe, other), cell
-        assert on_other[0] is not got[0], cell
-        assert on_other[1:] == got[1:], cell
+        assert got[0] is exe, cell
         assert got[1] == cfg.scratch_slots, cell
         assert got[2] == (
             cfg.grid,
@@ -1935,7 +1926,7 @@ def test_adaptive_plan(card):
             cfg.short_max,
             cfg.compact_min,
         ), cell
-        assert plan(rows, seq, k, ordered, cu, packed, dev) is got, cell
+        assert plan(rows, seq, k, ordered, cu, packed) is got, cell
         n += 1
     print(f"[adaptive_plan] PASS: {n} shapes")
 
@@ -2310,40 +2301,67 @@ def _ordered_keys(x):
     return torch.where(bits >> 31 == 1, bits, bits ^ 0x7FFFFFFF)
 
 
+def _make_controlled_ties(num_rows, width, top_k, gen):
+    """Place k//2 keys at 10.0 and 7168-k//2 tied at 5.0 at seeded randperm
+    columns over [-5, -4) so rows clear sample_target and stay < 10483 cands."""
+    out = torch.rand(num_rows, width, generator=gen) - 5.0
+    above = top_k // 2
+    total = min(width, max(top_k + 1, 7168))
+    cols = torch.stack(
+        [torch.randperm(width, generator=gen)[:total] for _ in range(num_rows)]
+    )
+    vals = torch.full((num_rows, total), 5.0)
+    vals[:, :above] = 10.0
+    out.scatter_(1, cols, vals)
+    return out
+
+
 @benchmark()
-def test_flydsl_one_block_rows(mode, num_rows, width, top_k, stable, data, lens):
-    """One-block radix top-k, values written, against an exact reference.
+def test_flydsl_one_block_rows(
+    mode, num_rows, width, top_k, stable, data, lens, write_values=True
+):
+    """One-block radix top-k against an exact reference.
 
     Stable rows must return the reference columns index for index; unstable
     rows the same key multiset, each in-row column once. lens "causal" mixes
-    rows the gfx1250 row cache takes, rows it does not, and rows longer than it.
+    rows the gfx1250 row cache takes, rows it does not, and rows longer than it;
+    lens "offset" exercises non-zero prefill row_starts.
     """
     torch.set_default_device("cuda:0")
     gen = torch.Generator(device="cuda").manual_seed(top_k + num_rows)
     logits = {
         "randn": lambda: torch.randn(num_rows, width, generator=gen),
+        "bf16": lambda: torch.randn(num_rows, width, generator=gen)
+        .to(torch.bfloat16)
+        .to(torch.float32),
+        "uniform": lambda: torch.rand(num_rows, width, generator=gen) + 1.0,
+        "controlled_ties": lambda: _make_controlled_ties(num_rows, width, top_k, gen),
         # 64 distinct values overflow a sampled bound's candidate buffer, so
         # those rows take the two-pass fallback.
         "ties": lambda: torch.randint(0, 64, (num_rows, width), generator=gen).float(),
         "const": lambda: torch.full((num_rows, width), 1.5),
     }[data]()
-    row_lens = torch.full((num_rows,), width, dtype=torch.int32)
+    starts = torch.zeros(num_rows, dtype=torch.int32)
+    row_ends = torch.full((num_rows,), width, dtype=torch.int32)
     if lens == "causal":
-        row_lens = torch.linspace(1, width, num_rows).round().to(torch.int32)
+        row_ends = torch.linspace(1, width, num_rows).round().to(torch.int32)
+    elif lens == "offset":
+        starts = (torch.arange(num_rows, dtype=torch.int32) * 37) % 1024
+    row_lens = row_ends - starts
     indices = torch.empty((num_rows, top_k), dtype=torch.int32)
-    values = torch.empty((num_rows, top_k))
+    values = torch.empty((num_rows, top_k)) if write_values else None
     if mode == "prefill":
-        starts = torch.zeros(num_rows, dtype=torch.int32)
-        args = (logits, starts, row_lens, indices, values, num_rows, width, 1)
+        args = (logits, starts, row_ends, indices, values, num_rows, width, 1)
         run = lambda: aiter.flydsl_radix_topk_one_block_prefill(*args, top_k, stable)
     else:
-        args = (logits, 1, row_lens, indices, num_rows, width, 1, top_k, stable)
+        args = (logits, 1, row_ends, indices, num_rows, width, 1, top_k, stable)
         run = lambda: aiter.flydsl_radix_topk_one_block_decode(*args, values)
     _, us = run_perftest(run, num_iters=5, num_warmup=1)
 
-    # Columns past a row's end rank last; slots past min(k, len) are not compared.
-    past = torch.arange(width)[None] >= row_lens[:, None]
-    keys = _ordered_keys(logits).masked_fill(past, 1 << 32)
+    # Columns outside [start, end) rank last; slots past min(k, len) are not compared.
+    col_idx = torch.arange(width)[None]
+    outside = (col_idx < starts[:, None]) | (col_idx >= row_ends[:, None])
+    keys = _ordered_keys(logits).masked_fill(outside, 1 << 32)
     ref = torch.sort(keys, dim=1, stable=True)[1][:, :top_k]
     valid = torch.arange(top_k)[None] < row_lens.clamp(max=top_k)[:, None]
     got = indices.long()
@@ -2352,7 +2370,7 @@ def test_flydsl_one_block_rows(mode, num_rows, width, top_k, stable, data, lens)
         ref = torch.sort(ref.masked_fill(~valid, width), dim=1)[0]
         ok = torch.equal(got[valid], ref[valid])
     else:
-        in_row = (got >= 0) & (got < row_lens[:, None])
+        in_row = (got >= starts[:, None]) & (got < row_ends[:, None])
         cols = torch.sort(got.masked_fill(~valid, -1), dim=1)[0]
         dup = (cols[:, 1:] == cols[:, :-1]) & (cols[:, 1:] >= 0)
         key_sets = [
@@ -2361,7 +2379,8 @@ def test_flydsl_one_block_rows(mode, num_rows, width, top_k, stable, data, lens)
         ]
         ok = bool((in_row | ~valid).all() and not dup.any())
         ok = ok and torch.equal(*key_sets)
-    ok = ok and torch.equal(values[valid], logits.gather(1, safe)[valid])
+    if write_values:
+        ok = ok and torch.equal(values[valid], logits.gather(1, safe)[valid])
     return {"us": us, "all_close": ok}
 
 
@@ -2377,17 +2396,35 @@ def test_flydsl_one_block_long_rows():
         ("decode", 768, 32768, 512, "randn", "full"),
         ("decode", 768, 16384, 512, "ties", "full"),
         ("decode", 768, 32768, 2048, "randn", "full"),
+        ("decode", 288, 131072, 1024, "bf16", "full"),
+        ("decode", 288, 131072, 2048, "uniform", "full"),
         ("decode", 768, 6144, 2048, "randn", "full"),
         ("decode", 300, 20000, 4096, "randn", "full"),
         ("prefill", 1024, 40000, 512, "randn", "causal"),
         ("prefill", 300, 9000, 2048, "randn", "causal"),
         ("prefill", 512, 8192, 512, "const", "full"),
     ]
+    # Deterministic in-LDS tie-trimming cases (< 10483 cands) and exact
+    # bitmap boundary (262144 in-LDS vs 262145 global-row fallback).
+    stable_tie_cases = [
+        ("decode", 288, 65536, 2048, "controlled_ties", "full", True),
+        ("decode", 288, 65536, 2048, "controlled_ties", "full", False),
+        ("decode", 288, 65536, 1000, "controlled_ties", "full", True),
+        ("prefill", 288, 65536, 2048, "controlled_ties", "offset", True),
+        ("decode", 8, 262144, 2048, "controlled_ties", "full", True),
+        ("decode", 8, 262145, 2048, "controlled_ties", "full", True),
+    ]
     df = pd.DataFrame(
         [
             test_flydsl_one_block_rows(mode, rows, width, k, stable, data, lens)
             for mode, rows, width, k, data, lens in cases
             for stable in (False, True)
+        ]
+        + [
+            test_flydsl_one_block_rows(
+                mode, rows, width, k, True, data, lens, write_values
+            )
+            for mode, rows, width, k, data, lens, write_values in stable_tie_cases
         ]
     )
     df_md = df.to_markdown(index=False)
@@ -2565,6 +2602,113 @@ def test_flydsl_decode_gates():
                     logits, indices, ref, row_starts, seq_lens, k, stable=stable
                 ), f"flydsl decode gate mismatch: {what}"
     print("[flydsl_decode_gates] PASS: every gate routes and matches torch.topk")
+
+
+def _stable_reference(logits, row_lens, top_k):
+    """Stable decode top-k, exactly: the k best of each row's first row_lens
+    columns, ties to the smaller index, in ascending column order; -1 past
+    min(k, len)."""
+    width = logits.shape[1]
+    past = torch.arange(width, device=logits.device)[None] >= row_lens[:, None]
+    keys = _ordered_keys(logits).masked_fill(past, 1 << 32)
+    ref = torch.sort(keys, dim=1, stable=True)[1][:, :top_k]
+    valid = (
+        torch.arange(top_k, device=logits.device)[None]
+        < row_lens.clamp(max=top_k)[:, None]
+    )
+    ref = torch.sort(ref.masked_fill(~valid, width), dim=1)[0]
+    return ref.masked_fill(~valid, -1).to(torch.int32), valid
+
+
+def test_flydsl_decode_stable_launch_forms():
+    """gfx950 stable decode: the launch forms this arch picks by shape give the
+    exact stable selection, and the same selection, index for index within
+    min(k, len), as the form they replace.
+
+    - planes 8193..20000 wide (up to 128 rows) go to the one-block kernel, not
+      the single-launch one-workgroup kernel (`flydsl_top_k_per_row_decode`),
+      which keeps 8192 and below;
+    - the one-block kernel sorts a streaming row's selected indices from 4096
+      keys (8192 for k > 1024): row lengths around both crossovers;
+    - long rows of planes wider than 65536 split into 32768-element parts at
+      k <= 1024, any part count the CUs allow at k <= 512.
+    Data with heavy ties (64 values, one value) and lengths at k and at the
+    crossovers.
+    """
+    arch = get_gfx_runtime()
+    if arch != "gfx950" or G._FLYDSL_TOPK_DECODE_DISABLED:
+        print("[flydsl_decode_stable_launch_forms] gfx950 only; skipping")
+        return
+    torch.set_default_device("cuda:0")
+    gen = torch.Generator(device="cuda").manual_seed(4097)
+    data = {
+        "randn": lambda r, w: torch.randn(r, w, generator=gen),
+        "ties": lambda r, w: torch.randint(0, 64, (r, w), generator=gen).float(),
+        "const": lambda r, w: torch.full((r, w), 1.5),
+    }
+    checked = 0
+
+    def lengths(rows, width, k):
+        edges = [1, k - 1, k, k + 1, 4095, 4096, 4097, 8191, 8192, 8193, width]
+        edges += [32767, 32768, 32769, 65536, 98305]
+        edges = [e for e in edges if 1 <= e <= width]
+        lens = [edges[i % len(edges)] for i in range(rows)]
+        return torch.tensor(lens, dtype=torch.int32)
+
+    # Short planes: one-block (the gate's answer) against one-workgroup.
+    for width in (8192, 8193, 12000, 16384, 20000):
+        for k in T._FLYDSL_TOPK_DECODE_KS:
+            if k >= width:
+                continue
+            for rows in (1, 6, 128):
+                for name, make in data.items():
+                    logits = make(rows, width)
+                    lens = lengths(rows, width, k)
+                    args = (logits, 1, lens)
+                    what = f"short {name} width={width} k={k} rows={rows}"
+                    want = T.BACKEND_SINGLE if width <= 8192 else T.BACKEND_DEFAULT
+                    slot = torch.empty(rows, k, dtype=torch.int32)
+                    call = (logits, 1, lens, slot, rows, width, 1, k, True)
+                    got_backend = T.decode_backend_for_call(*call)
+                    assert got_backend == want, f"routed to {got_backend}: {what}"
+                    got = torch.full((rows, k), -7, dtype=torch.int32)
+                    old = torch.full((rows, k), -7, dtype=torch.int32)
+                    aiter.top_k_per_row_decode(
+                        *args, got, rows, width, 1, k=k, stable=True
+                    )
+                    aiter.flydsl_top_k_per_row_decode(
+                        *args, old, rows, width, 1, k, True
+                    )
+                    ref, valid = _stable_reference(logits, lens, k)
+                    assert torch.equal(got[valid], ref[valid]), what
+                    assert torch.equal(got[valid], old[valid]), f"{what}: forms differ"
+                    checked += 1
+    # Long planes: the split kernel (single launch) against the one-block kernel.
+    for width, k, rows_set in (
+        (65536, 512, (1, 8, 16)),
+        (131072, 2048, (6, 24, 48)),
+        (262144, 1024, (8, 24)),
+        (524288, 512, (24, 36, 66, 90, 126)),
+        (1048576, 512, (40,)),
+    ):
+        for rows in rows_set:
+            for name, make in data.items():
+                logits = make(rows, width)
+                lens = lengths(rows, width, k)
+                what = f"split {name} width={width} k={k} rows={rows}"
+                got = torch.full((rows, k), -7, dtype=torch.int32)
+                one = torch.full((rows, k), -7, dtype=torch.int32)
+                aiter.flydsl_top_k_per_row_decode(
+                    logits, 1, lens, got, rows, width, 1, k, True
+                )
+                aiter.flydsl_radix_topk_one_block_decode(
+                    logits, 1, lens, one, rows, width, 1, k, True
+                )
+                ref, valid = _stable_reference(logits, lens, k)
+                assert torch.equal(got[valid], ref[valid]), what
+                assert torch.equal(got[valid], one[valid]), f"{what}: forms differ"
+                checked += 1
+    print(f"[flydsl_decode_stable_launch_forms] PASS: {checked} cases exact")
 
 
 def test_mb_workspace_reuse():
@@ -2911,16 +3055,185 @@ def test_prefill_sampled_routing():
     print("[prefill_sampled_routing] PASS: by stride0 / rows / k / stable / env")
 
 
+def _stable_ref(x, starts, ends, k, key):
+    """The stable contract (op_tests/test_topk_per_row_stable.py): rank by key, a
+    tie to the smaller column, the selected columns ascending; a window of at most
+    k columns whole, -1 padded."""
+    cols = torch.arange(x.shape[1], device=x.device)
+    live = (cols >= starts[:, None].long()) & (cols < ends[:, None].long())
+    kk = key(x).masked_fill(~live, -1)
+    top = torch.sort(-kk, dim=1, stable=True).indices[:, :k]
+    out = torch.sort(top, dim=1).values.to(torch.int32)
+    n = (ends - starts).long()
+    pad = torch.arange(k, device=x.device)[None] >= n[:, None]
+    ident = (starts[:, None].long() + torch.arange(k, device=x.device)).to(torch.int32)
+    out = torch.where((n <= k)[:, None], ident, out)
+    return torch.where(pad, torch.full_like(out, -1), out)
+
+
+def _tie_heavy(rows, width, g):
+    """bf16-rounded scores with +-0 and NaNs of either sign mixed in."""
+    x = torch.randn(rows, width, generator=g, device="cuda").to(torch.bfloat16).float()
+    z = torch.rand(rows, width, generator=g, device="cuda")
+    x = torch.where(z < 0.02, torch.zeros_like(x), x)
+    x = torch.where((z >= 0.02) & (z < 0.04), -torch.zeros_like(x), x)
+    nan = torch.full_like(x, float("nan"))
+    x = torch.where((z >= 0.04) & (z < 0.042), nan, x)
+    return torch.where((z >= 0.042) & (z < 0.044), -nan, x)
+
+
+def _sampled_stable(x, rs, re, k, values=False, nan_high=False):
+    """The entry's stable mode, its outputs followed by guard slots it must not
+    touch."""
+    rows, width = x.shape
+    buf = torch.full((rows * k + 1024,), -7, dtype=torch.int32, device="cuda")
+    vbuf = torch.full((rows * k + 1024,), 7.0, device="cuda") if values else None
+    idx = buf[: rows * k].view(rows, k)
+    val = vbuf[: rows * k].view(rows, k) if values else None
+    aiter.top_k_per_row_prefill_sampled(
+        x, rs, re, idx, val, rows, width, 1, k, nan_high=nan_high, stable=True
+    )
+    assert bool((buf[rows * k :] == -7).all()), "an index written past rows * k"
+    if values:
+        assert bool((vbuf[rows * k :] == 7.0).all()), "a value written past rows * k"
+    return idx, val
+
+
+def _per_row_stable(x, rs, re, k, flydsl):
+    rows, width = x.shape
+    idx = torch.empty(rows, k, dtype=torch.int32, device="cuda")
+    with mock.patch.object(T, "_FLYDSL_TOPK_PREFILL_DISABLED", not flydsl):
+        T.top_k_per_row_prefill(x, rs, re, idx, None, rows, width, 1, k, stable=True)
+    return idx
+
+
+def test_sampled_stable_contract():
+    """`sampled`'s stable mode gives exactly what the stable paths give:
+    smallest-column ties, ascending columns, and the same answer for a row
+    wherever it sits in a batch. By sign it is the HIP one-block kernel's NaN
+    order, and with nan_high FlyDSL's and topk_select's tie='low': every NaN one
+    value."""
+    rows, N = 8, _SAMPLED_N
+    if not aiter.topk_sampled_supports(rows, N, _SAMPLED_K):
+        assert get_gfx() != "gfx950", "`sampled` has to serve this shape on gfx950"
+        print("[sampled_stable] SKIP: `sampled` does not serve this shape here")
+        return
+    g = torch.Generator(device="cuda").manual_seed(3)
+    for k in (T._SAMPLED_MIN_K, _SAMPLED_K):
+        x = _tie_heavy(rows, N, g)
+        lens = torch.tensor([N, N - 3, k, k - 5, 70001, 4099, N // 2, 1], device="cuda")
+        rs = (torch.rand(rows, generator=g, device="cuda") * (N - lens + 1)).int()
+        re = (rs + lens).int()
+
+        idx, val = _sampled_stable(x, rs, re, k, values=True)
+        assert torch.equal(idx, _stable_ref(x, rs, re, k, _sign_key)), f"k={k}: sign"
+        assert torch.equal(idx, _per_row_stable(x, rs, re, k, False)), f"k={k}: HIP"
+        want = torch.where(idx >= 0, x.gather(1, idx.clamp(min=0).long()), -torch.inf)
+        assert torch.equal(val.view(torch.int32), want.view(torch.int32)), "values"
+        idx = _sampled_stable(x, rs, re, k, nan_high=True)[0]
+        ref = _stable_ref(x, rs, re, k, _nan_high_key)
+        assert torch.equal(idx, ref), f"k={k}: nan_high"
+
+        # Rows that fall back, their candidates past the cap: a few values, one
+        # value, +-0 only, and zeros with k / 2 ones across the row. The fallback
+        # emits them in column order, by chunks; only the last needs every chunk.
+        few = torch.randint(0, 6, (rows, N), generator=g, device="cuda").float()
+        zero = torch.zeros(rows, N, device="cuda")
+        signs = torch.rand(rows, N, generator=g, device="cuda") < 0.5
+        ones_at = torch.rand(rows, N, generator=g, device="cuda").argsort(dim=1)[
+            :, : k // 2
+        ]
+        spread = zero.scatter(1, ones_at, 1.0)
+        full = _bounds(rows, N)
+        for name, xf in (
+            ("few values", few),
+            ("one value", torch.ones(rows, N, device="cuda")),
+            ("+-0", torch.where(signs, zero, -zero)),
+            ("ones across zeros", spread),
+        ):
+            for nan_high, key in ((False, _sign_key), (True, _nan_high_key)):
+                got = _sampled_stable(xf, *full, k, nan_high=nan_high)[0]
+                assert torch.equal(
+                    got, _stable_ref(xf, *full, k, key)
+                ), f"k={k}: fallback rows, {name}, nan_high={nan_high}"
+
+        # Past one block a CU the launch carries no stable region (300 rows:
+        # every wave a bitmap; 600: five of them).
+        for m in (300, 600):
+            xm = _tie_heavy(m, N, g)
+            ln = torch.randint(1, N + 1, (m,), generator=g, device="cuda")
+            sm = (torch.rand(m, generator=g, device="cuda") * (N - ln + 1)).int()
+            em = (sm + ln).int()
+            for nan_high, key in ((False, _sign_key), (True, _nan_high_key)):
+                got = _sampled_stable(xm, sm, em, k, nan_high=nan_high)[0]
+                assert torch.equal(
+                    got, _stable_ref(xm, sm, em, k, key)
+                ), f"k={k}: {m} rows, nan_high={nan_high}"
+        assert torch.equal(idx, _per_row_stable(x, rs, re, k, True)), f"k={k}: FlyDSL"
+
+        with _use_sampled(True):
+            assert (
+                S._choose(rows, N, N, k, 64, False, "low", False, True, 0, True)
+                == "sampled"
+            ), f"k={k}: tie='low' must exercise `sampled`"
+            got = aiter.topk_select(x, k, tie="low")[1]
+        full = _bounds(rows, N)
+        assert torch.equal(
+            got, _stable_ref(x, *full, k, _nan_high_key)
+        ), f"k={k}: tie='low'"
+
+        # One row, three batch sizes, first and last place: one answer.
+        probe = x[3:4]
+        outs = []
+        with _use_sampled(True):
+            for m in (1, 5, 33):
+                for pos in (0, m - 1):
+                    b = torch.randn(m, N, generator=g, device="cuda")
+                    b[pos] = probe[0]
+                    s, e = _bounds(m, N)
+                    idx = _sampled_stable(b, s, e, k)[0]
+                    sel = aiter.topk_select(b, k, tie="low")[1]
+                    outs.append((idx[pos], sel[pos]))
+        for a, b in outs[1:]:
+            assert torch.equal(a, outs[0][0]) and torch.equal(
+                b, outs[0][1]
+            ), f"k={k}: a row's answer moved with its batch"
+
+    # tie='low' takes -0.0 and +0.0 as one value on `stream`, and `sampled`
+    # does not, so it stands in for `decode` only; `deterministic` promises no
+    # direction and takes it on both. Neither takes it past
+    # _SAMPLED_STABLE_MAX_PITCH.
+    wide = 2 * S._SAMPLED_STABLE_MAX_PITCH
+    with _use_sampled(True):
+        for m, n, other in ((8, N, "decode"), (128, N, "stream"), (8, wide, None)):
+            args = (m, n, n, T._SAMPLED_MIN_K, 64, False)
+            low = S._choose(*args, "low", False, True, 0, True)
+            det = S._choose(*args, None, True, True, 0, True)
+            main_low = S._choose(*args, "low", False, True, 0, False)
+            main_det = S._choose(*args, None, True, True, 0, False)
+            tag = f"{m}x{n}"
+            if other is None:
+                assert S._choose(*args, None, False, True, 0, True) == "sampled", tag
+                assert (low, det) == (main_low, main_det), f"{tag}: past the pitch"
+                continue
+            assert main_low == other, f"{tag}: tie='low' without `sampled`"
+            assert low == ("sampled" if other == "decode" else other), f"{tag}: low"
+            assert det == "sampled", f"{tag}: deterministic"
+    print("[sampled_stable] PASS")
+
+
 _REGRESSIONS = {
     "mb-workspace-reuse": test_mb_workspace_reuse,
     "flydsl-decode-split-reuse": test_flydsl_decode_split_reuse,
     "flydsl-decode-gates": test_flydsl_decode_gates,
+    "flydsl-decode-stable-launch-forms": test_flydsl_decode_stable_launch_forms,
     "flydsl-one-block-long-rows": test_flydsl_one_block_long_rows,
     "sampled-routing": test_prefill_sampled_routing,
     "sampled-layout": test_sampled_layout_contract,
     "sampled-nan": test_sampled_nan_order,
     "sampled-overflow": test_sampled_overflow_all_equal,
     "sampled-per-device": test_sampled_eligibility_per_device,
+    "sampled-stable": test_sampled_stable_contract,
 }
 
 # CI runs `python3 <file>` with no arguments, so the defaults below stay small.
