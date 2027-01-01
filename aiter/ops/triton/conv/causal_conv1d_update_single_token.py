@@ -19,7 +19,10 @@ from aiter.ops.triton._triton_kernels.conv.causal_conv1d_update_single_token imp
     _causal_conv1d_update_single_token_kernel,
     _reshape_causal_conv1d_update_single_token_kernel,
 )
-from aiter.ops.triton.utils.conv_config_utils import get_conv_config
+from aiter.ops.triton.utils.conv_config_utils import (
+    format_shape_key_1d,
+    get_conv_config,
+)
 
 
 def _default_conv_state_indices(batch: int, device: torch.device) -> torch.Tensor:
@@ -106,7 +109,7 @@ def causal_conv1d_update_single_token(
 
     config = get_conv_config(
         "CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN",
-        shape_key=f"B={batch},D={dim},T={seqlen},W={width},{x.dtype}",
+        shape_key=format_shape_key_1d(batch, dim, seqlen, width, str(x.dtype)),
         variants=("SD" if conv_state.stride(1) == 1 else "DS",),
     )
 
