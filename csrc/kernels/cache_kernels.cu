@@ -6114,7 +6114,8 @@ void fused_qk_rope_concat_and_cache_mla(
       
       if (use_vec4) {
         constexpr int vec_size = 4;
-        dim3 block(std::min<int64_t>(kv_lora_rank, OPTIMIZED_KV_LORA_RANK) / vec_size);
+        // The kernel rotates one channel pair of the 64 RoPE channels per thread.
+        dim3 block(std::max<int64_t>(kv_lora_rank / vec_size, OPTIMIZED_ROT_DIM / 2));
         #define CALL_OPT_VEC4(KV_T, CACHE_T, QUERY_T, KV_DTYPE, Q_DTYPE) \
           CALL_FUSED_QK_ROPE_CONCAT_AND_CACHE_MLA_OPT(KV_T, CACHE_T, QUERY_T, KV_DTYPE, Q_DTYPE, 4)
         DISPATCH_BY_KV_CACHE_QUERY_DTYPE_OPUS_rmTorch(kv_c.dtype(), kv_cache_dtype, q_out_type, CALL_OPT_VEC4);
@@ -6122,7 +6123,8 @@ void fused_qk_rope_concat_and_cache_mla(
       } else {
         // Only half/bfloat16 with kv_lora_rank > 128 use vec_size=8
         constexpr int vec_size = 8;
-        dim3 block(std::min<int64_t>(kv_lora_rank, OPTIMIZED_KV_LORA_RANK) / vec_size);
+        // The kernel rotates one channel pair of the 64 RoPE channels per thread.
+        dim3 block(std::max<int64_t>(kv_lora_rank / vec_size, OPTIMIZED_ROT_DIM / 2));
         #define CALL_OPT_VEC8(KV_T, CACHE_T, QUERY_T, KV_DTYPE, Q_DTYPE) \
           CALL_FUSED_QK_ROPE_CONCAT_AND_CACHE_MLA_OPT(KV_T, CACHE_T, QUERY_T, KV_DTYPE, Q_DTYPE, 8)
         DISPATCH_BY_KV_CACHE_QUERY_DTYPE_OPUS_rmTorch(kv_c.dtype(), kv_cache_dtype, q_out_type, CALL_OPT_VEC8);
