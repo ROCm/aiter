@@ -25,6 +25,9 @@ _GENERATORS = {
         "ck_gemm_a8w8_blockscale/gen_instances_cktile.py "
         "--working_path {} --tune_file no_tuned_rows.csv"
     ),
+    "a8w8_blockscale_ck_tune": (
+        "ck_gemm_a8w8_blockscale/gen_instances.py --working_path {} --tune"
+    ),
     "a8w8_bpreshuffle": (
         "cktile_gemm_a8w8_bpreshuffle/gen_instances.py "
         "--working_path {} --tune_file no_tuned_rows.csv"

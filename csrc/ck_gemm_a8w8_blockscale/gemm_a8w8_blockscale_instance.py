@@ -14,7 +14,7 @@ else:
     )  # develop mode
 sys.path.insert(0, AITER_CORE_DIR)
 
-from chip_info import get_gfx
+from chip_info import get_gfx_list
 
 
 @dataclass
@@ -186,7 +186,7 @@ slicek_kernels_dict = {
 # fmt: on
 assert not candidate_kernels_dict.keys() & slicek_kernels_dict.keys()
 
-if get_gfx() == "gfx950":
+if "gfx950" in get_gfx_list():
     candidate_kernels_dict.update(slicek_kernels_dict)
 
 # Name-keyed reverse lookup so codegen can filter the tuned CSV by kernelName,
