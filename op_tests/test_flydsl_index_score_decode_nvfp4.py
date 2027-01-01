@@ -285,6 +285,13 @@ def check_refusals():
     import aiter.ops.flydsl.index_nvfp4 as host
     import aiter.ops.flydsl.index_score_decode as op
 
+    for value in ("3", "7", "-4", "4.0", ""):  # AITER_M3_SCORE_PLAN_WG_PER_CU
+        try:
+            op._plan_wg_per_cu(value)
+        except ValueError:
+            continue
+        raise AssertionError(f"plan cap {value!r} was not refused")
+    assert [op._plan_wg_per_cu(v) for v in "0456"] == [0, 4, 5, 6]
     q, payload, scale, bt, seq_lens = make_inputs([300, 77], 8, 4)
     score = op.index_topk_decode_score_plane(4, 16, bt.shape[1], "cuda")
     ids = torch.zeros(4, 16, 16, dtype=torch.int32, device="cuda")
@@ -477,6 +484,105 @@ def check_score_plan_bitwise(dev="cuda"):
     aiter.logger.info("shared decode scorer plan: bit for bit the unplanned scorer")
 
 
+def check_score_plan_cap_bitwise(dev="cuda", seed=7):
+    """``AITER_M3_SCORE_PLAN_WG_PER_CU`` = 4, 5, 6 (read at import into
+    ``index_score_decode._PLAN_WG_PER_CU``, set here between calls): the scorer
+    cuts its splits for k workgroups a CU, one dispatch round, where the split
+    fits the window. Its plane without a plan, writing the shared plan (``_pw``)
+    and reading it (``_pr``), against the switch off, bit for bit, on wide-range
+    data: every e2m1 code, every finite E4M3 scale code (negative, zero,
+    subnormal, 448) and queries of 2^-24 to 2^14 (the E4M3 clamp and underflow).
+    On an 8192-block plane: 26 x 145K (at 256 CUs 1,638 splits against 1,536
+    co-resident workgroups), 26 ragged, 26 x the whole plane (the window refuses
+    the cap), 1 x 7, 17 and 32 mixed. At equal lengths the written records'
+    longest split must be the capped size where k x CUs is below the grid and
+    that size fits the window, else the uncapped one: the cap engaged, or was
+    refused, as the plan says. gfx1250 only, the kernel's arch (``main`` skips
+    it elsewhere); the whole-plane cell takes about 2 GB of device memory."""
+    import random
+
+    import aiter.ops.flydsl.index_score_decode as op
+
+    blocks, query_len, heads = 8192, 8, 4
+    r = random.Random(seed)
+    edge = [1, 7, 8, 9, 127, 128, 129, 4096, 145000, 300000]
+    cells = {
+        "26 x 145K": [145000] * 26,
+        "26 ragged": [r.choice(edge) + r.randrange(0, 200000) for _ in range(26)],
+        "26 x whole plane": [blocks * PAGE] * 26,
+        "1 x 7": [7],
+        "17 mixed": [r.randrange(1, 400000) for _ in range(17)],
+        "32 mixed": [r.randrange(1, 250000) for _ in range(32)],
+    }
+    g = torch.Generator(device=dev).manual_seed(seed)
+    saved = op._PLAN_WG_PER_CU
+    try:
+        for name, lens in cells.items():
+            batch, rows = len(lens), len(lens) * query_len
+            nbs = [-(-n // PAGE) for n in lens]
+            pool = torch.randint(
+                0,
+                256,
+                (sum(nbs), PAGE_BYTES),
+                dtype=torch.uint8,
+                device=dev,
+                generator=g,
+            )
+            sc = pool[:, PAGE * D // 2 :]
+            sc.sub_(((sc & 0x7F) == 0x7F).to(torch.uint8))  # NaN codes -> +-448
+            payload = pool[:, : PAGE * D // 2].unflatten(1, (PAGE, D // 2))
+            scale = sc.unflatten(1, (PAGE, D // 16))
+            q = torch.randn(rows, heads, D, device=dev, generator=g) * torch.exp2(
+                torch.randint(
+                    -24, 15, (rows, heads, D), device=dev, generator=g
+                ).float()
+            )
+            q = q.to(torch.bfloat16)
+            perm = torch.randperm(sum(nbs), device=dev, generator=g).int()
+            bt = torch.zeros(batch, blocks, dtype=torch.int32, device=dev)
+            for i, first in enumerate(itertools.accumulate([0] + nbs[:-1])):
+                bt[i, : nbs[i]] = perm[first : first + nbs[i]]
+            seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)
+            ids = torch.full((heads, rows, 16), -7, dtype=torch.int32, device=dev)
+            outs = {}
+            for k in (0, 4, 5, 6):
+                op._PLAN_WG_PER_CU = k
+                plan = op.index_topk_decode_score_plan(batch, blocks, dev)
+                planes = []
+                for kw in (
+                    {},
+                    {"score_plan": plan, "score_plan_write": True},
+                    {"score_plan": plan},
+                ):
+                    score = op.index_topk_decode_score_plane(heads, rows, blocks, dev)
+                    score.fill_(float("nan"))
+                    op.index_topk_decode_nvfp4(
+                        q, payload, scale, score, bt, seq_lens, D**-0.5, query_len,
+                        ids, 1, 1, **kw,
+                    )  # fmt: skip
+                    planes.append(score.view(torch.int32).clone())
+                outs[k] = planes, plan
+            total, grid = sum(nbs), op.score_programs(batch, blocks)
+            for k in (4, 5, 6):
+                for call, a, b in zip(
+                    ("no plan", "_pw", "_pr"), outs[0][0], outs[k][0]
+                ):
+                    assert torch.equal(a, b), f"k = {k}, {call}: plane differs, {name}"
+                if len(set(lens)) == 1:  # equal lengths: the longest split is S
+                    cap = min(grid, k * op.get_cu_num())
+                    s = -(-total // (grid - batch))
+                    if (
+                        batch < cap < grid
+                        and -(-total // (cap - batch)) <= op.MAX_BLOCKS
+                    ):
+                        s = -(-total // (cap - batch))
+                    got = int(outs[k][1][:, 2].max())  # a record's third word: blocks
+                    assert got == s, f"k = {k}: splits of {got} blocks, not {s}, {name}"
+    finally:
+        op._PLAN_WG_PER_CU = saved
+    aiter.logger.info("scorer plan cap 4 / 5 / 6: bit for bit the uncapped scorer")
+
+
 def main():
     if torch.cuda.is_available():
         check_refusals()
@@ -509,6 +615,7 @@ def main():
     args = parser.parse_args()
     check_tuned_builds_bitwise()
     check_score_plan_bitwise()
+    check_score_plan_cap_bitwise()
 
     # (batch, context, (query rows, heads), ragged, top-k, pins, emit, options)
     cells = [

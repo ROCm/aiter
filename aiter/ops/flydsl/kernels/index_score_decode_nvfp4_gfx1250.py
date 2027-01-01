@@ -120,6 +120,7 @@ def compile_index_score_decode_nvfp4(
     xcds: int = 0,
     tail: bool = False,
     plan_mode: int = 0,
+    plan_groups: int = 0,
 ):
     """Launcher for (index heads, query rows a request), ``heads * query_len``
     in ``[1, MAX_ROWS]``; ``window`` (a multiple of 32, at most
@@ -146,7 +147,12 @@ def compile_index_score_decode_nvfp4(
     32 x S values are stored in ``ceil(32 S / 128)`` passes, a pass a run of
     consecutive (row, block) values, instead of the window's 32 passes of one
     row each. ``window`` / ``ring`` (the 12-08 values by default) were swept
-    and kept: 32 / 64 and 3 / 5 / 6 / 8 did not help at 1-12 requests. None
+    and kept: 32 / 64 and 3 / 5 / 6 / 8 did not help at 1-12 requests.
+    ``plan_groups`` (> 0; plan_mode 0 / 1): the split is cut for
+    ``min(G, plan_groups)`` workgroups -- the ones the CUs hold at once -- when
+    that keeps ``S`` within the window, else for ``G``. The window bound sizes
+    ``G`` for the worst-case lengths (26 requests and 8192 blocks: 1,696), and
+    splits beyond what the CUs hold run as a second dispatch round. None
     changes a score."""
     ql = query_len
     rows = heads * ql
@@ -167,6 +173,8 @@ def compile_index_score_decode_nvfp4(
     # (no length load, plan arithmetic or dependent window load before the first
     # copies). Same splits, same blocks: the same scores.
     assert plan_mode in (0, 1, 2)
+    assert plan_groups >= 0 and not (plan_groups and plan_mode == 2)
+    tag += f"_g{plan_groups}" if plan_groups else ""
     tag += ("", "_pw", "_pr")[plan_mode]
 
     @fx.struct
@@ -278,6 +286,16 @@ def compile_index_score_decode_nvfp4(
             # <= G, and S <= MAX_BLOCKS by the launch's G.
             size = (total + (G - batch) - 1) // (G - batch)
             size = (size < 1).select(fx.Int32(1), size)
+            if const_expr(plan_groups > 0):
+                # one dispatch round: the same bound for min(G, plan_groups)
+                # workgroups, kept only when S stays within the window
+                gc = (G < plan_groups).select(G, fx.Int32(plan_groups))
+                room = gc - batch
+                fits = room > zero
+                room = fits.select(room, fx.Int32(1))
+                size_c = (total + room - 1) // room
+                size_c = (size_c < 1).select(fx.Int32(1), size_c)
+                size = (fits & (size_c <= NB)).select(size_c, size)
             # Raw readfirstlane: the size is wave-uniform, but it comes out of
             # cross-lane sums, which fx cannot state; without it the main
             # loop's ring tests become per-lane and every block waits for all
