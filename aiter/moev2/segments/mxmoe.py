@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """FlyDSL MXFP4 kernels (`flydsl_mxmoe_g{1,2}_*`): the stage wrappers, their
-`MOEMetadata`, and the inline-sort checks; aiter/fused_moe.py imports them from here.
+`MOEMetadata`, the inline-sort checks and those of an MXMOE stage 1 with an Opus stage 2
+(`_mxmoe_opus_*`, moved verbatim from aiter/fused_moe.py); aiter/fused_moe.py imports
+them from here.
 The segments that run these kernels (`mxmoe.gemm1`, `mxmoe.gemm1_raw`, `mxmoe.gemm2`)
 are in `mxfp4.py`.
 
@@ -17,7 +19,7 @@ import functools
 import torch
 
 import aiter
-from aiter import dtypes
+from aiter import QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode, _mxfp4_intermediate_enabled
 from aiter.ops.flydsl.mxfp4_kname import (
     _is_mxfp4_kname,
@@ -27,16 +29,19 @@ from aiter.ops.flydsl.mxfp4_kname import (
     parse_flydsl_v2_gemm2_kernel,
     parse_g2_kname_any,
 )
+from aiter.ops.moe_mxfp4_aux import _MissingMxfp4MoeAuxInstances
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 
 from ..execute.metadata import MOEMetadata
 from ..shapes import _is_row_major_2d
 from . import sort as moev2_sort
+from .defaults import BLOCK_SIZE_M
 from .flydsl import (
     _empty_u8,
     _flydsl_v2_stage2_wrapper,
     _get_flydsl_moe_kernels,
     _mxfp4_scale_u8,
+    stage2_uses_route_reduce,
 )
 from .sort import AUX_SORT_OPUS, _empty_bf16
 
@@ -44,6 +49,36 @@ from .sort import AUX_SORT_OPUS, _empty_bf16
 def _padded_scale_cols(size, group_size=32):
     """Scale columns per row, padded the way ``e8m0_shuffle`` pads them."""
     return (((size + group_size - 1) // group_size + 7) // 8) * 8
+
+
+def mxmoe_inter_scale_shape(max_sorted, d_inter, block_m, native_scale_layout):
+    """[rows, cols] of GEMM1's E8M0 output scale (stage 2's ``a2_scale``) for
+    ``max_sorted`` sorted rows of a ``d_inter``-wide intermediate. The rows
+    follow the intermediate's width, not ``max_sorted`` alone."""
+    BM_MIN = 64
+    inter_scale_cols = d_inter // 32
+    inter_scale_bytes = max_sorted * max((1024 // BM_MIN) * 4, inter_scale_cols * 2)
+    from aiter.ops.flydsl.kernels.mxfp4_gemm_common import kas_per_chunk_dw_for
+
+    chunk_bytes = kas_per_chunk_dw_for(d_inter) * 4
+    if native_scale_layout:
+        # The native BM16 layout addresses one *padded* chunk per M block:
+        # kas_per_chunk_dw_for pads scale-N up to a multiple of 8 columns, so
+        # the kernel's stride between chunks exceeds inter_scale_cols whenever
+        # d_inter // 32 is not a multiple of 8. Sizing on the unpadded width
+        # under-allocates and the last blocks write past the buffer (d_inter=1408
+        # spans 49152 B where the unpadded figure gives 45056 B).
+        chunks = (max_sorted + block_m - 1) // block_m
+        inter_scale_bytes = max(inter_scale_bytes, chunks * chunk_bytes)
+    else:
+        # Regular chunks pack 32 rows. Expose their physical column stride so
+        # consumers deriving the chunk stride from tensor metadata read it as-is.
+        inter_scale_cols = _padded_scale_cols(d_inter)
+        inter_scale_bytes = max(
+            inter_scale_bytes, ((max_sorted + 31) // 32) * chunk_bytes
+        )
+    rows = (inter_scale_bytes + inter_scale_cols - 1) // inter_scale_cols
+    return (rows + 31) // 32 * 32, inter_scale_cols
 
 
 def _is_inline_sort_kname(kernel1):
@@ -265,35 +300,14 @@ def _mxfp4_a4w4_stage1(
 
     # -- gemm1: A_q x w1 -> inter (packed MXFP4, sorted layout) ----------
     # The flydsl port reads/writes D_INTER directly (no K-pad tail to zero).
-    BM_MIN = 64
     inter_cols = D_INTER if out_dtype == "fp8" else D_INTER // 2
-    inter_scale_cols = D_INTER // 32
-    inter_scale_bytes = max_sorted * max((1024 // BM_MIN) * 4, inter_scale_cols * 2)
-    from aiter.ops.flydsl.kernels.mxfp4_gemm_common import kas_per_chunk_dw_for
-
-    chunk_bytes = kas_per_chunk_dw_for(D_INTER) * 4
-    if native_scale_layout:
-        # The native BM16 layout addresses one *padded* chunk per M block:
-        # kas_per_chunk_dw_for pads scale-N up to a multiple of 8 columns, so
-        # the kernel's stride between chunks exceeds inter_scale_cols whenever
-        # D_INTER // 32 is not a multiple of 8. Sizing on the unpadded width
-        # under-allocates and the last blocks write past the buffer (D_INTER=1408
-        # spans 49152 B where the unpadded figure gives 45056 B).
-        chunks = (max_sorted + BM - 1) // BM
-        inter_scale_bytes = max(inter_scale_bytes, chunks * chunk_bytes)
-    else:
-        # Regular chunks pack 32 rows. Expose their physical column stride so
-        # consumers deriving the chunk stride from tensor metadata read it as-is.
-        inter_scale_cols = _padded_scale_cols(D_INTER)
-        inter_scale_bytes = max(
-            inter_scale_bytes, ((max_sorted + 31) // 32) * chunk_bytes
-        )
+    inter_scale_rows, inter_scale_cols = mxmoe_inter_scale_shape(
+        max_sorted, D_INTER, BM, native_scale_layout
+    )
     inter_dtype = dtypes.fp8 if out_dtype == "fp8" else torch.uint8
     inter_sorted_quant = torch.empty(
         (max_sorted, inter_cols), device=device, dtype=inter_dtype
     )
-    inter_scale_rows = (inter_scale_bytes + inter_scale_cols - 1) // inter_scale_cols
-    inter_scale_rows = (inter_scale_rows + 31) // 32 * 32
     inter_scale_dtype = dtypes.fp8_e8m0 if out_dtype == "fp8" else torch.uint8
     inter_sorted_shuffled_scale = torch.empty(
         (inter_scale_rows, inter_scale_cols),
@@ -631,14 +645,19 @@ def _mxfp4_a4w4_stage2_fw(
     scatter_intermediate=None,
     expert_mask=None,
     topk_ids=None,
+    per_slot_out=None,
+    inter_dim=None,
     stage2_fp8=None,
     mxfp4_intermediate=None,
+    clear_unwritten_routes: bool = False,
     **_kwargs,
 ):
-    """``scatter_intermediate``, ``stage2_fp8``, ``mxfp4_intermediate``: see
-    ``_flydsl_v2_stage2_wrapper``. The native MXMOE GEMM2 ignores
-    ``scatter_intermediate`` and ``stage2_fp8`` and returns the complete
-    ``moe_out``."""
+    """``scatter_intermediate``, ``per_slot_out``, ``stage2_fp8``,
+    ``mxfp4_intermediate``: see ``_flydsl_v2_stage2_wrapper``. The native MXMOE
+    GEMM2 ignores ``scatter_intermediate`` and ``stage2_fp8`` and returns the
+    complete ``moe_out``; it has no ``per_slot_out``. ``inter_dim``: the
+    intermediate width of ``inter_states`` where it is not w1's (a replaced
+    stage-2 ``a2``)."""
     if scatter_intermediate is not None:
         scatter_intermediate.clear()  # no items of an earlier call
 
@@ -653,7 +672,7 @@ def _mxfp4_a4w4_stage2_fw(
         w2 = w2.view(torch.uint8)
     NE = w2.shape[0]
     D_HIDDEN = w2.shape[1]
-    D_INTER = w1.shape[1] // 2
+    D_INTER = w1.shape[1] // 2 if inter_dim is None else inter_dim
     M = moe_out.shape[0]
     if cfg["v2"]:
         # The mxmoe intermediate (inter_states + a2_scale) is byte-compatible
@@ -690,12 +709,16 @@ def _mxfp4_a4w4_stage2_fw(
             block_m=block_m,
             expert_mask=expert_mask,
             topk_ids=topk_ids,
+            clear_unwritten_routes=clear_unwritten_routes,
             reverse_sorted=reverse_sorted,
             use_valid_token_count=use_valid_token_count,
+            per_slot_out=per_slot_out,
             scatter_intermediate=scatter_intermediate,
             stage2_fp8=stage2_fp8,
             mxfp4_intermediate=mxfp4_intermediate,
         )
+    if per_slot_out is not None:
+        raise NotImplementedError(f"MXMOE GEMM2 {kernelName2!r} has no per-slot output")
     if bias2 is not None:
         raise ValueError(f"MXMOE GEMM2 {kernelName2!r} does not support bias")
     out = _mxfp4_a4w4_stage2(
@@ -798,3 +821,189 @@ def _make_mxfp4_metadata(
         stage2_has_bias=has_stage2_bias and is_layout_gemm2,
         **(route_bucket_metadata or {}),
     )
+
+
+def _mxmoe_opus_cfg_unsupported(
+    p1: dict,
+    kernel_name2: str,
+    cfg: dict,
+    *,
+    gfx: str,
+    model_dim: int,
+    inter_dim: int,
+    expert: int,
+    topk: int,
+    dtype: torch.dtype,
+    q_dtype_a: torch.dtype,
+    q_dtype_w: torch.dtype,
+    q_type: QuantType,
+    use_g1u1: bool,
+    doweight_stage1: bool,
+    gate_mode: GateMode,
+    hidden_pad: int,
+    intermediate_pad: int,
+    is_ep: bool,
+    has_stage2_bias: bool,
+    q_dtype_a2: torch.dtype | None,
+    input_dtype: torch.dtype | None,
+    has_stage2_scatter: bool,
+    has_num_local_tokens: bool,
+) -> str:
+    """Static common contract for the explicit MXMOE -> OPUS selection."""
+    if (p1["a_dtype"], p1["out_dtype"]) != ("fp8", "fp8"):
+        return "GEMM1 requires A8W4 and FP8out"
+    if dtype != dtypes.bf16 or q_dtype_a != dtypes.fp8:
+        return "requires BF16 final output and explicit FP8 activation precision"
+    if q_dtype_w != dtypes.fp4x2 or q_type != QuantType.per_1x32:
+        return "requires per-1x32 MXFP4 weights"
+    if not use_g1u1 or gate_mode != GateMode.INTERLEAVE or doweight_stage1:
+        return "requires G1U1, INTERLEAVE W1 and doweight_stage1=False"
+    if hidden_pad or intermediate_pad:
+        return "hidden/intermediate padding is not supported"
+    if has_stage2_scatter or has_num_local_tokens:
+        return "stage2_scatter/num_local_tokens is not supported"
+    if not aiter.is_mxfp4_moe_shape_supported(expert, model_dim, inter_dim, topk):
+        return "generated MXFP4 auxiliary shape is not registered"
+    if q_dtype_a2 not in (None, dtypes.fp8):
+        return "requires FP8 intermediate precision"
+    if input_dtype not in (None, dtypes.bf16, dtypes.fp8):
+        return "requires raw BF16 or prequantized FP8 input"
+    if p1["inline_quant"] and input_dtype == dtypes.fp8:
+        return "inline GEMM1 reads BF16 and cannot accept FP8 input"
+    supported, reason = _opus_a8w4.cfg_is_supported(
+        kernel_name2,
+        cfg=cfg,
+        gfx=gfx,
+        block_m=cfg.get("block_m", BLOCK_SIZE_M),
+        is_ep=is_ep,
+        has_stage2_bias=has_stage2_bias,
+    )
+    if not supported:
+        return reason
+    launch = _opus_a8w4.parse_stage2_config(cfg, cfg.get("block_m", BLOCK_SIZE_M))
+    if p1["BM"] != launch.sort_block_m:
+        return f"GEMM1 BM={p1['BM']} requires OPUS SBM={p1['BM']}"
+    if inter_dim < 256 or inter_dim % 128:
+        return "OPUS requires inter_dim >= 256 and divisible by 128"
+    if model_dim % launch.instance.block_n:
+        return f"model_dim must be divisible by OPUS block_n={launch.instance.block_n}"
+    from aiter.ops.flydsl.mxfp4_gemm1_kernels import _assert_supported
+
+    try:
+        _assert_supported(
+            D_HIDDEN=model_dim,
+            D_INTER=inter_dim,
+            BM=p1["BM"],
+            BN=p1["BN"],
+            BK=p1["BK"],
+            use_nt=p1["use_nt"],
+            inline_quant=p1["inline_quant"],
+            prefetch_hidden=p1["prefetch_hidden"],
+            a_dtype=p1["a_dtype"],
+            out_dtype=p1["out_dtype"],
+            act=p1["act"],
+            num_waves=p1["num_waves"],
+            k_wave=p1["k_wave"],
+            native_scale_layout=False,
+        )
+    except NotImplementedError as exc:
+        return str(exc)
+    if p1["splitk"]:
+        return "split-K GEMM1 is not supported"
+    return ""
+
+
+def _is_mxmoe_opus_metadata(metadata: MOEMetadata) -> bool:
+    return (
+        getattr(metadata.stage1, "func", metadata.stage1) is _mxfp4_a4w4_stage1_fw
+        and getattr(metadata.stage2, "func", metadata.stage2)
+        is _opus_a8w4.opus_a8w4_stage2_wrapper
+    )
+
+
+def _mxmoe_opus_call_unsupported(
+    metadata: MOEMetadata,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    a1_scale: torch.Tensor | None,
+    topk_ids: torch.Tensor,
+    *,
+    block_size_M: int | None,
+) -> str:
+    """Check tensor preparation and the actual sort before each public call."""
+    if block_size_M is not None and int(block_size_M) != int(metadata.block_m):
+        return (
+            f"block_size_M={block_size_M} differs from configured "
+            f"BM/SBM={metadata.block_m}"
+        )
+    if not (getattr(w1, "is_shuffled", False) and getattr(w2, "is_shuffled", False)):
+        return "both weights must be marked is_shuffled=True"
+    if w1.dtype != dtypes.fp4x2 or w2.dtype != dtypes.fp4x2:
+        return "both weights must retain packed MXFP4 dtype"
+    tensors = [hidden_states, w1, w2, w1_scale, w2_scale, topk_ids]
+    if w1_scale is None or w2_scale is None:
+        return "both weights require E8M0 scales"
+    if any(
+        scale.dtype not in (torch.uint8, dtypes.fp8_e8m0)
+        for scale in (w1_scale, w2_scale)
+    ):
+        return "weight scales require one-byte E8M0 storage"
+    experts, hidden, inter = w1.shape[0], w2.shape[1], w2.shape[-1] * 2
+    if hidden_states.shape[1] != hidden or w1.shape[-1] * 2 != hidden:
+        return "activation and packed W1 dimensions do not match model_dim"
+    if w1_scale.numel() < experts * 2 * inter * _padded_scale_cols(hidden):
+        return "W1 scales are smaller than the padded preshuffle stride"
+    if (
+        w2_scale.dim() != 2
+        or w2_scale.shape[0] != experts * hidden
+        or w2_scale.shape[1] != _padded_scale_cols(inter)
+    ):
+        return (
+            "W2 scales require contiguous [expert * model_dim, padded group32] storage"
+        )
+    if any(not tensor.is_contiguous() for tensor in tensors):
+        return "weights, scales, activation and routing must be contiguous"
+    if len({tensor.device for tensor in tensors}) != 1:
+        return "cross-device tensors"
+    if hidden_states.dtype == dtypes.fp8:
+        if a1_scale is None:
+            raise ValueError(
+                "MXFP8 input requires original per-token E8M0 activation scales"
+            )
+        expected = (hidden_states.shape[0], hidden_states.shape[1] // 32)
+        if tuple(a1_scale.shape) != expected or a1_scale.dtype not in (
+            torch.uint8,
+            dtypes.fp8_e8m0,
+        ):
+            raise ValueError(
+                f"MXFP8 input requires per-token group32 E8M0 scales of shape {expected}"
+            )
+        if not a1_scale.is_contiguous() or a1_scale.device != hidden_states.device:
+            raise ValueError(
+                "MXFP8 activation scales must be contiguous and on the input device"
+            )
+    M, topk = topk_ids.shape
+    generated_sort = not moev2_sort._aux_uses_opus(
+        metadata.output_aux, metadata.block_m, M * topk, w1.shape[0]
+    ) and moev2_sort._MOE_SORT_BACKEND not in ("opus", "ck")
+    if generated_sort and not moev2_sort._mxfp4_aux_instance_supported(
+        w1.shape[0],
+        topk,
+        w2.shape[1],
+        int(metadata.block_m),
+        not stage2_uses_route_reduce(metadata.stage2),
+    ):
+        raise _MissingMxfp4MoeAuxInstances(
+            [
+                (
+                    w1.shape[0],
+                    topk,
+                    w2.shape[1],
+                    not stage2_uses_route_reduce(metadata.stage2),
+                )
+            ]
+        )
+    return ""

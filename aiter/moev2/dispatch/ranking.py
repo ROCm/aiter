@@ -29,6 +29,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
 from ..problem import FrozenMap
 from ..segments.base import Segment
@@ -37,8 +38,10 @@ from ..segments.ck_tile import (
     cktile_relu2,
     cktile_split_k,
     flydsl_mxfp4,
+    fp8_gate_up_unsupported,
 )
 from ..segments.defaults import BLOCK_SIZE_M
+from ..segments.whole_graph import flydsl_clamps_by_default
 from . import overrides
 from .ops import Op
 
@@ -143,6 +146,15 @@ def _fmoe_1stage(p) -> bool:
     return _fmoe_1stage_key(p) in fmoe_1stage_keys(p.arch)
 
 
+def _swiglu_other_clamp(p) -> bool:
+    """A Swiglu clamp other than the 7.0 CK, CK-Tile and ASM build in (a finite limit,
+    or none: inf)."""
+    return (
+        p.activation.kind == "swiglu"
+        and p.activation.swiglu_limit != SWIGLU_DEFAULT_LIMIT
+    )
+
+
 def _inter_dim_128(p) -> bool:
     return p.shape.inter_dim % 128 == 0
 
@@ -199,6 +211,9 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
+    "fp8_gate_up_unsupported": fp8_gate_up_unsupported,
+    "flydsl_clamps_by_default": flydsl_clamps_by_default,
+    "swiglu_other_clamp": _swiglu_other_clamp,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}
@@ -331,8 +346,15 @@ class When:
     text: str
     order: tuple = ()  # the names in `domains`, as written
 
-    def holds(self, p) -> bool:
-        return all(_when_value(name, p) in self.domains[name] for name in self.order)
+    def holds(self, p, given=None) -> bool:
+        """`given`: values to take for some names instead of `p`'s (0/1 for a
+        predicate)."""
+        given = given or {}
+        return all(
+            (given[name] if name in given else _when_value(name, p))
+            in self.domains[name]
+            for name in self.order
+        )
 
     def disjoint(self, other) -> bool:
         return any(
@@ -401,14 +423,22 @@ class Region:
     # of this region are declined back to it.
     legacy: str | None = None
     # The legacy branch also needs `cfg is None`: with a tuned row kept under
-    # AITER_BYPASS_TUNE_CONFIG it falls through to the next branch, so the problem is
-    # declined.
+    # AITER_BYPASS_TUNE_CONFIG it falls through to the next branch, the region that
+    # holds with this region's one predicate false.
     untuned_only: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "prefer", _structures(self.prefer))
         if (self.legacy is None) == (not self.prefer):
             raise ValueError(f"region [{self.when}]: give either prefer or legacy")
+        if self.untuned_only and not (
+            len(self.when.order) == 1
+            and self.when.order[0] in PREDICATES
+            and self.when.domains[self.when.order[0]].values == frozenset({1})
+        ):
+            raise ValueError(
+                f"region [{self.when}]: untuned_only needs one predicate, tested True"
+            )
 
 
 @dataclass(frozen=True)
@@ -436,19 +466,21 @@ class Entry:
         """`(label, structures, legacy)` of the region `p` falls in.
 
         `otherwise` when no region holds (empty structures if the entry has none).
-        `tuned_row`: a tuned row is kept although AITER_BYPASS_TUNE_CONFIG ignores it.
+        `tuned_row`: a tuned row is kept although AITER_BYPASS_TUNE_CONFIG ignores it;
+        an `untuned_only` region then passes the problem on to the region that holds
+        with its predicate false.
         """
         hits = [r for r in self.regions if r.when.holds(p)]
+        if tuned_row and len(hits) == 1 and hits[0].untuned_only:
+            skipped = dict.fromkeys(hits[0].when.order, 0)
+            hits = [r for r in self.regions if r.when.holds(p, skipped)]
         if len(hits) > 1:
             raise RuntimeError(
                 f"{self.name}: overlapping regions {[str(r.when) for r in hits]}"
             )
         if hits:
             r = hits[0]
-            label = f"{self.name}[{r.when}]"
-            if tuned_row and r.untuned_only:
-                return label, (), "the next branch (a tuned row is bypassed)"
-            return label, r.prefer, r.legacy
+            return f"{self.name}[{r.when}]", r.prefer, r.legacy
         return f"{self.name}[otherwise]", self.otherwise, None
 
 
@@ -488,8 +520,9 @@ def best(problem, plans, table=None, tuned_row=False):
 
 
 def rankable(plans):
-    """The plans the ranking chooses among: whole-graph plans have reach "tuned"."""
-    return [plan for plan in plans if len(plan) > 1]
+    """The plans the ranking chooses among: a whole-graph plan only of a ranked
+    segment."""
+    return [plan for plan in plans if len(plan) > 1 or plan[0].reach == "ranked"]
 
 
 def _shape_free(segment) -> bool:

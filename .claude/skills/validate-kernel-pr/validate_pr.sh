@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # S1 validate-kernel-pr -- deterministic validation layer for kernel PRs.
 #
-# Produces validation_report.json: the evidence base every review finding must hang on.
+# Produces validation_report.json: execution evidence a reviewer can cite for this exact head.
 # Design rules it enforces (each learned from a real failure mode):
 #   * isolation is REPORTED, never assumed  -- no docker here, so: worktree + private caches
 #   * arch coverage is REPORTED, never implied -- a gfx950 box cannot validate a gfx942 claim
@@ -3070,7 +3070,7 @@ if control_note:
     if control_ratio is not None:
         stage["control_ratio"] = control_ratio
 # median_ratio is omitted, never nulled, when there is no measurement: report_schema.json
-# types it as a number, and a null would fail validation at review-pr's identity gate --
+# types it as a number, and a null would fail schema validation --
 # turning "we could not measure" into "this report is malformed".
 # A stage the control gate rejected must not carry the numbers it rejected. Publishing a
 # median_ratio and a regressed_rows list beside `status: skip` reads as a regression that
