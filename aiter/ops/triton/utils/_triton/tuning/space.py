@@ -32,6 +32,10 @@ SEARCH_SPACE = {
     "kernel_type": ["bandwidth_bound", "compute_bound"],
     # gfx1250 gluon gemm_a16w16 compute_bound epilogue: 0 LDS + TDM store, 1 register store, 2 coalesced register store
     "REGISTER_STORE": [0, 1, 2],
+    # gfx1250 gluon gemm_a16w16: back-to-back WMMA issue, TDM store of C (bandwidth_bound), sliced K (compute_bound)
+    "B2B_WMMA": [0, 1],
+    "TDM_STORE": [0, 1],
+    "SLICED_K": [0, 1],
     "num_ctas": [1, 2, 4, 8, 16],
     "CTAS_M": [1, 2, 4],
     "CTAS_N": [1, 2, 4],
