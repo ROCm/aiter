@@ -410,10 +410,12 @@ def _body(
         sgw = [fx.Int32(w1s_c[i]) for i in range(GW)]
         suw = [fx.Int32(w1s_c[GW + i]) for i in range(GW)]
         hs_all, amaxes = [], []
+        # raise wave priority over phase A's MFMA loop (no fx wrapper for s_setprio); reset to 0 after it
         rocdl.s_setprio(1)
         for ks in range_constexpr(KS1):
             si = c * KS1 + ks
             if ks:
+                # scheduling fence (no fx equivalent): keep each K step's prefetch issue in program order
                 rocdl.sched_barrier(0)
             issue1(si + PD1)
             if si + PD1 >= len(steps1):
@@ -462,6 +464,8 @@ def _body(
             amaxes.append(amax)
 
         def _swap(fn, x, y):
+            # gfx950 v_permlane16/32_swap: exchange values between lane halves in one instruction, with no
+            # LDS round trip; fx has no wrapper, so the raw rocdl op and its {i32, i32} result are unpacked here
             pr = fn(
                 ir.Type.parse("!llvm.struct<(i32, i32)>"),
                 _raw(x.bitcast(fx.Int32)),
@@ -526,6 +530,7 @@ def _body(
         hb = h_base(c)
         for k2 in range_constexpr(KS2):
             si = c * KS2 + k2
+            # scheduling fence (no fx equivalent): keep each K step's prefetch issue in program order
             rocdl.sched_barrier(0)
             issue2(si + PD2)
             bys, sbk = q2.pop(si)

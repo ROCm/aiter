@@ -382,6 +382,8 @@ def _fused_body(
     CH2 = (TILE_I // 32) * 64 * 16
 
     def _wl(rsrc, vb, imm):
+        # raw buffer load: the byte offset is split into a per-lane voffset and a compile-time immediate,
+        # which buf_copy_load (one offset operand) does not expose; one b128 load per call
         v = rocdl.raw_ptr_buffer_load(
             v4i32, _raw(rsrc), _raw(vb + fx.Int32(imm)), _raw(fx.Int32(0)), 0
         )

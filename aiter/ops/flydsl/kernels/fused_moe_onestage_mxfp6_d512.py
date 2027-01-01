@@ -845,7 +845,7 @@ def compile_mx6(*, BM, D, INTER, NE, TILE_I):
         lane = tx % 64
         wave = rocdl.readfirstlane(T.i32, tx // 64)
         bound = _global_i32_at(arg_cumsum, fx.Int32(0)) // fx.Int32(BM)
-        # persistent: workgroup p takes blocks p, p + P, ... (P = grid, a multiple of 8, so a block keeps its XCD)
+        # persistent: workgroup p takes blocks p, p + P, ... (P = grid; a multiple of 8, so a block keeps its XCD, unless there are fewer blocks than CUs)
         P = fx.Int32(gpu.grid_dim.x)
         bx0 = bx
         n_it = (bound - bx0 + P - fx.Int32(1)) // P

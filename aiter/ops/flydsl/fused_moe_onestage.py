@@ -153,7 +153,7 @@ def flydsl_fused_moe_onestage(
     """The routed-expert sum of one MoE layer.
 
     Args:
-        hidden_states: contiguous bf16 [T, D], T < 2^22.
+        hidden_states: contiguous bf16 [T, D], T < max_tokens(D) (2^22 at D 256, 2^21 at D 512).
         weights: from prepare_fused_moe_onestage_weights, on the hidden_states device.
         topk_weight: float [T, topk] routing weights (cast to fp32).
         topk_ids: integer [T, topk] expert ids in [0, E) (cast to int32); routes outside it are dropped.
