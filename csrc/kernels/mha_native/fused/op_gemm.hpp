@@ -79,15 +79,19 @@ __device__ __forceinline__ int lds_elem_offset(int j, int d) {
          + (d % 32) + (d / 32) * 2304;
 }
 
-// V LDS element offset (padded layout, single-buffer relative).
+// V LDS element offset (involutive Gray-code F2 XOR-swizzled layout, single-buffer relative).
 // READER side of the layout store_v_to_lds() WRITES: n = seqlen_k (only n%32
-// matters within a 32-row sub-tile), d = headdim. The 72 = kPaddedRowStride
-// padding again spreads ds_reads across banks. bf16-element offset.
-// Verified in Phase 1 K5/K6:
-//   k = n % 32; offset(n,d) = (k/8)*576 + (d/8)*72 + (d%8)*8 + (k%8)
+// matters within a 32-row sub-tile), d = headdim (0..63).
+// Swizzling bit 1 of d_sub by (d_grp ^ (d_grp >> 1)) & 1 over 4096B (zero padding)
+// keeps 2x ds_write2_b32 intact, eliminates V ds_read_b128 conflicts on CDNA3/CDNA4
+// and store_v_to_lds write conflicts on CDNA3, and removes the 12B scratch spill.
+// Returns a bf16-element offset; callers multiply by 2 for bytes.
 __device__ __forceinline__ int v_lds_elem_offset(int n, int d) {
-    int k = n % 32;
-    return (k / 8) * 576 + (d / 8) * 72 + (d % 8) * 8 + (k % 8);
+    int k = n & 31;
+    int d_grp = d >> 3;
+    int swz = ((d_grp ^ (d_grp >> 1)) & 1) << 1;
+    int d_sub_swz = (d & 7) ^ swz;
+    return (k >> 3) * 512 + d_grp * 64 + d_sub_swz * 8 + (k & 7);
 }
 
 // Convert float to bf16 by TRUNCATION (drop low 16 bits; no rounding). Matches
