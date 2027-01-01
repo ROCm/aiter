@@ -384,7 +384,7 @@ __device__ void moe_fused_gate_impl(void* input,
             for(int i = 1; i < num_fused_shared_experts; ++i)
             {
                 ++last_idx;
-                ++expert_offset;
+                expert_offset         = (expert_offset + 1) % num_fused_shared_experts;
                 indices_ptr[last_idx] = static_cast<int32_t>(params.NUM_EXPERTS + expert_offset);
                 output_ptr[last_idx]  = 1.0 / routed_scaling_factor;
             }
