@@ -3,6 +3,7 @@ import math
 
 from jinja2 import Template
 
+from csrc.cpp_itfs.pa.pa_checks import check_head_size
 from csrc.cpp_itfs.utils import AITER_CORE_DIR, compile_template_op, str_to_bool
 
 MD_NAME = "pa_v1"
@@ -32,6 +33,7 @@ def compile(
             f"paged_attention_v1: GQA ratio {gqa_ratio} is not supported; "
             "ratios above 16 must be a multiple of ceil(ratio / 16)"
         )
+    check_head_size("paged_attention_v1", head_size, kv_dtype)
     return compile_template_op(
         src_template,
         MD_NAME,
