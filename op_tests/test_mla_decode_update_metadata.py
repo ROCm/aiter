@@ -235,11 +235,6 @@ def test_decode_update_matches_fresh_plan(monkeypatch, d, n, msq, reject, planne
         assert _cos_diff(o, o_ref) < 3e-2, tag
     else:
         assertAllclose(o, o_ref, msg=f"{tag} O update vs torch")
-    if s.asm_kernel and "qh32_qseqlen1_gqaratio32_lse_ps" in s.asm_kernel:
-        pytest.xfail(
-            "this gfx950 kernel leaves the final LSE of a request whose work is "
-            "not split unwritten, with fresh metadata too (main as well)"
-        )
     assertAllclose(lse, lse_fresh, msg=f"{tag} LSE update vs fresh plan")
     assertAllclose(lse, lse_ref, msg=f"{tag} LSE update vs torch")
 
