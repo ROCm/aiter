@@ -464,6 +464,13 @@ def moe_gemm_a16w4(
     else:
         config = get_kernel_config_triton(M, N, K, routing_data)
 
+    if expert_map is not None:
+        # Expert parallelism: the grid covers the tiles of all experts, but only the
+        # tiles of local experts do work (the rest exit early), and those tiles are
+        # contiguous. XCD swizzle gives each XCD a contiguous 1/NUM_XCDS of the tiles,
+        # so all real work would land on a few XCDs. Keep the default round-robin.
+        config = {**config, "xcd_swizzle": 1}
+
     if backend == "gluon":
         w_scales_kernel = w_scales.transpose(1, 2)
 
