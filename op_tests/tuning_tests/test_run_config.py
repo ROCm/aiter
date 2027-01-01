@@ -308,6 +308,8 @@ TUNER_FAMILIES = {
         "script": "csrc/ck_gemm_a8w8_bpreshuffle/gemm_a8w8_bpreshuffle_tune.py",
         "csv_pattern": "a8w8_bpreshuffle_tuned_gemm",
         "exclude_patterns": ["blockscale"],
+        # A full gfx950 device has ~3000 rows, most with a FlyDSL kernel to compile.
+        "timeout": 7200,
         "config_property": "AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE",
     },
     "a8w8_blockscale": {
