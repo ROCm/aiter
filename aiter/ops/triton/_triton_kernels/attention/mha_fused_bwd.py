@@ -143,6 +143,102 @@ def _bwd_preprocess(
     tl.store(delta_ptr + offs_delta, delta, mask=mask_m)
 
 
+_bwd_zero_dkdv_repr = make_kernel_repr(
+    "_bwd_zero_dkdv",
+    [
+        "BLOCK_N",
+        "BLOCK_D_MODEL",
+        "BLOCK_D_MODEL_POW2",
+        "IS_VARLEN",
+        "USE_INT64_STRIDES",
+    ],
+)
+
+
+@triton.jit(repr=_bwd_zero_dkdv_repr)
+def _bwd_zero_dkdv(
+    dk_ptr,
+    dv_ptr,
+    stride_dk_b_in,
+    stride_dk_h_in,
+    stride_dk_n_in,
+    stride_dk_k,
+    stride_dv_b_in,
+    stride_dv_h_in,
+    stride_dv_n_in,
+    stride_dv_k,
+    cu_seqlens_k,
+    max_seqlen_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D_MODEL: tl.constexpr,
+    BLOCK_D_MODEL_POW2: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    USE_INT64_STRIDES: tl.constexpr,
+):
+    if USE_INT64_STRIDES:
+        stride_dk_b = tl.cast(stride_dk_b_in, tl.int64)
+        stride_dk_h = tl.cast(stride_dk_h_in, tl.int64)
+        stride_dk_n = tl.cast(stride_dk_n_in, tl.int64)
+        stride_dv_b = tl.cast(stride_dv_b_in, tl.int64)
+        stride_dv_h = tl.cast(stride_dv_h_in, tl.int64)
+        stride_dv_n = tl.cast(stride_dv_n_in, tl.int64)
+    else:
+        stride_dk_b = stride_dk_b_in
+        stride_dk_h = stride_dk_h_in
+        stride_dk_n = stride_dk_n_in
+        stride_dv_b = stride_dv_b_in
+        stride_dv_h = stride_dv_h_in
+        stride_dv_n = stride_dv_n_in
+
+    pid_n = tl.program_id(0)
+    bid = tl.program_id(1)
+    hid = tl.program_id(2)
+
+    if IS_VARLEN:
+        k_start = tl.load(cu_seqlens_k + bid)
+        k_end = tl.load(cu_seqlens_k + bid + 1)
+        seqlen_k = k_end - k_start
+    else:
+        k_start = 0
+        seqlen_k = max_seqlen_k
+
+    start_n = pid_n * BLOCK_N
+    if start_n >= seqlen_k:
+        return
+
+    offs_n = start_n + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_D_MODEL_POW2)
+    mask = offs_n[:, None] < seqlen_k
+    PADDED_HEAD: tl.constexpr = BLOCK_D_MODEL != BLOCK_D_MODEL_POW2
+    if PADDED_HEAD:
+        mask &= offs_k[None, :] < BLOCK_D_MODEL
+
+    offs_dk = (
+        bid * stride_dk_b
+        + hid * stride_dk_h
+        + k_start * stride_dk_n
+        + offs_n[:, None] * stride_dk_n
+        + offs_k[None, :] * stride_dk_k
+    )
+    offs_dv = (
+        bid * stride_dv_b
+        + hid * stride_dv_h
+        + k_start * stride_dv_n
+        + offs_n[:, None] * stride_dv_n
+        + offs_k[None, :] * stride_dv_k
+    )
+    tl.store(
+        dk_ptr + offs_dk,
+        tl.zeros([BLOCK_N, BLOCK_D_MODEL_POW2], dtype=dk_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        dv_ptr + offs_dv,
+        tl.zeros([BLOCK_N, BLOCK_D_MODEL_POW2], dtype=dv_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
 @triton.jit
 def _bwd_dkdvdq_inner(
     dk,
