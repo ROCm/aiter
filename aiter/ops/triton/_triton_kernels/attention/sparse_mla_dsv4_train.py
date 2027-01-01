@@ -87,7 +87,7 @@ def _sparse_mla_fwd_kernel(
             other=0.0,
         )
 
-        scores = tl.dot(q, tl.trans(kv)) * scale
+        scores = tl.dot(q, tl.trans(kv), input_precision="ieee") * scale
         scores = tl.where(head_mask[:, None] & valid[None, :], scores, float("-inf"))
 
         m_block = tl.max(scores, axis=1)
@@ -99,7 +99,7 @@ def _sparse_mla_fwd_kernel(
         p = tl.where(head_mask[:, None] & valid[None, :], p, 0.0)
         l_new = l_i * alpha + tl.sum(p, axis=1)
 
-        acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv)
+        acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv, input_precision="ieee")
         m_i = m_new
         l_i = l_new
 
@@ -231,15 +231,15 @@ def _bwd_dq_store_dp_kernel(
             other=0.0,
         )
 
-        scores = tl.dot(q, tl.trans(kv))
+        scores = tl.dot(q, tl.trans(kv), input_precision="ieee")
         p = tl.exp2(scores * scale_log2e - lse_log2[:, None])
         p = tl.where(h_mask[:, None] & valid[None, :], p, 0.0)
 
-        dp_val = tl.dot(do, tl.trans(kv))
+        dp_val = tl.dot(do, tl.trans(kv), input_precision="ieee")
         dp = p * (dp_val - delta[:, None]) * scale
         dp = tl.where(h_mask[:, None] & valid[None, :], dp, 0.0)
 
-        acc_dq += tl.dot(dp.to(kv.dtype), kv)
+        acc_dq += tl.dot(dp.to(kv.dtype), kv, input_precision="ieee")
 
         # Store P and dP for kernel 2, in the dtype of its dots
         p_base = tok_idx * p_stride_t + h_offsets[:, None] * p_stride_h + k_pos[None, :]
@@ -363,7 +363,9 @@ def _bwd_dkv_interm_kernel(
             dp = tl.load(dp_buf_ptr + p_base, mask=p_mask, other=0.0)
 
             # interm += dP^T @ Q + P^T @ dO  [BLOCK_K, BLOCK_D]
-            acc_interm += tl.dot(tl.trans(dp), q) + tl.dot(tl.trans(p), do)
+            acc_interm += tl.dot(tl.trans(dp), q, input_precision="ieee") + tl.dot(
+                tl.trans(p), do, input_precision="ieee"
+            )
 
         interm_base = (
             tok_idx * interm_stride_t
