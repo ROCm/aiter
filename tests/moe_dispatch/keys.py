@@ -444,8 +444,8 @@ def call_only_keys(arch_fp8, table=None):
     with the activations of every format quantized to fp4, or to fp8 under
     AITER_FORCE_A8W4 (`policy.resolve_activation_dtype`), each g1u1 one also g1u0,
     gate and up interleaved for g1u1 (legacy raises for separated ones there), times
-    `GRID_SHAPES` (and
-    `MXFP4_SHAPES` for per_1x32), `CALL_ONLY_M`, in the `base` and `ep` variants."""
+    `GRID_SHAPES` (and `MXFP4_SHAPES` for per_1x32), `CALL_ONLY_M`, in the `base` and
+    `ep` variants."""
     from aiter import QuantType
     from aiter.ops.flydsl.moe_common import GateMode
 
