@@ -522,12 +522,23 @@ def _eager_args(schema, sig) -> EagerArgs | None:
 def direct_eager_custom_op(name: str, mutates_args=()):
     """``torch.library.custom_op`` for a Python body that plain eager calls run
     without the dispatch, under the rule and with the profiler event of
-    ``torch_compile_guard(direct_eager=True)``."""
+    ``torch_compile_guard(direct_eager=True)``.
+
+    For mutable ops (non-empty ``mutates_args``), the direct path mirrors
+    ``CustomOpDef``'s ``ADInplaceOrView`` version bump on mutated tensor
+    arguments so autograd's saved-tensor mutation detection still fires."""
 
     def decorator(func):
         op = _torch.library.custom_op(name, mutates_args=mutates_args)(func)
-        eager = _eager_args(op._opoverload._schema, inspect.signature(func))
+        schema = op._opoverload._schema
+        eager = _eager_args(schema, inspect.signature(func))
         bind = None if eager is None else eager.bind
+        mutated_at = tuple(
+            i
+            for i, arg in enumerate(schema.arguments)
+            if arg.alias_info is not None and arg.alias_info.is_write
+        )
+        inc_version = _torch._C._increment_version if mutated_at else None
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
@@ -542,6 +553,12 @@ def direct_eager_custom_op(name: str, mutates_args=()):
                     call = False
                 if call:
                     body_args, body_kwargs, values = call
+                    if inc_version is not None:
+                        mutated = [
+                            v for i in mutated_at if (v := values[i]) is not None
+                        ]
+                        if mutated:
+                            inc_version(mutated)
                     if not _torch.autograd._profiler_enabled():
                         return func(*body_args, **body_kwargs)
                     with _op_scope(eager.name, values):
