@@ -2515,6 +2515,45 @@ class TestPowerTableSeparation(unittest.TestCase):
                 power_rows(AITER_CONFIGS, [blank, zero], "tuned_demo", None)
             self.assertEqual(list(pd.read_csv(blank)["kernel"]), ["capped"])
 
+    def test_power_rows_with_different_tags_each_replace_their_shipped_row(self):
+        """The overlay replaces a shipped row by a power row of the same _tag. With one
+        of two labels dropped as a duplicate, the shipped row of that label would stay
+        ahead of the power row, and a lookup would read it."""
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.jit.core import AITER_CONFIG, AITER_CONFIGS
+        from aiter.utility.power_configs import _overlay_power_tables
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                AITER_CONFIG, "_shape_dedup_keys", return_value=["M", "_tag"]
+            ),
+            mock.patch("tempfile.gettempdir", return_value=tmp),
+        ):
+            latency_file, power_file = f"{tmp}/latency.csv", f"{tmp}/tuned_demo.csv"
+            shipped = {"M": 1, "kernel": "shipped", "_tag": "fused_expert"}
+            pd.DataFrame([shipped]).to_csv(latency_file, index=False)
+            power = {"M": 1, "us": 1.0, "select": "power"}
+            pd.DataFrame(
+                [
+                    {
+                        **power,
+                        "kernel": "fused",
+                        "_tag": "fused_expert",
+                        "watts": 900.0,
+                    },
+                    {**power, "kernel": "frugal", "_tag": "", "watts": 100.0},
+                ]
+            ).to_csv(power_file, index=False)
+            merged_path = _overlay_power_tables(
+                AITER_CONFIGS, latency_file, [power_file], "tuned_demo", None
+            )
+            merged = pd.read_csv(merged_path, keep_default_na=False)
+        self.assertEqual(sorted(merged["kernel"]), ["frugal", "fused"])
+
     def test_mxfp4_power_tune_into_power_configs_writes_the_moev2_copy(self):
         import tempfile
 
