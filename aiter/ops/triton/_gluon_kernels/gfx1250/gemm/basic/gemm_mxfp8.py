@@ -8,15 +8,22 @@ from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
 from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
+    cga_bases,
+    cga_bcast,
+    cga_drop_k,
+    cga_flat,
+    cga_swap,
     create_tdm_store_layout,
     depreshuffle_b,
     depreshuffle_scales,
     enable_b2b_wmma,
+    make_wmma_layout,
     scale_layout_shape,
     scale_shared_layout,
     store_c_tile,
     tdm_load_pair,
     tdm_load_quad,
+    wait_tiles,
 )
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -50,107 +57,6 @@ _PRESHUFFLE_GLUON_REPR_KEYS = [
     "SCALE_MODE",
     "B2B_WMMA",
 ]
-
-
-# --------------------------------------------------------------------------- #
-# CTA-cluster (CGA) layouts -- operand multicast
-# --------------------------------------------------------------------------- #
-# gfx1250 can launch a workgroup cluster of CTAS_M x CTAS_N CTAs and fan a single
-# TDM fetch out to every CTA in it. Which CTAs share a fetch is decided entirely
-# by layout: a cga_layout is a list of bases, one per CTA-id bit, where basis[d]
-# is that bit's stride along dim d in units of the PER-CTA shape. A basis entry
-# of 0 replicates the dimension across that bit -- and that replication is the
-# multicast.
-#
-# BLOCK_SIZE_M / BLOCK_SIZE_N are the CLUSTER tile, so the per-CTA tile (and
-# hence LDS and register pressure) is BLOCK_SIZE_M // CTAS_M by
-# BLOCK_SIZE_N // CTAS_N. Nothing in the index arithmetic changes: gl.arange
-# over a logical block shape hands each CTA its own shard, and TDM applies the
-# per-CTA offset from the destination's CGA layout. gl.program_id(0) is the
-# CLUSTER id -- every CTA of a cluster sees the same value -- so the grid counts
-# clusters and triton scales it by num_ctas at launch.
-#
-#   CTAS_M x CTAS_N = 2 x 2  ->  cga_c = [[1, 0], [0, 1]]  (bit0 -> M, bit1 -> N)
-#     A is (M, K), K never split  ->  [[1, 0], [0, 0]]  broadcast over the N bit
-#     B is (K, N), K never split  ->  [[0, 0], [0, 1]]  broadcast over the M bit
-#
-# so at 2x2 each operand tile is fetched once per cluster and multicast to the
-# two CTAs that want it -- half the operand request traffic of four independent
-# CTAs, at unchanged per-CTA LDS.
-
-
-@gluon.constexpr_function
-def cga_bases(ctas_m, ctas_n):
-    """Pure-python ``make_cga_layout([m, n], [m, n], [0, 1])``.
-
-    Deliberately not a call into libtriton's ``make_cga_layout``: gluon's
-    dependency walker inspects the globals of every function a kernel body
-    references and rejects nanobind builtins outright ("Unsupported function
-    referenced"), so even a constexpr_function wrapper around it cannot be used
-    from inside a kernel. Equivalence is asserted in the op test.
-    """
-    bases = []
-    for dim, ctas in ((0, ctas_m), (1, ctas_n)):
-        bit = 1
-        while bit < ctas:
-            basis = [0, 0]
-            basis[dim] = bit
-            bases.append(basis)
-            bit *= 2
-    return bases
-
-
-@gluon.constexpr_function
-def cga_drop_k(cga, operand_index):
-    """Zero the K dim of a rank-2 CGA, mirroring ``DotOperandLayout.cga_layout``.
-
-    Zeroing is what turns the other CTA axis into a broadcast: the M-major
-    operand stops depending on the N-CTA bit, and vice versa.
-    """
-    if not cga:
-        return []
-    k_dim = 1 if operand_index == 0 else 0
-    return [[0 if d == k_dim else b[d] for d in range(2)] for b in cga]
-
-
-@gluon.constexpr_function
-def cga_swap(cga):
-    """Transpose a rank-2 CGA, for a tensor whose storage swaps the two dims."""
-    return [[b[1], b[0]] for b in cga]
-
-
-@gluon.constexpr_function
-def cga_bcast(cga):
-    """All-broadcast CGA with the same CTA-bit count: every CTA holds everything.
-
-    For a buffer small enough that replication is free this beats sharding: the
-    fill is still one multicast fetch, and the reader's index arithmetic stays
-    cluster-relative. A *sharded* memdesc read with a replicated index is
-    rejected outright -- "AMDGPU does not support cross-CTA shared memory
-    transfers" -- which is exactly what a flat gather over a sharded slab is.
-    """
-    return [[0 for _ in b] for b in cga]
-
-
-@gluon.constexpr_function
-def cga_flat(cga):
-    """Project a rank-2 dim0-major CGA onto its flattened rank-1 view.
-
-    Basis strides are in units of the per-CTA block, and flattening a
-    (rows, cols) tensor whose cols are never split just renames the row block as
-    the flat block, so the dim0 stride carries over verbatim. Collapsing it to 1
-    would make two CTA bits share a stride, which the compiler rejects with
-    "after removing broadcast bases the CGA encoding must be a permutation
-    matrix".
-    """
-    if not cga:
-        return []
-    return [[b[0]] for b in cga]
-
-
-@gluon.constexpr_function
-def make_wmma_layout(warp_bases, cga):
-    return gl.amd.AMDWMMALayout(3, True, warp_bases, [], [16, 16, 128], cga_layout=cga)
 
 
 @gluon.jit
@@ -610,7 +516,7 @@ def gemm_mxfp8_preshuffle_gfx1250(
     CGA_A_T: gl.constexpr = cga_swap(CGA_A)  # A-scale slab is stored (K, M)
     CGA_B_NM: gl.constexpr = cga_swap(CGA_B)  # preshuffled B is stored N-major
 
-    wmma_layout: gl.constexpr = make_wmma_layout(warp_bases, cga_c)
+    wmma_layout: gl.constexpr = make_wmma_layout(warp_bases, cga_c, 128)
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=wmma_layout, k_width=16
     )
@@ -845,12 +751,7 @@ def gemm_mxfp8_preshuffle_gfx1250(
         )
         num_loads += 1
 
-    # cluster.arrive/wait keep the CTAs of a cluster in step, so their fetches multicast.
-    if num_ctas > 1:
-        gl.amd.gfx1250.cluster.arrive()
-    gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE)
-    if num_ctas > 1:
-        gl.amd.gfx1250.cluster.wait()
+    wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
 
     for _ in tl.range(0, NUM_K_ITER - (NUM_BUFFERS - 1), loop_unroll_factor=UNROLL):
         cur_a, cur_b, cur_as, cur_bs = _read_tile(
@@ -915,11 +816,7 @@ def gemm_mxfp8_preshuffle_gfx1250(
             SHUFFLED_SCALES,
             TDM_FUSION,
         )
-        if num_ctas > 1:
-            gl.amd.gfx1250.cluster.arrive()
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE)
-        if num_ctas > 1:
-            gl.amd.gfx1250.cluster.wait()
+        wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
         num_loads += 1
         num_computes += 1
 
@@ -964,11 +861,7 @@ def gemm_mxfp8_preshuffle_gfx1250(
         acc = gl.amd.gfx1250.wmma_scaled(
             cur_a, cur_as, "e4m3", cur_b, cur_bs, "e4m3", acc
         )
-        if num_ctas > 1:
-            gl.amd.gfx1250.cluster.arrive()
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 3 - i) * TDM_OPS_PER_STAGE)
-        if num_ctas > 1:
-            gl.amd.gfx1250.cluster.wait()
+        wait_tiles((NUM_BUFFERS - 3 - i) * TDM_OPS_PER_STAGE, num_ctas)
         num_computes += 1
 
     cur_a, cur_b, cur_as, cur_bs = _read_tile(
