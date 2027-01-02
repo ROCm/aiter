@@ -181,9 +181,8 @@ def _get_config(
     N: int,
     K: int,
 ):
-    # On gfx1151 the mul_add epilogue needs a smaller tile than the plain GEMM.
-    # Other arches use the base GEMM-A16W16 family.
-    if arch_info.get_arch() == "gfx1151":
+    # These architectures have dedicated tiles for the mul_add epilogue.
+    if arch_info.get_arch() in ("gfx1151", "gfx1201"):
         return get_gemm_config("FUSED-GEMM-A16W16-MUL_ADD", M, N, K, backend="triton")
     config, is_tuned = get_gemm_config("GEMM-A16W16", M, N, K, backend="triton")
     config.pop("LOAD_B_NK", None)  # a mode of gemm_a16w16 only
