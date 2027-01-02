@@ -1,0 +1,34 @@
+{
+  "small_head_unaligned": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 64,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 4,
+    "num_stages": 1
+  },
+  "small_head_short_fp16": {
+    "BLOCK_M": 64,
+    "BLOCK_N": 32,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 4,
+    "num_stages": 1
+  },
+  "small_head_short_bf16": {
+    "BLOCK_M": 64,
+    "BLOCK_N": 32,
+    "waves_per_eu": 1,
+    "PRE_LOAD_V": false,
+    "num_warps": 4,
+    "num_stages": 1
+  },
+  "mid_head_bf16": {
+    "BLOCK_M": 64,
+    "BLOCK_N": 64,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 4,
+    "num_stages": 1
+  }
+}
