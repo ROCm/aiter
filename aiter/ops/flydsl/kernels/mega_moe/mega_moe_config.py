@@ -776,6 +776,17 @@ class Gemm2Knobs:
     # Small-input fused kernel: a rank that sends FP8 rows stores them with every lane, two rows a store, as it
     # does BF16 rows (False: one row a wave and store).
     wide_fp8: bool = False
+    # Small-input fused kernel: a CTA whose XCD slice has no GEMM2 unit left takes one from the back of the slice
+    # with the most unclaimed GEMM2 units (one claim word an XCD: its own CTAs count from the front, the others
+    # from the back), so a slower XCD does not hold the launch. The same units run: the outputs keep their bits.
+    # Rank-local (no cross-rank protocol); not with early_k, n_major 2, en_order bit 2 or sh_slice_w. A policy other
+    # than Gemm1Knobs.g2_steal's (the next unit from the front of the first other XCD's slice), on the same
+    # claim words: not with it.
+    g2_steal: bool = False
+    # Small-input fused kernel: an XCD claims the GEMM2 units of the m-tile its slice start cuts after its whole
+    # m-tiles (that m-tile's other part is the previous XCD's last GEMM1 work). Same units: the outputs keep their
+    # bits. Rank-local; not with early_k or Gemm1Knobs.g2_steal.
+    g2_cut_last: bool = False
     # Large-input fused kernel (with xcd_chunk): GEMM2 claims walk groups of this many m-blocks, all n-blocks of a
     # group before the next, instead of one n-block over every m-block.
     m_group: int = 0
@@ -1548,6 +1559,32 @@ def _tune_v41_flash_ep2_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     if bucket == 512:
         # Each of the 192 experts has about one m-tile, so no other tile rereads its weights: stream them.
         config = replace(config, gemm1_knobs=replace(config.gemm1_knobs, stream_w=True))
+    return config
+
+
+def _tune_v41_flash_ep2_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """A8W4 EP2 DeepSeek-V4.1-Flash small-input kernel: _tune_v41_flash_ep2_small plus the decode-row knobs measured
+    for A8W4 on gfx950 (served C64/C256 rows, 12-100 a rank). Rank-local knobs only; the A4W4 tune keeps its own.
+    Buckets <= 8 keep the base tune: bucket 8 (10 rows a rank) measured ~2% slower with these knobs. Buckets >= 128
+    keep it too: head_uniform alone had no measured effect at bucket 128.
+    """
+    if 16 <= bucket <= 64:
+        # Head pointers in SGPRs (head_uniform; rank-local, not a protocol knob).
+        config = replace(
+            config, gemm1_knobs=replace(config.gemm1_knobs, head_uniform=True)
+        )
+        # Decode rows (12-80 a rank, C64-C256): equal slices of the units finish up to ~20 us apart on the XCDs of a
+        # rank (which XCDs are slow differs between processes); the GEMM2 tail is balanced at run time instead.
+        # Rank-local, so ranks of one launch may differ; bucket 128 measured ~1.5-2.5 us slower with stealing.
+        # The GEMM2 units of the m-tile a slice's start cuts wait for the previous XCD's last GEMM1 work: claim
+        # them after the slice's whole m-tiles (g2_cut_last).
+        config = replace(
+            config,
+            gemm2_knobs=replace(config.gemm2_knobs, g2_steal=True, g2_cut_last=True),
+        )
+        # Fewer producer CTAs (32 of 96). Like the knobs above it is rank-local: each rank picks its config from its
+        # own rows, so ranks of one launch may run different buckets (the routes suite's uneven case covers that).
+        config = replace(config, gemm1=replace(config.gemm1, num_dispatch_cu=32))
     return config
 
 
@@ -3090,6 +3127,8 @@ def _layout_fused_config(
             config = _with_bucket_knobs(config, _V41_FLASH_EP4_SMALL_KNOBS.get(bucket))
     elif layout == V41_FLASH_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
+        if quant == "a8w4":
+            config = _tune_v41_flash_ep2_a8w4_small(config, bucket)
     elif layout == V4_PRO_EP4_LAYOUT:
         # EP4 / EP2 DeepSeek-V4-Pro take the V4.1-Flash tune of their width (its per-bucket table is V4.1-Flash's).
         config = _tune_v41_flash_ep4_small(config, bucket)

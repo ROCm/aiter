@@ -1310,8 +1310,9 @@ def test_borrowed_tune_layouts(name):
 
 # Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune; the large-input
 # launch-protocol knobs free_launch / early_counts / early_presend / source_plan, exact_chunks and wave_tasks;
-# bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables; the decode knobs): they enter
-# the table only when set, so a pinned digest changes only where a config sets one.
+# bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables; the decode knobs;
+# Gemm2Knobs.g2_steal and g2_cut_last with the EP2 V4.1-Flash A8W4 small-input tune): they enter the table
+# only when set, so a pinned digest changes only where a config sets one.
 _LATE_KNOBS = (
     "fast_gate",
     "order_tokens_sh",
@@ -1375,6 +1376,7 @@ _LATE_KNOBS = (
     "plan_tokens",
     "m_group_base",
     "unit128_trim",
+    "g2_cut_last",
 )
 
 
@@ -1898,7 +1900,7 @@ def test_ep2_routes_keep_their_own_payload():
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "423238167b9dc4aa00ac384acc75df354747c583be36f60669f2d2e131f55bbe"
+_EP2_FUSED_DIGEST = "a516b10fb0a04b96dd73c5a2bef9efb31d3526667be7762253e2c31bcee1b74b"
 
 
 def test_ep2_fused_configs_unchanged():

@@ -67,6 +67,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/cpp/test_pa_decode_gluon_aot.py" \
                 "tests/test_mega_moe_gfx1250_recipe.py" \
                 "tests/test_mega_moe_gfx950_route_plan.py" \
+                "tests/test_mega_moe_ep2_small_tune.py" \
                 "tests/test_mha_recipes.py" \
                 "tests/test_codegen_arch_order.py" \
                 "tests/test_flydsl_aot_cache.py" \
