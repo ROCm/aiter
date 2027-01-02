@@ -91,6 +91,7 @@ def activation_dtype(call):
         return call["quant_dtype_a"]
     quant_type = QuantType(call["quant_type"])
     w1 = call["w1"]
+    expert, _, inter_dim = get_inter_dim(w1.shape, call["w2"].shape)
     return resolve_activation_dtype(
         quant_remap.get(quant_type, quant_type),
         w1.dtype,
@@ -101,6 +102,8 @@ def activation_dtype(call):
         has_a1_scale=call["a1_scale"] is not None,
         gfx=get_gfx_runtime(),
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        expert=expert,
+        inter_dim=inter_dim,
     )
 
 

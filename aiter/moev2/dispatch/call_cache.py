@@ -62,7 +62,7 @@ from aiter import presorted_moe
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
 from ..policy import resolve_activation_dtype
-from ..shapes import get_padded_M
+from ..shapes import get_inter_dim, get_padded_M
 from . import overrides
 
 logger = logging.getLogger("aiter")
@@ -284,6 +284,8 @@ def _resolve_activation_dtype(
     has_a1_scale,
     gfx,
     interleave,
+    expert,
+    inter_dim,
 ):
     return resolve_activation_dtype(
         quant_type,
@@ -295,11 +297,16 @@ def _resolve_activation_dtype(
         has_a1_scale=has_a1_scale,
         gfx=gfx,
         gate_up_interleave=interleave,
+        expert=expert,
+        inter_dim=inter_dim,
     )
 
 
 def _activation_dtype(call, env):
     w1 = call["w1"]
+    # The policy keys some shapes on (expert, inter_dim); pass them as
+    # _fused_moe_impl does, or the memo answers differently from the call.
+    expert, _, inter_dim = get_inter_dim(w1.shape, call["w2"].shape)
     return _resolve_activation_dtype(
         env.activation,
         call["quant_type"],
@@ -311,6 +318,8 @@ def _activation_dtype(call, env):
         call["a1_scale"] is not None,
         get_gfx_runtime(),
         getattr(w1, "gate_up_interleave", None),
+        expert,
+        inter_dim,
     )
 
 

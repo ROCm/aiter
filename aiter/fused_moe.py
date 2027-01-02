@@ -67,6 +67,7 @@ from aiter.moev2.execute.output import (
     _validate_output_buffer_no_overlap,
 )
 from aiter.moev2.policy import (  # noqa: F401
+    _SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES,
     _SWIGLU_MXFP4_BF16_BOUND,
     _bound_split,
     _normalize_mxfp4_activation_params,
@@ -770,6 +771,8 @@ def _resolve_quant_dtypes(
     gate_mode,
     a1_scale,
     dtype,
+    expert,
+    inter_dim,
 ):
     """Pick the activation/weight quant dtypes for a 2-stage MoE launch.
 
@@ -777,6 +780,12 @@ def _resolve_quant_dtypes(
     output dtype and the remapped quant type. Shared by ``fused_moe_`` and
     ``fused_moe_router`` so both agree on the dtype that sizes the sorted
     buffers and keys the tuned config lookup.
+
+    ``expert`` / ``inter_dim`` are required, not optional: the activation dtype
+    depends on the shape for some Swiglu MXFP4 shapes
+    (``_SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES``), and a caller that left them out would
+    silently skip that rule. Pass the local expert count and the intermediate
+    size ``get_inter_dim`` returns, the same values the config lookup is keyed on.
 
     Returns:
         ``(dtype, quant_type, q_dtype_a, q_dtype_w)`` -- the resolved output
@@ -800,6 +809,8 @@ def _resolve_quant_dtypes(
         has_a1_scale=a1_scale is not None,
         gfx=get_gfx_runtime(),
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        expert=expert,
+        inter_dim=inter_dim,
     )
     return dtype, quant_type, q_dtype_a, q_dtype_w
 
@@ -1402,7 +1413,16 @@ def _fused_moe_impl(
             f" {gate_mode.value!r}"
         )
     dtype, quant_type, q_dtype_a, q_dtype_w = _resolve_quant_dtypes(
-        config_M, hidden_states, w1, quant_type, activation, gate_mode, a1_scale, dtype
+        config_M,
+        hidden_states,
+        w1,
+        quant_type,
+        activation,
+        gate_mode,
+        a1_scale,
+        dtype,
+        expert=E,
+        inter_dim=inter_dim,
     )
     if post_gemm2_rms_weight is not None:
         # route weights cannot be applied in stage1 or during scatter before normalization
@@ -2710,7 +2730,16 @@ def fused_moe_router_supported(
     M = hidden_states.shape[0]
     E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
     dtype, quant_type, q_dtype_a, q_dtype_w = _resolve_quant_dtypes(
-        M, hidden_states, w1, quant_type, activation, gate_mode, a1_scale, dtype
+        M,
+        hidden_states,
+        w1,
+        quant_type,
+        activation,
+        gate_mode,
+        a1_scale,
+        dtype,
+        expert=E,
+        inter_dim=inter_dim,
     )
     # dtype overrides hidden_states.dtype and sizes moe_buf, which the kernel
     # zero-fills as bf16.
@@ -2856,7 +2885,16 @@ def fused_moe_router(
     topk_total = topk + n_shared
 
     dtype, quant_type, q_dtype_a, q_dtype_w = _resolve_quant_dtypes(
-        M, hidden_states, w1, quant_type, activation, gate_mode, a1_scale, dtype
+        M,
+        hidden_states,
+        w1,
+        quant_type,
+        activation,
+        gate_mode,
+        a1_scale,
+        dtype,
+        expert=E,
+        inter_dim=inter_dim,
     )
 
     metadata = get_2stage_cfgs(
