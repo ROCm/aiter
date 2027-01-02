@@ -561,6 +561,37 @@ def test_sage(
     )
 
 
+@pytest.mark.parametrize(
+    "seq,heads,dim",
+    [(6144, 32, 64), (6975, 56, 128), (13376, 32, 64), (13376, 32, 128)],
+)
+def test_sage_dense_video_output(seq, heads, dim):
+    """Run the full sequence but limit the reference to three query rows."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    q, k, v = [
+        torch.randn(
+            (1, seq, heads, dim),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        for _ in range(3)
+    ]
+    out = fav3_sage_wrapper_func(q, k, v, v_dtype=torch.float16)
+    rows = [0, seq // 2, seq - 1]
+    expected, _, _ = attention_ref(
+        q[:, rows], k, v, dropout_p=0.0, dropout_mask=None, causal=False
+    )
+    check_attention_outputs(
+        out[:, rows],
+        expected,
+        fp8=True,
+        atol=ATOL_fp8,
+        rtol=RTOL_fp8,
+        max_diff_percentage=0.5,
+    )
+
+
 def _non_dense_qkv(kind, layout, batch, heads, seq, head_sz, dtype):
     """Q/K/V views that are not non-overlapping and dense."""
     g = torch.Generator(device="cuda").manual_seed(0)

@@ -72,10 +72,12 @@ def get_sage_fwd_configs(
     block_n: int | None = None,
     *,
     a3_tuned: bool = False,
+    dense_shape: tuple[int, int, int, int] | None = None,
 ):
     """Return Triton launch config for fav3_sage ``sage_fwd``.
 
-    Default behaviour is unchanged from upstream aiter (gfx942: num_warps=8, etc.).
+    Pass ``dense_shape`` as (batch, sequence length, heads, head dim) before
+    quantization. Omit it for precomputed scales or block-sparse LUTs.
 
     Set ``a3_tuned=True`` to opt into MI308/gfx942 perf tuning for 128/64 tiles
     (num_warps=4, waves_per_eu=2). Numerics match the default launch params;
@@ -86,6 +88,15 @@ def get_sage_fwd_configs(
     )
     # The tables are shared module state; copy before mutating.
     base = dict(config["fwd"])
+    if dense_shape is not None:
+        batch, seqlen, heads, dim = dense_shape
+        long_fwd = config.get("fwd_long")
+        if long_fwd and seqlen >= long_fwd["min_seqlen"]:
+            base.update(long_fwd["config"])
+        tuned = config.get("fwd_tuned")
+        if tuned:
+            key = f"B={batch},S={seqlen},H={heads},D={dim}"
+            base.update(tuned.get(key, {}))
     if block_m is not None:
         base["BLOCK_M"] = block_m
     if block_n is not None:
@@ -139,7 +150,15 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
         _, seqlen_k, num_kv_heads, _ = map_dims(k.shape, bshd_map)
 
         if config is None:
-            config = get_sage_fwd_configs()
+            dense_self = (
+                block_lut is None
+                and not causal
+                and window_size == (-1, -1)
+                and num_q_heads == num_kv_heads
+                and seqlen_q == seqlen_k
+            )
+            shape = (batch, seqlen_q, num_q_heads, head_dim)
+            config = get_sage_fwd_configs(dense_shape=shape if dense_self else None)
 
         BLKQ, BLKK = config["BLOCK_M"], config["BLOCK_N"]
         num_q_blocks = (seqlen_q + BLKQ - 1) // BLKQ
