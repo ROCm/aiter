@@ -1862,6 +1862,7 @@ def test_triton_unified_attn_gptoss_long_prefill(
             shuffled_kv_cache=shuffled_kv_cache,
             block_size=block_size,
             k_width=16 // kv_dtype.itemsize,
+            num_queries_per_kv=num_heads[0] // num_heads[1],
         ),
         "gluon",
     )
