@@ -33,6 +33,11 @@ Both static scales are calibrated from the data they quantize (max / 448),
 outside the timed region; the layer-2 one needs layer 1's output magnitude, so
 it costs one extra untimed bf16 call at setup.
 
+For padded layers, as in vLLM, --unpadded-shape gives the model sizes. FLOPs and
+weight bytes count only these. For gpt-oss-120b:
+`--shape 3072 6144 --unpadded-shape 2880 5760 --experts 128 4
+--activation swiglu --bias --gammas`.
+
 --routed-experts pins how many experts receive tokens -- not to be confused
 with the second value of --experts, which is top-k per token. The per-token
 expert sets are built so exactly that many are hit whatever the batch size,
@@ -344,6 +349,7 @@ def _generate_pool_inputs(
     swiglu_add_residual,
     ep,
     ep_scatter_mode,
+    unpadded_shape,
 ):
     """One full weight-init draw: weights, routing, and the layer-1 swiglu
     output layer 2 reads. Regenerated per pool entry, so replaying through the
@@ -371,6 +377,16 @@ def _generate_pool_inputs(
     else:
         b1 = b2 = None
 
+    # A padded layer has zeros past the sizes of the model.
+    udim1, udim2 = unpadded_shape or (dim1, dim2)
+    w1[:, udim1:] = 0
+    w1[:, :, udim2 // TP :] = 0
+    w2[:, udim2 // TP // 2 :] = 0
+    w2[:, :, udim1:] = 0
+    if bias:
+        b1[:, udim2 // TP :] = 0
+        b2[:, udim1:] = 0
+
     # -- numerics --
     wg, _ = quantize(wg, "bf16")
     w1, w1_scales = quantize(w1, w_dtype)
@@ -385,6 +401,7 @@ def _generate_pool_inputs(
 
     # -- routing + layer-1 activations --
     x = torch.randn((batch, dim1), dtype=torch.bfloat16, device=dev)
+    x[:, udim1:] = 0
     # A kernel module load with the weight setup still in flight can wait
     # without end on gfx1250, so finish that work first.
     torch.cuda.synchronize(dev)
@@ -492,7 +509,16 @@ def _generate_pool_inputs(
     )
 
 
-def _layer1_fn(out_dtype1, alpha, limit, swiglu_add_residual, preshuffle, backend):
+def _layer1_fn(
+    out_dtype1,
+    alpha,
+    limit,
+    swiglu_add_residual,
+    preshuffle,
+    backend,
+    unpadded_N,
+    unpadded_K,
+):
     def _fn(
         x1,
         w1,
@@ -524,12 +550,14 @@ def _layer1_fn(out_dtype1, alpha, limit, swiglu_add_residual, preshuffle, backen
             swiglu_add_residual=swiglu_add_residual,
             preshuffled=preshuffle,
             backend=backend,
+            unpadded_N=unpadded_N,
+            unpadded_K=unpadded_K,
         )
 
     return _fn
 
 
-def _layer2_fn(preshuffle, backend):
+def _layer2_fn(preshuffle, backend, unpadded_N, unpadded_K, gammas):
     def _fn(
         x2,
         w2,
@@ -560,6 +588,9 @@ def _layer2_fn(preshuffle, backend):
             # under --ep the other ranks own most gate slots
             gate_valid=gate_valid,
             ep_scatter=ep_scatter,
+            gammas=rdata.gate_scal if gammas else None,
+            unpadded_N=unpadded_N,
+            unpadded_K=unpadded_K,
         )
 
     return _fn
@@ -592,6 +623,8 @@ def bench_mlp(
     num_weight_inits=1,
     ep=1,
     ep_scatter_mode="fused",
+    unpadded_shape=None,
+    gammas=False,
 ):
     assert dim2 % TP == 0, f"{dim2=}, {TP=}, dim2 must be divisible by TP"
     assert ep >= 1, f"--ep must be positive, got {ep}"
@@ -626,6 +659,12 @@ def bench_mlp(
             "--routed-experts pins the routed expert set, which HERD routing "
             "undoes; unset AITER_TRITON_USE_HERD"
         )
+    if unpadded_shape is not None:
+        udim1, udim2 = unpadded_shape
+        assert (
+            udim1 <= dim1 and udim2 <= dim2
+        ), f"--unpadded-shape {unpadded_shape} exceeds --shape ({dim1}, {dim2})"
+        assert udim2 % (2 * TP) == 0, f"{udim2=} must be divisible by 2 * {TP=}"
     assert layers, "at least one layer must be selected"
     assert set(layers) <= set(LAYERS), f"unknown layer(s) in {layers=}"
 
@@ -658,6 +697,7 @@ def bench_mlp(
         swiglu_add_residual,
         ep,
         ep_scatter_mode,
+        unpadded_shape,
     )
 
     rot_bufs = bencher.build_pool(
@@ -665,10 +705,15 @@ def bench_mlp(
         [_POOL_FIELDS],
     )
 
+    # (N, K) of each projection without padding; None keeps the op's defaults
+    n1 = k1 = n2 = k2 = None
+    if unpadded_shape is not None:
+        n1, k1 = udim2 // TP, udim1
+        n2, k2 = udim1, udim2 // TP // 2
     layer1_fn = _layer1_fn(
-        out_dtype1, alpha, limit, swiglu_add_residual, preshuffle, backend
+        out_dtype1, alpha, limit, swiglu_add_residual, preshuffle, backend, n1, k1
     )
-    layer2_fn = _layer2_fn(preshuffle, backend)
+    layer2_fn = _layer2_fn(preshuffle, backend, n2, k2, gammas)
     both_fn = _both_fn(layer1_fn, layer2_fn)
 
     # -- analytic FLOPs / bytes, matching the proton metadata the kernel itself
@@ -692,10 +737,15 @@ def bench_mlp(
         return (w.numel() * w.element_size() * 2 // 32 // n_expts_local) * routed
 
     x1, w1, x2, w2 = sample["x1"], sample["w1"], sample["x2"], sample["w2"]
-    moe1_flops = 2 * n_tokens * (dim2 // TP) * dim1  # N = dim2 // TP, K = dim1
+    # count the sizes of the model, not the padding that the op may compute
+    n, k = dim2 // TP, dim1
+    if unpadded_shape is not None:
+        n, k = n1, k1
+    w_used = (n * k) / ((dim2 // TP) * dim1)  # share of each weight it reads
+    moe1_flops = 2 * n_tokens * n * k
     moe1_bytes = (
         x1.numel() * x1.element_size()
-        + w_bytes(w1)
+        + w_bytes(w1) * w_used
         + w_scale_bytes(w1)
         + sample["y1_bytes"]
     )
@@ -704,14 +754,14 @@ def bench_mlp(
     if bias:
         b1 = sample["b1"]
         moe1_bytes += (b1.numel() * b1.element_size() // n_expts_local) * routed
-    moe2_flops = 2 * n_tokens * dim1 * (dim2 // TP // 2)  # N = dim1, K = dim2/TP/2
+    moe2_flops = 2 * n_tokens * k * (n // 2)
     # y2 is the scatter-compressed [batch, dim1] result; the GEMM writes the
     # uncompressed [n_tokens, dim1] rows the reduction then combines. Computed
     # once here (outside the timed region) purely for its dtype/element size.
     y2 = layer2_fn(**sample)
     moe2_bytes = (
         x2.numel() * x2.element_size()
-        + w_bytes(w2)
+        + w_bytes(w2) * w_used
         + w_scale_bytes(w2)
         + n_tokens * dim1 * y2.element_size()
     )
@@ -777,6 +827,8 @@ def roofline_mlp(
     num_weight_inits=1,
     ep=1,
     ep_scatter_mode="fused",
+    unpadded_shape=None,
+    gammas=False,
     name="",
 ):
     # Put all outputs under logs/<name>/ and write a CSV file (not a directory-as-stem).
@@ -789,6 +841,10 @@ def roofline_mlp(
         f"{x_dtype}x-{w_dtype}w-TP{TP}-dim1={dim1}-dim2={dim2}"
         f"-E={n_expts_tot}-topk={n_expts_act}"
     )
+    if unpadded_shape is not None:
+        stem += f"-unpadded={unpadded_shape[0]}x{unpadded_shape[1]}"
+    if gammas:
+        stem += "-gammas"
     if routed_experts is not None:
         stem += f"-routed={routed_experts}"
     if ep > 1:
@@ -819,6 +875,8 @@ def roofline_mlp(
         num_weight_inits,
         ep,
         ep_scatter_mode,
+        unpadded_shape,
+        gammas,
         bench_fn=bench_mlp,  # function to benchmark
         intensity_proxy_name="batch",  # intensity proxy name
         intensity_proxy_values=batch_sizes,  # intensity proxy values to sweep
@@ -848,6 +906,21 @@ def parse_args(args: list[str] | None = None):
         "layer. DIM2 is the gated up-projection width -- twice the FFN "
         "intermediate size, since swiglu halves it. Together they fix both "
         "GEMMs: moe1 is N=DIM2/TP, K=DIM1, and moe2 is N=DIM1, K=DIM2/TP/2.",
+    )
+    parser.add_argument(
+        "--unpadded-shape",
+        type=int,
+        nargs=2,
+        default=None,
+        metavar=("DIM1", "DIM2"),
+        help="The sizes of the model when --shape is padded. The op gets them "
+        "as unpadded_N and unpadded_K.",
+    )
+    parser.add_argument(
+        "--gammas",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Multiply each moe2 row by its router weight (default: False).",
     )
     parser.add_argument(
         "--experts",
@@ -979,6 +1052,8 @@ def main(args: list[str] | None = None) -> None:
         num_weight_inits=parsed_args.num_weight_inits,
         ep=parsed_args.ep,
         ep_scatter_mode=parsed_args.ep_scatter,
+        unpadded_shape=parsed_args.unpadded_shape,
+        gammas=parsed_args.gammas,
         name="moe_gemm_a8w4",
     )
 

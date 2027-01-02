@@ -211,6 +211,8 @@ def _moe_gemm_a8w4(
     stride_y_mx_m=0,
     stride_y_mx_n=0,
     HAS_MX_OUT: tl.constexpr = False,
+    # Output width of Y. If set, the columns from yN to this width get zeros.
+    padded_yN=None,
 ):
     tl.assume(stride_y_k >= 0)
     tl.assume(stride_y_m >= 0)
@@ -526,3 +528,19 @@ def _moe_gemm_a8w4(
         )
     else:
         tl.store(YPtrs, out, mask=mask)
+
+    # No tile stores the padded columns, so the last N tile zeros them.
+    if padded_yN is not None and pid_n == grid_n - 1:
+        zeros = tl.zeros([BLOCK_M, OUT_BLOCK_N], dtype=tl.float32)
+        for zero_n in range(yN, padded_yN, OUT_BLOCK_N):
+            offs_zero_n = zero_n + tl.arange(0, OUT_BLOCK_N)
+            ZeroPtrs = (
+                Y
+                + offs_y_m.to(index_type)[:, None] * stride_y_m
+                + offs_zero_n.to(index_type)[None, :] * stride_y_n
+            )
+            tl.store(
+                ZeroPtrs,
+                zeros.to(Y.dtype.element_ty),
+                mask=mask_m[:, None] & (offs_zero_n < padded_yN)[None, :],
+            )

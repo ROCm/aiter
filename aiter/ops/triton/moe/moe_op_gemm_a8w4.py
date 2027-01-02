@@ -28,7 +28,7 @@ from aiter.ops.triton.moe.reduce import (
     scatter_grouped,
     validate_reduce_out,
 )
-from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_cdna4
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
@@ -393,6 +393,10 @@ def moe_gemm_a8w4(
     Y[:, :] = 0.
     for e in num_experts:
         Y[idxs_y_m(e), :] += matmul(X[idxs_x_m(e), :], W[e, :, :])
+
+    unpadded_N and unpadded_K are the model sizes when w is padded. The kernel
+    can skip the output columns past unpadded_N. It sets skipped columns to
+    zero only if block_m > 16 and scatter_indx is None.
     """
     if backend is None:
         backend = "gluon" if get_arch() in ("gfx1250", "gfx1250-strict") else "triton"
@@ -429,7 +433,11 @@ def moe_gemm_a8w4(
     # unpadded_N when block_n doesn't divide it evenly → OOB on the y buffer.
     padded_N = N
     block_m = routing_data.block_m
-    if unpadded_N and block_m == 16:
+    # Above block_m 16, a partial K tile costs speed, so skip only the N padding.
+    if unpadded_N and (
+        block_m == 16 or (not use_gluon and not out_mx_quant and is_cdna4())
+    ):
+        assert 0 < unpadded_N <= padded_N, "unpadded_N must be within the padded width"
         N = unpadded_N
     if unpadded_K and block_m == 16:
         K = unpadded_K
@@ -440,7 +448,9 @@ def moe_gemm_a8w4(
     if use_gluon:
         config = get_kernel_config_gluon(M, N, K, routing_data, out_mx_quant)
     else:
-        config = get_kernel_config_triton(M, N, K, routing_data, swizzle_mx_scale)
+        # Above block_m 16, the tiles are tuned for the padded N.
+        tile_N = N if block_m == 16 else padded_N
+        config = get_kernel_config_triton(M, tile_N, K, routing_data, swizzle_mx_scale)
     # CDNA4 swizzle requires BLOCK_K % 256 == 0; some tuned small-K entries
     # pick BK<256 for utilization. Clamp only when swizzle is requested so
     # StridedLayout callers keep their tuned BK<256.
@@ -785,6 +795,10 @@ def moe_gemm_a8w4(
             **layouts,
         )
     else:
+        # Above block_m 16, the next GEMM reads the columns that this one skips.
+        padded_yN = None
+        if block_m > 16 and N < padded_N and scatter_indx is None:
+            padded_yN = padded_N // reduction_n_matmul
         _moe_gemm_a8w4_triton[(grid,)](
             y,
             y.stride(0),
@@ -844,6 +858,7 @@ def moe_gemm_a8w4(
             stride_y_mx_m=stride_y_mx_m,
             stride_y_mx_n=stride_y_mx_n,
             HAS_MX_OUT=out_mx_quant,
+            padded_yN=padded_yN,
         )
 
     # MXFP8 emit path: scatter_indx is None and split_k==1, so we bypass
