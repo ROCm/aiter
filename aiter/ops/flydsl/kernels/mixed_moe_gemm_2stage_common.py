@@ -1499,7 +1499,7 @@ def compile_mixed_moe_gemm1_common(
                         # sched_barrier after the copy keeps them after it.
                         barrier(vmcnt=min(async_loads_after_copy, 63), lgkmcnt=0)
                     else:
-                        rocdl.s_waitcnt(body_vmcnt_before_barrier)
+                        rocdl.s_waitcnt(vmcnt=min(body_vmcnt_before_barrier, 63), lgkmcnt=0)
                         barrier()
                     rocdl.sched_barrier(0)
 
@@ -1750,7 +1750,7 @@ def compile_mixed_moe_gemm1_common(
                 a_tile_pong = prefetch_full_a_from_lds(body_lds_x_pong)
 
                 rocdl.sched_barrier(0)
-                rocdl.s_waitcnt(6)
+                rocdl.s_waitcnt(vmcnt=6, lgkmcnt=0)
 
                 num_k_tiles_py = int(klen) // int(tile_k)
                 odd_k_tiles = (num_k_tiles_py % 2) == 1
