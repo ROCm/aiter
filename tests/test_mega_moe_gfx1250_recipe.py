@@ -1576,3 +1576,105 @@ def test_s1f_uses_bound_ep_group_only(monkeypatch):
     cfg.geometry.world_size = 1
     assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
     assert calls == [(1, group)]
+
+
+def test_ep16_dsv41_shared_tile_and_set():
+    from types import SimpleNamespace as NS
+
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host, shared
+
+    small = (64, 128, 128, 3, 1)
+    wide = (128, 256, 128, 3, 2)
+
+    for epr in (8, 24, 28, 32):
+        for tok in (1, 64, 128, 192, 240, 256):
+            assert shared.shared_tile(5120, 2304, tok, epr) == small
+    assert shared.shared_tile(5120, 2304, 0, 28) == wide
+    assert shared.shared_tile(5120, 2304, 257, 28) == wide
+    assert shared.shared_tile(5120, 2304, 192, 33) == wide
+    assert shared.shared_tile(5120, 2304, 192, 0) == wide
+
+    assert shared.SH_CTAS == 128
+    assert shared.shared_set(5120, 2304, 16, 0, 1, wide) == (144, True)
+    for world in (4, 8):
+        assert shared.shared_set(5120, 2304, world, 0, 1, wide) == (128, False)
+        assert shared.shared_set(5120, 2304, world, 192, 1, small) == (128, False)
+
+    for tok, want in (
+        (64, (40, True)),
+        (128, (72, True)),
+        (192, (112, True)),
+        (240, (128, False)),
+        (256, (128, False)),
+        (257, (128, False)),
+    ):
+        assert shared.shared_set(5120, 2304, 16, tok, 1, small) == want
+
+    assert shared.shared_set(5120, 2304, 16, 240, 1, wide) == (40, True)
+    assert shared.shared_set(5120, 2304, 16, 256, 1, wide) == (40, True)
+    assert shared.shared_set(5120, 2304, 16, 257, 1, wide) == (128, False)
+
+    # Non-target shapes remain unchanged.
+    assert shared.shared_tile(6144, 3072, 64, 16) == wide
+    assert shared.shared_tile(6144, 3072, 128, 16) == small
+    assert shared.shared_tile(7168, 2048, 128, 16) == wide
+    assert shared.shared_set(6144, 3072, 4, 0, 1, wide) == (128, False)
+    assert shared.shared_set(6144, 3072, 4, 192, 1, wide) == (48, True)
+    assert shared.shared_set(7168, 2048, 16, 0, 1, wide) == (128, False)
+    assert shared.shared_set(7168, 2048, 16, 128, 1, wide) == (128, False)
+
+    # Verify MegaKernel._shared_spec threads both slots and compact schedules.
+    cfg = MM.MegaMoEConfig(
+        recipe=MM.MegaMoERecipe(
+            dispatch=D.COMPACT,
+            combine=C.FUSED_SCATTER,
+            dispatch_wire="fp4",
+            combine_wires=("bf16",),
+        ),
+        geometry=MM.MegaMoEGeometry(
+            rank=0,
+            world_size=16,
+            model_dim=5120,
+            inter_dim=2304,
+            experts=448,
+            topk=6,
+            max_tokens_per_rank=512,
+        ),
+    )
+    mk_slots = object.__new__(host.MegaKernel)
+    mk_slots.config = cfg
+    mk_slots.layout = "slots"
+    se192 = NS(
+        output=torch.empty(1, 192, 5120),
+        a2=torch.empty(1, 192, 2304),
+        w_scale_1x32=False,
+    )
+    assert mk_slots._shared_spec(se192, 192) == (
+        1,
+        2304,
+        0.0,
+        small,
+        False,
+        112,
+        True,
+        False,
+    )
+
+    mk_compact = object.__new__(host.MegaKernel)
+    mk_compact.config = cfg
+    mk_compact.layout = "compact"
+    se336 = NS(
+        output=torch.empty(1, 336, 5120),
+        a2=torch.empty(1, 336, 2304),
+        w_scale_1x32=False,
+    )
+    assert mk_compact._shared_spec(se336, 336) == (
+        1,
+        2304,
+        0.0,
+        wide,
+        False,
+        144,
+        True,
+        False,
+    )
