@@ -76,10 +76,12 @@ class KernelSpec:
     bounds: tuple | None = None
     # DEFAULT.json keys the gluon wrapper never reads
     gluon_ignored_keys: tuple = ()
-    # gluon-only candidate lists, for keys that mean something else there
+    # gluon-only candidate lists, for keys that mean something else there or that the inputs fix
     gluon_candidates: dict = field(default_factory=dict)
     # (config) -> (ctas_m, ctas_n): how the kernel splits BLOCK_SIZE_M/N over a CTA cluster
     cta_split: Callable | None = None
+    # True: the gluon wrapper lowers NUM_BUFFERS to the K tiles of one split, down to 1
+    clamps_num_buffers: bool = False
     # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
     vector_tiles: bool = False
 
@@ -995,7 +997,9 @@ def mxfp4_cta_split(config):
 @kernel(
     "GEMM-AFP4WFP4_PRESHUFFLED",
     bits=(4, 4),
+    gluon_candidates={"SCALE_MODE": ["n8k0"]},
     cta_split=mxfp4_cta_split,
+    clamps_num_buffers=True,
     gluon_archs=(
         "gfx1250",
         "gfx1250-strict",
@@ -1009,15 +1013,19 @@ def mxfp4_cta_split(config):
 )
 def gemm_afp4wfp4_preshuffle(shape, backend):
     import torch
+    from space import SEARCH_SPACE
 
     from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
         gemm_afp4wfp4_preshuffle as gemm,
     )
+    from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
     from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
         generate_gemm_afp4wfp4_inputs,
     )
 
     M, N, K = shape["M"], shape["N"], shape["K"]
+    # The quant kernels give shuffle_scale (n8k0) scales, the layout callers pass.
+    scale_mode = "n8k0"
     x, _, w, _, _, x_scales, w_scales, _, y = generate_gemm_afp4wfp4_inputs(
         M,
         N,
@@ -1026,10 +1034,20 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
         output=True,
         shuffle_scales_fg=True,
         shuffle_weight_fg=True,
+        scale_mode=scale_mode,
     )
 
     def call(config, x, w, x_scales, w_scales, y):
-        return gemm(x, w, x_scales, w_scales, dtype=torch.bfloat16, y=y, config=config)
+        return gemm(
+            x,
+            w,
+            x_scales,
+            w_scales,
+            dtype=torch.bfloat16,
+            y=y,
+            config=config,
+            scale_mode=scale_mode,
+        )
 
     def should_skip(config):
         block_m, block_n, block_k = (
@@ -1042,6 +1060,8 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             block_m // ctas_m,
             block_n // ctas_n,
         )  # one CTA's share of the tile
+        if K % 256:
+            return True  # the preshuffled scales come in whole 256-wide K chunks
         if (M < 32) != (block_m <= 16):
             return True  # x_scales are un-shuffled below M=32: BLOCK_SIZE_M <= 16 there, >= 32 above
         if M >= 32 and (cta_m < 32 or cta_m % 32):
@@ -1050,12 +1070,34 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             return True  # w_scales come in 32-row stripes per CTA
         if backend == "triton":
             return block_k < 128  # the triton wrapper raises it to 128 anyway
-        if block_k % 256 or K % block_k:
-            return True  # the TDM kernel needs 256-wide K tiles that divide K
+        if block_k % 256:
+            return True  # the TDM kernel needs 256-wide K tiles
         if config["num_warps"] not in (2, 4, 8):
             return True  # the only warp layouts the kernel has
-        k_tiles = K // block_k
-        return config["NUM_BUFFERS"] > k_tiles  # the wrapper clamps it there anyway
+        num_ksplit = config["NUM_KSPLIT"]
+        if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
+            return True  # the coalesced store runs on one CTA
+
+        def launched_split(candidate):
+            # (K tiles of one split, splits), rounded as the wrapper does.
+            tiles = cdiv(cdiv(K, candidate), block_k)
+            return tiles, cdiv(K, tiles * block_k)
+
+        k_tiles, splits = launched_split(num_ksplit)
+        if any(
+            launched_split(smaller) == (k_tiles, splits)
+            for smaller in SEARCH_SPACE["NUM_KSPLIT"]
+            if smaller < num_ksplit and K % smaller == 0
+        ):
+            return True  # a smaller NUM_KSPLIT candidate launches the same kernel
+        c_bytes = 4 if splits > 1 else 2  # fp32 split-K partials, else bf16
+        # The TDM store stages the C tile in LDS: 8 elements of pad per row, none above 1 KB.
+        pad = 8 if cta_n * c_bytes <= 1024 else 0
+        c_tile_bytes = cta_m * (cta_n + pad) * c_bytes
+        if config["REGISTER_STORE"] == 0 and c_tile_bytes > _LDS_CAP_BYTES["gfx1250"]:
+            return True
+        # The wrapper clamps NUM_BUFFERS to k_tiles; the smallest candidate stays for one K tile.
+        return config["NUM_BUFFERS"] > max(k_tiles, 2)
 
     return call, (x, w, x_scales, w_scales, y), should_skip
 

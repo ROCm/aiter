@@ -32,6 +32,12 @@ SEARCH_SPACE = {
     "kernel_type": ["bandwidth_bound", "compute_bound"],
     # gfx1250 gluon gemm_a16w16 compute_bound epilogue: 0 LDS + TDM store, 1 register store, 2 coalesced register store
     "REGISTER_STORE": [0, 1, 2],
+    # gfx1250 gluon TDM: 1 fuses the copies of a K tile into one TDM op, 0 issues one op per copy
+    "TDM_FUSION": [1, 0],
+    # gfx1250 gluon MXFP4 scale layouts (n8k0: shuffle_scale, n32k4, 128row)
+    "SCALE_MODE": ["n8k0", "n32k4", "128row"],
+    # gfx1250 back-to-back WMMA issue (HW_REG_WAVE_SCHED_MODE)
+    "B2B_WMMA": [0, 1],
     "num_ctas": [1, 2, 4, 8, 16],
     "CTAS_M": [1, 2, 4],
     "CTAS_N": [1, 2, 4],
@@ -240,9 +246,10 @@ def exceeds_registers(config, spec, arch):
     return acc_per_thread > MAX_ACC_PER_THREAD.get(arch, 256)
 
 
-def exceeds_lds(config, spec, arch, backend):
+def exceeds_lds(config, spec, shape, arch, backend):
     """True when buffers x (A tile + B tile) cannot fit the LDS; such a config never compiles."""
     from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
+    from aiter.ops.triton.utils.gemm_config_utils import clamp_num_buffers
 
     tile = cta_tile(config, spec)
     if tile is None:
@@ -254,6 +261,9 @@ def exceeds_lds(config, spec, arch, backend):
     buffers = config.get(
         "NUM_BUFFERS", num_stages if backend == "gluon" else max(num_stages - 1, 1)
     )
+    if backend == "gluon" and spec.clamps_num_buffers:
+        split_k = cdiv(shape["K"], config.get("NUM_KSPLIT", 1))
+        buffers = clamp_num_buffers(buffers, cdiv(split_k, block_k), prefetch_all=True)
     tile_bytes = (
         block_m * block_k * spec.bits[0] + block_n * block_k * spec.bits[1]
     ) / 8
@@ -285,7 +295,7 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
             if should_skip_generic(shape, config, backend):
                 skipped["generic rules"] += 1
                 continue
-            if exceeds_lds(config, spec, arch, backend):
+            if exceeds_lds(config, spec, shape, arch, backend):
                 skipped["LDS"] += 1
                 continue
             if exceeds_registers(config, spec, arch):
