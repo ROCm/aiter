@@ -64,6 +64,8 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/flydsl_tests/test_iod_layout.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_ring.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py" \
+                "$TEST_DIR/flydsl_tests/test_group_coordinator_destroy.py" \
+                "$TEST_DIR/flydsl_tests/test_mori_all2all_flydsl_routing.py" \
                 "$TEST_DIR/cpp/test_pa_decode_gluon_aot.py" \
                 "tests/test_mega_moe_gfx1250_recipe.py" \
                 "tests/test_mega_moe_gfx950_route_plan.py" \
