@@ -88,6 +88,21 @@ def _detect_gfx1250() -> bool:
         return False
 
 
+def _detect_gfx908(device=None) -> bool:
+    """Return True when the target device is MI100 (gfx908)."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        dev = torch.cuda.current_device() if device is None else device
+        props = torch.cuda.get_device_properties(dev)
+        arch = getattr(props, "gcnArchName", "").split(":", 1)[0]
+        return arch == "gfx908"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # PyTorch allocator-config env vars that may carry expandable_segments, in
 # PyTorch's own precedence order (the first one that is set wins; they are not
 # merged). Used only as a fallback when the allocator snapshot is unavailable.
@@ -2230,20 +2245,33 @@ class CustomAllreduce:
         # AITER_CUSTOM_AR_RAW_INPUT_POOL also permits opting into a raw pool.
         # It is not needed for ordinary caching-allocator sub-blocks: their
         # allocation offsets are included in _broadcast_ipc.
-        raw_cached = _expandable_segments_enabled() or env_flag(
-            "AITER_CUSTOM_AR_RAW_INPUT_POOL"
+        # gfx908 (MI100) peer L2 lines for a cached IPC input pool go stale
+        # across back-to-back eager calls of different sizes, causing peers to
+        # read previous-call data. Allocate the input pool uncached on gfx908
+        # so peer reads bypass stale L2 lines.
+        uncached_input = _detect_gfx908(self.device)
+        raw_cached = (not uncached_input) and (
+            _expandable_segments_enabled() or env_flag("AITER_CUSTOM_AR_RAW_INPUT_POOL")
         )
-        self._pool.create("input", max_size, raw_cached=raw_cached)
+        self._pool.create(
+            "input", max_size, uncached=uncached_input, raw_cached=raw_cached
+        )
         # One line per rank so every run self-documents which pool it actually
         # got: a silently-inert trigger is indistinguishable from a working one
         # by behaviour alone (both serve fine single-engine), and this class of
         # bug (#4921) was reachable only in specific pool modes.
+        pool_mode = (
+            "uncached/hipDeviceMallocUncached"
+            if uncached_input
+            else ("raw_cached/hipMalloc" if raw_cached else "torch.empty")
+        )
         logger.info(
             "CustomAllreduce input pool: %s (expandable_segments=%s, "
-            "AITER_CUSTOM_AR_RAW_INPUT_POOL=%s)",
-            "raw_cached/hipMalloc" if raw_cached else "torch.empty",
+            "AITER_CUSTOM_AR_RAW_INPUT_POOL=%s, uncached=%s)",
+            pool_mode,
             _expandable_segments_enabled(),
             env_flag("AITER_CUSTOM_AR_RAW_INPUT_POOL"),
+            uncached_input,
         )
 
         handles, offsets = self._pool.get_ipc_meta("meta")
