@@ -3,23 +3,66 @@
 MHA v4 is the BF16-output attention path backed by explicit format, scale, packing, and sparse
 dispatch metadata. Unsupported recipes fail instead of falling back to another attention engine.
 
-The quantized kernels implement Fused-Softmax Attention
+The quantized MFMA kernels implement Fused-Softmax Attention
 ([arXiv 2611.09225](https://arxiv.org/abs/2611.09225)): a frozen row maximum with exact rollback,
 Schraudolph's exponential folded into the score MFMA, a two-stage conversion of P, and the row sum
 as an MFMA. Please cite the paper when building on these kernels or their softmax.
 
+### Experimental gfx1201 Fused-Softmax Attention
+
+On gfx1201 the default uses online softmax and BF16 probabilities. To experiment
+with the RDNA4 adaptation of Section 4, set `AITER_MHA_V4_FUSED_SOFTMAX=1` before
+the forward call or graph capture. This selects dense unmasked BSHD with D=128,
+one KV split, no per-batch key lengths, E4M3 V and BF16, E4M3 or INT8 Q/K.
+It accepts MHA and GQA with 2, 4, 8 or 16 query heads per KV head. Other
+cases keep their existing kernels.
+
+For dense fused BF16 Q/K and E4M3 V with equal query and key lengths,
+the default scale is folded into Q once per query tile for at least 4,096 tokens.
+The log2-scaled Q is rounded to BF16 before WMMA. This saves score
+multiplications but can increase output and LSE error. Custom scales
+keep the original Q. See [#10165](https://github.com/ROCm/aiter/pull/10165)
+for the corresponding gfx942 optimization.
+
+For block-sparse BSHD, use `AITER_MHA_V4_SPARSE_FUSED_SOFTMAX=1` separately.
+The same operand and head restrictions apply. Each mask row starts at its
+first selected key block. Empty rows return zero output and negative infinite
+LSE. The 64x64, 256x64 and 256x128 masks are supported. The sparse flag does
+not change Sol-Attn. For 64x64 masks with a multiple of 32 KV heads, retain online
+softmax from 12,288 keys for BF16 Q/K and from 24,576 keys for FP8 or INT8
+Q/K. Fusion did not consistently improve these long sequences.
+
+Set `AITER_MHA_V4_SOL_FUSED_SOFTMAX=1` separately for Sol-Attn with
+the same formats and block sizes. The selected tokens and pooled columns
+share a single running softmax. Each pooled column contributes the mass
+of the block it represents. The bitmap excludes blocks already processed.
+The fused path supports optional Jensen correction. Tilt and multiple KV
+ranges retain online softmax.
+
+The first tile seeds a frozen log2 reference. When a tile exceeds it by more
+than 32 bits, both running sums are rescaled by the same power of two.
+For floating-point Q/K, the WMMA accumulator carries the exponential bias and
+row offset. Unlike MX MFMA, ordinary WMMA needs software scaling. INT8
+applies both after the integer dot. A BF16 Schraudolph proxy is narrowed to
+E4M3 with a power-of-two scale per row per tile. WMMA consumes the rounded P
+for both PV and the row sum. Only the reference adjustment is exact. Both
+the output and the returned LSE can incur additional approximation error.
+For a sparse row with a single selected key, normalization cancels the
+probability scale in the output but the approximate LSE can still differ
+from the exact logit. Leave sparse fusion off if accurate LSE is required.
+
 ## Scope
 
-- Contiguous BF16 BSHD inputs with head dimension 128, or 256 for dense BF16 and MXFP4/6/8 on
-  GFX950.
+- Contiguous BF16 BSHD inputs with head dimension 128. Dense BF16 also supports 256
+  on GFX950 and GFX1201. GFX950 supports 256 for dense MXFP4/6/8 as well.
 - BF16 BSHD output.
 - Dense, sorted block-sparse, and Sol-Attn inference.
 - Each sparse and Sol-Attn row declares the KV tiles per sequence it can traverse (`lut_max`);
   the launcher refuses longer sequences instead of overrunning a staged LUT.
 - Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
-- Per-batch key lengths via `seqlens_k`, on every dense GFX950 row and the dense `BF16 Q/K` rows
-  of GFX942. Entries clamp to the padded key extent, and a null pointer lets one object serve calls
-  with and without them. Every other GFX942 recipe and the sorted-sparse path reject it.
+- Dense attention accepts per-batch key lengths via `seqlens_k` on all GFX950 rows,
+  the BF16 Q/K rows on GFX942 and all supported dense rows on GFX1201. Lengths clamp to the
+  padded key extent. Sparse attention does not accept per-batch key lengths.
 - Log-sum-exp via `return_lse` wherever the selected manifest row declares `lse`. On GFX950 and
   GFX942 that is every row.
   The value is the log-sum-exp of the *quantized* scores, so its error tracks the row max at each
@@ -27,12 +70,156 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   nats of range): safe for merging same-recipe ring chunks, wrong as an absolute quantity or across
   mixed recipes.
 - Whole documents in THD via `cu_seqlens`, causal or not, for all-BF16 operands at head dimension
-  256 on GFX950: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
+  256 on GFX950 and GFX1201: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
   `cu_seqlens` for Q and K. Token offsets are 64-bit, so a pack may exceed 4 GiB.
 - BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, on GFX950 with
   `seqlens_k` and `return_lse`: MXFP4, MXFP6 and MXFP8 operands at head dimension 256, and MXFP4,
   MXFP6, MXFP8, FP8 and INT8/FP8 operands at head dimension 128.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
+
+### GFX1201 dense and block-sparse forward
+
+Pass contiguous BF16 Q, K and V in BSHD order. Dense attention supports
+head dimensions 128 and 256. Block-sparse attention and Sol-Attn require 128.
+The Triton kernel supports causal and noncausal attention, GQA, different query and
+key lengths, a BF16 output buffer and optional FP32 LSE. It defaults to one KV split.
+For dense attention, you can pass `seqlens_k` as a contiguous GPU int32 tensor with
+one length per batch item. Each length is clamped to the padded K/V extent.
+An empty prefix gives zero output and negative infinity for LSE.
+
+```python
+import torch
+from aiter.ops.mha_v4 import AttentionFormat as F, mha_v4
+
+out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16)
+```
+
+For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
+values. For dense BSHD, pass `causal=True` for a bottom-right mask. This works
+with BF16 at D=128 or D=256 and with the FP8 V formats below at D=128.
+Causal calls use online softmax. Set `causal_block` to a positive number of tokens (default 1)
+to let queries see their entire block. Positions before the first valid key
+produce zero output and `-inf` LSE.
+
+At head dimension 128, `mha_v4` and `mha_v4_sol` accept `F.BF16, F.BF16,
+F.FP8_E4M3` for dense, block-sparse and Sol-Attn forward. Pass BF16 inputs
+as usual. AITER quantizes V once per tensor. The attention kernel loads FP8
+values by tile, converts them to BF16 for the PV dot product and applies the
+FP32 descale once to the result. The output stays BF16. V does not affect LSE.
+
+For `mha_v4_packed`, pass contiguous native E4M3 V, its single FP32 GPU descale,
+and scale modes `NONE, NONE, F32_PER_TENSOR`. For Sol-Attn, pool the stored V
+codes with `sol_prepare` so that `mean_v` shares V's dtype and scale.
+
+At D=128, use `F.INT8, F.INT8, F.FP8_E4M3` for signed INT8 Q/K with FP8 V
+in dense, block-sparse and Sol-Attn calls. The raw API takes BF16 inputs.
+It estimates the common component of K on the GPU, subtracts it where the
+upstream smoothing gate passes, and restores the shift to the exported LSE.
+The kernel accumulates QK in INT32 and applies the Q and K scales before
+softmax. Dense calls support KV splitting.
+
+With `mha_v4_packed`, supply contiguous INT8 Q/K, E4M3 V and three FP32
+per-tensor descales. Its LSE corresponds to the supplied keys. For Sol-Attn,
+pass those same codes to `sol_prepare` to generate INT8 K means, FP8 V means
+and optional E4M3 K variance.
+
+For per-tensor FP8 at D=128, pass `F.FP8_E4M3` for all three operands.
+Dense, block-sparse and Sol-Attn calls use the same K smoothing and LSE
+correction as INT8. After smoothing, the raw API rotates Q and K with a
+normalized Hadamard transform and quantizes each tensor separately.
+QK uses FP8 inputs and FP32 accumulation. PV uses BF16 as above.
+For packed calls, supply the rotated E4M3 Q/K codes, unrotated E4M3 V
+and three FP32 per-tensor descales. MXFP8 scales are unsupported on GFX1201.
+
+For BF16 attention with head dimension 256, `mha_v4` also accepts
+THD inputs. Concatenate whole documents into Q `[total, Hq, 256]` and K/V
+`[total, Hkv, 256]`. The number of query heads must be a multiple of the
+number of KV heads. Pass a contiguous int32 GPU vector `cu_seqlens` with
+the shared cumulative token offsets from zero through `total`. Repeated
+offsets denote empty documents. Set `max_seqlen` to a positive upper bound
+on document length. Each document attends only to itself. Set `causal=True` to
+let each query see its own token and earlier tokens in that document.
+The mask restarts at each document boundary. Output has the
+shape of Q, and optional LSE has shape `[Hq, total]`. Omit `block_mask` and
+`seqlens_k` for THD.
+
+Dense BSHD and THD accept `kv_splits` with or without a causal mask. The default
+is 1. Request more splits to process disjoint key ranges in parallel, or use
+`kv_splits="auto"` for the existing AITER heuristic. Each split writes FP32
+output and LSE partials for `lse_merge`. Empty ranges contribute zero weight.
+BSHD accepts `seqlens_k` and allows one split per 64 padded keys at D=128
+or 32 at D=256, with a minimum of one. Sparse attention uses one split.
+
+For block-sparse attention, pass a boolean `block_mask` on the same device.
+A true entry selects one KV block for the corresponding query block. The
+default tile is 256×64. Pass `block_tile=(64, 64)` for finer control or
+`block_tile=(256, 128)` for masks and packed LUTs with 128 keys per column.
+Each 128-key column is processed in two 64-key steps. All three geometries
+mask the partial final block, so pass the original K/V tensors without
+padding. In ordinary block-sparse mode an empty row returns zero output
+and negative infinity for LSE.
+
+Sol-Attn uses the same three tile sizes. It computes selected blocks exactly
+and adds one mean K/V pair per remaining block, weighted by its token count.
+Both passes share a single softmax. An empty selection uses all the block
+means. The optional LSE includes both passes.
+
+```python
+from aiter.ops.mha_v4 import mha_v4_sol
+
+out, lse = mha_v4_sol(
+    q, k, v, F.BF16, F.BF16, F.BF16,
+    beta=0.4, block_tile=(256, 128), return_lse=True,
+)
+```
+
+For a fixed selection, supply `block_attn_mask` to `sol_prepare` and pass
+its LUT, means and bitmap together to `mha_v4_packed`. Use the same tile
+sizes for both calls. To split the Sol-Attn softmax into ranges, pass
+`kv_range_tokens` to `mha_v4_sol` or `mha_v4_packed`. Use a multiple of 32 KV
+tiles (2048 tokens for 64-key tiles or 4096 for 128-key tiles). The default
+of zero keeps one range. Selection stays global. Each range combines exact
+and pooled blocks, then the kernel merges their softmax states in FP32
+without another launch. The final range may be short.
+
+For a low-rank correction to pooled values,
+pass `sol_tilt=(rank, k_plane_stride_bytes, params)` to `mha_v4_packed`.
+The correction leaves the pooled logits, exact blocks and LSE unchanged.
+
+Use the contiguous plane-zero views returned by the following producers.
+Keep all factor planes in the same allocation as their means. A clone of
+just the mean loses them. Ranks 1 through 64 are supported. The producers
+require one KV head per query head.
+
+| Q/K | V | Factor and parameter producers |
+|---|---|---|
+| FP8 | FP8 | `sol_tilt_factors` returns both means and the complete `sol_tilt` tuple |
+| INT8 | FP8 | `sol_tilt_planes` and `sol_tilt_valu_params(planes, q_descale, k_descale)` |
+| BF16 | BF16 or FP8 | `sol_tilt_planes` and `sol_tilt_scaled_params(planes, planes.v_plane_stride)` |
+
+For the optional Jensen correction, set `k_variance=True` in `sol_prepare`.
+Pass the returned `mean_k_var` to `mha_v4_packed`. This adds half the
+scaled score variance to each pooled logit. Exact blocks do not change.
+The kernel rounds squared queries to BF16 for this extra dot product.
+
+GFX1201 uses raster dispatch by default. Set `sorted_dispatch=True` for
+Sol-Attn. Rows that select at least 90% of the KV blocks start first.
+The other rows stay grouped by head, longest first. For sparse and
+Sol-Attn calls, `AITER_MHA_V4_WORK_ORDER` can select `lpt`, `head`,
+`head-promoted` or `raster`. An explicit `sorted_dispatch=False` keeps
+raster dispatch. The order changes no attention values.
+
+```python
+# Ordinary block-sparse example with 512 queries and 256 keys, shared across heads.
+mask = torch.tensor([[[True, False, True, False], [False, True, False, True]]],
+                    device=q.device).expand(q.shape[0], -1, -1)
+out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16, block_mask=mask)
+```
+
+Use the packed LUT API below to reuse a mask. Omit the mask for dense
+attention to avoid building and traversing a full LUT.
+
+### CDNA recipes
 
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
 same V packing and scale modes, and every Sol-Attn row uses that packing too.
@@ -54,7 +241,7 @@ GFX942 ships BF16/BF16, BF16/FP8, and per-tensor FP8/FP8 and INT8/FP8, each in a
 
 MXFP4 Q/K requires MXFP4 V. The FP8-V variant is retired.
 
-Head dimension 256 exists only for all-BF16, all-MXFP4, all-MXFP6 and MXFP8 (FP8 V) operands,
+On CDNA, head dimension 256 exists only for all-BF16, all-MXFP4, all-MXFP6 and MXFP8 (FP8 V) operands,
 dense, on GFX950. Every other recipe, sorted sparse, and GFX942 reject it. All-BF16 also has the
 THD rows there, which exist at no other head dimension.
 
@@ -234,7 +421,7 @@ Raw callers pass an optional boolean `block_mask`:
 
 - shape `[B, H, Qtiles, KVtiles]` or `[B, Qtiles, KVtiles]` with head broadcast;
 - geometry `block_tile`, defaulting to the recipe's own: on gfx950 256x64 for BF16 and BF16/FP8
-  Q/K and 256x128 for the rest, on gfx942 256x64 throughout;
+  Q/K and 256x128 for the rest, on gfx942 and gfx1201 256x64 by default;
 - gfx950 also ships 64x64 sparse and Sol-Attn rows for FP8, INT8/FP8, BF16, BF16/FP8, MXFP8,
   FP8/MXFP6, MXFP6, MXFP6/MXFP4, MXFP4 (the MX V rows in FP6-P order) and MXFP6/FP8;
 - gfx942 ships 64x64 sparse and Sol-Attn rows for FP8, INT8/FP8, BF16 and BF16/FP8.
