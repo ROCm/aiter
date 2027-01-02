@@ -439,36 +439,51 @@ static MlaAsmDecodeCfg mla_asm_decode_remap(const std::string& arch_id,
         }
     }
 
-    if (arch_id == "gfx950" && q_type == "bf16" && kv_type == "bf16" && persistent
-        && gqa_ratio == 96){
-        config_max_seqlen_q = 4;
-        config_gqa_ratio = 96;
-        s_MQA = gqa_ratio;
-    } else if (arch_id == "gfx950" && q_type == "bf16" && kv_type == "bf16" && persistent && (gqa_ratio * max_seqlen_q >= 128 || gqa_ratio > 64) && gqa_ratio != 48){
+    // gfx950 persistent bf16/bf16 ASM kernels derive per-wave causal query
+    // offsets from s_MQA >> 4 and cover at most 128 packed rows per WG, so
+    // they only accept 16-head-aligned head counts in [16, 128].
+    if(arch_id == "gfx950" && q_type == "bf16" && kv_type == "bf16" && persistent &&
+       gqa_ratio >= 16 && gqa_ratio <= 128 && (gqa_ratio % 16 == 0))
+    {
+        if(gqa_ratio == 96)
+        {
+            config_max_seqlen_q = 4;
+            config_gqa_ratio    = 96;
+            s_MQA               = gqa_ratio;
+        }
+        else if((gqa_ratio * max_seqlen_q >= 128 || gqa_ratio > 64) && gqa_ratio != 48)
+        {
+            config_max_seqlen_q = 4;
+            config_gqa_ratio    = 32;
+            s_MQA               = gqa_ratio;
+        }
+        else
+        {
+            config_max_seqlen_q = 1;
+            config_gqa_ratio    = 64;
+            s_MQA               = gqa_ratio;
+        }
+    }
+    else if(arch_id == "gfx950" && q_type == "fp8" && kv_type == "fp8" && persistent &&
+            ((gqa_ratio == 32 && max_seqlen_q >= 4) || (gqa_ratio == 64 && max_seqlen_q >= 2) ||
+             (gqa_ratio == 128) || (gqa_ratio == 96 && max_seqlen_q <= 6)))
+    {
         config_max_seqlen_q = 4;
         config_gqa_ratio = 32;
         s_MQA = gqa_ratio;
-    } else if (arch_id == "gfx950" && q_type == "bf16" && kv_type == "bf16" && persistent && (gqa_ratio * max_seqlen_q >= 64 || gqa_ratio >= 16)){
-        config_max_seqlen_q = 1;
-        config_gqa_ratio = 64;
-        s_MQA = gqa_ratio;
-    } else if (arch_id == "gfx950" && q_type == "fp8" && kv_type == "fp8" && persistent
-               && ((gqa_ratio == 32 && max_seqlen_q >= 4)
-                   || (gqa_ratio == 64 && max_seqlen_q >= 2)
-                   || (gqa_ratio == 128)
-                   || (gqa_ratio == 96 && max_seqlen_q <= 6))){
-        config_max_seqlen_q = 4;
-        config_gqa_ratio = 32;
-        s_MQA = gqa_ratio;
-    } else if (arch_id == "gfx950" && q_type == "fp8" && kv_type == "fp8" && persistent
-        && ((gqa_ratio == 16 && (max_seqlen_q == 3 || max_seqlen_q == 4))
-            || (gqa_ratio == 32 && (max_seqlen_q == 2 || max_seqlen_q == 3))
-            || (gqa_ratio == 64 && max_seqlen_q == 1))){
+    }
+    else if(arch_id == "gfx950" && q_type == "fp8" && kv_type == "fp8" && persistent &&
+            ((gqa_ratio == 16 && (max_seqlen_q == 3 || max_seqlen_q == 4)) ||
+             (gqa_ratio == 32 && (max_seqlen_q == 2 || max_seqlen_q == 3)) ||
+             (gqa_ratio == 64 && max_seqlen_q == 1)))
+    {
         config_max_seqlen_q = 4;
         config_gqa_ratio = 16;
         s_MQA = gqa_ratio;
-    } else if (arch_id == "gfx950" && q_type == "fp8" && kv_type == "fp8" && persistent
-               && (gqa_ratio == 12) && (gqa_ratio * max_seqlen_q <= 128)){
+    }
+    else if(arch_id == "gfx950" && q_type == "fp8" && kv_type == "fp8" && persistent &&
+            (gqa_ratio == 12) && (gqa_ratio * max_seqlen_q <= 128))
+    {
         config_max_seqlen_q = 4;
         config_gqa_ratio = 32;
         s_MQA = gqa_ratio;

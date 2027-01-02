@@ -162,12 +162,21 @@ inline MlaDecodeHeadPlan mla_decode_head_plan_v1_2(const std::string_view arch_i
          (((num_heads == 32) || (num_heads == 64)) && (max_seqlen_qo <= 4) &&
           (num_heads * max_seqlen_qo <= 128)));
 
+    // gfx950 persistent bf16/bf16 ASM kernels (qh64_v3_ps: 64 rows/WG, qh32_ps
+    // and qh96_ps: 128 rows/WG) derive per-wave causal query offsets from
+    // num_heads >> 4 and pack at most 128 rows per WG, so native support
+    // requires 16-head-aligned head counts in [16, 128]. Larger multiples of 16
+    // fold to 16-head pseudo-batches below.
+    const bool gfx950_bf16_native = (arch_id == "gfx950") && !q_is_fp8 && !kv_is_fp8 &&
+                                    (num_heads >= 16) && (num_heads <= 128) &&
+                                    (num_heads % 16 == 0);
+
     // gfx942 native QH64 FP8 only supports page_size=64; otherwise fold to QH16.
     const bool natively_supported =
         (num_heads == 16) || gfx1250_flydsl_ps1_heads ||
         ((arch_id == "gfx950" || (arch_id == "gfx942" && page_size == 64)) &&
          (num_heads == 64) && q_is_fp8 && kv_is_fp8 && (max_seqlen_qo == 1)) ||
-        ((arch_id == "gfx950") && !q_is_fp8 && !kv_is_fp8) ||
+        gfx950_bf16_native ||
         ((arch_id == "gfx942") && (num_heads == 128) && q_is_fp8 && kv_is_fp8) ||
         ((arch_id == "gfx950") && q_is_fp8 && kv_is_fp8 &&
          ((num_heads == 32) || (num_heads == 64) || (num_heads == 128))) ||
@@ -190,15 +199,15 @@ inline MlaDecodeHeadPlan mla_decode_head_plan_v1_2(const std::string_view arch_i
                            q_is_fp8 && kv_is_fp8) ||
                           ((arch_id == "gfx942") && (num_heads == 8) && (max_seqlen_qo == 2) &&
                            !q_is_fp8 && !kv_is_fp8) ||
-                          ((arch_id == "gfx950") && !q_is_fp8 && !kv_is_fp8) ||
                           ((arch_id == "gfx950") && q_is_fp8 && kv_is_fp8 &&
                            (((num_heads == 32) && (max_seqlen_qo == 4)) || (num_heads == 64) ||
                             (num_heads == 128))) ||
                           hk_mtp_experimental;
 
     int32_t kPackedQoLenPerWg = 128;
-    if((arch_id == "gfx950") && !q_is_fp8 && !kv_is_fp8 && (num_heads * max_seqlen_qo >= 64) &&
-       (num_heads <= 64) && (((num_heads * max_seqlen_qo) < 128) || (num_heads == 48)))
+    if((arch_id == "gfx950") && !q_is_fp8 && !kv_is_fp8 && (num_heads >= 16) &&
+       (num_heads % 16 == 0) && (num_heads * max_seqlen_qo >= 64) && (num_heads <= 64) &&
+       (((num_heads * max_seqlen_qo) < 128) || (num_heads == 48)))
     {
         kPackedQoLenPerWg = 64;
     }
