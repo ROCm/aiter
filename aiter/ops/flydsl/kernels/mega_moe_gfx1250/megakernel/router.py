@@ -5,11 +5,12 @@
 top-k ahead of the dispatch, in the CTAs that then send the rows.
 
 The arithmetic is moe_router_topk_gfx1250's (one chain a wave): each 16-token
-tile is 8 K splits x 8 groups of 16 experts, one per wave of 16 CTAs. CTA ``t``
-quantizes token ``t``'s row, waits for the token's 8 x 128 partial sums and
-selects its experts; its wave ``k`` goes on to send route ``(t, k)``
-(dispatch_slots.produce) without reading it back. The other CTAs do not wait:
-they start on the shared experts and the W1 prefetch.
+tile is 8 K splits x 8 groups of 16 experts, one a wave, spread over the CTAs
+before the shared experts' (partials). CTA ``t`` quantizes token ``t``'s row,
+waits for the token's 8 x 128 partial sums and selects its experts; its wave
+``k`` goes on to send route ``(t, k)`` (dispatch_slots.produce) without reading
+it back. The other CTAs do not wait: they start on the shared experts and the W1
+prefetch.
 """
 
 from __future__ import annotations
@@ -39,7 +40,8 @@ from .protocol import device_fn
 
 SPLIT_K = 8
 UNITS = SPLIT_K * (EXPERTS // TILE)  # partial sums (waves) a token tile has
-TILE_CTAS = UNITS // 4
+#: CTAs the partial sums are spread over, those before the shared experts'.
+SPREAD = 256
 SUMS = SPLIT_K * TILE * EXPERTS  # fp32 a token tile's partial sums take
 
 
@@ -104,13 +106,18 @@ def _partial(kc, x, w, tile, unit):
 
 @device_fn
 def partials(kc):
-    """This wave's partial sum, of the first ceil(tok / 16) * 16 CTAs."""
+    """This wave's partial sum, if it has one: one wave each of SPREAD CTAs, then
+    a second one. Lanes read 16 B of 16 rows at a time, so a CU's cache lookups,
+    not the memory, bound a CTA that runs four."""
     bid, lane, wave, tok = kc.bid, kc.lane, kc.wave, kc.tok
     ws = _ws(kc)
-    tile = bid >> fx.Int32(4)
-    if tile < ((tok + fx.Int32(TILE - 1)) >> fx.Int32(4)):
+    first = max(0, kc.G - kc.SH_NCTA - SPREAD)
+    n = (bid - fx.Int32(first)) + wave * fx.Int32(SPREAD)
+    mine = (bid >= fx.Int32(first)) & (bid < fx.Int32(first + SPREAD))
+    tile = n // fx.Int32(UNITS)
+    if mine & (tile < ((tok + fx.Int32(TILE - 1)) >> fx.Int32(4))):
         sums = tile * fx.Int32(SUMS)
-        unit = (bid & fx.Int32(TILE_CTAS - 1)) * fx.Int32(4) + wave
+        unit = n & fx.Int32(UNITS - 1)
         x_t = ptr_buf_tensor(kc.addr_x, fx.Int32, unit_elems=4, unit_stride=1)
         w_t = ptr_buf_tensor(kc.addr_router[0], fx.Int32, unit_elems=4, unit_stride=1)
         acc, off = _partial(kc, x_t, w_t, tile, unit)

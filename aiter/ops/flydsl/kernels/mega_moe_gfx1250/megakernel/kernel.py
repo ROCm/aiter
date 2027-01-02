@@ -373,7 +373,7 @@ def make_megakernel(
         or E > router.EXPERTS
         or K != 4
         or ep4
-        or G < router.MAX_TOKENS
+        or G < max(router.MAX_TOKENS, router.SPREAD)
     ):
         raise ValueError("the in-kernel router is MiniMax-M3.1's, on slots")
     if next_norm and (int(arrival) != 2 or H != norm.HIDDEN):
@@ -730,6 +730,7 @@ def make_megakernel(
         PARITY_ROWS=bool(arrival),
         ARRIVAL=int(arrival) == 2,
         ROUTER=tuple(bool(v) for v in route),
+        SH_NCTA=SH_NCTA,
         NORM=tuple(next_norm),
         CAP=CAP,
         CF_OFF=CF_OFF,
