@@ -53,6 +53,9 @@ rules are in [`configs/AGENTS.md`](configs/AGENTS.md).
 14. Use `autotune_configs()` for every `@triton.autotune` config list.
 15. Put `kpack` only in gfx942 configs.
 
+[PA decode](configs/AGENTS.md#pa-decode) can select separate MHA and GQA
+dispatch rules. Both use the shared rule for a KV dtype with no override.
+
 ### Tests and benchmarks
 
 16. Add a unit test in `op_tests/triton_tests/`. Use the folder that matches

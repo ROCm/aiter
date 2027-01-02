@@ -87,7 +87,7 @@ def _select_tdm_partition_size(
 def _select_seq_partition_size(
     num_programs: int, max_seq_len: int, kv_blk_sz: int, dispatch: dict
 ) -> int:
-    """Pick the sequence partition size of the split-K GQA kernel from the config.
+    """Pick the sequence partition size of the split-K kernel from the config.
 
     A return value of `_SEQ_PARTITION_SIZE` means: keep the default v1/v2 choice.
     """
@@ -194,9 +194,10 @@ def paged_attention_decode(
     """
     Paged attention decode with automatic V1/V2 dispatch and quantization support.
 
-    If the arch has a PA-DECODE config, bf16/fp16 caches with scalar scales use V1 only
-    up to ``v1_max_partitions`` partitions. Other cases use V1 up to 8192 tokens when
-    there is one partition or num_seqs * num_q_heads > 512, and V2 otherwise.
+    For BF16 and FP16 caches with scalar scales, use the MHA or GQA rule
+    for the KV dtype, then the shared rule. Without a V1 limit, use V1 up to
+    8192 tokens if there is one partition or num_seqs * num_q_heads > 512.
+    A smaller partition size selects V2.
 
     Args:
         output (torch.Tensor): Pre-allocated output with shape (num_seqs, num_q_heads, head_dim).
@@ -231,9 +232,10 @@ def paged_attention_decode(
 
     max_num_partitions = (max_seq_len + _SEQ_PARTITION_SIZE - 1) // _SEQ_PARTITION_SIZE
 
+    is_gqa = num_q_heads != num_kv_heads
     dispatch = None
     if k_scale.numel() == 1 and key_cache.dtype in _KV_DTYPE_NAMES:
-        dispatch = _get_dispatch_config(_KV_DTYPE_NAMES[key_cache.dtype])
+        dispatch = _get_dispatch_config(_KV_DTYPE_NAMES[key_cache.dtype], is_gqa)
     if _use_gqa_tdm(
         dispatch, query, key_cache, value_cache, output, alibi_slopes, compute_type
     ):
@@ -256,7 +258,7 @@ def paged_attention_decode(
                 max_seq_len=max_seq_len,
             )
             return
-    if dispatch is not None:
+    if dispatch is not None and "v1_max_partitions" in dispatch:
         use_v1 = max_num_partitions <= dispatch["v1_max_partitions"]
         # With enough programs the split-free v1 fills the GPU and avoids the reduce.
         busy_min = dispatch.get("v1_min_programs")
@@ -267,10 +269,13 @@ def paged_attention_decode(
             max_num_partitions == 1 or num_seqs * num_q_heads > 512
         )
     seq_partition_size = _SEQ_PARTITION_SIZE
-    if dispatch is not None and num_q_heads != num_kv_heads:  # GQA only
-        seq_partition_size = _select_seq_partition_size(
-            num_seqs * num_kv_heads, max_seq_len, key_cache.shape[2], dispatch
-        )
+    if dispatch is not None and (is_gqa or "split_shapes" in dispatch):
+        shapes = dispatch.get("split_shapes")
+        shape = [num_q_heads, num_kv_heads, query.shape[2], key_cache.shape[2]]
+        if shapes is None or shape in shapes:
+            seq_partition_size = _select_seq_partition_size(
+                num_seqs * num_kv_heads, max_seq_len, key_cache.shape[2], dispatch
+            )
         if seq_partition_size != _SEQ_PARTITION_SIZE:
             use_v1 = False
             max_num_partitions = triton.cdiv(max_seq_len, seq_partition_size)
@@ -477,7 +482,7 @@ def paged_attn_decode_v2(
     blocksparse_vert_stride: int = 0,
     blocksparse_block_size: int = 64,
     blocksparse_head_sliding_step: int = 0,
-    seq_partition_size: int = _SEQ_PARTITION_SIZE,  # GQA only
+    seq_partition_size: int = _SEQ_PARTITION_SIZE,
 ):
     """
     #TODO: Add Doc
@@ -546,7 +551,7 @@ def paged_attn_decode_v2(
             HEAD_SZ=head_sz,
             HEAD_SZ_POW2=head_sz_pow2,
             QUERY_GRP_SZ=query_grp_sz,
-            SEQ_PARTITION_SZ=_SEQ_PARTITION_SIZE,
+            SEQ_PARTITION_SZ=seq_partition_size,
             **launch,
         )
         grid = (num_q_heads, num_seqs, 1)
@@ -565,7 +570,7 @@ def paged_attn_decode_v2(
             tmp_output.stride(2),
             HEAD_SZ=head_sz,
             HEAD_SZ_POW2=head_sz_pow2,
-            SEQ_PARTITION_SZ=_SEQ_PARTITION_SIZE,
+            SEQ_PARTITION_SZ=seq_partition_size,
             MAX_NUM_SEQ_PARTITIONS_POW2=int(max_num_partitions_pow2),
         )
     # GQA
