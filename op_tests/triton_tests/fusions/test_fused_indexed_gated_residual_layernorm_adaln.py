@@ -42,7 +42,7 @@ def reference(
     if gate is not None:
         gated = gate.index_select(0, indices).float() * gated
         if round_intermediate:
-            gated = gated.to(x.dtype).float()
+            gated = gated.to(residual.dtype).float()
     h = (residual.float() + gated).to(residual.dtype)
     if rms_norm:
         normed = F.rms_norm(
@@ -349,3 +349,49 @@ def test_rmsnorm_without_gate_or_weight():
     args = (residual, x, None, shift, scale, indices.int())
     got = fused_indexed_gated_residual_layernorm_adaln(*args, rms_norm=True)
     check(got, reference(*args, rms_norm=True))
+
+
+def make_layer_scale(M, N, dtype, device):
+    residual = torch.randn(M, N, dtype=torch.float32, device=device)
+    x = torch.randn(M, N, dtype=dtype, device=device)
+    gate = torch.randn(N, dtype=torch.float32, device=device)
+    weight = torch.randn(N, dtype=torch.float32, device=device)
+    return residual, x, gate, weight
+
+
+def layer_scale_reference(residual, x, gate, weight, *, rms_norm):
+    h = residual + x * gate
+    norm = F.rms_norm if rms_norm else F.layer_norm
+    return norm(h, (h.shape[1],), weight, eps=1e-5), h
+
+
+@pytest.mark.parametrize(
+    "N,dtype,rms_norm",
+    [
+        (2048, torch.float16, True),
+        (383, torch.bfloat16, False),
+        (12000, torch.float16, True),
+    ],
+)
+@_requires_config
+def test_layer_scale(N, dtype, rms_norm):
+    """H3 VAE, partial tiles with LayerNorm, and a row that spans several tiles."""
+    residual, x, gate, weight = make_layer_scale(17, N, dtype, "cuda")
+    want = layer_scale_reference(residual, x, gate, weight, rms_norm=rms_norm)
+    got = fused_indexed_gated_residual_layernorm_adaln(
+        residual, x, gate, weight=weight, eps=1e-5, rms_norm=rms_norm, h_out=residual
+    )
+    torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("rms_norm", [False, True])
+@_requires_config
+def test_indexed_fp32_residual(rms_norm):
+    residual, _, gate, shift, scale, indices = make(17, 2048, 3, torch.float32, "cuda")
+    x = torch.randn(17, 2048, dtype=torch.bfloat16, device="cuda")
+    args = (residual, x, gate, shift, scale, indices)
+    got = fused_indexed_gated_residual_layernorm_adaln(
+        *args, rms_norm=rms_norm, round_intermediate=True
+    )
+    want = reference(*args, rms_norm=rms_norm, round_intermediate=True)
+    torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
