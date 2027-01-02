@@ -664,6 +664,78 @@ def test_sage_quant_16bit_v_passthrough(v_dtype, v_in_dtype, layout):
     assert torch.all(v_scale == 1)
 
 
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+def test_sage_quant_zero_blocks(layout):
+    """Zero Q/K blocks quantize to zero with zero scale; non-zero blocks match."""
+    blk_q = 128
+    blk_k = 64
+    q, k, v = input_helper(
+        2, 4, 2, 2 * blk_q, 2 * blk_k, 128, 128, torch.bfloat16, layout
+    )
+
+    ref_q, ref_qs, ref_k, ref_ks, _, _ = sage_quant(
+        q,
+        k,
+        v,
+        torch.bfloat16,
+        None,
+        BLKQ=blk_q,
+        BLKK=blk_k,
+        layout=layout,
+        smooth_k=False,
+    )
+    assert torch.all(ref_qs > 0)
+    assert torch.all(ref_ks > 0)
+
+    q_mixed = q.clone()
+    k_mixed = k.clone()
+    if layout == "bshd":
+        q_mixed[:, :blk_q, :, :] = 0
+        k_mixed[:, :blk_k, :, :] = 0
+    else:
+        q_mixed[:, :, :blk_q, :] = 0
+        k_mixed[:, :, :blk_k, :] = 0
+
+    out_q, out_qs, out_k, out_ks, _, _ = sage_quant(
+        q_mixed,
+        k_mixed,
+        v,
+        torch.bfloat16,
+        None,
+        BLKQ=blk_q,
+        BLKK=blk_k,
+        layout=layout,
+        smooth_k=False,
+    )
+
+    if layout == "bshd":
+        q_zero_blk = out_q[:, :blk_q, :, :]
+        q_nz_blk = out_q[:, blk_q:, :, :]
+        k_zero_blk = out_k[:, :blk_k, :, :]
+        k_nz_blk = out_k[:, blk_k:, :, :]
+        ref_q_nz = ref_q[:, blk_q:, :, :]
+        ref_k_nz = ref_k[:, blk_k:, :, :]
+    else:
+        q_zero_blk = out_q[:, :, :blk_q, :]
+        q_nz_blk = out_q[:, :, blk_q:, :]
+        k_zero_blk = out_k[:, :, :blk_k, :]
+        k_nz_blk = out_k[:, :, blk_k:, :]
+        ref_q_nz = ref_q[:, :, blk_q:, :]
+        ref_k_nz = ref_k[:, :, blk_k:, :]
+
+    assert torch.all(q_zero_blk == 0)
+    assert torch.all(k_zero_blk == 0)
+    assert torch.isfinite(out_qs[:, :, 0]).all()
+    assert torch.isfinite(out_ks[:, :, 0]).all()
+    assert torch.all(out_qs[:, :, 0] == 0)
+    assert torch.all(out_ks[:, :, 0] == 0)
+
+    torch.testing.assert_close(q_nz_blk, ref_q_nz, atol=0, rtol=0)
+    torch.testing.assert_close(k_nz_blk, ref_k_nz, atol=0, rtol=0)
+    torch.testing.assert_close(out_qs[:, :, 1], ref_qs[:, :, 1], atol=0, rtol=0)
+    torch.testing.assert_close(out_ks[:, :, 1], ref_ks[:, :, 1], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("v_dtype", [torch.float16, torch.bfloat16, "fp8"])
 @pytest.mark.parametrize("SEQLEN_Q, SEQLEN_K", [(1, 1), (128, 128), (200, 333)])
 @pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(2, 1), (8, 8)])
