@@ -28,6 +28,8 @@ SEARCH_SPACE = {
     "matrix_instr_nonkdim": [16],
     "cache_modifier": [".cg", None],
     "NUM_KSPLIT": [1, 3, 4, 7, 8, 14, 16, 28],
+    # fused_gemm_lowrank_add: the wrapper derives the number of K splits from it
+    "MIN_SPLITK_BLOCK_SIZE": [256, 512, 1024, 2048, 4096],
     "NUM_BUFFERS": [2, 3, 4, 5, 6, 7, 8],
     "kernel_type": ["bandwidth_bound", "compute_bound"],
     # gfx1250 gluon gemm_a16w16 compute_bound epilogue: 0 LDS + TDM store, 1 register store, 2 coalesced register store

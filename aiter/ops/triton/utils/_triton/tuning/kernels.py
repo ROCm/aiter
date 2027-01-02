@@ -391,6 +391,52 @@ def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
     return call, inputs, should_skip
 
 
+def _lowrank_add(shape, rank):
+    """An adapter of this rank on an MXFP8 input."""
+    from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
+        _num_ksplit,
+    )
+    from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
+        fused_gemm_lowrank_add as gemm,
+    )
+    from op_tests.triton_tests.gemm.fused.test_fused_gemm_lowrank_add import (
+        generate_fused_gemm_lowrank_add_inputs,
+    )
+
+    M, N, K = shape["M"], shape["N"], shape["K"]
+    inputs = generate_fused_gemm_lowrank_add_inputs(M, N, K, rank, True)
+
+    # The calls add to out. A scale near zero keeps the values finite.
+    def call(config, x, x_scale, a, b, out):
+        return gemm(x, a, b, out, 1e-3, x_scale, config=config)
+
+    def should_skip(config):
+        block_k, min_split = config["BLOCK_SIZE_K"], config["MIN_SPLITK_BLOCK_SIZE"]
+        if K % block_k:
+            return True  # the wrapper asserts it
+        # the smaller of two values that give the same splits only repeats the kernel
+        splits = _num_ksplit(K, block_k, min_split)
+        return min_split < 4096 and splits == _num_ksplit(K, block_k, 2 * min_split)
+
+    return call, inputs, should_skip
+
+
+@kernel("FUSED-GEMM-LOWRANK_ADD", backend_kwarg=False)
+def fused_gemm_lowrank_add(shape, backend):
+    """Rank 32. Rank 16 uses the same configs and takes less time in both kernels."""
+    return _lowrank_add(shape, 32)
+
+
+@kernel("FUSED-GEMM-LOWRANK_ADD_R64", backend_kwarg=False)
+def fused_gemm_lowrank_add_r64(shape, backend):
+    return _lowrank_add(shape, 64)
+
+
+@kernel("FUSED-GEMM-LOWRANK_ADD_R128", backend_kwarg=False)
+def fused_gemm_lowrank_add_r128(shape, backend):
+    return _lowrank_add(shape, 128)
+
+
 @kernel(
     "GEMM-A16W16",
     gluon_archs=(
