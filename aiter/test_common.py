@@ -6,7 +6,7 @@ import inspect
 import math
 import multiprocessing as mp
 import os
-from functools import wraps
+from functools import cache, wraps
 
 import numpy as np
 import pandas as pd
@@ -693,6 +693,64 @@ def run_perftest(
         return func(*args, **kwargs)
 
     return worker(*args, **kwargs)
+
+
+def _timed(work):
+    """work() on the current stream, and the timing events before and after it."""
+    # Without new work before it, an event can get the time of older work.
+    torch.zeros(1, device="cuda")
+    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    start.record()
+    out = work()
+    end.record()
+    return out, (start, end)
+
+
+@cache
+def _gemm_load():
+    """A batch of GEMMs, and the stream on which it runs beside the default stream."""
+    gen = torch.Generator("cuda")  # leaves the random numbers of the test alone
+    x = torch.randn(4096, 4096, dtype=torch.bfloat16, device="cuda", generator=gen)
+    out = torch.empty_like(x[:256])
+
+    def batch():
+        for _ in range(32):
+            torch.matmul(x[:256], x, out=out)
+
+    # A stream of default priority can share the hardware queue of the default stream.
+    return batch, torch.cuda.Stream(priority=-1)
+
+
+def check_same_under_gemm_load(cases):
+    """Every launch must write the same bytes with and without bf16 GEMMs on another stream.
+
+    On gfx950, the low half of a packed FP32 op can read 0 instead of the high dword of
+    an operand while another wave on the same SIMD runs MFMA (ROCm/TheRock#10109).
+
+    cases yields (name, launch). launch returns new tensors; their values are not checked.
+    """
+    launches = 200
+    batch, stream = _gemm_load()
+    for name, launch in cases:
+        refs, ops, gemms, wrong = None, [], [], 0
+        for i in range(launches + 1):
+            if i:  # The first launch runs alone.
+                with torch.cuda.stream(stream):
+                    gemms.append(_timed(batch)[1])
+            out, events = _timed(launch)
+            ops.append(events)
+            out = [t.view(torch.uint8) for t in out]
+            refs = refs or [t.clone() for t in out]
+            wrong += not all(map(torch.equal, out, refs))
+        stream.synchronize()
+        # A launch counts as loaded if it started and ended while one batch ran.
+        ms = ops[0][0].elapsed_time
+        gemms = [(ms(start), ms(end)) for start, end in gemms]
+        loaded = sum(any(c < ms(a) and ms(b) < d for c, d in gemms) for a, b in ops)
+        text = f"{name}: {wrong} of {launches} wrong, {loaded} under load"
+        if wrong or loaded < launches // 4:  # fewer prove nothing
+            raise AssertionError(text)
+        logger.info(text)
 
 
 def log_args(func, *args, **kwargs):
