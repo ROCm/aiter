@@ -19,10 +19,20 @@ import functools
 import flydsl.expr as fx
 import torch
 
+from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+
 from .kernels.qsa.sparse_decode_attn import (
     HEAD_DIM,
     SPLIT_TOKEN_ALIGN,
     build_sparse_decode_attn,
+)
+from .kernels.qsa.sparse_decode_attn_fp8 import (
+    SPLIT_TOKEN_ALIGN as SPLIT_TOKEN_ALIGN_FP8,
+)
+from .kernels.qsa.sparse_decode_attn_fp8 import (
+    build_sparse_decode_attn_fp8,
+    fp8_softmax_factors,
+    max_tokens_per_split,
 )
 from .kernels.qsa.sparse_decode_reduce import build_sparse_decode_reduce
 from .kernels.tensor_shim import _run_compiled, ptr_arg
@@ -49,11 +59,13 @@ def _device_info(index: int) -> tuple[str, int]:
     return props.gcnArchName.split(":", 1)[0], props.multi_processor_count
 
 
-def _split_layout(topk: int, num_splits: int) -> tuple[int, int]:
+def _split_layout(
+    topk: int, num_splits: int, align: int = SPLIT_TOKEN_ALIGN
+) -> tuple[int, int]:
     """Tokens per split (whole wave rounds) and the split count that covers topk."""
     topk = max(1, topk)
     per_split = -(-topk // max(1, num_splits))
-    per_split = -(-per_split // SPLIT_TOKEN_ALIGN) * SPLIT_TOKEN_ALIGN
+    per_split = -(-per_split // align) * align
     return per_split, -(-topk // per_split)
 
 
@@ -137,10 +149,15 @@ def flydsl_qsa_sparse_decode(
     ``[num_slots, num_kv_heads, 256]`` bf16 or fp8 e4m3fn (no scales).
     ``indices``: ``[rows, topk]`` int32 logical positions; an entry is attended iff
     ``0 <= pos < seq_lens[row]``, and maps to slot
-    ``req_to_token[row_req_pool_indices[row], pos]``. ``workspace``: flat f32
-    ``(part_m, part_l, part_o)`` holding at least ``rows * num_q_heads * splits``
-    (times 256 for ``part_o``) entries, needed only when ``num_splits > 1``;
-    allocated here when omitted. Returns ``[rows, num_q_heads, 256]`` bf16.
+    ``req_to_token[row_req_pool_indices[row], pos]``. Every attended position
+    must map to a valid pool slot. An empty mapping or pool is only valid
+    when all positions are masked. ``workspace``: flat f32
+    ``(part_m, part_l, part_o)``. A supplied workspace must hold the requested
+    layout after tile alignment, before any extra splits for fp8 LDS. One
+    split needs no storage, otherwise the three buffers need 1, 1 and 256
+    floats per (row, query head, split). If the workspace is omitted or only
+    the extra splits do not fit, all three buffers are allocated internally
+    and any caller buffers are untouched. Returns ``[rows, num_q_heads, 256]`` bf16.
     """
     if not can_use_flydsl_qsa_sparse_decode(q, k_cache, v_cache):
         raise ValueError("unsupported operands for the gfx950 QSA sparse decode")
@@ -175,49 +192,80 @@ def flydsl_qsa_sparse_decode(
 
     out = torch.empty_like(q)
     topk = indices.shape[1]
-    if rows == 0 or topk == 0:
+    if rows == 0 or topk == 0 or k_cache.shape[0] == 0 or req_to_token.numel() == 0:
         # No selected tokens: the same zeros the kernel writes for an empty row.
         return out.zero_()
-    tokens_per_split, num_splits = _split_layout(topk, num_splits)
+    kv_fp8 = k_cache.dtype == torch.float8_e4m3fn
+    tokens_per_split, num_splits = _split_layout(
+        topk, num_splits, SPLIT_TOKEN_ALIGN_FP8 if kv_fp8 else SPLIT_TOKEN_ALIGN
+    )
+    requested_splits = num_splits
+    if kv_fp8:
+        # The fp8 kernel stages a split's pool slots in LDS: a split longer than
+        # that fits is cut into more splits.
+        cap = max_tokens_per_split(group_size, get_lds_capacity_bytes("gfx950"))
+        if tokens_per_split > cap:
+            tokens_per_split, num_splits = cap, -(-topk // cap)
+    # Convert the same differences as the fp8 kernel. BF16 maxima are
+    # already in scaled log2 units.
+    reduce_m_scale = fp8_softmax_factors(float(softmax_scale))[1] if kv_fp8 else 1.0
     single_split = num_splits == 1
     partial_rows = rows * num_q_heads * num_splits
-    if single_split:
-        part_m = part_l = part_o = out
-    elif workspace is None:
-        part_m = torch.empty(partial_rows, dtype=torch.float32, device=q.device)
-        part_l = torch.empty_like(part_m)
-        part_o = torch.empty(
-            partial_rows * HEAD_DIM, dtype=torch.float32, device=q.device
-        )
-    else:
+    allocate_partials = workspace is None
+    if not single_split and workspace is not None:
         part_m, part_l, part_o = workspace
-        # The kernels index each buffer as a flat f32 array from its data pointer.
-        for name, tensor, min_numel in (
-            ("part_m", part_m, partial_rows),
-            ("part_l", part_l, partial_rows),
-            ("part_o", part_o, partial_rows * HEAD_DIM),
+        # Check every buffer against the caller's layout even if an earlier
+        # one already required internal storage for the extra fp8 splits.
+        for name, tensor, width in (
+            ("part_m", part_m, 1),
+            ("part_l", part_l, 1),
+            ("part_o", part_o, HEAD_DIM),
         ):
             _check_device(f"workspace.{name}", tensor, q.device)
             if tensor.dtype != torch.float32 or not tensor.is_contiguous():
                 raise ValueError(
                     f"`workspace.{name}` must be a contiguous float32 tensor."
                 )
-            if tensor.numel() < min_numel:
-                raise ValueError(
-                    f"`workspace.{name}` needs >= {min_numel} elements for this "
-                    f"batch and split count, got {tensor.numel()}."
-                )
+            if tensor.numel() < partial_rows * width:
+                minimum = rows * num_q_heads * requested_splits * width
+                if requested_splits > 1 and tensor.numel() < minimum:
+                    raise ValueError(
+                        f"`workspace.{name}` needs >= {minimum} elements for this "
+                        f"batch and split count, got {tensor.numel()}."
+                    )
+                allocate_partials = True
+    if single_split:
+        part_m = part_l = part_o = out
+    elif allocate_partials:
+        part_m = torch.empty(partial_rows, dtype=torch.float32, device=q.device)
+        part_l = torch.empty_like(part_m)
+        part_o = torch.empty(
+            partial_rows * HEAD_DIM, dtype=torch.float32, device=q.device
+        )
 
-    attn = build_sparse_decode_attn(
-        group_size=group_size,
-        topk=topk,
-        softmax_scale=float(softmax_scale),
-        single_split=single_split,
-        row_req_i64=row_req_pool_indices.dtype == torch.int64,
-        seq_lens_i64=seq_lens.dtype == torch.int64,
-        kv_fp8=k_cache.dtype == torch.float8_e4m3fn,
-    )
-    kv_ptr_dtype = fx.Int8 if k_cache.dtype == torch.float8_e4m3fn else fx.BFloat16
+    if kv_fp8:
+        attn = build_sparse_decode_attn_fp8(
+            group_size=group_size,
+            topk=topk,
+            softmax_scale=float(softmax_scale),
+            single_split=single_split,
+            row_req_i64=row_req_pool_indices.dtype == torch.int64,
+            seq_lens_i64=seq_lens.dtype == torch.int64,
+            num_splits=num_splits,
+            tokens_per_split=tokens_per_split,
+            slot_offsets_i32=k_cache.numel() < (1 << 31),
+        )
+    else:
+        attn = build_sparse_decode_attn(
+            group_size=group_size,
+            topk=topk,
+            tokens_per_split_cap=tokens_per_split,
+            softmax_scale=float(softmax_scale),
+            single_split=single_split,
+            row_req_i64=row_req_pool_indices.dtype == torch.int64,
+            seq_lens_i64=seq_lens.dtype == torch.int64,
+        )
+    kv_ptr_dtype = fx.Int8 if kv_fp8 else fx.BFloat16
     # FlyDSL loads and launches on the current HIP device, not the stream's.
     with torch.cuda.device(q.device):
         stream = torch.cuda.current_stream(q.device)
@@ -245,7 +293,9 @@ def flydsl_qsa_sparse_decode(
         if not single_split:
             _run_compiled(
                 build_sparse_decode_reduce(
-                    group_size=group_size, num_splits=num_splits
+                    group_size=group_size,
+                    num_splits=num_splits,
+                    m_scale=reduce_m_scale,
                 ),
                 ptr_arg(part_m, fx.Float32),
                 ptr_arg(part_l, fx.Float32),
