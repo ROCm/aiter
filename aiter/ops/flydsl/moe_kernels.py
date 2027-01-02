@@ -2190,6 +2190,9 @@ def _flydsl_moe_stage1_impl(
             )
         a1_scale = _pt_scale(a1_scale, "a1_scale", token_num, dev)
         w1_scale = _pt_scale(w1_scale, "w1_scale", E * inter_dim * 2, dev)
+        # The launch takes flat pointers. Even a flattenable view can have stride > 1.
+        a = a.contiguous()
+        w1 = w1.contiguous()
 
     # a16w-mix ported gemm1: bf16 A x {mxfp4 (a16w4), int4 (a16wi4), bf16 (a16w16)}
     # W -> bf16 sorted intermediate, threaded to stage2 unchanged. Tiles from the
@@ -3077,6 +3080,9 @@ def _flydsl_moe_stage2_impl(
             )
         a2_scale = _pt_scale(a2_scale, "a2_scale", x_rows, inter_states.device)
         w2_scale = _pt_scale(w2_scale, "w2_scale", E * model_dim, inter_states.device)
+        # Both the generic and fused reductions read packed operands.
+        inter_states = inter_states.contiguous()
+        w2 = w2.contiguous()
 
     # Check the requested mode and K tile before applying runtime overrides.
     pt_fused = False

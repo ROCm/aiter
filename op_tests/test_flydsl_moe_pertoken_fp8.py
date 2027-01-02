@@ -531,6 +531,10 @@ def test_per_token_stage2_matches_reference(
     ref, magnitudes = _reference_stage2(
         a2, a2_scale, w2, w2_scale, topk_ids, topk_weights
     )
+    _check_stage2_elements(out, ref, magnitudes, topk, mode)
+
+
+def _check_stage2_elements(out, ref, magnitudes, topk, mode):
     # BF16 atomics round each partial sum. Reduction adds rounded routes in
     # FP32. Allow a small fraction per slot for cancellation at either sign.
     atomic = mode == "atomic"
@@ -542,6 +546,81 @@ def test_per_token_stage2_matches_reference(
     bound = 1e-5 + (0.02 if atomic else 0.01) * magnitudes
     excess = (out.float() - ref).abs() - bound
     assert excess.max() <= 0, f"{mode} worst excess {excess.max():.3e}"
+
+
+@_GFX950
+@pytest.mark.parametrize("stage, mode", [(1, None), (2, "atomic"), (2, "reduce")])
+@pytest.mark.parametrize("operand", ["activation", "weight"])
+@pytest.mark.parametrize("layout", ["slice", "transpose"])
+def test_per_token_strided_operand(stage, mode, operand, layout):
+    """Only change storage strides, including for the already shuffled weights."""
+    torch.manual_seed(0)
+    t, h, i, e, k = 5, 1024, 128, 16, 4
+    a_shape = (t, h) if stage == 1 else (t, k, i)
+    w_shape = (e, 2 * i, h) if stage == 1 else (e, h, i)
+    a, sa = aiter.pertoken_quant(
+        torch.randn(a_shape, device="cuda"), quant_dtype=dtypes.fp8
+    )
+    w, sw = aiter.pertoken_quant(
+        torch.randn(w_shape, device="cuda") / w_shape[-1] ** 0.5,
+        quant_dtype=dtypes.fp8,
+    )
+    weights, ids = torch.randn(t, e, device="cuda").softmax(-1).topk(k)
+    ids = ids.int()
+    sid, routed, experts, valid, out = moe_sorting(ids, weights, e, h, dtypes.bf16, 32)
+    x, packed = a, shuffle_weight(w, (16, 16))
+    raw = (x if operand == "activation" else packed).view(torch.uint8)
+    if layout == "slice":
+        # The stride survives view(-1). Fill the gaps with zero bytes.
+        view = torch.stack((raw, torch.zeros_like(raw)), -1)[..., 0]
+    else:
+        view = raw.transpose(0, 1).contiguous().transpose(0, 1)
+    assert not view.is_contiguous()
+    if operand == "activation":
+        x = view.view(dtypes.fp8)
+    else:
+        packed = view.view(dtypes.fp8)
+    args = {
+        "sorted_token_ids": sid,
+        "sorted_expert_ids": experts,
+        "num_valid_ids": valid,
+        "topk": k,
+        "tile_m": 32,
+        "a_dtype": "fp8",
+        "b_dtype": "fp8",
+        "out_dtype": "bf16",
+        "per_token": True,
+    }
+    if stage == 1:
+        out = torch.full((t, k, i), torch.nan, device="cuda", dtype=dtypes.bf16)
+        flydsl_moe_stage1(
+            a=x,
+            w1=packed,
+            out=out,
+            a1_scale=sa,
+            w1_scale=sw,
+            tile_n=64,
+            tile_k=256,
+            act="silu",
+            use_async_copy=True,
+            **args,
+        )
+        _check_elements(out, _reference_stage1(a, sa, w, sw, ids), "strided stage 1")
+    else:
+        flydsl_moe_stage2(
+            inter_states=x,
+            w2=packed,
+            out=out,
+            a2_scale=sa,
+            w2_scale=sw,
+            tile_n=128,
+            tile_k=128,
+            sorted_weights=routed,
+            mode=mode,
+            **args,
+        )
+        ref, magnitudes = _reference_stage2(a, sa, w, sw, ids, weights)
+        _check_stage2_elements(out, ref, magnitudes, k, mode)
 
 
 @_GFX950
