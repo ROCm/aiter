@@ -18,6 +18,11 @@ SLIDING_WINDOW = [0, 256, 1024]
 KV_CACHE_DTYPES = ["auto", "fp8e4m3"]
 
 
+@pytest.fixture(autouse=True)
+def _require_gpu():
+    assert torch.cuda.is_available(), "chunked_pa_prefill tests need a GPU"
+
+
 def context_attention_fwd_torch(
     query,  # [num_tokens, H, D]
     k,  # [num_tokens, Hkv, D]
@@ -175,6 +180,29 @@ def seed_everything(seed):
     torch.manual_seed(seed)
 
 
+def _pack_kv_cache(
+    k_cache: torch.Tensor, v_cache: torch.Tensor, block_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transpose K and V caches to the layouts the kernel reads."""
+    num_kv_heads = k_cache.shape[2]
+    head_size = k_cache.shape[3]
+    # K_cache[num_blocks, block_size, num_kv_heads, head_size]
+    # -> K_cache[num_blocks, num_kv_heads, head_size/8, block_size, 8]
+    k_packed = (
+        k_cache.view(-1, block_size, num_kv_heads, head_size // 8, 8)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+    )
+    # V_cache[num_blocks, block_size, num_kv_heads, head_size]
+    # -> V_cache[num_blocks, num_kv_heads, head_size, block_size]
+    v_packed = (
+        v_cache.view(-1, block_size, num_kv_heads, head_size)
+        .permute(0, 2, 3, 1)
+        .contiguous()
+    )
+    return k_packed, v_packed
+
+
 def input_helper(
     BS,
     MAX_SEQ_LEN,
@@ -272,20 +300,7 @@ def input_helper(
             )
             cur_ctx += block_size
             block_id += 1
-    # transpose K_cache[num_blocks, block_size, num_kv_heads, head_size]
-    # to K_cache[num_blocks, num_kv_heads, head_size/8, block_size, 8]
-    k_cache = (
-        k_cache.view(-1, block_size, num_kv_heads, head_size // 8, 8)
-        .permute(0, 2, 3, 1, 4)
-        .contiguous()
-    )
-    # transpose V_cache[num_blocks, block_size, num_kv_heads, head_size]
-    # to V_cache[num_blocks, num_kv_heads, head_size, block_size]
-    v_cache = (
-        v_cache.view(-1, block_size, num_kv_heads, head_size)
-        .permute(0, 2, 3, 1)
-        .contiguous()
-    )
+    k_cache, v_cache = _pack_kv_cache(k_cache, v_cache, block_size)
     k_scale = v_scale = torch.tensor(1.0, dtype=torch.float32, device=device)
 
     if use_alibi_slope:
@@ -483,3 +498,105 @@ def test_contexted_kv_attention_alibi(
     )
 
     torch.testing.assert_close(output_triton, output_torch, atol=1e-2, rtol=1e-2)
+
+
+def _decode_case(
+    query: torch.Tensor,
+    key_ctx: torch.Tensor,
+    value_ctx: torch.Tensor,
+    block_size: int,
+    sm_scale: float,
+):
+    """Run the decode path on one token and build the fp32 reference."""
+    device = query.device
+    num_kv_heads = key_ctx.shape[1]
+    head_size = key_ctx.shape[2]
+    seq_len = key_ctx.shape[0]
+    k_full = torch.zeros(
+        (1, block_size, num_kv_heads, head_size),
+        dtype=query.dtype,
+        device=device,
+    )
+    v_full = torch.zeros(
+        (1, block_size, num_kv_heads, head_size),
+        dtype=query.dtype,
+        device=device,
+    )
+    k_full[0, :seq_len].copy_(key_ctx)
+    v_full[0, :seq_len].copy_(value_ctx)
+    k_cache, v_cache = _pack_kv_cache(k_full, v_full, block_size)
+    key = torch.zeros((1, num_kv_heads, head_size), dtype=query.dtype, device=device)
+    value = torch.zeros_like(key)
+    output = torch.empty_like(query)
+    block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    k_scale = torch.tensor(1.0, dtype=torch.float32, device=device)
+    v_scale = torch.tensor(1.0, dtype=torch.float32, device=device)
+
+    chunked_prefill_paged_decode(
+        query,
+        key,
+        value,
+        output,
+        "auto",
+        k_cache,
+        v_cache,
+        block_table,
+        query_start_loc,
+        seq_lens,
+        1,
+        k_scale,
+        v_scale,
+        sm_scale=sm_scale,
+    )
+
+    q = query.float()[0]
+    k = key_ctx.float()
+    v = value_ctx.float()
+    num_queries_per_kv = q.shape[0] // k.shape[1]
+    k = k.repeat_interleave(num_queries_per_kv, dim=1)
+    v = v.repeat_interleave(num_queries_per_kv, dim=1)
+    scores = torch.einsum("hd,shd->hs", q, k) * sm_scale
+    probs = torch.softmax(scores, dim=-1)
+    ref = torch.einsum("hs,shd->hd", probs, v)
+    return output[0], ref
+
+
+@torch.inference_mode()
+def test_decode_fp16_qk_dot_no_overflow() -> None:
+    seed_everything(0)
+    head_size = 128
+    block_size = 16
+    query = torch.full((1, 4, head_size), 23.0, dtype=torch.float16, device="cuda")
+    key_ctx = torch.full(
+        (block_size, 4, head_size), 23.0, dtype=torch.float16, device="cuda"
+    )
+    value_ctx = torch.randn(
+        block_size, 4, head_size, dtype=torch.float16, device="cuda"
+    )
+    output, ref = _decode_case(
+        query, key_ctx, value_ctx, block_size, 1.0 / math.sqrt(head_size)
+    )
+    assert torch.isfinite(output).all(), "FP16 QK dot product overflowed"
+    torch.testing.assert_close(output.float(), ref, atol=1e-2, rtol=1e-2)
+
+
+@torch.inference_mode()
+def test_decode_bf16_qk_dot_precision() -> None:
+    seed_everything(0)
+    head_size = 128
+    block_size = 16
+    query = torch.randn((1, 4, head_size), dtype=torch.bfloat16, device="cuda")
+    key_ctx = torch.randn(
+        (block_size, 4, head_size), dtype=torch.bfloat16, device="cuda"
+    )
+    value_ctx = torch.randn(
+        (block_size, 4, head_size), dtype=torch.bfloat16, device="cuda"
+    )
+    output, ref = _decode_case(
+        query, key_ctx, value_ctx, block_size, 1.0 / math.sqrt(head_size)
+    )
+    ref_rounded = ref.to(torch.bfloat16).float()
+    rel_l2 = (torch.norm(output.float() - ref_rounded) / torch.norm(ref_rounded)).item()
+    assert rel_l2 < 1e-3, f"BF16 QK dot product lost precision: rel_l2={rel_l2}"

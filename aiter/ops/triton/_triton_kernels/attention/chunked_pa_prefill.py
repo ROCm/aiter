@@ -156,7 +156,8 @@ def _kernel_paged_attention_2d(
         mask_new = tmp < boundary
         # S : (BLOCK_SIZE,)
         S = tl.where(mask_new, 0.0, float("-inf")).to(tl.float32)
-        S += scale * tl.sum(K * Q[:, None], axis=0)
+        # Accumulate the QK dot product in fp32 to avoid fp16 overflow.
+        S += scale * tl.sum(K.to(tl.float32) * Q.to(tl.float32)[:, None], axis=0)
 
         if SLIDING_WINDOW > 0:
             S = tl.where((seq_len - 1 - tmp) < SLIDING_WINDOW, S, -10000)
