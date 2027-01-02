@@ -72,8 +72,15 @@ SH_FALLBACK_TILES = ((128, 128, 128, 3, 2), (64, 128, 128, 3, 1))
 #: -> 186.0, 480 181.4 -> 192.2 / 204.1 -> 206.2. EP4 (32 experts per rank):
 #: 128 tokens 139.3 -> 146.7, 256 151.3 -> 154.7. compact keeps 128 x 256
 #: (64 x 128 +3 us at 384).
+#: DSV4.1-Flash EP16 (4x4 MI455X, UALoE, HIP 7.18, E=448 / EPR=28
+#: EPLB-rebalanced Zipf, AITER_IOD_PLACE=1, cos>=0.999994), us/layer,
+#: 128 x 256 -> 64 x 128 (with SH_SLOTS_SET / SH_COMPACT_SET):
+#: M=128 59.61 -> 59.69 (-21.1% vs S1F 75.64), M=192 78.56 -> 72.77
+#: (-7.37% vs stock, -5.52% vs S1F 77.02), M=240 84.99 -> 81.49
+#: (-4.12% vs stock, -2.48% vs S1F 83.56).
 SH_SLOTS_TILE = {
     (6144, 3072): (16, (64, 256), (64, 128, 128, 3, 1)),  # MiniMax-M3.1
+    (5120, 2304): (32, (0, 256), (64, 128, 128, 3, 1)),  # DSV4.1-Flash, EP16
 }
 #: The smallest tile_m shared_tile can return: the counter block is sized for it.
 SH_MIN_TILE_M = 64
@@ -104,6 +111,20 @@ SH_CTAS = 128
 #: at 192.
 SH_SLOTS_SET = {
     (6144, 3072, 4): 192,  # MiniMax-M3.1, EP4
+    (5120, 2304, 16): 256,  # DSV4.1-Flash, EP16
+}
+#: compact's (CTAs, place) shared set by (hidden, inter, world)
+#: (slots_tokens == 0). For DSV4.1-Flash (5120, 2304, 16) with wide tile
+#: 128x256, gate/up has 2 * 2304 // 256 = 18 N-tiles across 8 XCCs: XCC 0, 1
+#: hold 3 N-tiles and XCC 2..7 hold 2. At M=672 (6 M-tiles), 3 * 6 = 18
+#: gate/up items finish in 1 wave at 18 CTAs/XCC = 144 CTAs, and place=True
+#: lets excess CTAs on XCC 2..7 join routed GEMM immediately.
+#: 16-GPU UALoE + per-layer Attention-MALL-contention GEMM (E=448 target /
+#: E=128 draft, AITER_IOD_PLACE=1, min_cos=0.999994), 112 -> 144 CTAs:
+#: Target Pad672 172.00 -> 171.78 us, Pad768 185.42 -> 184.94 us;
+#: Draft560 143.48 -> 142.56 us, Draft640 151.17 -> 150.48 us.
+SH_COMPACT_SET = {
+    (5120, 2304, 16): (144, True),  # DSV4.1-Flash, EP16
 }
 #: AITER_DMK_NOTRAP site of a down tile's wait on its gate/up tiles.
 SH_SITE = 8
@@ -145,12 +166,15 @@ def shared_set(
     tile: tuple = (),
 ) -> tuple:
     """(CTAs of the shared set, whether they take shared items by place) for
-    a slots step of ``slots_tokens`` tokens (0: not slots) running
-    ``experts`` shared FFNs on ``tile``: SH_SLOTS_SET's (the step's gate/up
-    items, a multiple of NXCC) where it applies and fits SH_CTAS, else the
-    plain set of SH_CTAS."""
+    a slots step of ``slots_tokens`` tokens (0: compact) running
+    ``experts`` shared FFNs on ``tile``: SH_COMPACT_SET for compact,
+    SH_SLOTS_SET's (the step's gate/up items, a multiple of NXCC) where it
+    applies and fits SH_CTAS, else the plain set of SH_CTAS."""
+    key = (int(hidden), int(inter), int(world))
+    if int(slots_tokens) == 0:
+        return SH_COMPACT_SET.get(key, (SH_CTAS, False))
     ctas, place = SH_CTAS, False
-    hi = SH_SLOTS_SET.get((int(hidden), int(inter), int(world)), 0)
+    hi = SH_SLOTS_SET.get(key, 0)
     if 0 < int(slots_tokens) <= hi and len(tile) >= 2:
         items = int(experts) * (2 * int(inter) // int(tile[1]))
         items *= -(-int(slots_tokens) // int(tile[0]))
