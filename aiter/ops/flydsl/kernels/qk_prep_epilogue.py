@@ -4,7 +4,7 @@
 """A GEMM epilogue with a compile-time Q/K prep, on the 16x16 MFMA accumulator layout.
 
 ``StoreCRows`` stores a wave's 128x128 tile of C as BF16 rows. Its accumulator source
-(``Int32Source``, ``Fp32Source``) says what the host's accumulators hold and which scales
+(``Int32Source``, ``ScaledFp32Source``, ``Fp32Source``) says what the host's accumulators hold and which scales
 they need. It can add a bias, apply a Q/K prep (``qk_prep.PrepSpec``) and write per-head
 and per-column maxima. ``WaveTile`` is the accumulator layout: the elements of C that a lane holds.
 ``mfma_drain`` makes the accumulators of a host's inline-asm MFMAs readable.
@@ -18,7 +18,7 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels.act import gelu_tanh
+from aiter.ops.flydsl.kernels.act import gelu_tanh, silu_mul_batch
 from aiter.ops.flydsl.kernels.qk_prep import HEAD_DIM, _max_abs, _row_max, _vector
 from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_copy_load,
@@ -39,8 +39,8 @@ class WaveTile:
     Lane ``l`` of MFMA tile (i, j) holds row ``16 i + 4 (l // 16) + r`` in register ``r``
     and column ``8 (l % 16) + j``. Register ``r`` of the eight j tiles is then the lane's 8
     adjacent columns of one row, one 16-byte store, and the 16 lanes of a lane group hold
-    a 128-column row of the tile, one head of the prep. Preshuffled B has N % 16 == 0, so
-    a lane's 8 columns are all inside C or all past it.
+    a 128-column row of the tile, one head of the prep. N % 16 == 0, so a lane's 8 columns
+    are all inside C or all past it.
 
     Every index the epilogue forms into C, the column operand, the tables and the maxima
     starts from these. They are integer expressions rather than FlyDSL layouts because
@@ -132,6 +132,19 @@ class Int32Source:
         return acc.to(fx.Float32) * (row_scale * column_scales)
 
 
+class ScaledFp32Source(Int32Source):
+    """FP32 accumulators of an FP8 MFMA, with ``Int32Source``'s row and column scales and its
+    scheduled loads."""
+
+    def values(self, accs, i, r, row_scales, column_scales):
+        """Register ``r`` of MFMA tile row ``i`` over the 8 j tiles, scaled, in FP32."""
+        acc = Vec.from_elements(
+            [Vec(accs[i][j])[r] for j in range(WAVE_TILES)], fx.Float32
+        )
+        row_scale = Vec.filled(WAVE_TILES, Vec(row_scales[i])[r], fx.Float32)
+        return acc * (row_scale * column_scales)
+
+
 class Fp32Source:
     """FP32 accumulators that a block-scaled MFMA has already scaled: the epilogue applies
     no scales, and the column operand starts with the bias, or the prep's vectors.
@@ -190,6 +203,10 @@ class StoreCRows:
     the stored output. A prep and ``amax`` need N % 128 == 0. ``planar_cols`` stores C
     planar, ``[N // planar_cols, M, planar_cols]``.
 
+    ``swiglu``: ``silu(gate) * up`` of a gate-up GEMM, stored as BF16 ``[M, N / 2]``. Each
+    eight columns of the accumulators are four of the gate, then the same four of up; the
+    column scales are the gate's N / 2, then up's. No other option goes with it.
+
     ``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
     ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as the
     next A6W6 GEMM's MXFP6 A; ``c_out=False`` skips the BF16 C store. ``residual`` (the
@@ -213,6 +230,7 @@ class StoreCRows:
         amax=False,
         planar_cols=0,
         gelu=False,
+        swiglu=False,
         a_out=None,
         c_out=True,
         residual=None,
@@ -233,6 +251,15 @@ class StoreCRows:
         self.amax = prep is not None or amax
         self.planar_cols = planar_cols
         self.gelu = gelu
+        self.swiglu = swiglu
+        if swiglu:
+            self.half_view = ptr_buf_tensor(
+                C,
+                fx.BFloat16,
+                unit_elems=4,
+                unit_stride=1,
+                num_records_bytes=fx.Int64(c_rows) * fx.Int64(c_cols),
+            )
         self.a_out = a_out
         self.c_out = c_out
         self.residual = residual is not None
@@ -319,6 +346,8 @@ class StoreCRows:
             for half in range(VECTOR_LOADS):
 
                 def element(k=k, half=half):
+                    if self.swiglu:
+                        return tile.column() // 2 + half * (self.c_cols // 2)
                     column = tile.column(half)
                     if k == 0:
                         return column
@@ -430,6 +459,23 @@ class StoreCRows:
         # Dense, a row past M is already past C.
         return tile.col_valid.select(row * self.c_cols + col, oob)
 
+    def _store_swiglu(self, values, tile, row):
+        """Store ``silu(gate) * up`` of the lane's four gate and four up values."""
+        y = silu_mul_batch(
+            [values[k] for k in range(4)], [values[k] for k in range(4, 8)]
+        )
+        columns = self.c_cols // 2
+        # N % 16 == 0: a lane's eight columns are all inside the GEMM's output or all past it.
+        inside = tile.col_valid & (row < self.c_rows)
+        index = row * columns + tile.column() // 2
+        buf_copy_store(
+            self.half_view,
+            inside.select(index, fx.Int32(self.c_rows * columns)),
+            Vec.from_elements(y, fx.Float32).to(fx.BFloat16),
+            fx.BFloat16,
+            4,
+        )
+
     def store_tiles(self, accs, tile, scales, apply_prep=None, col_max=None):
         """``scales`` are the results of ``load_ops`` for the same ``apply_prep``, landed.
 
@@ -490,6 +536,9 @@ class StoreCRows:
                     )
                 elif const_expr(self.amax):
                     self._store_row_max(scaled, tile, row)
+                if const_expr(self.swiglu):
+                    self._store_swiglu(scaled, tile, row)
+                    continue
                 if const_expr(self.gelu):
                     scaled = Vec.from_elements(
                         gelu_tanh([scaled[k] for k in range(8)]), fx.Float32
@@ -555,10 +604,10 @@ def mfma_drain(accs):
     For a host whose MFMAs are inline asm, which LLVM does not see as MFMAs: it would
     copy an accumulator out of its AGPRs right at the defining asm, so each passes
     through an empty asm placed after the nops. The three ``s_nop 7`` are sized for the
-    two hosts whose accumulators the epilogue reads right after the last MFMA: the INT8
-    host's ``v_mfma_i32_16x16x64_i8`` and the A6W6 host's
-    ``v_mfma_scale_f32_16x16x128_f8f6f4``. A host with another MFMA, or other work between
-    its last MFMA and the read, sizes its own, as the standalone A6W6 kernel does.
+    hosts whose accumulators the epilogue reads right after the last MFMA: the a8w8 host's
+    ``v_mfma_i32_16x16x64_i8`` or, for FP8, ``v_mfma_f32_16x16x128_f8f6f4``, and the A6W6
+    host's ``v_mfma_scale_f32_16x16x128_f8f6f4``. A host with another MFMA, or other work
+    between its last MFMA and the read, sizes its own, as the standalone A6W6 kernel does.
     """
     _llvm.inline_asm(
         res=None,
