@@ -590,3 +590,56 @@ def test_causal_conv1d_update_single_token_config_per_arch(
         assert cfg["num_warps"] == expected_warps
     finally:
         ccu._get_conv_config_cached.cache_clear()
+
+
+@cuda_ok
+@pytest.mark.parametrize("batch", [128, 256, 512])
+@pytest.mark.parametrize("state_layout", ["SD", "DS"])
+@pytest.mark.parametrize("layout", ["flat", "interleaved"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_fused_reshape_causal_conv1d_tuned(batch, layout, state_layout, width, dtype):
+    torch.manual_seed(0)
+    kwargs = {"device": "cuda", "dtype": dtype}
+    q, k = torch.randn(2, batch, 16, 128, **kwargs)
+    v, z = torch.randn(2, batch, 16, 256, **kwargs)
+    b, a = torch.randn(2, batch, 16, 2, **kwargs)
+    qkv = torch.cat([t.flatten(1) for t in (q, k, v)], dim=1)
+    if layout == "flat":
+        x = torch.cat((qkv, z.flatten(1)), dim=1)
+        ba = torch.cat((b.flatten(1), a.flatten(1)), dim=1)
+    else:
+        x = torch.cat((q, k, v, z), dim=2).flatten(1)
+        ba = torch.cat((b, a), dim=2).flatten(1)
+    weight = torch.randn(8192, width, **kwargs)
+    state = _conv_state_in_layout(
+        torch.randn(batch, 8192, width - 1, **kwargs), state_layout
+    )
+    window = torch.cat((state, qkv.unsqueeze(-1)), dim=-1)
+    expected = torch.nn.functional.silu((window.float() * weight.float()).sum(-1))
+    z_out = torch.empty(batch, 32, 128, **kwargs)
+    core = torch.ones_like(z_out)
+
+    out, b_out, a_out = fused_reshape_causal_conv1d_update_single_token(
+        x,
+        batch,
+        16,
+        32,
+        128,
+        128,
+        ba,
+        z_out,
+        core,
+        state,
+        weight,
+        activation="silu",
+        qkvz_layout=layout,
+    )
+
+    rtol, atol = (1e-2, 6e-2) if dtype == torch.bfloat16 else (3e-3, 5e-3)
+    torch.testing.assert_close(out, expected.to(dtype), rtol=rtol, atol=atol)
+    torch.testing.assert_close(state, window[..., 1:], rtol=0, atol=0)
+    torch.testing.assert_close(b_out, b.flatten(1), rtol=0, atol=0)
+    torch.testing.assert_close(a_out, a.flatten(1), rtol=0, atol=0)
+    torch.testing.assert_close(z_out, z.view_as(z_out), rtol=0, atol=0)
+    assert torch.count_nonzero(core) == 0
