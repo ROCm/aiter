@@ -796,6 +796,28 @@ def test_qsa_stacked_scorer_respects_max_columns():
     )
 
 
+@pytest.mark.parametrize("fmt", ["fp8", "fp4"])
+def test_qsa_fp32_queries_score_quantized_pages_past_256_rows(fmt):
+    """The prefill scorer converts quantized keys to Q's dtype, so FP32 Q sizes
+    the key tile (64 KiB at 128 keys x 128 dims, all of RDNA's LDS)."""
+    from aiter.ops.qsa import qsa_paged_mqa_logits
+
+    q, keys, table, t2r, positions, lens = _case([8192] * 2, 300, 16, seed=2)
+    q = q.float()
+    cache, scale = _store(fmt, keys.flatten(0, 1), 16)
+    out, visible = qsa_paged_mqa_logits(
+        q, cache, table, t2r, positions, lens, _RATIO, compressed_k_scale=scale
+    )
+    ref, ref_visible = _reference(
+        q, _dequant(fmt, cache, scale), table, t2r, positions, lens
+    )
+    assert torch.equal(visible, ref_visible)
+    # FP32 dots may run as xf32 (gfx942).
+    torch.testing.assert_close(
+        _seen(out, visible), _seen(ref, visible), rtol=1e-2, atol=1e-2
+    )
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_qsa_takes_unquantized_fp16_and_fp32_caches(dtype):
     from aiter.ops.qsa import qsa_paged_mqa_logits, qsa_sparse_paged_gqa
