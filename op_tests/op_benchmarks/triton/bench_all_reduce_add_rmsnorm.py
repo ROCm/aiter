@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Triton all-reduce + residual add + RMSNorm (TlLamport2RMSNorm) on 2, 4 or 8 gfx950
-GPUs, bf16 or static-scale fp8 output. The time is the slowest rank, in a HIP graph.
-``--sweep WS_BLK=64,128,256`` times each config value: the tuning scripts cannot time a
-kernel that all ranks must launch together."""
+"""Benchmark all-reduce + residual add + RMSNorm on 2, 4 or 8 gfx950 GPUs.
+
+Use --fp8-all-gather to compare the tuned FP8 gather with the exact baseline.
+"""
 
 import itertools
 import multiprocessing as mp
@@ -33,6 +33,7 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 )
 
 TOKENS = [1, 4, 16, 64, 128, 256, 512, 1024, 2048]
+FP8_GATHER_TOKENS = [256, 512, 1024, 2048, 4096, 8192]
 EPS, SCALE = 1e-6, 0.05
 
 
@@ -44,7 +45,8 @@ def benchmark(args, device, tp, comms):
         line_vals=list(comms),
         line_names=list(comms),
         ylabel="us",
-        plot_name=get_caller_name_no_ext(),
+        plot_name=get_caller_name_no_ext()
+        + ("_compressed" if args.fp8_all_gather else ""),
         args={},
     )
     bencher = RotatingBufferBench.from_dict(
@@ -56,6 +58,7 @@ def benchmark(args, device, tp, comms):
         torch.rand(
             args.hidden,
             generator=torch.Generator(device=device).manual_seed(5),
+            dtype=torch.float32,
             device=device,
         )
         + 0.5
@@ -113,15 +116,19 @@ def _worker(rank, init_method, args):
 
 
 def _comms(args, tp):
-    """An op for each config of --sweep, or for the tuned config. The constructors and
-    register() are collective. A config that the constructor rejects is skipped on all
-    ranks."""
+    """Register the tuned op or sweep candidates, with an exact baseline for FP8 gather."""
     comms = {}
     rank = dist.get_rank(tp.cpu_group)
-    for name, config in get_sweep_configs(args, default="triton").items():
+    shape = (rank, args.world_size, args.hidden, max(args.tokens))
+    if args.fp8_all_gather:
+        exact = TlLamport2RMSNorm(*shape)
+        exact.register(tp.cpu_group)
+        comms["exact"] = exact
+    default = "compressed" if args.fp8_all_gather else "triton"
+    for name, config in get_sweep_configs(args, default=default).items():
         try:
             op = TlLamport2RMSNorm(
-                rank, args.world_size, args.hidden, max(args.tokens), config=config
+                *shape, config=config, fp8_all_gather=args.fp8_all_gather
             )
         except AssertionError as err:
             if rank == 0:
@@ -135,7 +142,7 @@ def _comms(args, tp):
 def parse_args():
     parser = get_parser(kernel_name="All-reduce + residual add + RMSNorm")
     parser.add_argument(
-        "--tokens", type=int, nargs="+", default=TOKENS, help="token counts"
+        "--tokens", type=int, nargs="+", help="token counts for all providers"
     )
     parser.add_argument(
         "--world-size", type=int, default=4, choices=[2, 4, 8], help="ranks"
@@ -149,12 +156,24 @@ def parse_args():
         default=False,
         help="static per-tensor fp8 output",
     )
+    parser.add_argument(
+        "--fp8-all-gather",
+        action="store_true",
+        help="Compare exact and FP8 all-gather independently of --fp8 output. "
+        "Sweeping Q_MIN_ROWS or SUB enables this comparison. "
+        "Use --sweep Q_MIN_ROWS=1 to measure the crossover.",
+    )
     add_sweep_argument(parser)
     parser.add_argument(
         "-o", action="store_true", default=False, help="Write results to CSV"
     )
     override_parser_action(parser, action="--metric", choices=["time"], default="time")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if any(item.startswith(("Q_MIN_ROWS=", "SUB=")) for item in args.sweep or ()):
+        args.fp8_all_gather = True
+    if args.tokens is None:
+        args.tokens = FP8_GATHER_TOKENS if args.fp8_all_gather else TOKENS
+    return args
 
 
 def main():
@@ -162,6 +181,10 @@ def main():
     if torch.cuda.device_count() < args.world_size or arch_info.get_arch() != "gfx950":
         logger.warning("bench needs %d gfx950 GPUs: skipped", args.world_size)
         return
+    if args.fp8_all_gather and args.world_size == 2:
+        logger.warning(
+            "FP8 all-gather requires 4 or 8 GPUs. Both paths use exact mode."
+        )
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with mp.Pool(processes=args.world_size) as pool:
