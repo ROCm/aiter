@@ -32,10 +32,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.jit.utils.chip_info import get_cdna4_num_xcds
-from aiter.ops.flydsl.kernels.communication_ops_utils import (
-    fence_system_acquire,
-    spin_until_reached_i32,
-)
+from aiter.ops.flydsl.kernels.communication_ops_utils import _wait_all_slices
 from aiter.ops.flydsl.kernels.gemm_a6w6_4wave import (
     B_OFFSET,
     BLOCK_K,
@@ -61,6 +58,7 @@ from aiter.ops.flydsl.kernels.gemm_a6w6_4wave import (
 from aiter.ops.flydsl.kernels.gemm_a8w8_8wave import _xcd_swizzle_any
 from aiter.ops.flydsl.kernels.gemm_hooks import (
     GemmHooks,
+    _slot_args,
     make_host_steps,
     name_suffix,
     role_block_coords,
@@ -79,41 +77,6 @@ from aiter.ops.flydsl.kernels.qk_prep_epilogue import (
     StoreCRows,
     mfma_drain,
 )
-
-
-@flyc.jit
-def _wait_all_slices(w, me, flags, target, wave_id, max_iters):
-    """Consumer GEMM: wait, once per workgroup, until every other rank's slice flag reaches
-    ``target``; the slowest rank, which sets the pace, finds them all set. Wave 0 polls with
-    plain system-scope loads, then acquires once with a system-scope fence: one cache
-    invalidation per workgroup rather than one per flag and wave. The barrier holds the
-    other waves until then. ``max_iters`` > 0 traps after that many polls of one flag.
-    """
-    if wave_id == fx.Int32(0):
-        for c in range_constexpr(w):
-            if fx.Int32(c) != fx.Int32(me):
-                spin_until_reached_i32(
-                    flags + fx.Int64(c) * fx.Int64(4),
-                    fx.Int32(target),
-                    system=True,
-                    max_iters=max_iters,
-                )
-        fence_system_acquire()
-    fx.barrier()
-
-
-def _slot_args(runtime, **named):
-    """The kernel's six slot arguments (h0..h5) for a build's runtime arguments: ``runtime``
-    holds each one's name and slot, ``named`` their values."""
-    names = [name for name, _ in runtime]
-    if sorted(named) != sorted(names):
-        raise TypeError(
-            f"this build takes {', '.join(names)}; got {', '.join(sorted(named))}"
-        )
-    slots = [0] * 6
-    for name, slot in runtime:
-        slots[slot] = named[name]
-    return tuple(slots)
 
 
 def host_weight_order(n):

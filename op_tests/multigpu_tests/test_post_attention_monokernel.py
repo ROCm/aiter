@@ -7,14 +7,15 @@ One row per (world_size, rows, heads_local, out_features). Every row runs --roun
 four calls back to back, with no synchronization between them (both receive parities, twice
 a round): a plain projection, a gated residual, a residual with a gate of ones and a plain
 one again, each on a stand-in attention output that differs per rank and call. Afterwards
-every call's result must match, bit for bit and on every rank, the A6W6 host ops on the
-output all-to-all's result (RCCL's) with the same epilogue; the plain projection must also
-be within MXFP6 error of the BF16 one. A flag that landed before its data, or a stale line
-of a receive buffer, shows as a mismatch. A call on another stream must then be refused, and
-one call is timed. With --wrap the calls take the flags across their 32-bit wrap. Before the
-worlds run, MORI_ENABLE_SDMA off, a cached MORI window (CCO_UNCACHED_WINDOW=0) and an A the
-GEMM's Int32 byte offsets cannot address must be refused. A configuration the session does
-not support is skipped, with its reason.
+every call's result must match, bit for bit and on every rank, the host's ops (A6W6, or INT8
+with --gemms int8) on the output all-to-all's result (RCCL's), quantized as the host's linear
+quantizes it, with the same epilogue; the plain projection must also be within the format's
+error of the BF16 one. A flag that landed before its data, or a stale line of a receive
+buffer, shows as a mismatch. A call on another stream must then be refused, and one call is
+timed. With --wrap the calls take the flags across their 32-bit wrap. Before the worlds run,
+MORI_ENABLE_SDMA off, a cached MORI window (CCO_UNCACHED_WINDOW=0) and an A the GEMM's Int32
+byte offsets cannot address must be refused. A configuration the session does not support is
+skipped, with its reason.
 
 The ranks run under ``monokernel_rank_harness``, which reruns a world whose ranks died while
 bootstrapping MORI, as in MORI's bootstrap port race.
@@ -23,6 +24,7 @@ bootstrapping MORI, as in MORI's bootstrap port race.
 from __future__ import annotations
 
 import argparse
+import itertools
 import traceback
 from multiprocessing import freeze_support
 
@@ -37,6 +39,35 @@ from aiter.test_common import benchmark, run_perftest
 
 HEAD_DIM = 128
 EPILOGUES = ("plain", "gated", "ones", "plain")
+# The plain projection's largest relative error against the BF16 one, per host.
+QUANTIZATION_ERROR = {"a6w6": 0.05, "int8": 0.02}
+
+
+def _host(gemm, weight, bias):
+    """The projection's operands as the host's session takes them, and the host's linear on the
+    BF16 activations, quantized as the unfused path quantizes them."""
+    from aiter.ops.flydsl.a6w6_host_ops import a6w6_host_linear
+    from aiter.ops.flydsl.int8_host_ops import int8_host_linear, quantize_rows
+    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import host_weight_order
+    from aiter.ops.shuffle import shuffle_weight
+
+    if gemm == "int8":
+        scale = weight.float().abs().amax(-1) / 127
+        codes = (weight.float() / scale[:, None]).round().clamp(-127, 127)
+        packed = shuffle_weight(codes.to(torch.int8), layout=(16, 16)).contiguous()
+        operands = packed, torch.cat([scale, bias])
+
+        def linear(x, **options):
+            return int8_host_linear(*quantize_rows(x), *operands, **options)
+
+        return (*operands, None), linear
+    order = host_weight_order(weight.shape[0]).to(weight.device)
+    operands = (*aiter.quant_mxfp6_gemm(weight[order]), bias)
+
+    def linear(x, **options):
+        return a6w6_host_linear(*aiter.quant_mxfp6_gemm(x), *operands, **options)
+
+    return operands, linear
 
 
 def _attention(call, rows, heads_local):
@@ -71,8 +102,7 @@ def _exact(got, want, label):
         raise AssertionError(f"{label}: {wrong} of {got.numel()} differ")
 
 
-def _build(rows, heads_local, n, rounds):
-    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import host_weight_order
+def _build(rows, heads_local, n, rounds, gemm):
     from aiter.ops.flydsl.post_attention_monokernel import PostAttentionMonokernel
 
     world, device = CTX.world_size, CTX.device
@@ -81,8 +111,8 @@ def _build(rows, heads_local, n, rounds):
     weight = (torch.randn(n, k, device=device, generator=g) * k**-0.5).to(
         torch.bfloat16
     )
-    packed, scale = aiter.quant_mxfp6_gemm(weight[host_weight_order(n).to(device)])
     bias = torch.randn(n, device=device, generator=g) * 0.1
+    operands, linear = _host(gemm, weight, bias)
     g.manual_seed(1000 + CTX.rank)
     residuals = [
         (torch.randn(rows, n, device=device, generator=g) * 3).to(torch.bfloat16)
@@ -97,6 +127,7 @@ def _build(rows, heads_local, n, rounds):
         heads_local=heads_local,
         out_features=n,
         group=dist.group.WORLD,
+        gemm=gemm,
     )
     CTX.bootstrapping[CTX.rank] = 0
     calls = len(EPILOGUES) * rounds
@@ -110,27 +141,22 @@ def _build(rows, heads_local, n, rounds):
         return {"residual": residuals[j], "gate": gates[j] if kind == "gated" else None}
 
     def call(i=0):
-        return mono(attentions[i], packed, scale, bias, **epilogue(i))
+        return mono(attentions[i], *operands, **epilogue(i))
 
     def check():
-        from aiter.ops.flydsl.a6w6_host_ops import a6w6_host_linear
-
         torch.cuda.synchronize()
         results = [call(i) for i in range(calls)]
         torch.cuda.synchronize()
         for i, got in enumerate(results):
-            x = _exchanged(attentions[i], rows)
-            a, a_scale = aiter.quant_mxfp6_gemm(x.contiguous())
-            want = a6w6_host_linear(
-                a, a_scale, packed, scale, bias, rows=rows, in_features=k, **epilogue(i)
-            )
+            x = _exchanged(attentions[i], rows).contiguous()
+            want = linear(x, rows=rows, in_features=k, **epilogue(i))
             kind = EPILOGUES[i % len(EPILOGUES)]
             label = f"rank {CTX.rank} call {i + 1} ({kind})"
             _exact(got, want, label)
             if kind == "plain":
                 exact = x.float() @ weight.float().t() + bias
                 rel = float((got.float() - exact).norm() / exact.norm())
-                if rel > 0.05:
+                if rel > QUANTIZATION_ERROR[gemm]:
                     raise AssertionError(f"{label}: relative error {rel:.4f}")
 
     return mono, call, check
@@ -145,21 +171,23 @@ def _skip_calls(mono, calls):
     torch.cuda.synchronize()
     mono.calls += calls
     mono._flags.fill_(_int32(mono.calls))
+    if mono.gemm == "int8":
+        mono._maxima_flags.fill_(_int32(mono.calls))
     torch.cuda.synchronize()
     # No peer's next send may raise a flag here before this rank has moved them on.
     mono.sdma.barrier()
 
 
 @benchmark()
-def test_monokernel(world_size, rows, heads_local, out_features, wrap, rounds):
+def test_monokernel(world_size, rows, heads_local, out_features, wrap, rounds, gemm):
     label = (
         f"rows={rows} heads_local={heads_local} out={out_features} wrap={wrap} "
-        f"rounds={rounds}"
+        f"rounds={rounds} gemm={gemm}"
     )
     mono = None
     failure = None
     try:
-        mono, call, check = _build(rows, heads_local, out_features, rounds)
+        mono, call, check = _build(rows, heads_local, out_features, rounds, gemm)
         if wrap:
             # The checked calls take the flags from 2**31 - 2 on, across 2**31.
             _skip_calls(mono, 2**31 - 3)
@@ -207,15 +235,16 @@ def _check_env_refusals():
 
 
 def _check_size_refusal():
-    """An A over 2 GiB, past the consumer GEMM's Int32 byte offsets, is refused."""
+    """Operands over 2 GiB, past the kernels' Int32 byte offsets, are refused."""
     from aiter.ops.flydsl.post_attention_monokernel import (
         post_attention_monokernel_unsupported,
     )
 
-    reason = post_attention_monokernel_unsupported(
-        world_size=8, rows=131072, heads_local=40, out_features=5120
-    )
-    assert reason is not None and "2 GiB" in reason, reason
+    for gemm in ("a6w6", "int8"):
+        reason = post_attention_monokernel_unsupported(
+            world_size=8, rows=131072, heads_local=40, out_features=5120, gemm=gemm
+        )
+        assert reason is not None and "2 GiB" in reason, reason
 
 
 def main():
@@ -257,6 +286,14 @@ def main():
         help="rounds of four checked calls back to back (every result is kept: use "
         "several only at small shapes)",
     )
+    parser.add_argument(
+        "--gemms",
+        type=str,
+        nargs="*",
+        choices=("a6w6", "int8"),
+        default=["a6w6"],
+        help="host GEMM: a6w6 (MXFP6) or int8",
+    )
     args = parser.parse_args()
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
         aiter.logger.warning("the post-attention monokernel needs gfx950; skipping")
@@ -265,17 +302,22 @@ def main():
     worlds = []
     for world_size in args.world_sizes:
         cases = []
-        for m, heads_local, n in shapes:
+        for (m, heads_local, n), gemm in itertools.product(shapes, args.gemms):
             reason = post_attention_monokernel_unsupported(
-                world_size=world_size, rows=m, heads_local=heads_local, out_features=n
+                world_size=world_size,
+                rows=m,
+                heads_local=heads_local,
+                out_features=n,
+                gemm=gemm,
             )
             if reason is None:
-                cases.append((m, heads_local, n, args.wrap, args.rounds))
+                cases.append((m, heads_local, n, args.wrap, args.rounds, gemm))
             else:
                 aiter.logger.warning(
-                    "skipping world %d, shape %s: %s",
+                    "skipping world %d, shape %s, %s: %s",
                     world_size,
                     (m, heads_local, n),
+                    gemm,
                     reason,
                 )
         if cases:
