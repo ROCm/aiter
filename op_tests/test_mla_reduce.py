@@ -27,6 +27,8 @@ Tensor layout (see reduce.cu / mla.py):
 import argparse
 import itertools
 import math
+import os
+import random
 import re
 
 import pandas as pd
@@ -34,6 +36,7 @@ import torch
 
 import aiter
 from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -495,6 +498,102 @@ LAYOUT_CASES = [
 ]
 
 
+# name, splits per tile (-1: already written), rows per tile, padding, shuffled map, used
+ROW_CASES = [
+    ("B1", [16], 1, 0, False, True),
+    ("B2, 8 splits", [8, 8], 1, 0, False, True),
+    ("B16", [16] * 16, 1, 0, False, True),
+    ("B64", [16] * 64, 1, 0, False, True),
+    ("B128", [16] * 128, 1, 0, False, True),
+    ("B1, 256 splits", [256], 1, 0, False, True),
+    ("B12, 25 splits", [25] * 12, 1, 0, False, True),
+    ("B2, 14 and 268 splits", [14, 268], 1, 0, False, True),
+    ("split edges", [1, 31, 32, 33, 64, 65], 1, 0, False, True),
+    ("1-32 splits, shuffled map", list(range(1, 33)), 1, 0, True, True),
+    ("300 splits, shuffled map", [300, 5], 1, 0, True, True),
+    ("direct tiles", [16, -1, 9, -1, 32], 1, 0, False, True),
+    ("padded to 64 tiles", [16, 20, 7], 1, 61, False, True),
+    ("padded to 128 tiles", [16] * 70, 1, 58, False, True),
+    ("padded to 129 tiles", [16] * 70, 1, 59, False, False),
+    ("3 rows per tile", [12, 40], 3, 0, False, True),
+    ("more tiles than CUs", [16, 20, 7], 1, 1021, False, False),
+]
+
+
+def run_row_case(name, splits, qo_len, pad, shuffle, expect_used, seeds=8):
+    """AITER_MLA_REDUCE_ROW=1 vs =0 through aiter.mla_reduce_v1, bit for bit;
+    dropping the last split must change the output."""
+    from aiter.ops.asm import mla_reduce_row as row
+
+    as_i32 = lambda x: torch.tensor(x, dtype=torch.int32, device="cuda")
+    counts = [abs(s) for s in splits]
+    num_partials = sum(s for s in splits if s > 0)
+    slots = list(range(num_partials))
+    if shuffle:
+        random.Random(0).shuffle(slots)
+    indptr, pmap, fmap = [0], [], []
+    for t, s in enumerate(splits):
+        pmap += [-1] if s < 0 else [slots.pop(0) * qo_len for _ in range(s)]
+        indptr.append(indptr[-1] + counts[t])
+        fmap.append([t * qo_len, (t + 1) * qo_len])
+    bad_indptr = indptr[:-1] + [indptr[-1] - 1]
+    fmap += [[0, 0]] * pad
+
+    saved = os.environ.get("AITER_MLA_REDUCE_ROW")
+    nd_o = nd_l = nd_bad = 0
+    used = {"0": set(), "1": set()}
+    launched, launch_co = [], row.launch_co
+    row.launch_co = lambda *a, **k: (launched.append(1), launch_co(*a, **k))
+    for seed in range(seeds):
+        torch.manual_seed(seed)
+        po = torch.randn(num_partials * qo_len, 16, 512, device="cuda")
+        pl = torch.randn(num_partials * qo_len, 16, device="cuda") * 4
+
+        def run(flag, ip, po=po, pl=pl):
+            shape = (len(splits) * qo_len, 16)
+            out = torch.full((*shape, 512), 7.0, dtype=dtypes.bf16, device="cuda")
+            lse = torch.full(shape, 7.0, device="cuda")
+            os.environ["AITER_MLA_REDUCE_ROW"] = flag
+            row.MAX_TILES, row.MIN_KV_SPLITS = row._limits()
+            launched.clear()
+            aiter.mla_reduce_v1(
+                po,
+                pl,
+                as_i32(ip + ip[-1:] * pad),
+                as_i32(fmap),
+                as_i32(pmap),
+                1,
+                max(counts + [8]),
+                out,
+                lse,
+            )
+            torch.cuda.synchronize()
+            used[flag].add(len(launched))
+            return out.view(torch.int16), lse.view(torch.int32)
+
+        ref_o, ref_l = run("0", indptr)
+        new_o, new_l = run("1", indptr)
+        bad_o, _ = run("1", bad_indptr)
+        nd_o += int((ref_o != new_o).sum())
+        nd_l += int((ref_l != new_l).sum())
+        nd_bad += int((ref_o != bad_o).sum())
+    if saved is None:
+        os.environ.pop("AITER_MLA_REDUCE_ROW")
+    else:
+        os.environ["AITER_MLA_REDUCE_ROW"] = saved
+    row.MAX_TILES, row.MIN_KV_SPLITS = row._limits()
+    row.launch_co = launch_co
+    taken = used["1"] == {1}
+    ok = nd_o == 0 and nd_l == 0 and nd_bad > 0
+    ok = ok and used == {"0": {0}, "1": {int(expect_used)}}
+    print(
+        f"[row {name}] prebuilt kernel {'used' if taken else 'not used'}, "
+        f"{seeds} seeds: output diff {nd_o}, lse diff {nd_l}, "
+        f"dropped-split diff {nd_bad}: {'pass' if ok else 'FAIL'}"
+    )
+    return ok
+
+
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -622,6 +721,14 @@ def main():
                     use_fmap,
                     **kw,
                 )
+
+        if (
+            out_dtype == dtypes.bf16
+            and 512 in head_dims
+            and get_gfx_runtime() == "gfx942"
+        ):
+            for case in ROW_CASES:
+                all_ok &= run_row_case(*case)
 
     df = pd.DataFrame(df)
     df_md = df.to_markdown(index=False)
