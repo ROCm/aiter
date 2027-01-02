@@ -43,10 +43,6 @@ __all__ = ["GemmConfigPruner", "get_flydsl_a16w16_configs"]
 _WIDE_GRID_BLOCK_M = (192, 224)
 
 
-def _config_key(config):
-    return tuple(sorted(config.items()))
-
-
 def _whole_load_rounds(param):
     """Whether the A and B tiles have no partial last load round."""
     per_iter = param.block_threads * param.async_load_bytes // param.in_data_bytes
@@ -67,6 +63,9 @@ class GemmConfigPruner:
     target_waves_per_cu: int = 8
     max_split_grid_rounds: int = 2
     max_tile_grid_ratio: int = 4
+    # The kernel gives each split whole K tiles (the last split the remainder),
+    # so split_k adds no K padding.
+    whole_tile_splits: bool = False
     tdm: bool = False
     b_k_contiguous: bool = True
 
@@ -83,6 +82,8 @@ class GemmConfigPruner:
         split_k = config["split_k"]
         padded_m = self._ceil_div(self.m, config["block_m"]) * config["block_m"]
         padded_n = self._ceil_div(self.n, config["block_n"]) * config["block_n"]
+        if self.whole_tile_splits:
+            split_k = 1
         part_k = self.k // split_k
         padded_k = (
             self._ceil_div(part_k, config["block_k"]) * config["block_k"] * split_k
@@ -97,10 +98,12 @@ class GemmConfigPruner:
             * (config["block_m"] + config["block_n"])
             * config["block_k"]
             * self.element_bytes,
-            config["k_waves"]
-            * config["block_m"]
-            * config["block_n"]
-            * self.element_bytes,
+            # slice-K exchanges fp32 tiles
+            (
+                config["k_waves"] * config["block_m"] * config["block_n"] * 4
+                if config["k_waves"] > 1
+                else 0
+            ),
         )
         if self.tdm:
             pad = 8
@@ -437,6 +440,10 @@ def get_flydsl_ring_splitk_configs(m, n, k, dtype, out_dtype, has_bias):
     return [ring_splitk_config(*t) for t in ring_splitk_tilings(m, k, n)]
 
 
+# Fragment split-K reductions above this split_k^2 * MMA tiles per wave compile > 5 min.
+GFX950_MAX_FRAGMENT_SPLIT_K_UNROLL = 4096
+
+
 def get_flydsl_a16w16_configs(
     m: int,
     n: int,
@@ -593,9 +600,7 @@ def _hgemm_policy_configs(
     if get_gfx_runtime() != "gfx950":
         return []
 
-    # FT may distribute whole K tiles unevenly. The kernel validator retains
-    # the stricter HTI/alignment requirements for each candidate.
-    split_k_candidates = list(range(1, min(k, 9) + 1))
+    split_k_candidates = list(range(1, 17))
     selections = {
         "block_m": [16, 32, 48, 64, 80, 96, 128, *_WIDE_GRID_BLOCK_M, 256],
         "block_n": [16, 32, 64, 80, 96, 128, 160, 256],
@@ -604,7 +609,7 @@ def _hgemm_policy_configs(
         "split_k": split_k_candidates,
         "m_waves": [1, 2, 4],
         "n_waves": [1, 2, 4],
-        "k_waves": [1, 2],
+        "k_waves": [1, 2, 4, 8],
         "group_m": [0, 4],
         "use_half_tile_interleaved": [False, True],
     }
@@ -612,13 +617,6 @@ def _hgemm_policy_configs(
         dict(zip(selections, combo))
         for combo in itertools.product(*selections.values())
     ]
-    # Stagger and B cache-policy copies cover only the original grid with
-    # whole load rounds. Copying the added tiles too overflows the tuning budget.
-    memory_bases = {
-        _config_key(config)
-        for config in configs
-        if config["block_m"] not in _WIDE_GRID_BLOCK_M
-    }
 
     def fits_workspace(split_k):
         return split_k * m * n <= SPLIT_K_WORKSPACE_MAX_ELEMS
@@ -693,6 +691,8 @@ def _hgemm_policy_configs(
             k,
             device_props,
             2,
+            max_split_grid_rounds=3,
+            whole_tile_splits=True,
         ).prune(configs)
 
     in_dtype_id = (
@@ -736,15 +736,23 @@ def _hgemm_policy_configs(
             "has_bias": has_bias,
         }
         param = validate_gemm_a16w16_candidate(m, n, k, validation_config)
-        if param is not None:
+        if param is not None and (
+            config["use_half_tile_interleaved"]
+            or config["split_k"] ** 2 * mma_m_iters * mma_n_iters
+            <= GFX950_MAX_FRAGMENT_SPLIT_K_UNROLL
+            or param.lds_combine
+        ):
             valid_configs.append(config)
             # Stagger is a measured option, never a global default. At small
             # M, a single row tile streams B; preserve the original catalog
             # and let tuning race stagger and B cache policy against the original.
+            # The copies cover only the original grid with whole load rounds.
+            # Copying the added tiles too overflows the tuning budget.
             if (
                 m <= 128
                 and m <= config["block_m"]
-                and _config_key(config) in memory_bases
+                and config["block_m"] not in _WIDE_GRID_BLOCK_M
+                and all(config[key] in values for key, values in selections.items())
                 and _whole_load_rounds(param)
             ):
                 memory_configs.extend(
@@ -754,9 +762,8 @@ def _hgemm_policy_configs(
                     if stride or nt
                 )
 
-        # Atomic and workspace reductions trade launch count for traffic.
-        # Validate workspace independently because an unsafe HTI atomic base
-        # can still have a safe workspace reduction.
+        # The fp32 and workspace reductions trade launch count for traffic.
+        # The workspace twin has its own limits, so validate it on its own.
         workspace_config = {**validation_config, "use_split_k_workspace": True}
         if split_k_workspace_supported(
             m, n, config["split_k"], out_dtype_id, has_bias

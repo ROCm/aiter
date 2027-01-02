@@ -152,7 +152,7 @@ def flydsl_hgemm_kernel_name(
             + ("_lds" if config.get("a_lds") else "")
             + ("_pn" if config.get("persistent_n") else "")
         )
-    # No marker means the atomic split-K reduction used by older tuned names.
+    # No marker means the fp32 split-K reduction in the GEMM kernel.
     workspace = "ws" if config.get("use_split_k_workspace") else ""
     name = (
         f"flydsl_hgemm_a{dtype_name}_w{dtype_name}_{out_dtype_name}_"
@@ -394,7 +394,7 @@ def flydsl_hgemm(
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
 
     ``split_k_workspace`` reduces BF16 split-K partials with a second kernel
-    instead of atomics (gfx950 only).
+    instead of the fp32 reduction in the GEMM kernel (gfx950 only).
 
     On gfx950 ft/ht/hti, ``k_stagger`` rotates each workgroup's K traversal
     by ``(block_idx.x * k_stagger) % partition_k_tiles`` tiles, within its
