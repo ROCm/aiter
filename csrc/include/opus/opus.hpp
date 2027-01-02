@@ -1944,7 +1944,20 @@ struct gmem {
             asm volatile("" : "+v"(vo_));
             __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(u32x4_t, x), cached_rsrc, vo_, s_os, aux);
 #else
-            __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(u32x4_t, x), cached_rsrc, v_os, s_os, aux);
+            u32x4_t d_ = __builtin_bit_cast(u32x4_t, x);
+#if (defined(__gfx942__) || defined(__gfx950__)) && (__clang_major__ < 24)
+            // A b128 store with an SGPR soffset needs one wait state before a VALU write to its data VGPRs. Without it the new value, often the
+            // address of the next store, can go to memory. LLVM adds it since llvm/llvm-project#197267, but some clang 23 builds do not have it.
+            // The first asm puts the data in VGPRs that the store and the second asm share. Constant data could otherwise get one copy for each,
+            // and the wait state would not protect the store. LLVM already handles an inline constant soffset (0 to 64), which needs no SGPR.
+            if (!(__builtin_constant_p(s_os) && static_cast<u32_t>(s_os) <= 64)) {
+                asm volatile("" : "+v"(d_));
+                __builtin_amdgcn_raw_buffer_store_b128(d_, cached_rsrc, v_os, s_os, aux);
+                asm volatile("s_nop 0" : : "v"(d_));
+                return;
+            }
+#endif
+            __builtin_amdgcn_raw_buffer_store_b128(d_, cached_rsrc, v_os, s_os, aux);
 #endif
         }
     }

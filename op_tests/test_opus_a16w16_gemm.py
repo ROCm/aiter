@@ -320,6 +320,35 @@ def test_gfx950_logical_2d_gemm_matches_torch(kid, M, N, K, split_k):
     _assert_matches_golden(actual, A, B)
 
 
+def test_gfx950_store_with_concurrent_copy():
+    """Memory traffic from another stream must not change what a C store writes.
+
+    A 16-byte buffer store reads its data registers late. If the next instruction
+    already reuses them, the store can write the new value. This needs a busy memory
+    pipeline, so the test uses a store-heavy shape and copies on a second stream.
+    """
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0xC950)
+    A = torch.randn((2048, 128), device="cuda", dtype=torch.bfloat16)
+    B = torch.randn((2048, 128), device="cuda", dtype=torch.bfloat16)
+    Y = torch.empty((2048, 2048), device="cuda", dtype=torch.bfloat16)
+    golden = A.float() @ B.float().T
+    limit = 0.5 + 0.03 * golden.abs()
+    side = torch.cuda.Stream()
+    src = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    dst = torch.empty_like(src)
+    bad = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(200):
+        for _ in range(50):
+            with torch.cuda.stream(side):
+                dst.copy_(src)
+            opus_gemm(A, B, Y, family="a16w16", kid=96, split_k=0)
+            bad += ~((Y.float() - golden).abs() <= limit).all()
+        torch.cuda.synchronize()  # keep both streams in step
+    assert bad.item() == 0, f"{bad.item()} of 10000 launches had a wrong output"
+
+
 def test_gfx950_batch_first_bmm_matches_torch():
     """The public BMM contract preserves a real batch dimension."""
     if _runtime_arch() != "gfx950":
