@@ -686,7 +686,8 @@ def gdn_front_reference(
 
 
 @_gdn_front_only
-@pytest.mark.parametrize("cu", SHAPES)
+# the second list adds lengths around the 16-token workgroup and the 128-token grid row
+@pytest.mark.parametrize("cu", SHAPES + [[0, 15, 31, 48, 175, 303, 432]])
 @pytest.mark.parametrize("with_is", [False, True])
 @pytest.mark.parametrize("num_k_heads,num_v_heads", [(8, 24), (16, 48)])
 def test_gdn_prefill_front_matches_reference(cu, with_is, num_k_heads, num_v_heads):
@@ -910,6 +911,86 @@ def test_gdn_prefill_front_accumulates_products_in_fp32():
 
 
 @_gdn_front_only
+def test_gdn_prefill_front_silu_range():
+    """Four channels share one reciprocal in the kernel's SiLU: large and tiny conv
+    outputs next to each other must neither overflow it nor leak into each other, and a
+    NaN stays in its own channel. Large negative values do not weigh in the q/k L2 norm.
+    """
+    from aiter.ops.flydsl.gdn_prefill import flydsl_gdn_prefill_front
+
+    H, HV, D = 8, 24, GDN_HEAD_DIM
+    C = (2 * H + HV) * D
+    T = 64
+    x = torch.cat(
+        [
+            torch.linspace(-130, 130, 4001),
+            torch.tensor([0.0, 1e-6, -1e-6, 1e4, -1e4, 3e3, -90.0, -21.5, -22.0]),
+        ]
+    )
+    pick = torch.randint(len(x), (T, C), generator=torch.Generator().manual_seed(0))
+    qkvz = torch.zeros(T, C + HV * D, dtype=dtypes.bf16, device="cuda")
+    qkvz[:, :C] = x[pick].to(dtypes.bf16).cuda()
+    qkvz[3, 2 * H * D + 5] = float("nan")  # v channel 5
+    qkvz[10, D : 2 * D] = -100  # q head 1
+    qkvz[20, (H + 2) * D : (H + 3) * D] = -100  # k head 2
+    # q head 3 and k head 4: one value of 1 next to a large negative one
+    lows = [-(2.0**32), -1e8, -1e4, -100.0]
+    for c0 in (3 * D, (H + 4) * D):
+        qkvz[30:34, c0 : c0 + D] = 0
+        qkvz[30:34, c0] = torch.tensor(lows, dtype=dtypes.bf16)
+        qkvz[30:34, c0 + 1] = 1
+    w = torch.zeros(C, WIDTH, dtype=dtypes.bf16, device="cuda")
+    w[:, -1] = 1  # y = silu(x) of the token itself
+    cs = torch.zeros(1, C, STATE_LEN, dtype=dtypes.bf16, device="cuda")
+    ci = torch.zeros(1, dtype=torch.int32, device="cuda")
+    qsl = torch.tensor([0, T], dtype=torch.int32, device="cuda")
+    q, k, v = flydsl_gdn_prefill_front(
+        qkvz, w, cs, ci, None, qsl, H, HV, qkvz_layout="flat"
+    )
+    for name, got in (("q", q[0, 10, 1]), ("k", k[0, 20, 2])):
+        assert (got == 0).all(), f"all-negative {name} head: {got.abs().max()}"
+    unit = torch.zeros(4, D, dtype=dtypes.bf16, device="cuda")
+    unit[:, 1] = 1
+    for name, got in (("q", q[0, 30:34, 3]), ("k", k[0, 30:34, 4])):
+        assert torch.equal(got, unit), f"{name} head [low, 1, 0, ...]: {got[:, :2]}"
+    v = v.view(T, HV * D)
+    xv = qkvz[:, 2 * H * D : C].double()
+    want = xv * torch.sigmoid(xv)
+    is_nan = torch.zeros_like(v, dtype=torch.bool)
+    is_nan[3 : 3 + WIDTH, 5] = True  # the taps carry it over WIDTH tokens
+    assert torch.equal(v.isnan(), is_nan), "NaN spread to another channel"
+    # half a bf16 ulp plus fp32 error, and the 1 - e factor's |x| * 2^-31 above x = -21.5
+    bound = want.abs() * (2**-8 + 2**-16) + 2e-8
+    excess = ((v.double() - want).abs() - bound)[~is_nan]
+    assert excess.max() <= 0, f"SiLU error exceeds the bound by {excess.max():.3g}"
+
+
+@_gdn_front_only
+def test_gdn_prefill_front_one_row_with_a_large_stride():
+    """A one-row qkvz can have any row stride (``x[::step]`` gives one), so rows past
+    the sequence must be clamped before they are multiplied by it: in 32 bits token 2
+    of this stride wraps to 2 GiB past the row, and reading there is a GPU page fault.
+    """
+    from aiter.ops.flydsl.gdn_prefill import flydsl_gdn_prefill_front
+
+    H, HV, D = 8, 24, GDN_HEAD_DIM
+    C = (2 * H + HV) * D
+    dense, w, cs, ci, hi, qsl = make_gdn_front_inputs([0, 1], H, HV, True)
+    strided = dense.as_strided(dense.shape, (2**33 + 2**29, 1))
+    assert dense.shape == (1, C + HV * D)
+    outs = []
+    for qkvz in (dense, strided):
+        cs_work = cs.clone()
+        qkv = flydsl_gdn_prefill_front(
+            qkvz, w, cs_work, ci, hi, qsl, H, HV, qkvz_layout="flat"
+        )
+        torch.cuda.synchronize()
+        outs.append((*qkv, cs_work))
+    for a, b in zip(*outs):
+        assert torch.equal(a, b)
+
+
+@_gdn_front_only
 def test_gdn_prefill_front_metadata_and_placement():
     """A ragged batch (one long sequence, many short ones) matches the reference.
     No metadata, metadata with the 128-token grid and metadata without it give the
@@ -1006,8 +1087,8 @@ def test_gdn_prefill_front_metadata_and_placement():
     "num_k_heads,num_v_heads", [(4, 12), (2, 6), (8, 16), (16, 32)]
 )
 def test_gdn_prefill_front_rejects_non_qwen38_heads(num_k_heads, num_v_heads):
-    """Qwen3.8 TP4 (4/12, placement-sensitive), TP8 (2/6, untested) and Qwen3-Next
-    (8/16, 16/32) keep the unfused path."""
+    """Qwen3.8 TP4 (4/12, not a multiple of the kernel's 8-head workgroup), TP8 (2/6)
+    and Qwen3-Next (8/16, 16/32, untested) keep the unfused path."""
     from aiter.ops.flydsl.gdn_prefill import (
         flydsl_gdn_prefill_front,
         gdn_prefill_front_supported,
@@ -1023,6 +1104,19 @@ def test_gdn_prefill_front_rejects_non_qwen38_heads(num_k_heads, num_v_heads):
         flydsl_gdn_prefill_front(
             qkvz, w, cs, ci, hi, qsl, num_k_heads, num_v_heads, qkvz_layout="flat"
         )
+
+
+@_gdn_front_only
+def test_gdn_prefill_front_kernel_rejects_partial_head_groups():
+    """The kernel runs 8 heads of one output per workgroup. With TP4's 4/12 heads a
+    workgroup would span q and k, so the factory refuses them even if the op's own
+    head-count gate is widened."""
+    from aiter.ops.flydsl.kernels.gdn.prefill_front import (
+        create_gdn_prefill_front_kernel,
+    )
+
+    with pytest.raises(ValueError, match="multiples of 8"):
+        create_gdn_prefill_front_kernel(4, 12)
 
 
 @_gdn_front_only
