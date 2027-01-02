@@ -17,13 +17,14 @@ else:
         f"{this_dir}/../../aiter/jit/utils"
     )  # develop mode
 sys.path.insert(0, AITER_CORE_DIR)
-from chip_info import get_gfx, get_gfx_list
+from chip_info import get_gfx_list
 from moe_cktile2stages_common import (
     act_dict,
     dtype_dict,
     get_gemm1_kernels_list,
     get_gemm2_kernels_list,
     get_heuristic_dispatch_template,
+    get_instance_arch,
     kernelInstance,
 )
 
@@ -245,7 +246,11 @@ template torch::Tensor
             body = INSTANCE_template.format(
                 name=name, dtypes=f"{a_type}, {b_type}, {acc_type}, {c_type}"
             )
-            if "fp4" in b_type:
+            if "fp4" in b_type and a_type == "fp8":
+                # CK has this pipeline only for gfx950. The host pass still needs it.
+                guard = "#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx950__)"
+                body = f"{guard}\n{body}\n#endif\n"
+            elif "fp4" in b_type:
                 body = "#ifndef __gfx942__\n" + body + "\n#endif\n"
             Path(
                 os.path.join(
@@ -616,7 +621,7 @@ if __name__ == "__main__":
     # quant_type = "per_token"
 
     a_types = ["bf16"]
-    if get_gfx() == "gfx950":
+    if get_instance_arch() == "gfx950":
         a_types.append("fp8")
     b_type = "fp4"
     quant_type = "1x32"

@@ -20,6 +20,8 @@ _MXMOE_G1_FLAG_TOKENS = {
     # GEMM1 rounds the activation to bf16 before its fused MX quant and scales
     # the gate by alpha before exp2, as the two-stage path does (MXFP4 output).
     "BF16Q",
+    # fused_moe skips the sort: GEMM1 takes one BM16 block per route.
+    "UNSORTED",
 }
 _MXMOE_G2_FLAG_TOKENS = {"NT", "ATOMIC", "F4OUT", "CSHUFFLE"}
 _MXMOE_NUMERIC_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -115,6 +117,8 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
     if "BF16Q" in flags and (act != "swiglu" or "FP8OUT" in flags):
         # Defined and tested only for SwiGLU with MXFP4 output.
         raise ValueError(f"{kname}: _bf16q needs _swiglu and MXFP4 output")
+    if "UNSORTED" in flags and (nums["BM"] != 16 or "F16IN" not in flags):
+        raise ValueError(f"{kname}: _unsorted needs BM16 and _f16in")
     return {
         "BM": nums["BM"],
         "BN": nums["BN"],
@@ -131,6 +135,7 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
         "num_waves": 2 if "W2" in flags else 4,
         "k_wave": nums.get("k_wave", 1),
         "bf16_act_quant": "BF16Q" in flags,
+        "unsorted": "UNSORTED" in flags,
     }
 
 

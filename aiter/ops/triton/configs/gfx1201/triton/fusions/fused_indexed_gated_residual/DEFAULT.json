@@ -2,6 +2,7 @@
     "any": {
         "BLOCK_M": 16,
         "BLOCK_N": 256,
-        "num_warps": 4
+        "num_warps": 4,
+        "COL_BLOCK_FAST": true
     }
 }

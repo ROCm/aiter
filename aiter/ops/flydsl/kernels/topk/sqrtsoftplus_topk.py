@@ -3,9 +3,9 @@
 
 """FlyDSL sqrtsoftplus top-k router for the DeepSeek-V4 / V4.1 MoE gates (gfx950).
 
-Bit for bit the HIP kernel ``topk_gating_kernel_opt<bf16, float, E, renorm,
-sqrtsoftplus>`` (csrc/include/topk_gating_kernels.cuh), for the two shapes it is
-verified on:
+Without ``place``, bit for bit the HIP kernel ``topk_gating_kernel_opt<bf16,
+float, E, renorm, sqrtsoftplus>`` (csrc/include/topk_gating_kernels.cuh), for
+the two shapes it is verified on:
 
 - 384 experts, top-6: the V4 / V4.1 target model's router;
 - 128 experts, top-3: the V4.1 DSpark draft's router.
@@ -19,6 +19,11 @@ The row count, the row strides and ``routed_scaling_factor`` are launch
 arguments, so one binary serves every row count (each CUDA graph batch size and
 every eager step) and every scale, including -0.0, +-Inf and NaN.
 
+With ``place`` (an expert placement, ``_place``) the ids written are physical
+slots instead of logical experts, and with ``record`` the launch also counts
+them; the selection, its order and the weights are still the unplaced kernel's,
+bit for bit, so only the ids differ from HIP's.
+
 Ported from the plugin_poc ``ops/router_top6`` kernel
 (https://github.com/coderfeli/plugin_poc/pull/129).
 """
@@ -28,7 +33,7 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import Float32, Int32, Int64, const_expr, range_constexpr
+from flydsl.expr import Float32, Int32, Int64, Uint32, const_expr, range_constexpr
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels.kernels_common import kernel_signature
@@ -118,11 +123,13 @@ def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, 
         vals[p], vals[q] = swap.select(vals[q], vals[p]), swap.select(vals[p], vals[q])
         ids[p], ids[q] = swap.select(ids[q], ids[p]), swap.select(ids[p], ids[q])
     # A lane can run out only when it holds fewer experts than are selected (the draft:
-    # 2 a lane, top-3). The HIP kernel then offers (-inf, id 0) for it, and a round such
-    # an offer wins takes its weight from lane 0's head only if that head IS expert 0,
-    # else 0.0 (`i_won ? orig[cursor] : 0`, read at lane `id & 63`). Reachable when a
-    # row has fewer than top-k experts above -inf (NaN logits). Not emitted where no
-    # lane can run out.
+    # 2 a lane, top-3). An exhausted lane then bids NaN, the HIP kernel's TAKEN: every
+    # v_max_f32 of the DPP max is IEEE maxNum and drops it, so the bid loses to every
+    # real one, -inf included, and a row with fewer than top-k valid experts (NaN
+    # logits) still gets distinct ids -- a repeated id is not inert even at weight 0,
+    # the fused MoE kernels queue every pair. Only a round every lane bids NaN in
+    # falls back to lane 0 (ballot 0), which offers id 0 at weight 0 (`genuine`
+    # below). Not emitted where no lane can run out.
     can_run_out = topk > per_lane
     cursor = Int32(0)
     oi = Int32(0)
@@ -149,7 +156,8 @@ def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, 
         for j in range_constexpr(per_lane - 1):
             vals[j] = won.select(vals[j + 1], vals[j])
             ids[j] = won.select(ids[j + 1], ids[j])
-        vals[per_lane - 1] = won.select(Float32(float("-inf")), vals[per_lane - 1])
+        # The head an exhausted queue bids from here on: NaN, below every real bid.
+        vals[per_lane - 1] = won.select(Float32(float("nan")), vals[per_lane - 1])
         ids[per_lane - 1] = won.select(Int32(0), ids[per_lane - 1])
         oi = _writelane(wi, k, oi)
     # the winners' unbiased scores (lanes >= topk hold id 0: a harmless read)
@@ -180,46 +188,148 @@ def _flush_fp32_denormals():
     )
 
 
+# Knuth's multiplicative hash constant (2654435769) as the int32 with its bits:
+# the low 32 bits of ``token * 2654435769`` are those of the int32 product.
+_KNUTH_I32 = 2654435769 - (1 << 32)
+
+
+def _preload_placement(disp_buf, cnt_buf, disp_s, cnt_s, lane, experts):
+    """Each lane copies its experts' dispatch slot and replica count to LDS, so
+    the winners' lookups after the selection are LDS reads, not dependent
+    global loads. Issued before the scores: the loads overlap the gating ones."""
+    for j in range_constexpr(experts // WAVE):
+        e = lane + WAVE * j
+        disp_s[e] = disp_buf[e]
+        cnt_s[e] = cnt_buf[e]
+
+
+def _place(oi, row, disp_s, cnt_s, l2p_buf, experts, num_replicas, dp_size, dp_rank):
+    """Logical expert ``oi`` (0 <= oi < experts) of row ``row`` -> physical slot.
+    This is the placement's definition (``ExpertPlacement`` in
+    ``aiter/ops/flydsl/sqrtsoftplus_topk.py``, ``aiter.topk_gating_placed``):
+
+    - ``dispatch[oi]`` when it is >= 0: this rank holds a replica of ``oi``;
+    - else (forced remote) ``l2p[oi * num_replicas + replica]``, with
+      ``replica = h % max(cnt[oi], 1)``, both unsigned 32-bit, and ``h`` the low
+      32 bits of ``token * 2654435769`` (Knuth's multiplicative hash), ``token``
+      the row's index across the DP group, ``row * dp_size + dp_rank``.
+
+    The replica pick of a forced-remote row depends only on its token, so the
+    rows of a DP group spread over all of a remote expert's replicas."""
+    mapped = disp_s[oi]
+    cnt = cnt_s[oi]
+    cnt = (cnt < Int32(1)).select(Int32(1), cnt)
+    token = row * dp_size + dp_rank
+    # The int32 product's bits are the low 32 bits of the hash; the remainder
+    # reads them, and the count, unsigned (a 32-bit remui, no 64-bit division).
+    hashed = (token * Int32(_KNUTH_I32)).bitcast(Uint32)
+    replica = (hashed % cnt.bitcast(Uint32)).bitcast(Int32)
+    # A local replica reads no replica row: its index is the l2p view's record
+    # count (experts * num_replicas), one past its last entry, which the buffer
+    # load answers with 0 without a fetch.
+    at = (mapped < Int32(0)).select(
+        oi * num_replicas + replica, Int32(experts) * num_replicas
+    )
+    remote = l2p_buf[at]
+    return (mapped < Int32(0)).select(remote, mapped)
+
+
+def _record(load, oi_phys, num_physical):
+    """One relaxed, device-scope count for slot ``oi_phys`` in ``load`` (int32);
+    nothing in the launch reads it back, so nothing is ordered."""
+    addr = load + Int64(oi_phys) * Int64(4)
+    fx.atomic_add(
+        fx.inttoptr(
+            fx.PointerType.get(
+                Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4
+            ),
+            addr,
+        ),
+        Int32(1),
+        ordering=fx.AtomicOrdering.Monotonic,
+        syncscope=fx.rocdl.SyncScope.AgentOneAs,
+    )
+
+
 @cache
 def build_sqrtsoftplus_topk_module(
-    experts: int, topk: int, has_valid: bool, renorm: bool
+    experts: int,
+    topk: int,
+    has_valid: bool,
+    renorm: bool,
+    place: bool = False,
+    record: bool = False,
 ):
     """The launcher of one configuration. Arguments: gating (bf16 [rows, experts],
     row stride ``x_stride``), bias (fp32 [experts]), weights (fp32) and ids (int32),
     both [rows, >= topk] with row stride ``out_stride``, num_valid_rows (int32,
-    read when ``has_valid``), routed_scaling_factor (fp32), rows."""
+    read when ``has_valid``), routed_scaling_factor (fp32), rows.
+
+    ``place``: the ids written are the EPLB physical slots of the selected
+    logical experts (``_place``). The launcher then also takes, after the scale:
+    dispatch (int32 [experts]), replica counts (int32 [experts]), the replica
+    table (int32 [experts, num_replicas]), the load counts (int32
+    [num_physical], read with ``record``), the record flag (int32 [1], read with
+    ``record``: count only while it is non-zero), num_replicas, num_physical,
+    dp_size and dp_rank. ``record``: each live row adds one to ``load`` per
+    selected slot in [0, num_physical). A pad row writes -1 and counts nothing.
+    Weights, the selection and its order are those without ``place``."""
     if (experts, topk) not in SQRTSOFTPLUS_TOPK_SHAPES:
         raise ValueError(f"unsupported sqrtsoftplus top-k shape {(experts, topk)}")
+    if record and not place:
+        raise ValueError("record counts physical slots: it needs place")
 
     @fx.struct
     class RawScores:
         scores: fx.Array[Float32, experts, 16]
 
-    name = "sqrtsoftplus_topk_" + kernel_signature(
-        e=experts,
-        k=topk,
-        nv=has_valid,
-        rn=renorm,
-    )
+    @fx.struct
+    class PlacedScores:
+        scores: fx.Array[Float32, experts, 16]
+        disp: fx.Array[Int32, experts, 16]
+        cnt: fx.Array[Int32, experts, 16]
 
-    @flyc.kernel(name=name, known_block_size=[WAVE, 1, 1])
-    def sqrtsoftplus_topk_kernel(
-        x: Int64,
-        bias: Int64,
-        out_w: Int64,
-        out_i: Int64,
-        nvr: Int64,
-        x_stride: Int32,
-        out_stride: Int32,
-        scale: Float32,
+    params = {"e": experts, "k": topk, "nv": has_valid, "rn": renorm}
+    if place:
+        params.update(pl=place, rc=record)
+    name = "sqrtsoftplus_topk_" + kernel_signature(**params)
+
+    # A jit helper (its `if`s are traced as device branches), shared by the two
+    # kernel signatures below; without `place` its placement arguments are
+    # constants it never reads.
+    @flyc.jit
+    def body(
+        x,
+        bias,
+        out_w,
+        out_i,
+        nvr,
+        x_stride,
+        out_stride,
+        scale,
+        disp,
+        cnt,
+        l2p,
+        load,
+        rec_on,
+        num_replicas,
+        num_physical,
+        dp_size,
+        dp_rank,
     ):
         _flush_fp32_denormals()
-        scores = (
-            fx.SharedAllocator()
-            .allocate(RawScores)
-            .scores.peek()
-            .view(fx.make_layout(experts, 1))
-        )
+        if const_expr(place):
+            smem = fx.SharedAllocator().allocate(PlacedScores)
+            disp_s = smem.disp.peek().view(fx.make_layout(experts, 1))
+            cnt_s = smem.cnt.peek().view(fx.make_layout(experts, 1))
+            scores = smem.scores.peek().view(fx.make_layout(experts, 1))
+        else:
+            scores = (
+                fx.SharedAllocator()
+                .allocate(RawScores)
+                .scores.peek()
+                .view(fx.make_layout(experts, 1))
+            )
         x_buf = ptr_buf_tensor(x, elem=fx.BFloat16)
         bias_buf = ptr_buf_tensor(bias, elem=Float32)
         w_buf = ptr_buf_tensor(out_w, elem=Float32)
@@ -231,6 +341,15 @@ def build_sqrtsoftplus_topk_module(
             live = row < ptr_buf_tensor(nvr, elem=Int32)[0]
         out_at = row * out_stride + lane
         if live:
+            if const_expr(place):
+                _preload_placement(
+                    ptr_buf_tensor(disp, elem=Int32),
+                    ptr_buf_tensor(cnt, elem=Int32),
+                    disp_s,
+                    cnt_s,
+                    lane,
+                    experts,
+                )
             ow, oi, factor = _select(
                 x_buf,
                 bias_buf,
@@ -243,30 +362,134 @@ def build_sqrtsoftplus_topk_module(
                 scale,
                 renorm,
             )
+            if const_expr(place):
+                l2p_buf = ptr_buf_tensor(
+                    l2p,
+                    elem=Int32,
+                    num_records_bytes=Int32(experts * 4) * num_replicas,
+                )
+                oi = _place(
+                    oi,
+                    row,
+                    disp_s,
+                    cnt_s,
+                    l2p_buf,
+                    experts,
+                    num_replicas,
+                    dp_size,
+                    dp_rank,
+                )
             if lane < topk:
                 w_buf[out_at] = ow * factor
                 i_buf[out_at] = oi
+                if const_expr(record):
+                    counted = (oi >= Int32(0)) & (oi < num_physical)
+                    counted = counted & (ptr_buf_tensor(rec_on, elem=Int32)[0] != 0)
+                    if counted:
+                        _record(load, oi, num_physical)
         else:
             if lane < topk:
                 w_buf[out_at] = Float32(0.0)
                 i_buf[out_at] = Int32(-1)
 
-    @flyc.jit
-    def launch(
-        x: Int64,
-        bias: Int64,
-        out_w: Int64,
-        out_i: Int64,
-        nvr: Int64,
-        x_stride: Int32,
-        out_stride: Int32,
-        scale: Float32,
-        rows: Int32,
-        stream: fx.Stream,
-    ):
-        sqrtsoftplus_topk_kernel(
-            x, bias, out_w, out_i, nvr, x_stride, out_stride, scale
-        ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)
+    if not place:
+
+        @flyc.kernel(name=name, known_block_size=[WAVE, 1, 1])
+        def sqrtsoftplus_topk_kernel(
+            x: Int64,
+            bias: Int64,
+            out_w: Int64,
+            out_i: Int64,
+            nvr: Int64,
+            x_stride: Int32,
+            out_stride: Int32,
+            scale: Float32,
+        ):
+            body(
+                x, bias, out_w, out_i, nvr, x_stride, out_stride, scale,
+                Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
+                Int32(1), Int32(0), Int32(1), Int32(0),
+            )  # fmt: skip
+
+        @flyc.jit
+        def launch(
+            x: Int64,
+            bias: Int64,
+            out_w: Int64,
+            out_i: Int64,
+            nvr: Int64,
+            x_stride: Int32,
+            out_stride: Int32,
+            scale: Float32,
+            rows: Int32,
+            stream: fx.Stream,
+        ):
+            sqrtsoftplus_topk_kernel(
+                x, bias, out_w, out_i, nvr, x_stride, out_stride, scale
+            ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)
+
+    else:
+
+        @flyc.kernel(name=name, known_block_size=[WAVE, 1, 1])
+        def sqrtsoftplus_topk_kernel(
+            x: Int64,
+            bias: Int64,
+            out_w: Int64,
+            out_i: Int64,
+            nvr: Int64,
+            x_stride: Int32,
+            out_stride: Int32,
+            scale: Float32,
+            disp: Int64,
+            cnt: Int64,
+            l2p: Int64,
+            load: Int64,
+            rec_on: Int64,
+            num_replicas: Int32,
+            num_physical: Int32,
+            dp_size: Int32,
+            dp_rank: Int32,
+        ):
+            body(
+                x,
+                bias,
+                out_w,
+                out_i,
+                nvr,
+                x_stride,
+                out_stride,
+                scale,
+                disp, cnt, l2p, load, rec_on, num_replicas, num_physical,
+                dp_size, dp_rank,
+            )  # fmt: skip
+
+        @flyc.jit
+        def launch(
+            x: Int64,
+            bias: Int64,
+            out_w: Int64,
+            out_i: Int64,
+            nvr: Int64,
+            x_stride: Int32,
+            out_stride: Int32,
+            scale: Float32,
+            disp: Int64,
+            cnt: Int64,
+            l2p: Int64,
+            load: Int64,
+            rec_on: Int64,
+            num_replicas: Int32,
+            num_physical: Int32,
+            dp_size: Int32,
+            dp_rank: Int32,
+            rows: Int32,
+            stream: fx.Stream,
+        ):
+            sqrtsoftplus_topk_kernel(
+                x, bias, out_w, out_i, nvr, x_stride, out_stride, scale,
+                disp, cnt, l2p, load, rec_on, num_replicas, num_physical,
+                dp_size, dp_rank,
+            ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)  # fmt: skip
 
     launch.func.__name__ = f"launch_{name}"
     return launch

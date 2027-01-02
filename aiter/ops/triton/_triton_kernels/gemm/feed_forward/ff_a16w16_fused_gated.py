@@ -48,6 +48,7 @@ def _ff_a16w16_fused_gated(
     stride_w2k,
     stride_ym,
     stride_yk,
+    stride_yn,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -58,8 +59,12 @@ def _ff_a16w16_fused_gated(
     activation: tl.constexpr,
     use_activation: tl.constexpr,
 ):
-    """Kernel for computing the matmul C = A x B.
-    A has shape (M, K), B has shape (K, N) and C has shape (M, N)
+    """Kernel for computing Y = (act(X x W1[:, :N/2]) * (X x W1[:, N/2:])) x W2.
+    X has shape (M, K), W1 has shape (K, N), W2 has shape (N/2, K) and Y has shape (M, K).
+
+    - stride_yn: stride between the N-block outputs. Each program along N stores its
+      partial product of Y at pid_n * stride_yn; the caller sums them. Use 0 when
+      there is one program along N.
     """
 
     tl.assume(stride_xm > 0)
@@ -170,7 +175,11 @@ def _ff_a16w16_fused_gated(
     w2_ptrs = w2_ptr + (offs_w2n[:, None] * stride_w2n + offs_k[None, :] * stride_w2k)
 
     offs_ym = pid_m.to(tl.int64) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    y_ptrs = y_ptr + (offs_ym[:, None] * stride_ym + offs_k[None, :] * stride_yk)
+    y_ptrs = (
+        y_ptr
+        + pid_n.to(tl.int64) * stride_yn
+        + (offs_ym[:, None] * stride_ym + offs_k[None, :] * stride_yk)
+    )
 
     # Stagger k-loop start position based on N block index (to minimize contention)
     k_cyclic_offset = pid_n % tl.cdiv(K, BLOCK_SIZE_K)
@@ -196,8 +205,7 @@ def _ff_a16w16_fused_gated(
         y_mask = (offs_ym[:, None] < M) & (
             (offs_k[None, :] + BLOCK_SIZE_K * k_cyclic_offset) < K
         )
-        tl.atomic_add(y_ptrs, partial_sum_y, mask=y_mask, sem="relaxed", scope="gpu")
-        # tl.store(y_ptrs, partial_sum_y, mask=y_mask)
+        tl.store(y_ptrs, partial_sum_y.to(y_ptr.type.element_ty), mask=y_mask)
         k_cyclic_offset += 1
         if k_cyclic_offset >= tl.cdiv(K, BLOCK_SIZE_K):
             k_cyclic_offset = 0
@@ -213,4 +221,6 @@ def _get_config(
     N: int,
     K: int,
 ):
-    return get_gemm_config("FF-A16W16-fused", M, N, K, bounds=(4, 8, 64, 4096))
+    return get_gemm_config(
+        "FF-A16W16-fused", M, N, K, bounds=(4, 8, 64, 256, 512, 1024, 4096)
+    )
