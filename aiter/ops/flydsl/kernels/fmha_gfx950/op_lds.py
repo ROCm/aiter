@@ -159,7 +159,7 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
             return
         ownership = k_stripe_layout(traits.HEAD_DIM, traits.VEC_KV)
         logical = fx.make_layout((traits.BLOCK_N, traits.HEAD_DIM), (1, traits.BLOCK_N))
-        for pas in range_constexpr(2):
+        for pas in range_constexpr(traits.K_STRIPES // traits.NUM_WAVES):
             stripe = self.wave_id_uni + pas * traits.NUM_WAVES
             element = fx.crd2idx(
                 (
@@ -362,12 +362,13 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
                 self.v_gmem_elem_offset + fx.Index(n) * self.stride_v_n_v + d_block * 16
             )
             if const_expr(traits.KV_SUBPAGES > 1):
-                # One DMA moves one 8-token group (a wave of slots at head 128), permuted within its 16-token
-                # group, so its page is that of token 8 * dma_id: wave-uniform, as dma_id comes from wave_id_uni.
-                assert (
-                    slots_per_group == traits.WARP_SIZE
-                ), "sub-page V needs head_dim_v 128"
-                _, sub = self.tile_token_page(fx.Int32(dma_id) * fx.Int32(8))
+                # One DMA moves 64 / nbands tokens (an 8-token group at head 128, half of one at 256), permuted
+                # within its 16-token group, so its page is that of its first token: wave-uniform, as dma_id comes
+                # from wave_id_uni.
+                tokens_per_dma = per_dma // (nbands * 16)
+                _, sub = self.tile_token_page(
+                    fx.Int32(dma_id) * fx.Int32(tokens_per_dma)
+                )
                 page = fx.Int32(page_id[0])
                 for i in range_constexpr(1, traits.KV_SUBPAGES):
                     page = (sub == fx.Int32(i)).select(fx.Int32(page_id[i]), page)
@@ -423,9 +424,7 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
         n_lo = self.lane_mod_32
         n_hi = self.lane_mod_32 + 32
 
-        rows_per_line = (
-            8 if traits.BODY_VARIANT == "conventional_bn64" else traits.NUM_WAVES
-        )
+        rows_per_line = traits.K_STRIPES
         if const_expr(self.k_rows_permuted()):
             # Chunk-major slots (see _load_k_bn64_shuffled): a lane's 32 head-dim bytes span two 1 KB chunks.
             page = fx.make_layout(
@@ -457,7 +456,10 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
 
         return _read_strip(n_hi if strip else n_lo)
 
-    def load_v(self, buf_id, tile_start=None, full=False):
+    def load_v(self, buf_id, tile_start=None, full=False, dcs=None):
+        """``dcs`` (linear V only) reads just those D chunks; None reads all."""
+        if const_expr(dcs is not None):
+            return self._load_v_fp8_block(buf_id, dcs)
         if const_expr(
             self.traits.BODY_VARIANT == "conventional_bn64" and self.traits.V_SHUFFLED
         ):
@@ -567,8 +569,9 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
                     )
         return packs
 
-    def _load_v_fp8_block(self, buf_id):
+    def _load_v_fp8_block(self, buf_id, dcs=None):
         traits = self.traits
+        dcs = tuple(range(traits.D_CHUNKS)) if dcs is None else dcs
         v_tile_bytes = (traits.BLOCK_N // 8) * (traits.HEAD_DIM_V // 16) * 128
         buf_off = buf_id * v_tile_bytes
         nbands = traits.HEAD_DIM_V // 16
@@ -585,7 +588,7 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
             return Vec(r).bitcast(fx.Int64)[0].ir_value()
 
         packs = [[None] * traits.D_CHUNKS for _ in range(4)]
-        for dc in range_constexpr(traits.D_CHUNKS):
+        for dc in dcs:
             for ks in range_constexpr(4):
                 imm0 = (2 * ks * nbands + dc * 2) * 128
                 packs[ks][dc] = _tr8(imm0)

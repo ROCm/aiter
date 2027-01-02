@@ -510,6 +510,10 @@ def _install_stubs(*, run_only=False, adapter_fn=None, public_ua_fn=None):
         build_flash_attn_dualwave_swp_fp8_module=lambda **k: None,
     )
     mod(
+        "aiter.ops.flydsl.kernels.fmha_gfx950.op_combine",
+        dualwave_splitk_workspace_elems=lambda *a: 1,
+    )
+    mod(
         "aiter.ops.flydsl.kernels.fmha_gfx950.pipeline",
         BN64_BLOCK_M=128,
         KV_SUBPAGE_SIZES=(16, 32),

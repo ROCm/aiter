@@ -28,6 +28,7 @@ from aiter.ops.flydsl.kernels.fmha_gfx950.pipeline import (
     _s_setprio,
     _stagger_extra_barrier_if_one,
     _waitcnt_vm_n,
+    bn64_logical_block,
     bn64_num_workgroups,
     dualwave_fp8_dma_per_iter,
 )
@@ -36,6 +37,8 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 # conventional_bn64 wave priorities: K reads + QK above V reads + PV above softmax.
 BN64_QK_PRIO = 2
 BN64_PV_PRIO = 1
+# D256 (2 waves/SIMD) measured faster with PV at 3; the 3-waves/SIMD head dims keep BN64_PV_PRIO.
+BN64_PV_PRIO_D256 = 3
 
 
 def build_flash_attn_dualwave_swp_fp8_module(
@@ -84,8 +87,8 @@ def build_flash_attn_dualwave_swp_fp8_module(
         )
     if head_dim_v is None:
         head_dim_v = head_dim
-    if paged and int(num_kv_splits) > 1:
-        raise NotImplementedError("paged split-K is not supported")
+    if paged and int(num_kv_splits) > 1 and body_variant != "conventional_bn64":
+        raise NotImplementedError("paged split-K is conventional_bn64 only")
     if out_dtype == "f16" and int(num_kv_splits) > 1:
         # The split-K combine packs and decodes bf16 partials.
         raise NotImplementedError("f16 output with split-K is not built yet")
@@ -156,7 +159,6 @@ def build_flash_attn_dualwave_swp_fp8_module(
             bt: fx.Array[fx.Int32, traits.PAGED_BT_LDS_SIZE, 16]
 
     elif traits.BODY_VARIANT == "conventional_bn64":
-
         # The staged O epilogue overlays each half of its tile on one ring buffer once the last tile is consumed.
         # Two unions keep kv and vt distinct LDS objects, so the backend keeps their alias scopes: a K/V DMA into
         # one ring buffer does not serialise ds_reads of the other. Each O half stays in bounds of its own object.
@@ -202,7 +204,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         if const_expr(not BN64_SCALAR_SOFTMAX):
             ctx.init_descale()
         ctx.init_tile_bounds()
-        if const_expr(traits.BODY_VARIANT == "default"):
+        if const_expr(traits.BODY_VARIANT == "default" or SPLITK):
             ctx.init_workspace_io()
 
         return (
@@ -416,15 +418,9 @@ def build_flash_attn_dualwave_swp_fp8_module(
             output_store.store_empty_split()
 
     @flyc.jit
-    def _conventional_bn64_body(ctx):
-        (
-            _q_loader,
-            gemm_helper,
-            softmax_helper,
-            kv_gmem_to_lds,
-            kv_lds_to_regs,
-            output_store,
-        ) = _init_fwd_helpers(ctx)
+    def _conventional_bn64_main(
+        ctx, gemm_helper, softmax_helper, kv_gmem_to_lds, kv_lds_to_regs, output_store
+    ):
         BN = traits.BLOCK_N
         D_CHUNKS = traits.D_CHUNKS
         t0 = fx.Int64(ctx.split_t0)
@@ -454,6 +450,8 @@ def build_flash_attn_dualwave_swp_fp8_module(
         v_o = [ctx.c_zero_v16f32 for _ in range_constexpr(D_CHUNKS)]
         init_args = [nsm, l_row] + v_o + next_page
         loop_results = init_args
+
+        pv_prio = BN64_PV_PRIO_D256 if traits.HEAD_DIM_V == 256 else BN64_PV_PRIO
 
         def _bn64_prio(v):
             # sched_barrier keeps the priority switch at its phase boundary.
@@ -495,13 +493,15 @@ def build_flash_attn_dualwave_swp_fp8_module(
             v_p = softmax_helper.exp2(v_p, 16)
             # Past its exps a wave feeds the matrix pipe (V reads, PV); waves still in softmax yield to it.
             # Held to the next barrier.
-            _bn64_prio(BN64_PV_PRIO)
+            _bn64_prio(pv_prio)
             # Row sum before PV so P's fp32 copy dies before the V reads (3 waves/SIMD budget).
             l_row = softmax_helper.half_row_sum(l_row, v_p, BN64_SCALAR_SOFTMAX)
             v_p = gemm_helper.cast_p_fp8_direct(v_p)
             if const_expr(not masked):
                 # Without the general loop's full-tile branch the V reads would hoist into the softmax and spill.
                 rocdl.sched_barrier(0)
+            if const_expr(V_HALVES):
+                return [nsm, l_row] + _pv_v_halves(buf, v_p, v_o)
             # A fast tile is full, so its V needs no invalid-token masking.
             v_v = kv_lds_to_regs.load_v(
                 buf,
@@ -526,6 +526,20 @@ def build_flash_attn_dualwave_swp_fp8_module(
             t_main = (t_main < t_full).select(t_main, t_full)
         t_main = (t_main > t0).select(t_main, t0)
 
+        def _pv_v_halves(buf, v_p, v_o):
+            # D256 linear: V read and PV per half of the D chunks, so only half of V's operands are live at once.
+            half = D_CHUNKS // 2
+            for h in range_constexpr(2):
+                dcs = tuple(range(h * half, (h + 1) * half))
+                v_v = kv_lds_to_regs.load_v(buf, dcs=dcs)
+                rocdl.s_waitcnt(lgkmcnt=0)
+                v_o = gemm_helper.pv(v_p, v_v, v_o, dcs)
+                rocdl.sched_barrier(0)
+            return v_o
+
+        # Without the halves D256 still fits 2 waves (253 VGPR) but measured 10-20% slower.
+        V_HALVES = traits.HEAD_DIM_V > 128 and not traits.V_SHUFFLED
+
         def _fast_softmax_pv(j, loop_args, buf, v_s, first):
             """Max-free softmax (softmax_helper.merged_test_rebase): no row max unless a tile fails the bound test."""
             nsm = loop_args[0]
@@ -534,7 +548,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             if const_expr(first is not None):
                 nsm = softmax_helper.first_tile_offset(v_s, nsm, first)
             p_lo, p_hi, l_tile, mb = softmax_helper.exp_and_bound(v_s, nsm)
-            _bn64_prio(BN64_PV_PRIO)
+            _bn64_prio(pv_prio)
 
             def _recompute_s():
                 # K is still in this tile's LDS buffer: no barrier since the first read.
@@ -560,6 +574,10 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 v_p = gemm_helper.join_p_fp8_halves(
                     p_lo8, gemm_helper.cast_p_fp8_half(p_lists, 1)
                 )
+            elif const_expr(V_HALVES):
+                v_p = gemm_helper.cast_p_fp8_direct(p_lists)
+                rocdl.sched_barrier(0)
+                return [nsm, l_row] + _pv_v_halves(buf, v_p, v_o)
             else:
                 v_p = gemm_helper.cast_p_fp8_direct(p_lists)
                 # Raw rocdl op: no sched_barrier wrapper in FlyDSL 0.5.0.
@@ -597,22 +615,37 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 out = _tile_softmax_pv(j, loop_args, buf, v_s, False)
             return out + pf_page
 
-        # Unrolled by two over a unit-step pair counter: t0 is 0 (bn64 has no split-K), so pair halves read the
-        # fixed LDS buffers 0 and 1. An odd leftover tile runs the dynamic body once.
-        n_pairs = fx.Int64(fx.arith.shrui(fx.Int32(t_main), fx.Int32(1)))
+        # Unrolled by two over a unit-step pair counter: t0 is 0 without split-K, so pair halves read the
+        # fixed LDS buffers 0 and 1; with split-K the SPLITK branch below counts from t0. An odd leftover tile runs the dynamic body once.
+        # shrui: tile counts are non-negative; a logical shift matches the unsigned halving without an arithmetic one.
+        if const_expr(SPLITK):
+            # A split starts at t0 in LDS buffer 0, so the pair counter and buffer parity count from t0.
+            n_pairs = fx.Int64(fx.arith.shrui(fx.Int32(t_main - t0), fx.Int32(1)))
+            pair_lo = fx.Int64(0)
+            tail_lo = t0 + n_pairs * fx.Int64(2)
+        else:
+            n_pairs = fx.Int64(fx.arith.shrui(fx.Int32(t_main), fx.Int32(1)))
+            pair_lo = t0
+            tail_lo = n_pairs * fx.Int64(2)
+
+        def _buf_of(j):
+            if const_expr(SPLITK):
+                return fx.Int32(j - t0) % fx.Int32(2)
+            return fx.Int32(j) % fx.Int32(2)
+
         pair_results = init_args
-        for p, loop_args in range(t0, n_pairs, fx.Int64(1), init=init_args):
+        for p, loop_args in range(pair_lo, n_pairs, fx.Int64(1), init=init_args):
             j = fx.Int64(p) * fx.Int64(2)
+            if const_expr(SPLITK):
+                j = j + t0
             args = _fast_tile(j, list(loop_args), 0, 1, j == t0)
             args = _fast_tile(j + fx.Int64(1), args, 1, 0)
             pair_results = yield args
         init_args = list(pair_results)
         fast_results = init_args
-        for j, loop_args in range(
-            n_pairs * fx.Int64(2), t_main, fx.Int64(1), init=init_args
-        ):
+        for j, loop_args in range(tail_lo, t_main, fx.Int64(1), init=init_args):
             j = fx.Int64(j)
-            buf = fx.Int32(j) % fx.Int32(2)
+            buf = _buf_of(j)
             fast_results = yield _fast_tile(
                 j, loop_args, buf, fx.Int32(1) - buf, j == t0
             )
@@ -621,7 +654,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         loop_results = init_args
         for j, loop_args in range(t_main, t_end, fx.Int64(1), init=init_args):
             j = fx.Int64(j)
-            buf = fx.Int32(j) % fx.Int32(2)
+            buf = _buf_of(j)
             next_buf = fx.Int32(1) - buf
             _tile_top()
             pf = j + fx.Int64(1)
@@ -636,9 +669,13 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 wave_tokens = traits.ROWS_PER_WAVE
                 if const_expr(traits.GQA_PACK_M):
                     wave_tokens = traits.ROWS_PER_WAVE // traits.GQA_GROUP_SIZE
-                hi_vis = ctx.q_start_pos_i32 + ctx.delta_i32 + fx.Int32(
-                    wave_tokens - 1
-                ) >= fx.Int32(j * BN) + fx.Int32(BN // 2)
+                if const_expr(BLOCK_M % traits.GQA_GROUP_SIZE == 0):
+                    q_last_pos = ctx.q_start_pos_i32 + fx.Int32(wave_tokens - 1)
+                else:
+                    q_last_pos = ctx.q_last_pos_i32
+                hi_vis = q_last_pos + ctx.delta_i32 >= fx.Int32(j * BN) + fx.Int32(
+                    BN // 2
+                )
                 v_s_lo = gemm_helper.qk_strip(
                     kv_lds_to_regs.load_k_strip(buf, 0), q_wide
                 )
@@ -664,8 +701,35 @@ def build_flash_attn_dualwave_swp_fp8_module(
             (fx.Float32(l_row) > ctx.c_zero_f).select(inv_l_rcp, ctx.c_zero_f)
         )
         softmax_helper.scale_o(v_o, inv_l * ctx.vd_fp8)
-        # Paged has no LSE, so the epilogue needs neither m nor l.
-        output_store.store_final_o(v_o, q_row)
+        if const_expr(SPLITK):
+            # P = exp2(scale * s + nsm) folds the fp8 headroom into nsm, so -nsm is the split's log2 reference.
+            output_store.store_bn64_partial(v_o, q_row, loop_results[0], l_row)
+        else:
+            # Paged has no LSE, so the epilogue needs neither m nor l.
+            output_store.store_final_o(v_o, q_row)
+
+    @flyc.jit
+    def _conventional_bn64_body(ctx):
+        (
+            _q_loader,
+            gemm_helper,
+            softmax_helper,
+            kv_gmem_to_lds,
+            kv_lds_to_regs,
+            output_store,
+        ) = _init_fwd_helpers(ctx)
+
+        def _main():
+            _conventional_bn64_main(
+                ctx,
+                gemm_helper,
+                softmax_helper,
+                kv_gmem_to_lds,
+                kv_lds_to_regs,
+                output_store,
+            )
+
+        _main()
 
     # BN128: two BLOCK_N=64 KV tiles per iteration, one merged softmax correction.
     @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
@@ -759,7 +823,6 @@ def build_flash_attn_dualwave_swp_fp8_module(
             _fwd_body(ctx)
 
     if BN64_SCALAR_SOFTMAX:
-
         # One name per compile-time grid mapping, so dumps and AOT artifacts stay distinguishable.
         @flyc.kernel(
             name=(
@@ -795,31 +858,43 @@ def build_flash_attn_dualwave_swp_fp8_module(
             BlockTable: fx.Tensor,
             block_table_stride: fx.Int32,
             batch_size: fx.Int32,
+            kv_splits_rt: fx.Int32,
         ):
-            ctx = DualwaveFp8KernelContext(
-                traits,
-                Q,
-                K,
-                V,
-                O,
-                Workspace,
-                CuSeqQ,
-                CuSeqKv,
-                QDescale,
-                KDescale,
-                VDescale,
-                LSE,
-                seq_len,
-                seq_len_kv,
-                stride_q_n,
-                stride_kv_n,
-                softmax_scale,
-                lse_stride_h,
-                BlockTable=BlockTable,
-                block_table_stride=block_table_stride,
-                batch_size=batch_size,
-            )
-            _conventional_bn64_body(ctx)
+            def _live_body():
+                ctx = DualwaveFp8KernelContext(
+                    traits,
+                    Q,
+                    K,
+                    V,
+                    O,
+                    Workspace,
+                    CuSeqQ,
+                    CuSeqKv,
+                    QDescale,
+                    KDescale,
+                    VDescale,
+                    LSE,
+                    seq_len,
+                    seq_len_kv,
+                    stride_q_n,
+                    stride_kv_n,
+                    softmax_scale,
+                    lse_stride_h,
+                    BlockTable=BlockTable,
+                    block_table_stride=block_table_stride,
+                    batch_size=batch_size,
+                    kv_splits_rt=kv_splits_rt,
+                )
+                _conventional_bn64_body(ctx)
+
+            if const_expr(SPLITK):
+                # Splits >= s_rt are dead. Decided from block ids alone, before the sequence scan, Q, K/V loads
+                # or LDS setup, so a dead WG is one uniform branch. The body is an opaque closure so the
+                # runtime if lowers to scf.if with no carried state.
+                if bn64_logical_block(traits)[1] < kv_splits_rt:
+                    _live_body()
+            else:
+                _live_body()
 
     # Combine kernel: out = sum_s w_s * O_s / sum_s w_s * l_s, w_s = exp2(m_s - m_max).
     # One wave row of 32 lanes covers a (b, h, s) row, 4 contiguous cols/lane.
@@ -852,13 +927,16 @@ def build_flash_attn_dualwave_swp_fp8_module(
         ctx.init_types_and_constants()
         ctx.init_runtime_indices()
         ctx.init_thread_mapping(COMBINE_ROWS_PER_BLOCK, COMBINE_LANES_PER_ROW)
-        ctx.init_workspace()
         ctx.init_descriptors()
+        ctx.init_workspace()
 
         combine = DualwaveSplitKCombineHelper(ctx)
-        m_s, l_s = combine.load_ml_rows()
-        m_max = combine.reduce_m_max(m_s)
-        acc, den = combine.accumulate_splits(m_s, l_s, m_max)
+        if const_expr(combine.token_mode):
+            m_max, acc, den = combine.combine_live_splits()
+        else:
+            m_s, l_s = combine.load_ml_rows()
+            m_max = combine.reduce_m_max(m_s)
+            acc, den = combine.accumulate_splits(m_s, l_s, m_max)
         if const_expr(RETURN_LSE):
             combine.store_lse(m_max, den)
         o_pack = combine.pack_output(acc, den)
@@ -1059,6 +1137,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             BlockTable: fx.Tensor,
             block_table_stride: fx.Int32,
             total_q: fx.Int32,
+            kv_splits_rt: fx.Int32,
             stream: fx.Stream = fx.Stream(None),  # noqa: B008  framework idiom
         ):
             passthrough_entries = (
@@ -1103,17 +1182,40 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 BlockTable,
                 block_table_stride,
                 batch_size,
+                kv_splits_rt,
                 value_attrs={
-                    # BN64 fits 3 waves/SIMD (<=168 VGPR, 3 WGs of LDS per CU).
-                    "rocdl.waves_per_eu": 3,
+                    # BN64 fits 3 waves/SIMD (<=168 VGPR, 3 WGs of LDS per CU) at D128. D256 fits 2 (253 VGPR, no
+                    # spill) only with K reads paced through QK (op_gemm.qk) and V read per half (_pv_v_halves).
+                    "rocdl.waves_per_eu": 3 if traits.HEAD_DIM <= 128 else 2,
                     "rocdl.flat_work_group_size": f"{BLOCK_SIZE},{BLOCK_SIZE}",
                     "passthrough": passthrough_entries,
                 },
             ).launch(
-                grid=(num_workgroups, 1, 1),
+                # Grid y is S_cap (NUM_KV_SPLITS); splits >= kv_splits_rt are dead (pipeline.init_tile_bounds).
+                grid=(num_workgroups, NUM_KV_SPLITS, 1),
                 block=(BLOCK_SIZE, 1, 1),
                 stream=stream,
             )
+            if const_expr(SPLITK):
+                # Rows are (token, head) over all total_q packed tokens, so the grid (like the partial workspace)
+                # depends on total_q only and a graph captured on a uniform batch combines a ragged replay fully.
+                combine_blocks = (
+                    NUM_HEADS_Q * fx.Index(total_q) + (COMBINE_ROWS_PER_BLOCK - 1)
+                ) // COMBINE_ROWS_PER_BLOCK
+                flash_attn_splitk_combine_kernel(
+                    O,
+                    Workspace,
+                    CuSeqQ,
+                    LSE,
+                    batch_size,
+                    seq_len,
+                    stride_q_n,
+                    lse_stride_h,
+                ).launch(
+                    grid=(combine_blocks, 1, 1),
+                    block=(COMBINE_BLOCK, 1, 1),
+                    stream=stream,
+                )
 
         launch_flash_attn_dualwave_swp = launch_flash_attn_dualwave_swp_paged_bn64
 
@@ -1156,6 +1258,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         block_table=None,
         block_table_stride=None,
         total_q=None,
+        kv_splits=None,
         stream=None,
     ):
         """Normalise the launch arguments shared by the run and compile paths."""
@@ -1190,7 +1293,11 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 raise ValueError(
                     "paged requires block_table, cu_seqlens_q and per-sequence KV lengths"
                 )
-            if seq_len_kv > traits.PAGED_BT_LDS_SIZE * traits.BLOCK_N:
+            # bn64 reads page ids directly, so only the default body's LDS window caps the length.
+            if (
+                not BN64_SCALAR_SOFTMAX
+                and seq_len_kv > traits.PAGED_BT_LDS_SIZE * traits.BLOCK_N
+            ):
                 raise ValueError(
                     "paged KV length exceeds the 2048-page LDS block-table limit"
                 )
@@ -1207,6 +1314,13 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 if total_q is None:
                     raise ValueError(
                         "conventional_bn64 requires total_q (query rows, q.shape[0])"
+                    )
+                # Runtime split count; defaults to the compile-time S_cap (every split live).
+                if kv_splits is None:
+                    kv_splits = NUM_KV_SPLITS
+                if not 1 <= kv_splits <= NUM_KV_SPLITS:
+                    raise ValueError(
+                        f"kv_splits={kv_splits} must lie in [1, {NUM_KV_SPLITS}] (S_cap)"
                     )
                 if batch_size + 1 > traits.BATCH_CHUNKS * 64:
                     raise ValueError(
@@ -1239,7 +1353,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         if traits.PAGED:
             paged_args = (block_table, block_table_stride)
             if BN64_SCALAR_SOFTMAX:
-                paged_args += (total_q,)
+                paged_args += (total_q, kv_splits)
             args = args[:-1] + paged_args + (args[-1],)
         return args
 
