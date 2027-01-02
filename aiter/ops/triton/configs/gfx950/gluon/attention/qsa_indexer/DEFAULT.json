@@ -1,0 +1,22 @@
+{
+  "scores": {
+    "block_m": 16,
+    "large_block_m": 64,
+    "large_rows": 512,
+    "target_programs": 1024,
+    "block_n": 128,
+    "num_stages": 2,
+    "chunk_tiles": 4,
+    "large_chunk_tiles": 16,
+    "num_warps": 4
+  },
+  "topk": {
+    "num_warps": 8,
+    "large_num_warps": 4,
+    "large_rows": 1024,
+    "list_size": 4096,
+    "max_group": 8,
+    "group_unroll": 4,
+    "unroll_rows": 256
+  }
+}
