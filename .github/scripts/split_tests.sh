@@ -59,7 +59,8 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
             printf '%s\n' \
                 "$TEST_DIR/flydsl_tests/test_flydsl_allreduce_policy.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_allreduce_rank_agreement.py" \
-                "$TEST_DIR/flydsl_tests/test_flydsl_quick_allreduce_codec.py" \
+                "$TEST_DIR/flydsl_tests/test_flydsl_shared_codec.py" \
+                "$TEST_DIR/flydsl_tests/test_flydsl_quick_rs_ag_host.py" \
                 "$TEST_DIR/flydsl_tests/test_gemm2_valid_token_count.py" \
                 "$TEST_DIR/flydsl_tests/test_iod_layout.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_ring.py" \

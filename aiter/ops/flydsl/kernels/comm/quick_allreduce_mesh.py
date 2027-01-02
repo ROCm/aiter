@@ -13,7 +13,7 @@ Payload HBM is bf16; in-kernel math is packed fp16. Each rank owns
 stays ``ATOMS * rank_tile_bytes``.
 
 The geometry and the cache policy are in ``transport``.
-The wire codec is in ``quick_allreduce_codec``.
+The wire codec is in ``shared_codec``.
 The Lamport receive and re-arm helpers are in ``quick_allreduce_lamport``.
 
 One tuning knob besides the super-tile: ``block``, threads per workgroup. It
@@ -48,22 +48,6 @@ from ...allreduce_policy import (
     MeshKnobs,
     mesh_super_tiles,
 )
-from .quick_allreduce_codec import (
-    SCALE_CODEC_TAG,
-    _clamp_fp16_overflow,
-    _codec_dequant,
-    _codec_load,
-    _codec_quant,
-    _f16x2,
-    _i32,
-    _scale_from_word,
-    _splat_f16x2,
-    add_f16,
-    codecs_for_block,
-    lamport_safe_plane_words,
-    scale_slot_of,
-    thread_lane,
-)
 from .quick_allreduce_epilogue import QuickReducePlainEpilogue
 from .quick_allreduce_fusions import check_fusion_args
 from .quick_allreduce_lamport import (
@@ -81,6 +65,22 @@ from .quick_allreduce_lamport import (
     lamport_spin,
 )
 from .quick_allreduce_rmsnorm import MeshRMSNormEpilogue
+from .shared_codec import (
+    SCALE_CODEC_TAG,
+    _clamp_fp16_overflow,
+    _codec_dequant,
+    _codec_load,
+    _codec_quant,
+    _f16x2,
+    _i32,
+    _scale_from_word,
+    _splat_f16x2,
+    add_f16,
+    codecs_for_block,
+    lamport_safe_plane_words,
+    scale_slot_of,
+    thread_lane,
+)
 from .transport import (
     _INBOX_POLICY,
     ATOMS,

@@ -12,8 +12,9 @@ from pathlib import Path
 import flydsl.compiler as flyc
 import torch
 import torch.distributed as dist
+from flydsl.compiler.kernel_function import CompilationContext
 
-from .allreduce_policy import (
+from .collectives_shared_policy import (
     INBOX_MEMORY_MODES,
     MAX_PAYLOAD_BYTES,
     PAYLOAD_ALIGN_BYTES,
@@ -799,6 +800,43 @@ def check_resident_grid(
         )
 
 
+def load_resident(
+    launch, args, *, grid: int, block: int, cu_count: int, owner: str
+) -> dict:
+    """Compile and load *launch* without launching it. Return its compile hints.
+
+    The persistent grid must be resident: ``clamp_grid_cap`` sizes it from
+    tables measured on the mesh, and a binary that does not fit would hang.
+    - Fallback: recompile under ``resident_waves_per_eu`` for the grid, which
+      caps registers. Raise if that still does not fit.
+    - FlyDSL keys its JIT cache on the hints: every compile of the kernel must
+      use the returned hints. The caller keeps them.
+    - The occupancy query loads a module, which HIP graph capture forbids.
+    """
+    compiled = load_launcher(launch, *args)
+    hints = {}
+    if not grid_is_resident(compiled, grid=grid, cu_count=cu_count):
+        hints = {
+            "waves_per_eu": resident_waves_per_eu(
+                grid=grid, block=block, cu_count=cu_count
+            )
+        }
+        # The handle is the resolved binary: the check holds on a cache hit.
+        with CompilationContext.compile_hints(hints):
+            compiled = load_launcher(launch, *args)
+        check_resident_grid(launch, compiled, grid=grid, cu_count=cu_count, owner=owner)
+        logger.info(
+            "%s: %s does not fit %d persistent workgroups on %d CUs; compiled "
+            "under waves_per_eu=%d instead",
+            owner,
+            kernel_symbol(launch),
+            grid,
+            cu_count,
+            hints["waves_per_eu"],
+        )
+    return hints
+
+
 def check_build_outside_capture(*, owner: str, hidden: int) -> None:
     """Raise if building the engines of hidden would run inside an open HIP
     graph capture.
@@ -812,15 +850,18 @@ def check_build_outside_capture(*, owner: str, hidden: int) -> None:
         )
 
 
-def check_launch_outside_capture(launch, *, owner: str) -> None:
+def check_launch_outside_capture(
+    launch, *, owner: str, hint: str = "call preload(hidden)"
+) -> None:
     """Raise if launching *launch* would JIT-compile it or load its module
-    inside an open HIP graph capture.
+    inside an open HIP graph capture. *hint* names what builds the kernel
+    ahead of the capture.
     """
     if not launcher_loaded(launch) and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             f"{owner}: {kernel_symbol(launch)} is not compiled and loaded, and "
-            "neither can run under HIP graph capture; call preload(hidden) on "
-            "every rank before the capture"
+            f"neither can run under HIP graph capture; {hint} on every rank "
+            "before the capture"
         )
 
 

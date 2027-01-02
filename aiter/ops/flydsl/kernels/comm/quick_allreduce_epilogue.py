@@ -40,7 +40,7 @@ code the AST rewriter sees.
 from flydsl.expr import range_constexpr
 
 from ...allreduce_policy import SUPPORTED_BLOCKS
-from .quick_allreduce_codec import _atom_bf16_to_f16, _atom_f16_to_bf16
+from .shared_codec import _atom_bf16_to_f16, _atom_f16_to_bf16
 from .transport import ATOMS, _payload_io
 
 

@@ -30,7 +30,7 @@ from flydsl.expr.typing import Float32, Int64, Stream, T
 
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.comm.quick_allreduce_codec import (
+from aiter.ops.flydsl.kernels.comm.shared_codec import (
     CODECS,
     _clamp_fp16_overflow,
     _f16x2,
