@@ -14,6 +14,13 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.aot.flydsl.common import override_env
 from aiter.fused_moe import fused_moe, fused_topk, torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.ops.asm.gemm_w8a16 import gemm_w8a16, gemm_w8a16_supports
+from aiter.ops.asm.moe_w4a16 import (
+    moe_w4a16,
+    moe_w4a16_from_logits,
+    moe_w4a16_prepare,
+    moe_w4a16_supports,
+)
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant
 from aiter.ops.shuffle import (
@@ -181,6 +188,129 @@ def test_fmoe_asm_mxfp4fp8(token, model_dim, inter_dim, dtype=dtypes.bf16):
     return ret
 
 
+def check_moe_w4a16(inter_dim, experts, token, one_expert=False, from_logits=False):
+    """MXFP4 x BF16 SiLU experts (DeepSeek-V4-Pro, V4.1-Flash) against torch; `experts` < 384: an EP rank."""
+    hidden = 5120 if inter_dim == 2304 else 7168
+    total, topk, limit = 384, 6, 10.0
+    assert moe_w4a16_supports(hidden, inter_dim, topk, total, limit)
+    torch.manual_seed(token)
+    fp4 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    fp4 = torch.cat((fp4, -fp4))
+
+    def weight(rows, cols):
+        codes = torch.randint(0, 256, (experts, rows, cols // 2), dtype=torch.uint8)
+        scale = torch.randint(118, 124, (experts, rows, cols // 32), dtype=torch.uint8)
+        return codes, scale
+
+    def dense(w, s):
+        codes = torch.stack((w & 15, w >> 4), -1).flatten(-2).int()
+        return fp4[codes] * torch.exp2(s.float() - 127).repeat_interleave(32, -1)
+
+    (w1, s1), (w2, s2) = weight(2 * inter_dim, hidden), weight(hidden, inter_dim)
+    x = torch.randn(token, hidden, dtype=dtypes.bf16) / 4
+    x[3::16, 5] = 300  # the kernels' scaled FP16 copy holds only |x| < 256
+    gates, ids = torch.rand(token, total).topk(topk, -1)
+    ids[::8, 1] = ids[::8, 0]
+    ids[1::8] = ids[1::8, :1]
+    if one_expert:
+        ids[:] = total - 1
+    logits, bias = torch.randn(token, total), torch.randn(total) / 8
+    if from_logits:
+        if one_expert:
+            logits[:] = 0
+        scores = torch.nn.functional.softplus(logits).sqrt()
+        ids = (scores + bias).topk(topk, -1).indices
+        gates = scores.gather(1, ids)
+        gates = 1.5 * gates / gates.sum(-1, keepdim=True)
+    expert_map = torch.full((total,), -1, dtype=torch.int32)
+    expert_map[-experts:] = torch.arange(experts, dtype=torch.int32)
+    ref = torch.zeros(token, hidden)
+    for e in range(experts):
+        row, slot = (expert_map[ids] == e).nonzero(as_tuple=True)
+        gate, up = (x[row].float() @ dense(w1[e], s1[e]).T).bfloat16().chunk(2, -1)
+        gate, up = gate.float().clamp(max=limit), up.float().clamp(-limit, limit)
+        mid = ((gate * gate.sigmoid()).bfloat16() * up).bfloat16().float()
+        ref.index_add_(0, row, mid @ dense(w2[e], s2[e]).T * gates[row, slot, None])
+    assert moe_w4a16_prepare(w1, w2, s1, s2)
+    strided_map = torch.stack((expert_map, expert_map.flip(0)), 1)[:, 0]
+    expert_map = None if experts == total else expert_map
+    msg = f"moe_w4a16 {inter_dim=} {experts=} {token=} {one_expert=} {from_logits=}"
+    for use_index_add in (False, True):
+        out = moe_w4a16(
+            x, w1, s1, w2, s2, gates, ids, expert_map, use_index_add=use_index_add
+        )
+        assert (out.float() - ref).norm() <= 5e-3 * ref.norm(), msg
+    if from_logits:
+        out = moe_w4a16_from_logits(x, w1, s1, w2, s2, logits, bias, 1.5)
+        assert (out.float() - ref).norm() <= 5e-3 * ref.norm(), msg
+    out = moe_w4a16(x, w1, s1, w2, s2, gates, ids, strided_map)
+    assert (out.float() - ref).norm() <= 5e-3 * ref.norm(), f"{msg} strided map"
+    aiter.logger.info("%s: passed", msg)
+
+
+def check_moe_w4a16_device(inter_dim):
+    """Routing tensors off the device of `x`, and 17 rows of logits, are refused."""
+    hidden, total, topk = 5120 if inter_dim == 2304 else 7168, 384, 6
+    x = torch.zeros(1, hidden, dtype=dtypes.bf16)
+    weights = [
+        torch.zeros(total, rows, width, dtype=torch.uint8)
+        for rows, cols in ((2 * inter_dim, hidden), (hidden, inter_dim))
+        for width in (cols // 2, cols // 32)
+    ]
+    gates = torch.ones(1, topk)
+    ids = torch.arange(topk, dtype=torch.int32)[None]
+    expert_map = torch.arange(total, dtype=torch.int32)
+    for i, name in enumerate(("topk_weights", "topk_ids", "expert_map")):
+        routing = [gates, ids, expert_map]
+        routing[i] = routing[i].cpu()
+        try:
+            moe_w4a16(x, *weights, *routing)
+        except ValueError:
+            continue
+        raise AssertionError(f"moe_w4a16 {inter_dim=}: accepted {name} on the CPU")
+    if inter_dim == 2304:
+        logits, bias = torch.zeros(17, total), torch.zeros(total)
+        for args, want in (
+            ((x, logits[:1].cpu(), bias), "logits must be"),
+            ((x, logits[:1], bias.cpu()), "bias must be"),
+            ((x.expand(17, -1).contiguous(), logits, bias), "got 17 rows"),
+        ):
+            try:
+                moe_w4a16_from_logits(args[0], *weights, *args[1:])
+            except ValueError as e:
+                assert want in str(e), e
+                continue
+            raise AssertionError(f"moe_w4a16_from_logits: accepted, not '{want}'")
+    aiter.logger.info("moe_w4a16 inter_dim=%d wrong device: refused", inter_dim)
+
+
+def check_gemm_w8a16(n, k):
+    assert gemm_w8a16_supports(n, k)
+    torch.manual_seed(n)
+    w = torch.randint(0, 256, (n, k), dtype=torch.uint8)
+    w[(w & 127) == 127] = 0
+    scale = torch.randint(112, 125, (n // 32, k // 32), dtype=torch.uint8)
+    scale = scale.repeat_interleave(32, 0)
+    a, b = torch.randperm(k // 32).view(2, -1)
+    w.view(n, -1, 32)[:, b], scale[:, b] = w.view(n, -1, 32)[:, a], scale[:, a]
+    exp = torch.exp2(scale.float() - 127).repeat_interleave(32, 1)
+    dense = (w.view(torch.float8_e4m3fn).float() * exp).bfloat16()
+    for token in (*range(1, 1025, 13), 1024, 1500, 3853, 4000, 4096):
+        x = torch.randn(token, k, dtype=dtypes.bf16)
+        x.view(token, -1, 32)[:, b] = -x.view(token, -1, 32)[:, a]
+        out, ref = gemm_w8a16(x, w, scale), torch.nn.functional.linear(x, dense)
+        assert out.view(torch.int16).equal(ref.view(torch.int16)), (n, k, token)
+    assert gemm_w8a16(x, w.view(torch.float8_e4m3fn), scale).equal(out)
+    bad = [(w.view(t), scale) for t in (torch.float8_e4m3fnuz, torch.int8, torch.bool)]
+    for bad_w, bad_scale in (*bad, (w, scale.view(torch.int8))):
+        try:
+            gemm_w8a16(x, bad_w, bad_scale)
+        except ValueError:
+            continue
+        raise AssertionError(f"gemm_w8a16: accepted {bad_w.dtype}, {bad_scale.dtype}")
+    aiter.logger.info("gemm_w8a16 n=%d k=%d: passed", n, k)
+
+
 def main():
     if get_gfx() != "gfx942" or get_cu_num() != 304:
         aiter.logger.warning(
@@ -212,6 +342,26 @@ def main():
     )
     args = parser.parse_args()
 
+    for inter_dim in (384, 2304):
+        check_moe_w4a16_device(inter_dim)
+    check_moe_w4a16(384, 384, 256)
+    check_moe_w4a16(3072, 48, 1024)
+    check_moe_w4a16(384, 384, 8192, one_expert=True)
+    for token in (3, 4, 64, 1024, 4096):
+        check_moe_w4a16(3072, 384, token)
+    for inter_dim, experts in ((384, 384), (768, 384), (3072, 48), (3072, 384)):
+        for token in (3, 4, 16):
+            check_moe_w4a16(inter_dim, experts, token, one_expert=True)
+    for token in (64, 1024):
+        check_moe_w4a16(3072, 384, token, one_expert=True)
+    for token in (1, 3, 16):
+        check_moe_w4a16(2304, 384, token, from_logits=True)
+        check_moe_w4a16(2304, 384, token, one_expert=True)
+        check_moe_w4a16(2304, 384, token, one_expert=True, from_logits=True)
+    for token in (17, 256, 768, 1024, 8192):
+        check_moe_w4a16(2304, 384, token)
+    check_gemm_w8a16(4608, 5120)
+    check_gemm_w8a16(5120, 2304)
     for model_dim, inter_dim in args.dim:
         check_dispatch(model_dim, inter_dim)
     df = pd.DataFrame(

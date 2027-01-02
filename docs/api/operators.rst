@@ -232,6 +232,68 @@ Supported Data Types
      - ✓
      - ✓
 
+MoE on MXFP4 experts (gfx942)
+-----------------------------
+
+``aiter.ops.asm.moe_w4a16`` runs the experts of DeepSeek-V4-Pro and DeepSeek-V4.1-Flash on
+a gfx942 GPU with 304 CUs: BF16 activations, MXFP4 weights, SiLU gate, 6 of 384 experts
+per token. All tensors are on one GPU, and ``x`` and the weights are contiguous;
+``moe_w4a16`` and ``moe_w4a16_from_logits`` raise ``ValueError`` for anything else.
+
+.. autofunction:: aiter.ops.asm.moe_w4a16.moe_w4a16_prepare
+
+Rewrites the weights and scales in place. Call it once per weight, before the first run.
+
+* **w1** (*torch.Tensor*) - uint8 ``(experts, 2 * inter, hidden // 2)``: the gate rows, then
+  the up rows, two codes per byte
+* **w2** (*torch.Tensor*) - uint8 ``(experts, hidden, inter // 2)``
+* **w1_scale**, **w2_scale** (*torch.Tensor*) - uint8, the exponent (bias 127) of each 32
+  columns
+
+Returns ``False`` and changes nothing if a scale of a nonzero block is out of range, or if
+intermediate 2304 comes with fewer than 384 experts.
+
+.. autofunction:: aiter.ops.asm.moe_w4a16.moe_w4a16
+
+* **x** (*torch.Tensor*) - BF16 ``(rows, hidden)``
+* **w1**, **w1_scale**, **w2**, **w2_scale** (*torch.Tensor*) - As rewritten by
+  ``moe_w4a16_prepare``
+* **topk_weights**, **topk_ids** (*torch.Tensor*) - ``(rows, 6)``
+* **expert_map** (*torch.Tensor*, optional) - ``(384,)``, global expert id to local index, -1
+  for an expert of another rank. Required with fewer than 384 experts.
+
+``moe_w4a16_supports(hidden, inter, topk, experts, act_limit)`` tells whether this GPU runs a
+shape; ``act_limit`` is the clamp of the activation.
+
+.. autofunction:: aiter.ops.asm.moe_w4a16.moe_w4a16_from_logits
+
+Also does the routing, for hidden 5120, intermediate 2304 and 1 to 16 rows. A token goes to
+the 6 experts with the largest ``sqrt(softplus(logits)) + bias``. Their weights are
+``sqrt(softplus(logits))``, without the bias, divided by their sum over the 6 and multiplied
+by ``routed_scale``.
+
+* **x**, **w1**, **w1_scale**, **w2**, **w2_scale** (*torch.Tensor*) - As for ``moe_w4a16``,
+  with all 384 experts
+* **logits** (*torch.Tensor*) - FP32 ``(rows, 384)``
+* **bias** (*torch.Tensor*) - FP32 ``(384,)``
+
+``moe_w4a16_takes_logits(hidden, inter, rows)`` tells whether it takes a call.
+
+MXFP8 linear on BF16 activations (gfx942)
+-----------------------------------------
+
+.. autofunction:: aiter.ops.asm.gemm_w8a16.gemm_w8a16
+
+``F.linear`` on an MXFP8 weight, with the bits it gives on the BF16 copy of that weight.
+
+* **x** (*torch.Tensor*) - BF16 ``(rows, k)``
+* **w** (*torch.Tensor*) - ``(n, k)`` E4M3 codes, uint8 or float8_e4m3fn, without NaN
+* **w_scale** (*torch.Tensor*) - uint8 ``(n, k // 32)``, the exponent (bias 127) of each 32
+  columns, from 16 to 134. The 32 rows of a block share their scales.
+
+``gemm_w8a16_supports(n, k)`` tells whether this GPU runs a weight. The values of ``w`` and
+``w_scale`` are not checked.
+
 See Also
 --------
 
