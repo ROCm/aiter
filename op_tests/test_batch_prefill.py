@@ -3026,6 +3026,256 @@ def test_batch_prefill_flydsl_gate():
         assert gate(logits_soft_cap=30.0) is not None
 
 
+_FLYDSL_DETERMINISTIC_CASES = (
+    # table layout, query heads, KV heads, left window (-1 is full attention)
+    ("vllm", 32, 4, -1),
+    ("vllm", 32, 4, 300),
+    ("sglang", 8, 2, 300),
+    # Without GQA the single-token rows are not grouped.
+    ("sglang", 8, 8, -1),
+    ("vllm", 8, 8, 300),
+)
+
+
+def test_batch_prefill_deterministic_probe():
+    """The probe names the calls deterministic=True covers, and off the FlyDSL
+    route the call raises instead of falling back to a launch that follows the batch."""
+    supported = mha_ops.mha_batch_prefill_deterministic_supported
+    x = torch.empty(2, 4, 128, dtype=torch.bfloat16)
+    paged = torch.empty(1, 16, 4, 128, dtype=torch.bfloat16)
+    with (
+        patch.object(mha_ops, "get_gfx_runtime", return_value="gfx942"),
+        patch.object(mha_ops, "_FLYDSL_AVAILABLE", True),
+    ):
+        assert supported(x, x, x)
+        assert supported(x, paged, paged)
+        assert not supported(x.half(), x.half(), x.half())
+        assert not supported(x[..., :64], x[..., :64], x[..., :64])
+        for feature in (
+            {"dropout_p": 0.1},
+            {"logits_soft_cap": 30.0},
+            {"alibi_slopes": torch.ones(4)},
+            {"sink_ptr": torch.ones(4)},
+            {"sink_size": 2},
+            {"return_lse": True},
+            {"q_descale": torch.ones(1)},
+            {"k_descale": torch.ones(1)},
+            {"v_descale": torch.ones(1)},
+            {"kv_block_descale": torch.ones(1, 4, 2)},
+        ):
+            assert not supported(x, x, x, **feature), feature
+        with patch.object(mha_ops, "_FLYDSL_AVAILABLE", False):
+            assert not supported(x, x, x)
+    with (
+        patch.object(mha_ops, "get_gfx_runtime", return_value="gfx950"),
+        patch.object(mha_ops, "_FLYDSL_AVAILABLE", True),
+    ):
+        assert not supported(x, x, x)
+    cu = torch.tensor([0, 2], dtype=torch.int32)
+    with (
+        patch.object(mha_ops, "_FLYDSL_AVAILABLE", False),
+        pytest.raises(NotImplementedError),
+    ):
+        aiter.mha_batch_prefill_func(
+            x,
+            x,
+            x,
+            cu,
+            cu,
+            torch.arange(2, dtype=torch.int32),
+            2,
+            2,
+            deterministic=True,
+        )
+
+
+@benchmark()
+def test_batch_prefill_flydsl_deterministic(
+    table_layout="vllm", num_qo_heads=32, num_kv_heads=4, window_left=300
+):
+    """deterministic=True: the bits of a token do not follow the batch or the cut.
+
+    Two requests are prefilled whole, one call each, and graded against the fp32
+    reference. Every other call has to give those rows the same bits: a prefill
+    tail alone, a batch that mixes a whole prefill with tails and single-token
+    rows, and batches of single-token rows only, which are served grouped when
+    there are more query heads than KV heads. With a window, single-token rows
+    sit on both sides of its edge. The timed call is a decode step of 64
+    single-token rows, default launch against deterministic.
+    """
+    head_dim = 128
+    probe = torch.empty(1, num_kv_heads, head_dim, dtype=torch.bfloat16)
+    if skip_test_if(
+        not mha_ops.mha_batch_prefill_deterministic_supported(probe, probe, probe),
+        "deterministic batch prefill requires FlyDSL on gfx942",
+    ):
+        return
+    from aiter.ops.flydsl.kernels import fmha_batch_prefill_fwd as fwd
+
+    torch.manual_seed(19378)
+    lens = long, short = 1100, 700
+    page_size = 16 if table_layout == "vllm" else 1
+    num_pages = [(n + page_size - 1) // page_size for n in lens]
+    # Shuffled pages, three of them owned by no request.
+    order = torch.randperm(sum(num_pages) + 3, device="cuda").to(torch.int32)
+    pages = order[: sum(num_pages)].split(num_pages)
+    if table_layout == "vllm":
+        # K and V side by side in one [blocks, Hk, page, 2 * D] cache, passed as
+        # strided [blocks, page, Hk, D] views with a block table and KV lengths.
+        cache = torch.randn(
+            (order.numel(), num_kv_heads, page_size, 2 * head_dim),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        k, v = cache.transpose(1, 2).split(head_dim, dim=-1)
+    else:
+        k = torch.randn(
+            (order.numel(), num_kv_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+        )
+        v = torch.randn_like(k)
+    qs = [
+        torch.randn((n, num_qo_heads, head_dim), dtype=torch.bfloat16, device="cuda")
+        for n in lens
+    ]
+    window = (window_left, 0) if window_left >= 0 else (-1, -1)
+
+    def int32(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    def build(pieces):
+        """Arguments of one call for (request, first token, end) pieces. The
+        context of a piece ends at its last query token."""
+        q = torch.cat([qs[r][a:b] for r, a, b in pieces])
+        q_lens = [b - a for _, a, b in pieces]
+        kv_lens = [b for _, _, b in pieces]
+        kwargs = {"causal": True, "window_size": window}
+        if table_layout == "vllm":
+            used = [pages[r][: (b + page_size - 1) // page_size] for r, _, b in pieces]
+            table = q.new_zeros(
+                (len(pieces), max(map(len, used)) + 2), dtype=torch.int32
+            )
+            for row, ids in zip(table, used):
+                row[: len(ids)] = ids
+            # The caller's own output buffer. NaN shows a row left unwritten.
+            kwargs.update(
+                block_table=table,
+                seqlen_k=int32(kv_lens),
+                out=torch.full_like(q, float("nan")),
+            )
+            lookup = (None, None)
+        else:
+            used = [pages[r][:b] for r, _, b in pieces]
+            lookup = (int32([0, *itertools.accumulate(kv_lens)]), torch.cat(used))
+        cu_q = int32([0, *itertools.accumulate(q_lens)])
+        return (q, k, v, cu_q, *lookup, max(q_lens), max(kv_lens)), kwargs
+
+    def run(pieces):
+        args, kwargs = build(pieces)
+        with patch.object(
+            fwd.build_batch_prefill, "lazy", wraps=fwd.build_batch_prefill.lazy
+        ) as build_kernel:
+            out = aiter.mha_batch_prefill_func(*args, deterministic=True, **kwargs)
+        build_kernel.assert_called_once()
+        built = build_kernel.call_args.kwargs
+        # No key split, and single-token rows grouped by KV head under GQA.
+        assert built["num_splits"] == 1
+        grouped = num_qo_heads > num_kv_heads and all(b - a == 1 for _, a, b in pieces)
+        assert built.get("grouped", False) == grouped
+        return out.split([b - a for _, a, b in pieces])
+
+    rtol, atol = get_tolerances(torch.bfloat16)
+    group = num_qo_heads // num_kv_heads
+    refs, whole = [], []
+    for r, n in enumerate(lens):
+        (out,) = run([(r, 0, n)])
+        if table_layout == "vllm":
+            keys, values = (t[pages[r].long()].flatten(0, 1)[:n] for t in (k, v))
+        else:
+            keys, values = (t[pages[r].long()] for t in (k, v))
+        ref = ref_masked_attention(
+            qs[r],
+            keys.repeat_interleave(group, dim=1),
+            values.repeat_interleave(group, dim=1),
+            causal=True,
+            window_left=window_left,
+        )
+        err = checkAllclose(
+            ref.to(dtypes.fp32),
+            out.to(dtypes.fp32),
+            rtol=rtol,
+            atol=atol,
+            msg=f"deterministic: whole prefill of {n} tokens",
+        )
+        assert err == 0, f"{err:.2%} of elements outside rtol/atol"
+        refs.append(ref)
+        whole.append(out)
+
+    # A decode step: single-token rows of both requests, on both sides of the
+    # window edge and spread over the contexts.
+    edge = window_left if window_left >= 0 else 300
+    decode = [(0, p, p + 1) for p in (0, 40, edge, edge + 1, 640, long - 1)]
+    decode += [(1, p, p + 1) for p in (1, edge + 2, short - 1)]
+    decode += [(i % 2, p, p + 1) for i, p in enumerate(range(5, 665, 12))]
+    batches = (
+        # A tail alone: far fewer workgroups than its whole prefill.
+        [(0, long - 100, long)],
+        # A whole prefill next to tails and single-token rows.
+        [
+            (1, short - 50, short),
+            (0, 0, long),
+            (1, short - 1, short),
+            (0, 40, 41),
+            (0, long - 100, long),
+        ],
+        # Single-token rows: one alone, then contexts shorter than the window.
+        [(0, long - 1, long)],
+        [(0, 40, 41), (1, 1, 2), (0, 0, 1)],
+        decode,
+    )
+    for pieces in batches:
+        for (r, a, b), out in zip(pieces, run(pieces)):
+            assert torch.equal(
+                out.contiguous().view(torch.int16),
+                whole[r][a:b].contiguous().view(torch.int16),
+            ), f"tokens {a}:{b} of request {r} changed bits in the batch {pieces}"
+
+    def flydsl_deterministic(*args, **kwargs):
+        return aiter.mha_batch_prefill_func(*args, deterministic=True, **kwargs)
+
+    args, kwargs = build(decode)
+    ref = torch.cat([refs[r][a:b] for r, a, b in decode])
+    # Keys a row reads: its context, or the window when that is shorter.
+    visible = [min(b, window_left + 1) if window_left >= 0 else b for _, _, b in decode]
+    total_flops = sum(
+        flops(1, 1, n, head_dim, head_dim, num_qo_heads, num_kv_heads, False)
+        for n in visible
+    )
+    # Q in, O out, and the K/V rows read.
+    total_bytes = (2 * len(decode) * num_qo_heads + 2 * sum(visible) * num_kv_heads) * (
+        head_dim * ref.element_size()
+    )
+    candidates = {
+        "flydsl": aiter.mha_batch_prefill_func,
+        "flydsl_det": flydsl_deterministic,
+    }
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in candidates.items():
+        out, us = run_perftest(fn, *args, **kwargs)
+        err = checkAllclose(
+            ref.to(dtypes.fp32),
+            out.to(dtypes.fp32),
+            rtol=rtol,
+            atol=atol,
+            msg=f"{name}: decode step",
+        )
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = total_flops / us / 1e6
+        ret[f"{name} TB/s"] = total_bytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -4384,6 +4634,8 @@ if __name__ == "__main__":
     ):
         test_batch_prefill_full_attention(qo_len, with_sink, causal, window)
 
+    test_batch_prefill_deterministic_probe()
+
     arch = get_gfx_runtime()
     if arch in ("gfx942", "gfx950") and mha_ops._FLYDSL_AVAILABLE:
         test_batch_prefill_flydsl_gate()
@@ -4392,6 +4644,15 @@ if __name__ == "__main__":
                 _FLYDSL_SPLIT_KV_CASES, [False, True]
             ):
                 test_batch_prefill_flydsl_split_kv(kv_len, splits, causal)
+            aiter.logger.info(
+                "FlyDSL deterministic batch prefill, decode step (markdown):\n%s",
+                pd.DataFrame(
+                    [
+                        test_batch_prefill_flydsl_deterministic(*case)
+                        for case in _FLYDSL_DETERMINISTIC_CASES
+                    ]
+                ).to_markdown(index=False),
+            )
         flydsl_rows = [
             test_batch_prefill_flydsl(
                 3,

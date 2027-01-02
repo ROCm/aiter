@@ -81,9 +81,17 @@ def build_batch_prefill(
     softsign: bool,
     dropout_p: float,
     store_rand: bool,
+    grouped: bool = False,
 ):
     D = head_dim
     GROUP = num_heads // num_kv_heads
+    # grouped: every request has one query token. A workgroup serves one
+    # (request, KV head) and its query rows are the GROUP query heads of that
+    # KV head, all at the last key position.
+    assert not grouped or (
+        GROUP <= block_m // NUM_WAVES and not causal and right < 0 and num_splits == 1
+    )
+    GRID_HEADS = num_kv_heads if grouped else num_heads
     PAGE = page_size
     config = CONFIGS[arch]
     FP8 = dtype == config.fp8_dtype
@@ -282,6 +290,9 @@ def build_batch_prefill(
 
         q_beg = load_i32(cuq_base, batch)
         q_len = load_i32(cuq_base, batch + 1) - q_beg
+        if const_expr(grouped):
+            # head is the first query head of the KV head; rows are its GROUP heads.
+            q_len = q_len * GROUP
         if const_expr(vllm):
             page_beg = fx.Int64(batch) * table_stride
             kv_len = load_i32(last_base, batch)
@@ -305,6 +316,10 @@ def build_batch_prefill(
             q_off = fx.Int64(q_tok) * fx.Int64(q_s_tok) + fx.Int64(head) * fx.Int64(
                 q_s_head
             )
+            if const_expr(grouped):
+                q_off = fx.Int64(q_beg) * fx.Int64(q_s_tok) + fx.Int64(
+                    head + imin(q_row, q_len - 1)
+                ) * fx.Int64(q_s_head)
             pipe = config(elem, M, D, D, BLOCK_N, THREADS, kv_aligned, False, steps)
             mfma = pipe.make_mfma(KD, fx.make_rmem_tensor(ACC, fx.Float32))
             pipe.set_lane(lane, lm, h)
@@ -316,6 +331,8 @@ def build_batch_prefill(
             # Right-align Q against K for each request. Prefix tokens bypass
             # the left edge only and must still observe the causal upper bound.
             pos = q_row + kv_len - q_len
+            if const_expr(grouped):
+                pos = kv_len - 1
             if const_expr(right >= 0):
                 kv_end = imax(
                     imin(kv_len, q0 + BLOCK_M + kv_len - q_len + right), fx.Int32(0)
@@ -330,6 +347,8 @@ def build_batch_prefill(
             # the window. A returned dropout mask still needs every byte.
             if const_expr(SKIP_LEFT):
                 lo = imax(q0 + kv_len - q_len - left, fx.Int32(0)) // BLOCK_N
+                if const_expr(grouped):
+                    lo = imax(kv_len - 1 - left, fx.Int32(0)) // BLOCK_N
                 skip = imax(imin(lo, num_tiles) - PREFIX_TILES, fx.Int32(0))
                 num_tiles = num_tiles - skip
 
@@ -777,6 +796,10 @@ def build_batch_prefill(
             o_off = fx.Int64(q_beg + q_row) * fx.Int64(o_s_tok) + fx.Int64(
                 head
             ) * fx.Int64(o_s_head)
+            if const_expr(grouped):
+                o_off = fx.Int64(q_beg) * fx.Int64(o_s_tok) + fx.Int64(
+                    head + q_row
+                ) * fx.Int64(o_s_head)
             if q_ok:
                 if const_expr(num_splits > 1):
                     slot = (
@@ -953,7 +976,7 @@ def build_batch_prefill(
             Rand,
             max_k,
         ).launch(
-            grid=(num_heads * num_splits, fx.Int64(num_q_tiles), fx.Int64(batch)),
+            grid=(GRID_HEADS * num_splits, fx.Int64(num_q_tiles), fx.Int64(batch)),
             block=(THREADS, 1, 1),
             stream=stream,
         )
