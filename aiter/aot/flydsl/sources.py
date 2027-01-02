@@ -480,6 +480,7 @@ AOT_CACHES = {
     },
     "moe_scatter_copy_preshuffle_scale": {},
     # Norm
+    "standard_rmsnorm": {"sources": ("kernels/standard_rmsnorm.py",)},
     "layernorm": {"sources": _LAYERNORM},
     "layernorm_add": {"sources": _LAYERNORM},
     "layernorm_smoothquant": {"sources": _LAYERNORM},

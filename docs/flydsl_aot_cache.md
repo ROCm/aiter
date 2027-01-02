@@ -1161,6 +1161,7 @@ that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 
 | Cache | Launcher | How |
 |---|---|---|
+| `standard_rmsnorm` | `kernels/standard_rmsnorm.py:build_rmsnorm`, launched by `standard_rmsnorm.py:standard_rmsnorm` for the supported gfx1250 BF16 `rms_norm` / `rmsnorm2d_fwd` subset | `aot_factory` on `_rmsnorm_launcher(device, width, row_stride, threads, rows_per_block)` and a replayed entry varying input/output rows; a first miss builds the entry |
 | `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps, x_bias, large_batch)`; `specialization_key` is the device |
 | `layernorm_add` | `kernels/layernorm.py:build_fused_add_layernorm_module`, launched by `layernorm.py:layernorm_add_rows` for `layernorm2d_fwd_with_add` | `aot_factory` on `_layernorm_add_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
 | `layernorm_smoothquant` | `kernels/layernorm.py:build_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_smoothquant` and `layernorm2d_fwd_with_dynamicquant` | `aot_factory` on `_layernorm_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |

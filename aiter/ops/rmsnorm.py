@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+from functools import cache
+
 import torch
 from torch import Tensor
 
@@ -10,8 +13,26 @@ from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from .quant import get_dtype_max
 
-# opus is the sole rmsnorm backend (fp16/bf16/fp32, any hidden). Only group_size/
-# shuffle_scale quant and exotic dtypes fall back to module_rmsnorm_quant.
+_FLYDSL_STANDARD = os.getenv("AITER_FLYDSL_STANDARD_RMSNORM", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
+
+@cache
+def _flydsl_standard_backend():
+    """Check the runtime family before importing FlyDSL or inspecting tensors."""
+    if get_gfx_runtime() not in ("gfx1250", "gfx1250-strict"):
+        return None
+    from .flydsl.standard_rmsnorm import standard_rmsnorm
+
+    return standard_rmsnorm
+
+
+# Non-quantized common shapes use HIP, with the validated gfx1250 BF16 subset
+# using FlyDSL by default; opus covers fp32, T5 and the remaining generic cases.
 _DTYPE_CODE = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2}
 
 
@@ -395,8 +416,8 @@ def _use_hip_common(
 ) -> bool:
     # main routed the bf16/fp16, hidden<=8192, non-T5, 2-D case to the hand-tuned HIP
     # module_rmsnorm_quant (add_rmsnorm_quant_kernel); opus handles the rest (fp32, T5 with
-    # quant, hidden>8192, non-2-D) that the CK module_rmsnorm used to cover. Keeping the hot path
-    # on the HIP kernel avoids a perf regression vs main (opus generic is slower here).
+    # quant, hidden>8192, non-2-D) that the CK module_rmsnorm used to cover. The validated
+    # non-T5 gfx1250 BF16 subset now uses FlyDSL; HIP remains the common-case fallback.
     # ``hip_model_sensitive`` is set by the callers whose HIP kernel has the T5 variant
     # (rmsnorm and add + rmsnorm without quant); the per-token quant paths keep T5 on opus.
     # The group, shuffle and e8m0 quant paths call the HIP quant kernels, which have no T5
@@ -454,14 +475,33 @@ def _rms_norm_fwd_dispatch(
     written in place. ``rmsnorm_with_add`` is the separate contract for the
     fused residual form.
     """
-    # Flat one-guard dispatch: common (bf16/fp16, hidden<=8192, 2-D) -> fast HIP
-    # module_rmsnorm_quant; opus generic otherwise. rms_norm and rmsnorm2d_fwd both call this
-    # directly (not each other) so the vLLM no-add path pays a single torch_compile_guard.
+    # Common 2-D bf16/fp16 shapes use HIP, with the validated gfx1250 BF16
+    # subset using FlyDSL unless its temporary rollback switch is disabled.
+    # Opus handles generic cases. Both public spellings call this dispatch.
     out = torch.empty_like(input)
     if _use_hip_common(input, use_model_sensitive_rmsnorm, hip_model_sensitive=True):
         if use_model_sensitive_rmsnorm:
             # The HIP kernel reads N weights without checking them; T5 keeps the opus checks.
             _check(input, weight, allow_row_stride=True)
+        flydsl_norm = (
+            _flydsl_standard_backend()
+            if _FLYDSL_STANDARD and use_model_sensitive_rmsnorm == 0
+            else None
+        )
+        if (
+            flydsl_norm is not None
+            and input.is_cuda
+            and 0 < input.size(0) <= 4096
+            and input.size(1) in (64, 512, 1024, 4096, 8192)
+            and input.dtype == weight.dtype == torch.bfloat16
+            and weight.device == input.device
+            and weight.shape == (input.size(1),)
+            and input.stride(1) == 1
+            and input.stride(0) >= input.size(1)
+            and weight.is_contiguous()
+        ):
+            flydsl_norm(out, input, weight, epsilon)
+            return out
         # Positional on purpose: these are torch custom ops, and a keyword argument costs
         # about 0.2 us more host time per call.
         rmsnorm(out, input, weight, epsilon, False, use_model_sensitive_rmsnorm != 0)
@@ -477,7 +517,11 @@ def rms_norm(
     epsilon: float,
     use_model_sensitive_rmsnorm: int = 0,
 ) -> Tensor:
-    """rmsnorm (fast HIP for the common case; opus for fp32/hidden>8192)."""
+    """RMSNorm: validated gfx1250 BF16 shapes use FlyDSL, other common shapes HIP.
+
+    AITER_FLYDSL_STANDARD_RMSNORM=0 temporarily selects HIP for that subset.
+    T5 keeps the model-sensitive HIP route; opus covers fp32 and generic shapes.
+    """
     return _rms_norm_fwd_dispatch(input, weight, epsilon, use_model_sensitive_rmsnorm)
 
 

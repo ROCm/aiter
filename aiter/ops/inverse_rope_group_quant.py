@@ -8,15 +8,31 @@ kernel with the QK-norm/RoPE input-path ops, so folding it into their 6k-line
 translation unit would only make every edit there rebuild it.
 """
 
+import os
+from functools import cache as _cache
+
 import torch
 from torch import Tensor
 
 from ..jit.core import compile_ops
+from ..jit.utils.chip_info import get_gfx_runtime
 from ..plugin import route as _route
 from ..utility.dtypes import get_dtype_fp8
 
 # Mirrors aiter::ScaleLayout in csrc/include/inverse_rope_group_quant.h.
 SCALE_LAYOUTS = {"row": 0, "mfma_tile": 1, "n32k4": 2}
+_inverse_override = os.getenv("AITER_FLYDSL_INVERSE_ROPE_MXFP8")
+_FLYDSL_INVERSE = (
+    None
+    if _inverse_override is None or not _inverse_override.strip()
+    else _inverse_override.strip().lower() in ("1", "true", "yes", "on")
+)
+
+
+@_cache
+def _flydsl_inverse_arch():
+    return get_gfx_runtime() in ("gfx1250", "gfx1250-strict")
+
 
 # The two padded layouts have disjoint consumers -- mfma_tile feeds CDNA's
 # V_MFMA_SCALE_F32_16x16x128_F8, n32k4 feeds RDNA's WMMA scaleB -- so the module
@@ -201,6 +217,68 @@ def _inverse_rope_group_quant_native(
         # comparing whole scale buffers byte-for-byte has to mask it off (md
         # 20.4.1 has the one place that did).
         x_scale = torch.empty(shape, dtype=dtypes.fp8_e8m0, device=o.device)
+
+    if (
+        _FLYDSL_INVERSE is not False
+        and _flydsl_inverse_arch()
+        and (_FLYDSL_INVERSE is True or (S, o.size(1)) in ((65, 64), (300, 64)))
+        and scale_layout == "row"
+        and quant_group_size == 32
+        and o.is_cuda
+        and o.size(2) == 512
+        and o.size(1) in (8, 16, 32, 64)
+        and 0 < S <= 512
+        and o.dtype == cos_cache.dtype == torch.bfloat16
+        and positions.dtype == torch.int64
+        and positions.shape == (S,)
+        and cos_cache.size(0) > 0
+        and cos_cache.size(1) == 32
+        and sin_cache.shape == cos_cache.shape
+        and x_fp8.dtype == torch.float8_e4m3fn
+        and x_scale.dtype in (torch.uint8, dtypes.fp8_e8m0)
+        and x_fp8.shape == (S, num_groups, D)
+        and x_scale.shape == (S, num_groups, scale_groups)
+        and all(
+            tensor.device == o.device and tensor.is_contiguous()
+            for tensor in (o, positions, cos_cache, sin_cache, x_fp8, x_scale)
+        )
+    ):
+        import flydsl.expr as fx
+
+        from .flydsl.kernels.inverse_rope_mxfp8 import build_inverse_rope
+        from .flydsl.kernels.tensor_shim import (
+            _run_compiled,
+            current_stream_arg,
+            ptr_arg,
+        )
+
+        def launch():
+            _run_compiled(
+                build_inverse_rope(
+                    o.device.index,
+                    o.size(2),
+                    cos_cache.size(1),
+                    cos_cache.size(0),
+                    heads_static=o.size(1),
+                    rows_static=S,
+                ),
+                o,
+                positions,
+                cos_cache,
+                sin_cache,
+                ptr_arg(x_fp8, fx.Float8E4M3FN),
+                ptr_arg(x_scale, fx.Uint8),
+                S,
+                o.size(1),
+                current_stream_arg(o.device),
+            )
+
+        if torch.cuda.current_device() == o.device.index:
+            launch()
+        else:
+            with torch.cuda.device(o.device):
+                launch()
+        return x_fp8, x_scale
 
     _inverse_rope_group_quant_kernel(
         o,

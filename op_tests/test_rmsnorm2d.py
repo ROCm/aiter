@@ -4,6 +4,8 @@
 import argparse
 import itertools
 import os
+import subprocess
+import sys
 import time
 from unittest import mock
 
@@ -774,6 +776,125 @@ def test_rmsnorm2d(dtype, m, n, strided=False, unaligned=None):
     return ret
 
 
+def test_flydsl_standard_rmsnorm_default(check_opt_out=True):
+    """Pin the process default, the real env opt-out and the non-gfx1250 gate."""
+    inputs = torch.randn(64, 512, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(512, device="cuda", dtype=torch.bfloat16)
+    target_arch = get_gfx_runtime() in ("gfx1250", "gfx1250-strict")
+    expected = target_arch and os.getenv(
+        "AITER_FLYDSL_STANDARD_RMSNORM", "1"
+    ).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    with mock.patch.object(rmsnorm_ops, "rmsnorm", wraps=rmsnorm_ops.rmsnorm) as hip:
+        if target_arch:
+            from aiter.ops.flydsl import standard_rmsnorm as backend
+
+            with mock.patch.object(
+                backend, "_run_compiled", wraps=backend._run_compiled
+            ) as launched:
+                output = aiter.rms_norm(inputs, weight, 1e-5)
+                assert (
+                    launched.call_count > 0
+                ) == expected, "Incorrect default FlyDSL route"
+        else:
+            assert rmsnorm_ops._flydsl_standard_backend() is None
+            output = aiter.rms_norm(inputs, weight, 1e-5)
+        assert (hip.call_count > 0) == (not expected), "Incorrect default HIP route"
+    reference = (
+        inputs.float()
+        * torch.rsqrt(inputs.float().square().mean(-1, keepdim=True) + 1e-5)
+        * weight.float()
+    )
+    assert checkAllclose(reference, output.float(), rtol=1e-2, atol=1e-2) == 0
+    with mock.patch.object(
+        rmsnorm_ops,
+        "_flydsl_standard_backend",
+        side_effect=AssertionError("T5 must not use standard FlyDSL RMSNorm"),
+    ), mock.patch.object(rmsnorm_ops, "rmsnorm", wraps=rmsnorm_ops.rmsnorm) as hip:
+        model_sensitive = aiter.rms_norm(inputs, weight, 1e-5, 1)
+        assert hip.call_count == 1, "T5 lost the model-sensitive HIP route"
+    _check_t5(inputs, weight, 1e-5, model_sensitive, "FlyDSL default preserves T5")
+    if target_arch and check_opt_out:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from op_tests.test_rmsnorm2d import test_flydsl_standard_rmsnorm_default; test_flydsl_standard_rmsnorm_default(False)",
+            ],
+            env={**os.environ, "AITER_FLYDSL_STANDARD_RMSNORM": "0"},
+            check=True,
+        )
+
+
+def test_flydsl_standard_rmsnorm_graph():
+    """Check public dispatch, pitched rows, tail workgroups and fresh graph inputs."""
+    from aiter.ops.flydsl import standard_rmsnorm as backend
+
+    for rows, width, padding in (
+        (1, 64, 0),
+        (4, 512, 3),
+        (65, 512, 0),
+        (65, 1024, 3),
+        (128, 4096, 0),
+        (257, 8192, 0),
+    ):
+        storage = torch.randn(
+            rows, width + padding, device="cuda", dtype=torch.bfloat16
+        )
+        inputs = storage[:, :width]
+        weight = torch.randn(width, device="cuda", dtype=torch.bfloat16)
+        original = backend._run_compiled
+        with mock.patch.object(
+            rmsnorm_ops, "_FLYDSL_STANDARD", True
+        ), mock.patch.object(backend, "_run_compiled", wraps=original) as launched:
+            actual = aiter.rms_norm(inputs, weight, 1e-5)
+            assert launched.call_count > 0, "FlyDSL RMSNorm dispatch was bypassed"
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = aiter.rms_norm(inputs, weight, 1e-5)
+            inputs.normal_()
+            weight.normal_()
+            graph.replay()
+        reference = (
+            inputs.float()
+            * torch.rsqrt(inputs.float().square().mean(-1, keepdim=True) + 1e-5)
+            * weight.float()
+        )
+        error = checkAllclose(reference, captured.float(), rtol=1e-2, atol=1e-2)
+        assert error == 0, f"FlyDSL RMSNorm: {error:.2%} mismatches"
+        assert actual.shape == inputs.shape
+        graph.reset()
+
+
+@benchmark()
+def test_flydsl_standard_rmsnorm(rows, width):
+    inputs = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(width, device="cuda", dtype=torch.bfloat16)
+    reference = (
+        inputs.float()
+        * torch.rsqrt(inputs.float().square().mean(-1, keepdim=True) + 1e-5)
+        * weight.float()
+    )
+    candidates = {"hip": False, "flydsl": True}
+    result = {"gfx": get_gfx_runtime()}
+    for name, enabled in candidates.items():
+        with mock.patch.object(rmsnorm_ops, "_FLYDSL_STANDARD", enabled):
+            output, elapsed = run_perftest(aiter.rms_norm, inputs, weight, 1e-5)
+        error = checkAllclose(reference, output.float(), rtol=1e-2, atol=1e-2)
+        assert error == 0, f"{name}: {error:.2%} mismatches"
+        result[f"{name} us"] = elapsed
+        result[f"{name} TFLOPS"] = rows * width * 5 / elapsed / 1e6
+        result[f"{name} TB/s"] = (
+            (inputs.nbytes + output.nbytes + weight.nbytes) / elapsed / 1e6
+        )
+        result[f"{name} err"] = error
+    return result
+
+
 def main():
     l_dtype = ["fp16", "bf16", "fp32"]
     l_m = [1, 2, 4, 8, 16, 32, 64, 128, 256]
@@ -813,6 +934,22 @@ def main():
     )
 
     args = parser.parse_args()
+    test_flydsl_standard_rmsnorm_default()
+    if get_gfx_runtime() in ("gfx1250", "gfx1250-strict"):
+        test_flydsl_standard_rmsnorm_graph()
+        flydsl_rows = [
+            test_flydsl_standard_rmsnorm(rows, width)
+            for rows, width in (
+                (1, 64),
+                (64, 512),
+                (65, 1024),
+                (128, 4096),
+                (4096, 8192),
+            )
+        ]
+        logger.info(
+            "FlyDSL RMSNorm:\n%s", pd.DataFrame(flydsl_rows).to_markdown(index=False)
+        )
     if args.dtype is None:
         l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
     else:
