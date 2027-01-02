@@ -214,7 +214,12 @@ def add_runtime_arch_variant(archs: list[str]) -> list[str]:
     If GPU_ARCHS has gfx1250 but the GPU is gfx1250-strict, build_module() also
     builds for gfx1250-strict, so codegen that emits per-arch code must too.
     """
-    if "native" in archs:
+    # Only a listed arch with a variant needs the GPU read, which opens
+    # /dev/kfd or runs rocminfo in a codegen process.
+    if "native" in archs or not any(
+        base_gfx_arch(arch) != arch and base_gfx_arch(arch) in archs
+        for arch in GFX_MAP.values()
+    ):
         return archs
     try:
         runtime_arch = get_gfx_runtime()

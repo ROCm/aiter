@@ -175,6 +175,15 @@ def test_runtime_variant_of_a_listed_arch_gets_its_table(tmp_path, monkeypatch):
     assert {("gfx1250", "gfx1250-strict")} in lookup_archs(out).values()
 
 
+def test_arch_list_without_a_variant_base_does_not_read_the_gpu(monkeypatch):
+    # GPU_ARCHS="gfx942;gfx950": no live GPU can add an arch, so none is read.
+    monkeypatch.setattr(common, "get_gfx_list", lambda: ["gfx942", "gfx950"])
+    reads = []
+    monkeypatch.setattr("chip_info.get_gfx_runtime", lambda: reads.append(1))
+    common.get_gemm_kernel_tables("B16", "B16", "B16", False, 0, "silu", 2)
+    assert not reads
+
+
 def device_code_archs(instance, module_archs):
     """The module archs an instance's guards leave its device code in."""
     archs = set(module_archs)
