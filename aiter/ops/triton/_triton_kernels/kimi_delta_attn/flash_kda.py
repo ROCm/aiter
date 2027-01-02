@@ -429,6 +429,7 @@ _segment_repr = make_kernel_repr(
         "STORE_H_OUT",
         "STORE_FINAL",
         "STATE_V_FIRST",
+        "CM_OUT",
         "PAGED_CACHE",
         "PAGED_H_IN",
         "ATTEMPT",
