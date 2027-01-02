@@ -9,7 +9,12 @@ from einops import rearrange
 
 import aiter
 from aiter import dtypes, pertoken_quant
-from aiter.fused_moe import fused_topk, moe_sorting, torch_moe
+from aiter.fused_moe import (
+    _moe_prepare_unsorted_input,
+    fused_topk,
+    moe_sorting,
+    torch_moe,
+)
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import checkAllclose, run_perftest
@@ -292,11 +297,24 @@ def test_fmoe(
     # gfx942 FlyDSL whole-MoE backend (impl__flydsl_gfx942_fp8_blockscale__ rows)
     if get_gfx_runtime() != "gfx942" or dtype != dtypes.bf16:
         return
-    # bf16 input: the a16 kernel quantizes it per 128 itself (no other case reaches it)
+    # bf16 input: the a16 kernels quantize it per 128 themselves (no other case reaches them)
+    a16_cases = []
     if token <= 512:
-        ids, weights, experts, valid, out_a16 = moe_sorting(
-            topk_ids, topk_weights, E, model_dim, dtype, block_size=16
+        a16_cases.append(
+            (
+                "_ZN5aiter55fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_16x128_pf3E",
+                moe_sorting(topk_ids, topk_weights, E, model_dim, dtype, block_size=16),
+            )
         )
+    # emsort takes the unsorted top-k; its queue holds 512 assignments and 512 experts
+    if token * topk <= 512 and E <= 512:
+        a16_cases.append(
+            (
+                "_ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E",
+                _moe_prepare_unsorted_input(topk_ids, topk_weights, model_dim, dtype),
+            )
+        )
+    for kernel, (ids, weights, experts, valid, out_a16) in a16_cases:
         aiter.fmoe_fp8_blockscale_g1u1(
             out_a16,
             input,
@@ -310,7 +328,7 @@ def test_fmoe(
             torch.empty(0),
             w1_scale,
             w2_scale,
-            "_ZN5aiter55fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_16x128_pf3E",
+            kernel,
             scale_blk_n,
             scale_blk_k,
             None,
@@ -318,8 +336,10 @@ def test_fmoe(
         )
         out_a16, ref = out_a16.float(), out_ref.float()
         err = ((out_a16 - ref).norm() / ref.norm()).item()
-        print(f"[a16 bf16 input] relative L2 error {err:.4f} ...... {token=}")
-        assert not out_a16.isnan().any() and err < 0.05, f"a16 bf16 input: {err=}"
+        print(f"[a16 bf16 input] relative L2 error {err:.4f} ...... {token=} {kernel}")
+        assert (
+            not out_a16.isnan().any() and err < 0.05
+        ), f"a16 bf16 input: {err=} {kernel}"
     from aiter.ops.flydsl import fused_moe_fp8_blockscale_gfx942 as flydsl_moe
 
     if flydsl_moe.shape_unsupported_reason(token, model_dim, inter_dim, topk, E):
