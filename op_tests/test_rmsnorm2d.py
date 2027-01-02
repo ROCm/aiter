@@ -568,6 +568,7 @@ def test_rmsnorm_hip_refuses_partial_words():
     """Each of the four HIP entry points refuses a row that is not a whole number of
     4-byte words (an odd N, and N % 4 != 0 with the 8-bit output of the two quant
     entries) and writes nothing."""
+    quant_dtype = dtypes.fp8 if dtypes.has_hw_fp8_cvt() else dtypes.i8
     for name, n in (
         ("rmsnorm", 1003),
         ("add_rmsnorm", 1003),
@@ -579,7 +580,7 @@ def test_rmsnorm_hip_refuses_partial_words():
         quant = name.endswith("_quant")
         x = torch.randn((2, n), dtype=dtypes.bf16, device="cuda")
         w = torch.ones(n, dtype=dtypes.bf16, device="cuda")
-        out_buf, out = _guarded(2, n, dtypes.fp8 if quant else dtypes.bf16, 0x5A)
+        out_buf, out = _guarded(2, n, quant_dtype if quant else dtypes.bf16, 0x5A)
         args, written = [out, x], [("out", out_buf, 0x5A)]
         if name.startswith("add_"):
             res_buf, res_out = _guarded(2, n, dtypes.bf16, 12345.0)

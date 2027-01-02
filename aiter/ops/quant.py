@@ -45,12 +45,9 @@ def __getattr__(name):
 # (row length not a multiple of 4), so the interfaces refuse first.
 _SMOOTHQUANT_MAX_COLS = 8192
 
-# GPUs whose kernel converts to fp8: the ones with the fp8 conversion
-# instruction (fp32_to_fp8_scaled_x2 in csrc/include/aiter_opus_plus.h). On any
-# other GPU that conversion is a stub and the kernel writes zeros.
-_SMOOTHQUANT_FP8_ARCHS = frozenset(
-    ("gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250", "gfx1250-strict")
-)
+# GPUs whose kernel converts to fp8: shared with aiter.utility.dtypes, so the
+# checks there and here use the same target set.
+_SMOOTHQUANT_FP8_ARCHS = dtypes._FP8_CVT_ARCHS
 
 
 @functools.lru_cache(maxsize=1)
@@ -58,7 +55,7 @@ def _smoothquant_fp8_served() -> bool:
     """Whether the smoothquant interfaces take an fp8 ``out`` on this GPU: its
     kernel converts to fp8 and aiter has an fp8 dtype for it (where it has
     none, dtypes.fp8 is uint8, which the kernel takes for fp4)."""
-    return dtypes.fp8 != torch.uint8 and get_gfx_runtime() in _SMOOTHQUANT_FP8_ARCHS
+    return dtypes.fp8 != torch.uint8 and dtypes.has_hw_fp8_cvt()
 
 
 def _smoothquant_operands(
@@ -1194,14 +1191,17 @@ def moe_smooth_per_token_scaled_quant(
         )
 
 
+@dtypes.guard_fp8_args("static_per_tensor_quant", tensor_args=("out",))
 @compile_ops("module_quant", develop=True)
 def static_per_tensor_quant(out: Tensor, input: Tensor, scale: Tensor) -> None: ...
 
 
+@dtypes.guard_fp8_args("dynamic_per_tensor_quant", tensor_args=("out",))
 @compile_ops("module_quant", develop=True)
 def dynamic_per_tensor_quant(out: Tensor, input: Tensor, scale: Tensor) -> None: ...
 
 
+@dtypes.guard_fp8_args("dynamic_per_token_scaled_quant", tensor_args=("out",))
 @compile_ops("module_quant", develop=True, direct_eager=True)
 def dynamic_per_token_scaled_quant(
     out: torch.Tensor,
@@ -1217,6 +1217,7 @@ def dynamic_per_token_scaled_quant(
     on that path checks either."""
 
 
+@dtypes.guard_fp8_args("dynamic_per_group_scaled_quant", tensor_args=("out",))
 @compile_ops("module_quant", develop=True)
 def dynamic_per_group_scaled_quant(
     out: torch.Tensor,
@@ -1278,6 +1279,7 @@ def dynamic_per_group_scaled_quant_fp4(
     """
 
 
+@dtypes.guard_fp8_args("smooth_per_token_scaled_quant", tensor_args=("out",))
 @compile_ops("module_quant", develop=True)
 def smooth_per_token_scaled_quant(
     out: torch.Tensor,
@@ -1293,6 +1295,7 @@ def smooth_per_token_scaled_quant(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("moe_smooth_per_token_scaled_quant_v1", tensor_args=("out",))
 @compile_ops("module_quant", develop=True)
 def moe_smooth_per_token_scaled_quant_v1(
     out: torch.Tensor,
@@ -1309,6 +1312,7 @@ def moe_smooth_per_token_scaled_quant_v1(
     """
 
 
+@dtypes.guard_fp8_args("moe_smooth_per_token_scaled_quant_v2", tensor_args=("out",))
 @compile_ops("module_quant", develop=True)
 def moe_smooth_per_token_scaled_quant_v2(
     out: torch.Tensor,
@@ -1361,6 +1365,7 @@ def mxfp4_moe_sort_fwd(
     return out_scale
 
 
+@dtypes.guard_fp8_args("fused_dynamic_mx_quant_moe_sort_hip", tensor_args=("out",))
 @compile_ops("module_quant", develop=True)
 def fused_dynamic_mx_quant_moe_sort_hip(
     out: torch.Tensor,
@@ -1385,6 +1390,9 @@ def fused_dynamic_mx_quant_moe_sort_hip(
     """
 
 
+@dtypes.guard_fp8_args(
+    "fused_dynamic_mx_quant_moe_sort_hip_bounded", tensor_args=("out",)
+)
 @compile_ops("module_quant", develop=True)
 def fused_dynamic_mx_quant_moe_sort_hip_bounded(
     out: torch.Tensor,
@@ -1900,6 +1908,7 @@ def rope_rotate_activation(
             round_rope=round_rope,
         )
     elif out.dtype == dtypes.fp8:
+        dtypes.require_hw_fp8_cvt("rope_rotate_activation", out)
         assert out_scale is not None, "fp8 rope_rotate_activation requires `out_scale`"
         _rope_rotate_activation_fp8quant(
             out,

@@ -6,7 +6,12 @@ from torch import Tensor
 
 from ..jit.core import compile_ops
 from ..plugin import route as _route
-from ..utility.dtypes import get_dtype_fp8
+from ..utility.dtypes import (
+    get_dtype_fp8,
+    guard_fp8_args,
+    is_fp8_e4m3_dtype,
+    require_hw_fp8_cvt,
+)
 
 
 @compile_ops(
@@ -114,6 +119,12 @@ def fused_qk_norm_rope_cache_quant_shuffle(
 
     Returns nothing: every result is one of the in-place writes above.
     """
+    if (
+        (isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"))
+        or is_fp8_e4m3_dtype(k_cache.dtype)
+        or is_fp8_e4m3_dtype(v_cache.dtype)
+    ):
+        require_hw_fp8_cvt("fused_qk_norm_rope_cache_quant_shuffle", k_cache)
     _fused_qk_norm_rope_cache_quant_shuffle_hip(
         q,
         k,
@@ -266,6 +277,11 @@ def _fused_qk_rmsnorm(
     return q_out, k_out
 
 
+@guard_fp8_args(
+    "fused_qk_norm_rope_cache_block_quant_shuffle",
+    tensor_args=("k_cache", "v_cache"),
+    dtype_str_args=("kv_cache_dtype",),
+)
 @compile_ops("module_fused_qk_norm_rope_cache_quant_shuffle", develop=True)
 def fused_qk_norm_rope_cache_block_quant_shuffle(
     qkv: Tensor,
@@ -507,9 +523,14 @@ def fused_qk_norm_rope_group_quant(
 
     from .. import dtypes
 
-    q_is_fp8 = (
-        q_nope_scale_buff.dtype if q_nope_scale_buff is not None else q_out_dtype
-    ) == dtypes.fp8
+    q_dtype = q_nope_scale_buff.dtype if q_nope_scale_buff is not None else q_out_dtype
+    q_is_fp8 = q_dtype == dtypes.fp8
+    if (
+        is_fp8_e4m3_dtype(q_dtype)
+        or k_nope_scale_buff is None
+        or is_fp8_e4m3_dtype(k_nope_scale_buff.dtype)
+    ):
+        require_hw_fp8_cvt("fused_qk_norm_rope_group_quant", q)
     if q_is_fp8:
         # Only fp8 Q is group-quantised, and only over the NoPE region (head_dim - rot_dim);
         # the trailing rot_dim is RoPE'd bf16 and never quantised. bf16 Q ignores group size.
@@ -949,6 +970,8 @@ def fused_kv_norm_rope_group_quant(
             f"(head_dim - rot_dim) = {nope_dim} must be divisible by quant_group_size={quant_group_size}"
         )
 
+    if is_fp8_e4m3_dtype(k_nope_scale_buff.dtype):
+        require_hw_fp8_cvt("fused_kv_norm_rope_group_quant", k_nope_scale_buff)
     _fused_kv_norm_rope_group_quant_kernel(
         kv_3d,
         k_rope_buff,

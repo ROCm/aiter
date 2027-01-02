@@ -5,6 +5,7 @@ import torch
 from torch import Tensor
 
 from ..jit.core import compile_ops
+from ..utility import dtypes
 
 MD_NAME = "module_cache"
 
@@ -19,6 +20,11 @@ def copy_blocks(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "reshape_and_cache",
+    tensor_args=("key_cache", "value_cache"),
+    dtype_str_args=("kv_cache_dtype",),
+)
 @compile_ops("module_cache", develop=True)
 def reshape_and_cache(
     key: torch.Tensor,
@@ -33,6 +39,11 @@ def reshape_and_cache(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "reshape_and_cache_flash",
+    tensor_args=("key_cache", "value_cache"),
+    dtype_str_args=("kv_cache_dtype",),
+)
 @compile_ops("module_cache", develop=True)
 def reshape_and_cache_flash(
     key: Tensor,
@@ -46,6 +57,10 @@ def reshape_and_cache_flash(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "reshape_and_cache_with_pertoken_quant",
+    tensor_args=("key_cache", "value_cache"),
+)
 @compile_ops("module_cache", develop=True)
 def reshape_and_cache_with_pertoken_quant(
     key: Tensor,
@@ -59,6 +74,10 @@ def reshape_and_cache_with_pertoken_quant(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "reshape_and_cache_with_block_quant",
+    tensor_args=("key_cache", "value_cache"),
+)
 @compile_ops("module_cache", develop=True)
 def reshape_and_cache_with_block_quant(
     key: Tensor,
@@ -72,6 +91,10 @@ def reshape_and_cache_with_block_quant(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "reshape_and_cache_with_block_quant_for_asm_pa",
+    tensor_args=("key_cache", "value_cache"),
+)
 @compile_ops("module_cache", develop=True)
 def reshape_and_cache_with_block_quant_for_asm_pa(
     key: Tensor,  # [batch_size, seq_len, num_heads, head_size]
@@ -86,6 +109,11 @@ def reshape_and_cache_with_block_quant_for_asm_pa(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "concat_and_cache_mla",
+    tensor_args=("kv_cache",),
+    dtype_str_args=("kv_cache_dtype",),
+)
 @compile_ops("module_cache", develop=True)
 def concat_and_cache_mla(
     kv_c: Tensor,
@@ -97,6 +125,11 @@ def concat_and_cache_mla(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "concat_and_cache_mla_seg",
+    tensor_args=("kv_cache",),
+    dtype_str_args=("kv_cache_dtype",),
+)
 @compile_ops("module_cache", develop=True)
 def concat_and_cache_mla_seg(
     kv_c: Tensor,  # [num_tokens, kv_lora_rank]
@@ -108,6 +141,7 @@ def concat_and_cache_mla_seg(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("indexer_k_quant_and_cache", always=True)
 @compile_ops("module_cache", develop=True)
 def indexer_k_quant_and_cache(
     k: Tensor,
@@ -119,6 +153,10 @@ def indexer_k_quant_and_cache(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "indexer_qk_rope_quant_and_cache",
+    tensor_args=("q_out", "kv_cache"),
+)
 @compile_ops("module_cache", develop=True)
 def indexer_qk_rope_quant_and_cache(
     q: Tensor,
@@ -177,6 +215,10 @@ def cp_gather_indexer_k_quant_cache(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "fused_qk_rope_concat_and_cache_mla",
+    tensor_args=("kv_cache", "q_out"),
+)
 @compile_ops("module_cache", develop=True)
 def fused_qk_rope_concat_and_cache_mla(
     q_nope: Tensor,
@@ -199,6 +241,10 @@ def fused_qk_rope_concat_and_cache_mla(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args(
+    "fused_qk_concat_and_cache_mla",
+    tensor_args=("kv_cache", "q_out"),
+)
 @compile_ops("module_cache", develop=True)
 def fused_qk_concat_and_cache_mla(
     q_nope: Tensor,
@@ -217,6 +263,7 @@ def fused_qk_concat_and_cache_mla(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("fused_qk_rope_concat_and_cache_mla_seg", always=True)
 @compile_ops("module_cache", develop=True)
 def fused_qk_rope_concat_and_cache_mla_seg(
     q_nope: Tensor,  # [num_tokens, num_heads, kv_lora_rank=512]

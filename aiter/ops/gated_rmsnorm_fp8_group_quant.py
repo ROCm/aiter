@@ -17,9 +17,11 @@ Constraint: ONLY supports head_dim=128 and group_size=128
 from torch import Tensor
 
 from aiter.jit.core import compile_ops
+from aiter.utility import dtypes
 
 
 # This is the JIT-compiled binding to the C++ kernel
+@dtypes.guard_fp8_args("gated_rmsnorm_fp8_group_quant", always=True)
 @compile_ops("module_gated_rmsnorm_quant", develop=True)
 def gated_rmsnorm_fp8_group_quant(
     out: Tensor,

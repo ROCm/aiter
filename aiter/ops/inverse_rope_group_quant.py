@@ -13,6 +13,7 @@ from torch import Tensor
 
 from ..jit.core import compile_ops
 from ..plugin import route as _route
+from ..utility import dtypes as _dtypes
 from ..utility.dtypes import get_dtype_fp8
 
 # Mirrors aiter::ScaleLayout in csrc/include/inverse_rope_group_quant.h.
@@ -120,7 +121,9 @@ def _inverse_rope_group_quant_native(
 
             The two padded layouts are built only for the family that consumes
             them, so ``"mfma_tile"`` is CDNA-only and ``"n32k4"`` is RDNA-only;
-            asking for the other raises ``ValueError``. ``"row"`` runs anywhere.
+            asking for the other raises ``ValueError``. ``"row"`` is built for
+            both. On a GPU without FP8 conversion instructions every layout
+            raises ``RuntimeError``.
 
         The two padded layouts round ``S`` up to 32 (``mfma_tile`` also rounds
         ``Ks`` up to its chunk width, 2 at ``quant_group_size == 128`` and 8
@@ -135,6 +138,7 @@ def _inverse_rope_group_quant_native(
         scale_layout in SCALE_LAYOUTS
     ), f"scale_layout must be one of {sorted(SCALE_LAYOUTS)}, got {scale_layout!r}"
     _check_layout_arch(scale_layout)
+    _dtypes.require_hw_fp8_cvt("inverse_rope_group_quant", o)
     assert o.dim() == 3, f"o must be [S,H,Dh], got {tuple(o.shape)}"
     S, H, head_dim = o.shape
     assert (

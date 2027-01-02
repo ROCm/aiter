@@ -5,6 +5,7 @@
 import torch
 
 from ..jit.core import compile_ops
+from ..utility import dtypes
 
 MD_NAME = "module_custom_all_reduce"
 GFX1250_MD_NAME = "module_custom_all_reduce_gfx1250"
@@ -158,6 +159,7 @@ def fused_allreduce_rmsnorm_pad(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("fused_allreduce_rmsnorm_quant", always=True)
 @compile_ops("module_custom_all_reduce", develop=True)
 def fused_allreduce_rmsnorm_quant(
     _fa: int,
@@ -176,6 +178,7 @@ def fused_allreduce_rmsnorm_quant(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("fused_allreduce_rmsnorm_quant_per_group", always=True)
 @compile_ops("module_custom_all_reduce", develop=True)
 def fused_allreduce_rmsnorm_quant_per_group(
     _fa: int,
@@ -395,6 +398,7 @@ def fused_allreduce_rmsnorm_gfx1250(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("fused_allreduce_rmsnorm_quant_gfx1250", always=True)
 @compile_ops(GFX1250_MD_NAME, fc_name="fused_allreduce_rmsnorm_quant", develop=True)
 def fused_allreduce_rmsnorm_quant_gfx1250(
     _fa: int,
@@ -445,6 +449,7 @@ def fused_allreduce_rmsnorm_lamport_gfx1250(
 # The same with the per-token FP8 quant of fused_allreduce_rmsnorm_quant_gfx1250:
 # out FP8, one fp32 scale a row, and the bf16/fp16 output at bf16_out_ptr unless 0.
 # An E8M0 scale_out (rows x hidden / 32) asks for MXFP8 instead (bf16_out_ptr 0).
+@dtypes.guard_fp8_args("fused_allreduce_rmsnorm_quant_lamport_gfx1250", always=True)
 @compile_ops(
     GFX1250_MD_NAME, fc_name="fused_allreduce_rmsnorm_quant_lamport", develop=True
 )
