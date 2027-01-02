@@ -1088,6 +1088,8 @@ before weight preparation, call `preload_iod_pack` with the indexed
 device of the destination tensor outside graph capture. The disk entry
 is shared across devices with the same fingerprint.
 
+`moe_plan_quant` (`kernels/moe_plan_quant_gfx1250.py`) has a cache as well, though no row
+of those tables reaches it: the first launch of each of its few builds stores the entry.
 The other helper builders stay on the JIT path: no replay reaches them. They
 run only on the non-compact EP path (`moe_g2l_lut`, the g2l routing,
 `contiguous_psum_remap_ep`), under debug switches (the unrouted
