@@ -8,7 +8,9 @@ one packed projection (the layout serving stacks pass) and compares the
 output, the updated pool slots and the tracked chunk-boundary states against
 an fp32 token-by-token recurrence. Rows with has_initial_state False start from
 zero whatever their slot holds. Padding rows (slot -1) must write no pool slot
-or track row, and slots outside the batch must stay untouched.
+or track row, and slots outside the batch must stay untouched. NaN in every
+other sequence, one of them padding, must not change a bit of the rest, and
+large finite keys must not break it.
 """
 
 from __future__ import annotations
@@ -287,6 +289,31 @@ def test_gdn_fused_prefill(name, seq_lens, hg, h):
             *_seq_errors(o, o_ref, pool, final_ref, cu, idx_pad, rows),
         )
 
+    # NaN in the odd rows, row 1 a padding row and the others live, must leave the
+    # even rows bit for bit what clean inputs give. Fails if k or v past a
+    # sequence's end is read from the sequence after it. The last key of each row
+    # overflows its squared norm in fp32: read again past the end, it gives NaN.
+    if n > 1:
+        odd = torch.arange(n) % 2 == 1
+        odd_tokens = odd.repeat_interleave(cu.diff())
+        idx_nan = idx.clone()
+        idx_nan[1] = -1
+        k_big = k.clone()
+        k_big[:, cu[1:].long() - 1] *= 2.0**64
+        clean = (q, k_big, v, g, beta)
+        dirty = [x.clone() for x in clean]
+        for x in dirty:
+            x[:, odd_tokens] = float("nan")
+        runs = []
+        for operands in (clean, dirty):
+            pool = pool0.clone()
+            o = fwd(*operands, ssm_states=pool, cache_indices=idx_nan, cu_seqlens=cu)
+            runs.append((o[:, ~odd_tokens], pool[idx[~odd].long()]))
+        for what, want, got in zip(("output", "state"), *runs):
+            assert torch.isfinite(want).all(), f"{name}: a large key broke the {what}"
+            same = torch.equal(got.view(torch.int16), want.view(torch.int16))
+            assert same, f"{name}: NaN in another sequence changed the {what}"
+
     # A/B against the multi-kernel path on the same operands and GPU. Fresh
     # (has_initial_state False) slots are zeroed up front, the contract that
     # path needs, so every candidate is checked against the same reference.
@@ -353,6 +380,9 @@ def _run_contract_checks():
     q, k, v, g, beta, cu, pool, idx, _ = _make_inputs(SHAPES["qwen35_tp8_tail"])
     assert not supported(q.float(), k, v, g, beta, pool), "fp32 q accepted"
     assert not supported(q, k, v, g.bfloat16(), beta, pool), "bf16 g accepted"
+    same_gate = g[:, :1].expand_as(g)
+    assert not supported(q, k, v, same_gate, beta, pool), "broadcast g accepted"
+    assert not supported(q, k, v, g, same_gate, pool), "broadcast beta accepted"
     assert not supported(q, k, v, g, beta, pool.float()), "fp32 pool accepted"
     assert not supported(q, k, v, g, beta, pool.transpose(-1, -2)), "strided pool"
     assert not supported(q[..., :64], k[..., :64], v, g, beta, pool), "K=64"

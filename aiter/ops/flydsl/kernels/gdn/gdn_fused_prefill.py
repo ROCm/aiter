@@ -313,7 +313,6 @@ def compile_gdn_fused_prefill(
         v_st: fx.Int32,
         g_st: fx.Int32,
         b_st: fx.Int32,
-        T_total: fx.Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
         # Wave index as a scalar so per-wave selects and addresses stay in SGPRs.
@@ -339,17 +338,15 @@ def compile_gdn_fused_prefill(
         slot_in = fx.Int32(idx_t[i_n])
         NT = (slot_in < 0).select(fx.Int32(0), NT)
         slot = (slot_in < 0).select(fx.Int32(0), slot_in)
-        last_tok = (T_total - 1 < 0).select(fx.Int32(0), T_total - 1)
 
         # Buffer resources over each workgroup's slice. Accesses take a 32-bit
         # byte offset from the 64-bit base; the wrapper keeps every offset
-        # below 2^32. Only o sets num_records: the last chunk's rows past eos
-        # belong to the next sequence, and the hardware drops those stores.
-        # Every other view keeps the default 0xFFFFFFFF size (no effective
-        # check) because its accesses are in range by construction: q/k/v/g/
-        # beta token indices are clamped to the batch's last token (rows past
-        # eos are masked, not skipped), and pool/track offsets stay within the
-        # [BV, K] slice.
+        # below 2^32. The operands and o end at the sequence's last token: the
+        # last chunk's rows past eos belong to the next sequence, and the
+        # hardware drops their stores and loads zeros. The rows' factors are
+        # zero anyway, but zero times that sequence's NaN would be NaN. The
+        # pool and track views keep the default 0xFFFFFFFF size (no effective
+        # check) because their offsets stay within the [BV, K] slice.
         def _view(tensor, base, records=None):
             view = fx.make_view(fx.get_iter(tensor) + base, fx.make_layout(1, 1))
             if records is None:
@@ -359,11 +356,13 @@ def compile_gdn_fused_prefill(
             )
 
         bos64 = fx.Int64(bos)
-        q_it = _view(q_t, fx.Int64(i_hg) * KD)
-        k_it = _view(k_t, fx.Int64(i_hg) * KD)
-        v_it = _view(v_t, fx.Int64(i_h) * VD + fx.Int64(i_v) * BV)
-        g_it = _view(g_t, fx.Int64(i_h))
-        b_it = _view(beta_t, fx.Int64(i_h))
+        eos64 = fx.Int64(eos)
+        q_it = _view(q_t, fx.Int64(i_hg) * KD, eos64 * fx.Int64(q_st) * 2)
+        k_it = _view(k_t, fx.Int64(i_hg) * KD, eos64 * fx.Int64(k_st) * 2)
+        v_base = fx.Int64(i_h) * VD + fx.Int64(i_v) * BV
+        v_it = _view(v_t, v_base, eos64 * fx.Int64(v_st) * 2)
+        g_it = _view(g_t, fx.Int64(i_h), eos64 * fx.Int64(g_st) * 4)
+        b_it = _view(beta_t, fx.Int64(i_h), eos64 * fx.Int64(b_st) * 4)
         state_base = (fx.Int64(slot) * H + fx.Int64(i_h)) * (VD * KD) + fx.Int64(
             i_v
         ) * (BV * KD)
@@ -398,14 +397,9 @@ def compile_gdn_fused_prefill(
         r_row = tid // 8
         sub = tid % 8
 
-        def _tok(t_local):
-            t = bos + t_local
-            t = (t > last_tok).select(last_tok, t)
-            return t
-
         def _prefetch(chunk):
-            base = chunk * BT
-            tq = _tok(base + r_row)
+            base = bos + chunk * BT
+            tq = base + r_row
             qs = [
                 _g_ld(q_it, tq * q_st + 8 * sub + 64 * m, 8, fx.BFloat16)
                 for m in range(2)
@@ -415,7 +409,7 @@ def compile_gdn_fused_prefill(
                 for m in range(2)
             ]
             vs = [_g_ld(v_it, tq * v_st + V_EPT * sub, V_EPT, fx.BFloat16)]
-            tg = _tok(base + lane)
+            tg = base + lane
             gv = _g_ld(g_it, tg * g_st, 1, fx.Float32)[0]
             bv = _g_ld(b_it, tg * b_st, 1, fx.Float32)[0]
             return qs + ks + vs + [gv, bv]
@@ -839,7 +833,6 @@ def compile_gdn_fused_prefill(
         v_st: fx.Int32,
         g_st: fx.Int32,
         b_st: fx.Int32,
-        T_total: fx.Int32,
         grid_y: fx.Int32,
         stream: fx.Stream,
     ):
@@ -861,7 +854,6 @@ def compile_gdn_fused_prefill(
             v_st,
             g_st,
             b_st,
-            T_total,
         ).launch(grid=(VD // BV, grid_y, 1), block=(BLOCK, 1, 1), stream=stream)
 
     return launch
