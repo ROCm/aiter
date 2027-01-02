@@ -106,6 +106,8 @@ def make_megakernel(
     lds_interleave2=0,
     weight_th=None,
     short_rows=None,
+    late_g2=0,
+    rolled_drain=0,
     shared_experts=(),
     seg_cols=4,
     ep4=None,
@@ -113,6 +115,7 @@ def make_megakernel(
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
+    next_eps=None,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -141,6 +144,10 @@ def make_megakernel(
     the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
     ``external_add``: read one already-ready BF16 plane from ``sh_out``.
     It participates only in the reduce, never in shared task scheduling.
+    ``next_eps`` (compile-time; None = off): the reduce also adds the residual
+    ``sh_x`` and RMS-normalizes with the weight ``sh_x_scale``, writing the new
+    residual to ``sh_w1`` and the normalized rows to ``sh_w1_scale`` instead of
+    ``addr_out`` (protocol.reduce_norm). Not with shared_experts.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
     reduce, before the shared outputs are added.
     A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
@@ -172,6 +179,10 @@ def make_megakernel(
     takes config.WEIGHT_TDM_TH's by shape (config.slots_tile sets it per step
     size).
     ``short_rows``: override GEMM_SHORT_ROWS for this step's tile only.
+    ``late_g2``: claim the next item after a GEMM2 item's body, not before it
+    (config.LATE_G2_TOKENS).
+    ``rolled_drain``: both GEMMs drain their stages in a loop, which needs fewer
+    VGPRs and spills less (config.ROLLED_DRAIN_WORLDS).
     """
     COMPACT = layout == "compact"
     if layout not in ("slots", "compact"):
@@ -344,6 +355,8 @@ def make_megakernel(
     )
     if external_add and SE:
         raise ValueError("external_add and shared_experts are mutually exclusive")
+    if next_eps is not None and (SE or H % 1024):
+        raise ValueError("next_eps needs hidden % 1024 == 0 and no shared_experts")
     sh_kw = {"SE": SE, "RED_SHARED": SE + int(external_add)}
     if SE:
         SH_TM, SH_TN = SH_TILE[0], SH_TILE[1]
@@ -443,19 +456,40 @@ def make_megakernel(
     # Config selects this protocol collectively. A shared FFN keeps its
     # existing queue and close barrier; a placement miss on one rank is
     # communicated in X1 and suppresses only the cross-rank weight move.
-    from .config import EP4_MAX_TOKENS, EP4_PREFILL_TOKENS, EP4_SLOTS_TOKENS
+    from .config import (
+        EP4_EXPERTS,
+        EP4_MAX_TOKENS,
+        EP4_PREFILL_TOKENS,
+        EP4_SLOTS_TOKENS,
+        EP8_EXPERTS,
+        EP16_EXPERTS,
+        SHARED_RESERVE_WORLDS,
+    )
 
     EP4 = bool(ep4 and not SE)
+    if ep4 and SE and COMPACT:
+        # Without the helper exchange the late claim costs up to 1.3% here
+        # (EP8, 960-1280 tokens a rank).
+        late_g2 = rolled_drain = 0
     IS_EP4 = EP4 and npes == 4
     IS_EP8 = EP4 and npes == 8
     IS_EP16 = EP4 and npes == 16
+    # With EPLB copies only compact runs the EP4 protocol: the small-instance
+    # slots protocol addresses 96 experts a rank.
+    EP4_E = npes == 4 and E in EP4_EXPERTS
+    EP8_E = npes == 8 and E in EP8_EXPERTS
+    EP16_E = npes == 16 and E in EP16_EXPERTS
     if ep4 and (
         ep4 not in ("iod", "plain")
-        or (npes, H, I, E, EPR, K, EPR_PAD)
-        not in (
-            (4, 5120, 2304, 384, 96, 6, 128),
-            (8, 5120, 2304, 384, 48, 6, 64),
-            (16, 5120, 2304, 384, 24, 6, 32),
+        or (
+            (npes, H, I, E, EPR, K, EPR_PAD)
+            not in (
+                (4, 5120, 2304, 384, 96, 6, 128),
+                (8, 5120, 2304, 384, 48, 6, 64),
+                (16, 5120, 2304, 384, 24, 6, 32),
+            )
+            and not (COMPACT and EP4_E and (H, I, K, EPR_PAD) == (5120, 2304, 6, 128))
+            and not (EP8_E and (H, I, K, EPR_PAD) == (5120, 2304, 6, 64))
         )
         or (npes == 16 and (not STREAM or TM != 128))
         or stage1_act != 1
@@ -484,20 +518,30 @@ def make_megakernel(
     # Aggregate slots atomics for DSV4.1. EP4's shorter M32 decode stays
     # on its existing path; the independent small-instance protocol above
     # owns the same send gates. The E=96 case has 24 experts per rank.
+    # M32 gains only without EPLB copies, whose spread routes leave one route
+    # per reservation. Shared experts keep the reservations, not the narrow
+    # 24-expert plan's register decode and peer close.
+    RESERVE = not SE or npes in SHARED_RESERVE_WORLDS
     BATCH_RESERVE = (
         not COMPACT
         and not GROUP_RESERVE
-        and not SE
+        and RESERVE
         and (H, I, K, stage1_act) == (5120, 2304, 6, 1)
-        and (npes, E) in ((2, 384), (4, 384), (4, 96), (8, 384))
-        and (TM == 64 or (TM == 32 and npes in (2, 8)))
+        and (
+            (TM == 32 and (npes, E) in ((2, 384), (8, 384)))
+            or (
+                TM == 64
+                and (EP4_E or EP8_E or EP16_E or (npes, E) in ((2, 384), (4, 96)))
+            )
+        )
         and G == 512
     )
     # The 24-expert batched plan fits in one wave. Its narrow W1 tile
     # uses peer close with two 512-wide chunks per reducing wave. Select
     # this collectively from the tile, never from local IOD placement.
-    SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24))
-    NARROW_24 = BATCH_RESERVE and EPR == 24 and NT1 == 18
+    # (Not at EP16: its peer close would store 1024 flags a rank across nodes.)
+    SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24 and not SE))
+    NARROW_24 = BATCH_RESERVE and not SE and (npes, EPR, NT1) == (4, 24, 18)
     if SLOT_DECODE and MT_CAP >= 1 << 15:
         raise ValueError("slots register decoder needs signed 16-bit m-tile ends")
     if GROUP_RESERVE and (
@@ -505,6 +549,20 @@ def make_megakernel(
         or GATE_S + 256 * protocol.GATE_STRIDE + DEST_STRIDE > GATE_R
     ):
         raise ValueError("EP4 reservations exceed the unused slots send gates")
+    # DSV4.1 EP4 slots at M32: one remote reservation per hot expert
+    # run (dispatch_slots.reserve_runs). BATCH_RESERVE's histogram of every
+    # expert gains more on skewed routes here, but slows uniform ones.
+    RUN_RESERVE = bool(
+        (npes, H, I, E, EPR, K) == (4, 5120, 2304, 384, 96, 6)
+        and not (COMPACT or EP4)
+        and RESERVE
+        and TM == 32
+        and G % 128 == 0
+        and G >= 256
+        and 256 <= CAP
+        and CAP * K
+        <= dispatch_slots.RESERVE_ROUNDS * (G - dispatch_slots.RESERVE_CTAS) * 4
+    )
     PHASE = bool(
         EP4
         and ep4_predecoded
@@ -633,6 +691,9 @@ def make_megakernel(
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
             ("ep", EARLY, 1),
+            ("lg2", int(bool(late_g2)), 0),
+            ("rd", int(bool(rolled_drain)), 0),
+            ("rr", int(RUN_RESERVE), 0),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
             ("li", int(lds_interleave2), 0),
@@ -646,9 +707,12 @@ def make_megakernel(
 
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
+        LATE_G2=int(bool(late_g2)),
         GROUP_RESERVE=GROUP_RESERVE,
         BATCH_RESERVE=BATCH_RESERVE,
         SLOT_DECODE=SLOT_DECODE,
+        RUN_RESERVE=RUN_RESERVE,
+        NEXT_EPS=None if next_eps is None else float(next_eps),
         PHASE=PHASE,
         HALF=HALF,
         SHORT=SHORT,
@@ -785,7 +849,7 @@ def make_megakernel(
             tdm_b_th=0,
             lds_soa_load_interleave=0,
             persistent_workers=G,
-            rolled_drain=int(bool(MV1 or MV2)),
+            rolled_drain=int(bool(MV1 or MV2 or rolled_drain)),
             a_preshuffled=0,
             m_align=0,
             explicit_tile=1,
@@ -905,10 +969,14 @@ def make_megakernel(
         # STREAM: a producer's ring, mailboxes and segment table share the
         # GEMM arena, which grows to hold them.
         ARENA_LDS = max(ARENA, PROD_LDS) if STREAM else ARENA
+        if RUN_RESERVE:
+            ARENA_LDS = max(ARENA_LDS, dispatch_slots.reserve_lds(E, CAP * K))
         if SPLIT:
             ARENA_LDS = max(ARENA_LDS, shard["lds"])
         sh_up = sh_down = None
         sh_sfx = "_shadd" if external_add else ""
+        if next_eps is not None:
+            sh_sfx += "_norm"
         if SE:
             sh_up, sh_down, sh_sfx, sh_arena = shared.build_shared_tasks(
                 experts=SE,
@@ -1093,7 +1161,11 @@ def make_megakernel(
             )
             tok = fx.Int32(i32_tok)
             kc.rsrc_ctl, kc.rsrc_actl, kc.tok = rsrc_ctl, rsrc_actl, tok
+            if const_expr(RUN_RESERVE):
+                sample = dispatch_slots.load_sample(kc, addr_ids)
             kc.gen, kc.par, kc.tag16 = protocol.start(kc)
+            if const_expr(RUN_RESERVE):
+                dispatch_slots.count_sample(kc, sample)
             protocol.bind_protocol(kc)
             if const_expr(SE):
                 shared.bind(kc)
@@ -1121,6 +1193,8 @@ def make_megakernel(
                     dispatch_slots.reserve_grouped(kc, n_routes)
                 elif const_expr(BATCH_RESERVE):
                     dispatch_slots.reserve_batches(kc, n_routes)
+                elif const_expr(RUN_RESERVE):
+                    dispatch_slots.reserve_runs(kc, n_routes)
                 n_mine, n_routes = dispatch_slots.produce(kc, n_mine)
             if const_expr(BATCH_RESERVE):
                 # Nonempty batches already signalled from their histogram

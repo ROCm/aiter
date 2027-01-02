@@ -71,12 +71,23 @@ COMPACT_MAX_TOKENS = 8192
 # on the host during forward/capture. The profile is peak / mean rank rows
 # from a representative batch, not the local rank's load.
 DSV_BALANCED_MAX = 1.25
-DSV_BALANCED_TOKENS = 384  # EP16, placed weights
+DSV_BALANCED_TOKENS = 384  # EP16
 # With batched reservations the M64 slots tile handles skewed steps too.
 # Real EP8, 384 tokens/rank, Zipf(1), plain weights: 255 -> 188 us/layer.
-EP8_SLOTS_TOKENS = 512
+# Slots / compact, IOD-placed, uniform and Zipf(1): 448 tokens 127.9 / 137.0
+# and 169.1 / 158.3, 512 140.2 / 141.7 and 183.2 / 166.9. With 448 experts
+# (EPLB copies) slots still wins at 512: 143.8 / 152.1 and 152.3 / 154.5.
+EP8_SLOTS_TOKENS = 448
+EP8_EPLB_SLOTS_TOKENS = 512
 EP8_SKEWED_SLOTS_TOKENS = 416
 EP8_SPLIT_AFTER = 896
+# Copies level the ranks, so the helper pays later: 1280 tokens 210.9 -> 215.2
+# (uniform) and 215.6 -> 214.2 (Zipf), 1536 225.1 -> 226.8 and 233.9 -> 227.5.
+EP8_EPLB_SPLIT_AFTER = 1280
+# EP16 simulated on four ranks (96 experts), compact / slots at 256 tokens:
+# placed 109.5 / 87.7 and 115.8 / 98.3, plain 113.0 / 98.2 and 120.1 / 105.5.
+# Slots still won at 384 there, but sixteen ranks spread Zipf less evenly.
+EP16_SLOTS_TOKENS = 256
 EP16_SPLIT_AFTER = 2048
 
 # DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
@@ -88,17 +99,71 @@ EP16_SPLIT_AFTER = 2048
 EP4_MAX_TOKENS = 32768
 EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
 # Larger instances use ordinary M32 slots through 16 rows/expert, then
-# M64 with batched reservations through 32 rows/expert.
-EP4_PLACED_SLOTS_TOKENS = 512
+# M64 with batched reservations through 44 rows/expert. Slots M64 against
+# compact, us a layer, uniform and Zipf(1): 384 experts, 640 tokens per rank
+# 171.6 / 182.8 and 199.7 / 205.9, 704 177.0 / 186.2 and 209.9 / 211.3, 768
+# 179.6 / 191.2 and 217.7 / 210.9 (Zipf loses); 448 experts (EPLB copies), 704
+# 196.0 / 201.8 and 209.3 / 214.1.
+EP4_PLACED_SLOTS_TOKENS = 704
 EP4_PREFILL_TOKENS = 8192
+#: Physical experts the EP4 protocols take: 384 and up to 64 EPLB copies. Each
+#: rank's experts and the helper's plan entry fit the 128 padded entries.
+EP4_EXPERTS = range(384, 449, 8)
+EP8_EXPERTS = range(384, 449, 16)
+EP16_EXPERTS = range(384, 449, 16)
+#: The slots kernels of EP8 / EP16: (tokens per rank up to which a step runs
+#: the m tile, m tile). In tokens, not rows: with EPLB copies the same step has
+#: fewer rows an expert, but the weights are streamed to the same token count.
+EP8_SLOTS_STEPS = ((48, 16), (128, 32), (384, 64), (None, 64))
+EP8_EPLB_SLOTS_STEPS = ((64, 16), (192, 32), (384, 64), (None, 64))
+EP16_SLOTS_STEPS = ((128, 32), (None, 64))
+EP16_PLACED_SLOTS_STEPS = ((96, 32), (None, 64))
+#: The builder's ``late_g2``: compact steps of up to this many tokens per rank
+#: claim their next item after a GEMM2 item, by world size. DSV4.1 slots steps
+#: do too, at EP8 up to EP8_LATE_G2_SLOTS_TOKENS. Early -> late claim, plain
+#: weights, us a layer, uniform and Zipf(1). EP16 simulated on four ranks:
+#: slots, 64 tokens 76.0 -> 67.0 and 86.2 -> 85.9; compact, 384 tokens 120.5
+#: -> 112.7 and 124.6 -> 120.2, 2048 239.7 -> 242.1 and 304.5 -> 306.6. EP8,
+#: 448 experts: slots, 64 tokens 102.5 -> 99.4 and 104.2 -> 103.1, 512 151.2
+#: -> 152.8 and 159.7 -> 162.2. The helper protocol gains nothing at EP4.
+LATE_G2_TOKENS = {16: 512}
+EP8_LATE_G2_SLOTS_TOKENS = 384
+#: EP8's helper protocol, 384 experts, claims late from EP8_SPLIT_AFTER to
+#: this. Plain weights, uniform and Zipf(1): 1024 tokens 193.3 -> 184.2 and
+#: 223.3 -> 216.8, 1280 209.4 -> 207.1 and 246.5 -> 243.3; 4096 419.0 ->
+#: 426.1 and 506.1 -> 505.6. With copies it starts later and gains nothing.
+EP8_LATE_G2_HELPER_TOKENS = 1280
+#: World sizes whose helper-protocol kernels use the builder's ``rolled_drain``.
+#: EP8, two nodes, IOD-placed weights, us a layer, uniform and Zipf(1): 1024
+#: tokens 180.0 -> 176.4 and 209.7 -> 209.3, 2048 253.3 -> 249.0 and 296.9 ->
+#: 292.4, 8192 740.5 -> 733.1 and 968.0 -> 959.4. Plain weights alike with 384
+#: experts, level with 448. EP4's helper is level, and so are EP8's others.
+ROLLED_DRAIN_WORLDS = (8,)
+#: World sizes whose slots kernels also reserve in batches when the shared
+#: experts run in the megakernel; EP2 is not measured. One FP8 shared expert,
+#: plain weights, us a layer, one atomic a route -> batches. EP4: recorded
+#: routing 384 tokens 212.1 -> 187.5, 512 240.4 -> 204.4; Zipf(1) 512 272.5
+#: -> 217.9; uniform 512 187.4 -> 189.6. EP8, Zipf(1): 128 tokens 134.1 ->
+#: 123.4, 384 229.9 -> 172.2; uniform 128 102.4 -> 105.2.
+SHARED_RESERVE_WORLDS = (4, 8, 16)
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 
 def _dsv_recipe(config, *worlds) -> bool:
-    """The specialized protocols require the full 384 routed experts."""
+    """The specialized protocols require the full 384 routed experts; EPLB
+    copies may add to them (EP4_EXPERTS, EP8_EXPERTS, EP16_EXPERTS)."""
+    experts = {4: EP4_EXPERTS, 8: EP8_EXPERTS, 16: EP16_EXPERTS}.get(
+        config.world_size, ()
+    )
+    loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
+    if config.world_size in (8, 16) and loc != "0" and config.experts_per_rank % 4:
+        # The placement needs whole granule pairs of W2's scales: these weights
+        # stay plain, and the IOD layout's protocol reads them slowly. 400
+        # experts, 2048 tokens per rank: 268.3 -> 298.3 us. (EP4 still gains.)
+        return False
     return (
         config.world_size in worlds
-        and config.geometry.experts == 384
+        and config.geometry.experts in experts
         and _dsv_stream_compatible(config)
     )
 
@@ -143,6 +208,12 @@ def _dsv_ep4(config) -> bool:
 def _dsv_stream(config) -> bool:
     """DSV4.1 Flash at EP8 / EP16."""
     return _dsv_recipe(config, 8, 16)
+
+
+def _ep8_skewed(config) -> bool:
+    """AITER_EP8_RANK_LOAD declares a rank load past DSV_BALANCED_MAX."""
+    profile = os.environ.get("AITER_EP8_RANK_LOAD")
+    return bool(profile) and float(profile) > DSV_BALANCED_MAX
 
 
 def _dsv_24_local(config) -> bool:
@@ -318,12 +389,13 @@ SLOTS_TILE_M_TOKENS_PLACED = {
 #: Tokens per rank up to which placed slots' GEMM2 runs 256 x 256 (3 stages)
 #: on the 512 x 128 W2 layout. DSV4.1 Flash at EP2, three repeats, 512 x 128
 #: -> 256 x 256: 16 tokens per rank 103.5 -> 101.2; 32 143.4 -> 143.9, 64
-#: 187.9 -> 188.2. At EP4 (every slots step), real size, interleaved: 16
-#: 120.1 -> 119.2, 64 153.0 -> 151.0, 128 158.1 -> 154.7, 256 169.6 -> 168.3,
-#: 512 204.9 -> 204.9, 768 234.6 -> 231.7.
+#: 187.9 -> 188.2. At EP4 (the 16- and 32-row tiles), real size, interleaved:
+#: 16 120.1 -> 119.2, 64 153.0 -> 151.0, 128 158.1 -> 154.7, 256 169.6 ->
+#: 168.3. Its 64-row tile runs 512 x 128: with 448 experts, Zipf(1), 384 tokens
+#: per rank 186.3 -> 179.4, 512 196.2 -> 187.8, 640 207.1 -> 199.1.
 SLOTS_G2_256_TOKENS_PLACED = {
     (5120, 2304, 2): 16,  # DSV4.1 Flash, EP2
-    (5120, 2304, 4): 1 << 30,  # DSV4.1 Flash, EP4
+    (5120, 2304, 4): 256,  # DSV4.1 Flash, EP4
     (5120, 2304, 8): 1 << 30,  # DSV4.1 Flash, EP8
     None: 0,
 }
@@ -357,7 +429,7 @@ SLOTS_TILE_M64 = {
 SLOTS_WEIGHT_TDM_TOKENS = {
     (6144, 3072): 384,  # MiniMax-M3.1
     (5120, 2304, 2): 512,  # DSV4.1 Flash, EP2
-    (5120, 2304, 4): 512,  # DSV4.1 Flash, EP4
+    (5120, 2304, 4): 704,  # DSV4.1 Flash, EP4 (EP4_PLACED_SLOTS_TOKENS)
     # Real 2-node EP8, (0, 0) -> (1, 1): 16 tokens per rank 111.4 -> 109.5,
     # 32 116.6 -> 113.1, 64 119.8 -> 115.9, 128 124.6 -> 120.1, 256 (64-row
     # tile) 136.6 -> 133.4, 384 148.9 -> 146.1.
@@ -470,25 +542,36 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             stream_until = 256
     if max_tokens_per_rank <= stream_until:
         tile["weight_th"] = (1, 1)
-    if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
+    if (
+        _dsv_ep4(config)
+        and config.geometry.experts == 384
+        and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS
+    ):
         tile["ep4"] = "iod"
         if max_tokens_per_rank > 64:
             # Let long runs share one W1 slice over two M16 groups.
             tile["tile_m"] = 32
     elif _dsv_stream(config):
         if config.world_size == 8:
-            tile["ep4"] = "iod" if placed else "plain"
+            if tile["tile_m"] == 16 and config.geometry.experts == 384:
+                # The register decode and peer-ordered close pay only here:
+                # they cost the M32 tile 2-3% and leave M64 unchanged.
+                tile["ep4"] = "iod" if placed else "plain"
             if max_tokens_per_rank > stream_until:
                 # Hot experts span multiple M64 tiles. Reuse the weights
                 # through L2 and split W2 into 20 columns on both layouts.
                 tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
         else:
-            # EP16: stream the weights on small steps. The placed W2
+            # EP16: stream the weights on every slots step. The placed W2
             # layout also serves 256x256 (b_placed=2).
             if placed:
                 tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
-            if tile["tile_m"] == 32:
-                tile["weight_th"] = (1, 1)
+            tile["weight_th"] = (1, 1)
+    if _dsv_ep4(config) or (
+        _dsv_stream(config)
+        and (config.world_size == 16 or max_tokens_per_rank <= EP8_LATE_G2_SLOTS_TOKENS)
+    ):
+        tile["late_g2"] = 1
     return tile
 
 
@@ -633,6 +716,14 @@ def _mega_reason(config, t) -> str | None:
     return None
 
 
+def _ep8_slots_tokens(config) -> int:
+    """Tokens per rank up to which DSV4.1 at EP8 runs slots."""
+    if _ep8_skewed(config):
+        return EP8_SKEWED_SLOTS_TOKENS
+    eplb = config.geometry.experts > 384
+    return EP8_EPLB_SLOTS_TOKENS if eplb else EP8_SLOTS_TOKENS
+
+
 def slots_tokens(config) -> int:
     """Tokens per rank slots serves: its receive cap (SLOTS_RECV, or
     SLOTS_RECV_PLACED's by shape) over the world size, at most SLOTS_ROWS_MAX's
@@ -655,16 +746,14 @@ def slots_tokens(config) -> int:
         if _dsv_ep4(config):
             recv = config.world_size * EP4_PLACED_SLOTS_TOKENS
     if _dsv_stream(config):
-        profile = os.environ.get(f"AITER_EP{config.world_size}_RANK_LOAD")
         if config.world_size == 8:
-            # Keep the earlier compact crossover for known rank skew.
-            # No routing hint is required for a full 4096-row slots step.
-            skewed = profile and float(profile) > DSV_BALANCED_MAX
+            recv = config.world_size * _ep8_slots_tokens(config)
+        else:
+            profile = os.environ.get("AITER_EP16_RANK_LOAD")
+            balanced = profile and 1 <= float(profile) <= DSV_BALANCED_MAX
             recv = config.world_size * (
-                EP8_SKEWED_SLOTS_TOKENS if skewed else EP8_SLOTS_TOKENS
+                DSV_BALANCED_TOKENS if balanced else EP16_SLOTS_TOKENS
             )
-        elif placed and profile and 1 <= float(profile) <= DSV_BALANCED_MAX:
-            recv = config.world_size * DSV_BALANCED_TOKENS
     per_rank = max(1, recv // config.world_size)
     rows = SLOTS_ROWS_MAX.get(
         (config.hidden_dim, config.geometry.inter_dim, config.experts_per_rank),
@@ -703,26 +792,22 @@ def slots_variants(config) -> list:
         # variant for the M64 streaming (placed) or width (plain) cut.
         cut = 64 if placed else DSV_24_WIDE_TOKENS // 4
         steps = ((8, 16), (16, 32), (cut, 64), (None, 64))
-    if config.world_size == 8 and _dsv_stream(config):
-        # At 192 tokens/rank, M64 avoids repeat weight loads for hot experts.
-        # Split M64 at 48 rows/expert (SLOTS_WEIGHT_TDM_TOKENS, 384).
-        steps = ((8, 16), (20, 32), (48, 64), (None, 64))
-    if placed and config.world_size == 16 and _dsv_stream(config):
-        # 24 rows/expert = 96 tokens/rank. Default to the 192-token cap:
-        # at 256, Zipf(1) already favours compact over fixed slots.
-        steps = ((24, 32), (None, 64))
+    topk, experts, world = config.topk, config.geometry.experts, config.world_size
+    cuts = [(rows and rows * experts // topk, tm) for rows, tm in steps or ()]
+    if _dsv_stream(config):
+        if world == 8:
+            steps = EP8_EPLB_SLOTS_STEPS if experts > 384 else EP8_SLOTS_STEPS
+        else:
+            steps = EP16_PLACED_SLOTS_STEPS if placed else EP16_SLOTS_STEPS
+        cuts = [(tokens and tokens * world, tm) for tokens, tm in steps]
     out, lo = [], -1
-    if steps:
-        for rows, tm in steps:
-            hi = cap
-            if rows is not None:
-                hi = min(cap, rows * config.geometry.experts // config.topk)
-            if hi > lo:
-                tokens = max(1, hi // config.world_size)
-                out.append((lo, hi, _slots_tile(config, tokens, tm)))
-                lo = hi
-            if lo >= cap:
-                break
+    for upto, tm in cuts:
+        hi = cap if upto is None else min(cap, upto)
+        if hi > lo:
+            out.append((lo, hi, _slots_tile(config, max(1, hi // world), tm)))
+            lo = hi
+        if lo >= cap:
+            break
     if (
         len(out) < 2
         or len(out) > SLOTS_MAX_KERNELS
@@ -886,14 +971,26 @@ def compact_variants(config) -> list:
             # Use the 80-row W1 loop on short tiles. Keep the helper
             # for explicit skew and for larger steps.
             lo, hi, tile, ctas = out[-1]
-            cut = EP8_SPLIT_AFTER * config.world_size
-            if lo == EP8_SLOTS_TOKENS * config.world_size and "ep4" in tile:
+            eplb = config.geometry.experts > 384
+            cut = config.world_size * (
+                EP8_EPLB_SPLIT_AFTER if eplb else EP8_SPLIT_AFTER
+            )
+            if (
+                lo == config.world_size * _ep8_slots_tokens(config)
+                and not _ep8_skewed(config)
+                and "ep4" in tile
+            ):
                 direct = dict(tile, producers=48, short_rows=(80, 0))
                 del direct["ep4"]
                 out[-1] = (lo, min(hi, cut), direct, ctas)
                 if hi > cut:
                     out.append((cut, hi, tile, ctas))
-    elif dsv_stream and out and os.environ.get("AITER_EP16_EPLB") == "1":
+    elif (
+        dsv_stream
+        and config.geometry.experts == 384
+        and out
+        and os.environ.get("AITER_EP16_EPLB") == "1"
+    ):
         # Separate control generations for the two protocols. Only a long
         # M128 STREAM step can amortize the copy of a complete expert.
         lo, hi, tile, ctas = out[-1]
@@ -907,7 +1004,31 @@ def compact_variants(config) -> list:
                 out[-1] = (lo, cut, tile, ctas)
                 out.append((cut, hi, dict(tile), ctas))
             out[-1][2]["ep4"] = "iod" if placed else "plain"
-    return _split_g2_early(config, out)
+    if config.world_size in ROLLED_DRAIN_WORLDS:
+        for _, _, tile, _ in out:
+            if "ep4" in tile:
+                tile["rolled_drain"] = 1
+    return _split_g2_early(config, _split_late_g2(config, out))
+
+
+def _split_late_g2(config, variants) -> list:
+    """compact_variants' rows cut at LATE_G2_TOKENS, the lower part claiming
+    late. Rows of the helper protocol (``ep4``) stay whole, but for EP8's
+    with 384 experts, cut at EP8_LATE_G2_HELPER_TOKENS."""
+    upto = LATE_G2_TOKENS.get(config.world_size, 0) if _dsv_stream(config) else 0
+    helper = config.world_size == 8 and config.geometry.experts == 384
+    out = []
+    for lo, hi, tile, ctas in variants:
+        cut = config.world_size * upto
+        if "ep4" in tile:
+            late = helper and lo >= config.world_size * EP8_SPLIT_AFTER
+            cut = config.world_size * EP8_LATE_G2_HELPER_TOKENS if late else 0
+        if lo < cut:
+            out.append((lo, min(hi, cut), dict(tile, late_g2=1), ctas))
+            lo = cut
+        if lo < hi:
+            out.append((lo, hi, tile, ctas))
+    return out
 
 
 #: Early GEMM2 CTAs (the builder's ``g2_early``, after ROCm/aiter#7788's
@@ -990,6 +1111,11 @@ STREAM_TILES = {
     # rank 201.5 -> 195.7 (200.9 -> 196.6 in another session); 1024-6144
     # within noise.
     (5120, 2304, 8): dict(num_buffers=3, num_buffers2=3, producers=64),  # noqa: C408
+    # EP16 simulated on four ranks, 128 -> 64 producers, plain weights, uniform
+    # and Zipf(1): 320 tokens per rank 106.7 -> 96.5 and 115.9 -> 116.5, 448
+    # 116.4 -> 113.8 and 125.3 -> 125.2, 3072 308.4 -> 306.9 and 402.8 ->
+    # 395.6. 48 is even at most sizes, 32 up to 4% slower from 640, 256 no gain.
+    (5120, 2304, 16): dict(num_buffers=3, num_buffers2=3, producers=64),  # noqa: C408
     (3584, 3072): dict(  # noqa: C408
         num_buffers=3,
         producers=48,
@@ -1255,6 +1381,16 @@ def compact_row_regions() -> tuple:
     return "disp_out", "ep_rowmap"
 
 
+def slots_row_regions(config) -> tuple:
+    """slots' wire rows and rowmap: compact's when the instance has it, else
+    its own. A rank writes a peer's rows only after its own previous launch
+    ended, which needed that peer's close (the staged combine: its GEMM2),
+    past the peer's last read of them, whichever layout that launch had."""
+    if compact_reason(config) is None:
+        return compact_row_regions()
+    return "slots_rows", "slots_rowmap"
+
+
 def wire_row(config) -> int:
     h = config.hidden_dim
     return (h // 2 + h // 32 + 127) // 128 * 128
@@ -1265,9 +1401,10 @@ def slots_regions(config) -> dict:
     if slots_reason(config) is not None:
         return {}
     epr, cap = config.experts_per_rank, slots_cap(config)
+    rows, rowmap = slots_row_regions(config)
     regions = {
-        "slots_rows": epr * cap * wire_row(config),
-        "slots_rowmap": epr * cap * 8,
+        rows: epr * cap * wire_row(config),
+        rowmap: epr * cap * 8,
     }
     for i in range(len(slots_variants(config))):
         regions[slots_ctl_region(i)] = ctl_arena_bytes(

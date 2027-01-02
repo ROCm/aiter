@@ -153,6 +153,191 @@ def reserve_grouped(kc, n_routes):
         rocdl.s_wait_storecnt(0)
 
 
+#: slots, one reservation per hot (destination, expert): CTA c's gate line
+#: holds the generation at word 0 and its waves' row offsets from word 4 on.
+RESERVE_ROUNDS = (GATE_STRIDE - 4) // 4
+
+
+def reserve_lds(experts, routes):
+    """LDS of the counting CTA: three words an expert and one a route."""
+    return 4 * (3 * int(experts) + int(routes))
+
+
+#: Ids each CTA samples to tell a hot expert, and the rows (over all
+#: ranks, extrapolated from this one's sample) that make one hot.
+SAMPLE_IDS = 512
+HOT_ROWS = 200
+#: A step with fewer routes on this rank reserves every slot alone.
+RESERVE_MIN_ROUTES = 768
+
+
+@device_fn
+def load_sample(kc, addr_ids):
+    """Clear this CTA's histogram and issue its loads of the sample, ahead of
+    the entry ticket's round trip: blocks of 32 ids (a cache line), spread
+    evenly over the routes. Every CTA counts the same ids, so the senders and
+    CTA 1 agree on the hot set. The ticket's barrier separates the clears from
+    count_sample's additions."""
+    tid, n_routes = kc.tid, kc.tok * fx.Int32(kc.K)
+    for j in range_constexpr((kc.E + 127) // 128):
+        comm_ops.store_i32_lds(
+            fx.Int64(kc.ar + (tid + fx.Int32(128 * j)) * fx.Int32(4)), 0
+        )
+    # Sized: a step of few routes reads zeros past its end.
+    ids = create_buffer_resource_from_addr(
+        addr_ids, num_records_bytes=n_routes * fx.Int32(4)
+    )
+    few = n_routes < fx.Int32(RESERVE_MIN_ROUTES)
+    routes = fx.Int32(few.select(fx.Int32(RESERVE_MIN_ROUTES), n_routes))
+    step = (routes - fx.Int32(32)) // fx.Int32(SAMPLE_IDS // 32 - 1)
+    at = (tid >> fx.Int32(3)) * step + (tid & fx.Int32(7)) * fx.Int32(4)
+    return fx.Vector(buffer_load(ids, at, vec_width=4, dtype=T.i32))
+
+
+@device_fn
+def count_sample(kc, sample):
+    """The loaded sample into the CTA's histogram at ``kc.ar``."""
+    for i in range_constexpr(4):
+        v = fx.Int32(sample[i])
+        live = (v >= fx.Int32(0)) & (v < fx.Int32(kc.E))
+        comm_ops.atomic_add_lds(
+            fx.Int64(kc.ar + fx.Int32(live.select(v, fx.Int32(0))) * fx.Int32(4)),
+            fx.Int32(live.select(fx.Int32(1), fx.Int32(0))),
+        )
+    _rawbar()
+
+
+def _is_hot(kc, expert, n_routes):
+    """Whether the sample makes ``expert`` hot."""
+    hits = fx.Int32(comm_ops.load_i32_lds(fx.Int64(kc.ar + expert * fx.Int32(4))))
+    return hits * n_routes * fx.Int32(kc.npes) >= fx.Int32(HOT_ROWS * SAMPLE_IDS)
+
+
+#: CTAs 0 (the plan) and 1 (the reservations) send no rows: the plan is laid
+#: out while the others' rows are in flight.
+RESERVE_CTAS = 2
+
+
+@device_fn
+def reserve_runs(kc, n_routes):
+    """CTA 1 counts this rank's routes to the hot experts in LDS, reserves
+    each one's run with one remote atomic, and hands its routes their slots.
+
+    A hot expert's counter then takes one addition per source rank, not one
+    per route: serialized, those held back both the hot rows and the counts
+    the plan waits for. A route to any other expert reserves its own slot at
+    once, as without this. Both add to the same counter, so each rank picks
+    its hot set from its own ids alone.
+    """
+    bid, tid, lane, wave = kc.bid, kc.tid, kc.lane, kc.wave
+    par, gen, E, EPR, G = kc.par, kc.gen, kc.E, kc.EPR, kc.G
+    ctl, gate, peer_va = kc.rsrc_ctl, kc.GATE_S, kc.peer_va
+    off_ctl, pad = kc.off_ctl, kc.EPR_PAD
+    src_off, ar = kc.SRC_OFF, kc.ar
+    addr_ids = kc.addr_ids
+    senders = G - RESERVE_CTAS
+    if (bid == fx.Int32(1)) & (n_routes >= fx.Int32(RESERVE_MIN_ROUTES)):
+        cnt = ar + fx.Int32(E * 4)
+        base = cnt + fx.Int32(E * 4)
+        runs = base + fx.Int32(E * 4)
+        ids = create_buffer_resource_from_addr(
+            addr_ids, num_records_bytes=n_routes * fx.Int32(4)
+        )
+        for j in range_constexpr((E + 127) // 128):
+            comm_ops.store_i32_lds(
+                fx.Int64(cnt + (tid + fx.Int32(128 * j)) * fx.Int32(4)), 0
+            )
+        _rawbar()
+
+        # Count, keeping (expert, index in its run) of every route in LDS. A
+        # load that is only partly in range reads zeros as a whole, so the
+        # last quad moves back onto the last four ids and skips the ones the
+        # quad before it counted.
+        for first in range(tid * fx.Int32(4), n_routes, 2048):
+            quads = []
+            for j in range_constexpr(4):
+                lo = first + fx.Int32(512 * j)
+                last = n_routes - fx.Int32(4)
+                at = fx.Int32((lo < last).select(lo, last))
+                quads.append(
+                    (lo, at, fx.Vector(buffer_load(ids, at, vec_width=4, dtype=T.i32)))
+                )
+            for j in range_constexpr(4):
+                lo, at, quad = quads[j]
+                for i in range_constexpr(4):
+                    r = at + fx.Int32(i)
+                    mine = (lo < n_routes) & (r >= lo)
+                    v = fx.Int32(quad[i])
+                    live = mine & (v >= fx.Int32(0)) & (v < fx.Int32(E))
+                    e = fx.Int32(live.select(v, fx.Int32(0)))
+                    live = live & _is_hot(kc, e, n_routes)
+                    nth = fx.Int32(
+                        comm_ops.atomic_add_lds(
+                            fx.Int64(cnt + e * fx.Int32(4)),
+                            fx.Int32(live.select(fx.Int32(1), fx.Int32(0))),
+                        )
+                    )
+                    if mine:
+                        comm_ops.store_i32_lds(
+                            fx.Int64(runs + r * fx.Int32(4)), (e << fx.Int32(16)) | nth
+                        )
+        _rawbar()
+        remote = create_buffer_resource_from_addr(
+            peer_va(wave, off_ctl), num_records_bytes=src_off
+        )
+        pending = []
+        for j in range_constexpr(EPR // WAVE):
+            le = lane + fx.Int32(WAVE * j)
+            e = wave * fx.Int32(EPR) + le
+            n = fx.Int32(comm_ops.load_i32_lds(fx.Int64(cnt + e * fx.Int32(4))))
+            addr = (par * fx.Int32(pad) + le) * fx.Int32(RUN_STRIDE * 4)
+            pending.append(
+                _buffer_atomic_add_ret(
+                    remote,
+                    fx.Int32((n != fx.Int32(0)).select(addr, fx.Int32(_OOB))),
+                    n,
+                    SCOPE_SYS,
+                )
+            )
+        for j in range_constexpr(EPR // WAVE):
+            e = wave * fx.Int32(EPR) + lane + fx.Int32(WAVE * j)
+            comm_ops.store_i32_lds(fx.Int64(base + e * fx.Int32(4)), pending[j])
+        _rawbar()
+        # Routes r .. r + 3 are the four waves of one CTA.
+        for r in range(tid * fx.Int32(4), n_routes, 512):
+            offs = []
+            for i in range_constexpr(4):
+                q = r + fx.Int32(i)
+                q = fx.Int32((q < n_routes).select(q, r))
+                v = fx.Int32(comm_ops.load_i32_lds(fx.Int64(runs + q * fx.Int32(4))))
+                b = fx.Int32(
+                    comm_ops.load_i32_lds(
+                        fx.Int64(base + (v >> fx.Int32(16)) * fx.Int32(4))
+                    )
+                )
+                offs.append(b + (v & fx.Int32(0xFFFF)))
+            c = r >> fx.Int32(2)
+            rnd = c // fx.Int32(senders)
+            c = c - rnd * fx.Int32(senders) + fx.Int32(RESERVE_CTAS)
+            buffer_store(
+                fx.Vector.from_elements(offs, dtype=fx.Int32),
+                ctl,
+                fx.Int32(gate + 4) + c * fx.Int32(GATE_STRIDE) + rnd * fx.Int32(4),
+                cache_modifier=SCOPE_DEV,
+            )
+        rocdl.s_wait_storecnt(0)
+        _rawbar()
+        for j in range_constexpr(G // 128):
+            buffer_store(
+                gen,
+                ctl,
+                fx.Int32(gate) + (tid + fx.Int32(128 * j)) * fx.Int32(GATE_STRIDE),
+                cache_modifier=SCOPE_DEV,
+            )
+        rocdl.s_wait_storecnt(0)
+        _rawbar()
+
+
 @device_fn
 def reserve_batches(kc, n_routes):
     """One CTA per 512 routes reserves one run per nonempty expert.
@@ -197,7 +382,7 @@ def reserve_batches(kc, n_routes):
             remote = create_buffer_resource_from_addr(
                 peer_va(dst, kc.off_ctl), num_records_bytes=kc.SRC_OFF
             )
-            for j in range_constexpr((min(epr, 96) + 31) // 32):
+            for j in range_constexpr(((96 if npes == 2 else epr) + 31) // 32):
                 le = lane + fx.Int32(j * 32)
                 if const_expr(npes == 2):
                     le = le + (wave & fx.Int32(1)) * fx.Int32(96)
@@ -313,6 +498,18 @@ def produce(kc, n_mine):
             (wave_gid >= fx.Int32(8)).select(wave_gid - fx.Int32(8), n_routes)
         )
 
+    stride = G * 4
+    if const_expr(kc.RUN_RESERVE):
+        # A step below RESERVE_MIN_ROUTES < stride has one round: every wave
+        # keeps its own route.
+        lead = RESERVE_CTAS * 4
+        stride = (G - RESERVE_CTAS) * 4
+        reserves = n_routes >= fx.Int32(RESERVE_MIN_ROUTES)
+        shifted = fx.Int32(
+            (wave_gid >= fx.Int32(lead)).select(wave_gid - fx.Int32(lead), n_routes)
+        )
+        wave_gid = fx.Int32(reserves.select(shifted, wave_gid))
+
     def load_token(t):
         # The row depends only on the token, not the route id: loads retire in
         # issue order, so behind the remote round trip the quant could
@@ -331,7 +528,7 @@ def produce(kc, n_mine):
                 )
         return raws
 
-    for r in range(wave_gid, n_routes, G * 4):
+    for r in range(wave_gid, n_routes, stride):
         n_mine = n_mine + fx.Int32(1)
         t = r // fx.Int32(K)
         if const_expr(kc.PEER_CLOSE):
@@ -349,6 +546,12 @@ def produce(kc, n_mine):
         live0 = valid & (lane == fx.Int32(0))
         if const_expr(not kc.PEER_CLOSE):
             raws = load_token(t)
+        if const_expr(kc.RUN_RESERVE):
+            hot = fx.Int32(
+                _is_hot(kc, gid_s, n_routes).select(fx.Int32(1), fx.Int32(0))
+            )
+            hot = valid & reserves & (_uniform(hot) != fx.Int32(0))
+            live0 = live0 & ~hot
         if const_expr(kc.BATCH_RESERVE):
             off_l = fx.Int32(0)
             if n_routes > fx.Int32(G * GATE_STRIDE):
@@ -401,6 +604,17 @@ def produce(kc, n_mine):
             off_l = _load_i32_dev(
                 kc.rsrc_ctl, fx.Int32(kc.GATE_S + 256 * GATE_STRIDE) + r
             )
+        if const_expr(kc.RUN_RESERVE):
+            wait_gate = kc.wait_gate
+            if hot:
+                wait_gate(kc.GATE_S, GATE_STRIDE, 1)
+                off_l = _load_i32_dev(
+                    kc.rsrc_ctl,
+                    fx.Int32(kc.GATE_S + 4)
+                    + kc.bid * fx.Int32(GATE_STRIDE)
+                    + r // fx.Int32(stride) * fx.Int32(4)
+                    + kc.wave,
+                )
         off = _uniform(readlane(T.i32, arith.unwrap(off_l), 0))
         if const_expr(kc.BATCH_RESERVE):  # noqa: SIM102 - preserve DSL staging
             if n_routes <= fx.Int32(G * GATE_STRIDE):

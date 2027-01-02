@@ -320,7 +320,6 @@ def start(kc):
     launch's counters."""
     COMPACT, EARLY, EPR_CH, EPR_PAD = kc.COMPACT, kc.EARLY, kc.EPR_CH, kc.EPR_PAD
     G, STREAM, addr_ctl = kc.G, kc.STREAM, kc.addr_ctl
-    SLOC = bool(kc.SLOC)
     bc, bid, is_t0, lane, rsrc_actl = kc.bc, kc.bid, kc.is_t0, kc.lane, kc.rsrc_actl
     rsrc_ctl, wave = kc.rsrc_ctl, kc.wave
 
@@ -402,10 +401,10 @@ def start(kc):
                     fx.Int32(CTL_XQ) + other * fx.Int32(XQ_PAR) + lane * fx.Int32(32),
                     cache_modifier=SCOPE_DEV,
                 )
-        # Every STREAM kernel, not only LOC ones: an instance mixes them (a
-        # layer whose weights stayed unplaced), and the next LOC launch of
-        # this parity claims from the head. Slots by domain (SLOC) too.
-        if const_expr(STREAM or SLOC):  # noqa: SIM102 - preserve DSL staging
+        # Every STREAM and slots kernel, not only those on placed weights: an
+        # instance mixes them (a layer whose weights stayed unplaced), and the
+        # next placed launch of this parity claims from the head.
+        if const_expr(STREAM or not COMPACT):  # noqa: SIM102 - preserve DSL staging
             if lane == fx.Int32(0):
                 buffer_store(
                     fx.Int32(0),
@@ -1124,7 +1123,10 @@ def gemm_queue(kc, n_mt):
     # One queue: every GEMM1 item (m-major), then every GEMM2 item. A
     # CTA's first item is static (its block id); each later one comes
     # from one agent claim, issued before the current item's body and
-    # resolved after it. All GEMM1 items are claimed before any GEMM2
+    # resolved after it. LATE_G2 (config.LATE_G2_TOKENS) claims after a
+    # GEMM2 item's body instead: a CTA that still waits for its input then
+    # holds no second item that a free CTA could run (after
+    # yanboshao/mk-g2-claim-1226). All GEMM1 items are claimed before any GEMM2
     # (g2_early relaxes this for its early CTAs only; progress then rests on
     # the other CTAs of each XCC group, see G2E below)
     # item, so a GEMM2 item waits only on GEMM1 items already running.
@@ -1355,6 +1357,7 @@ def gemm_queue(kc, n_mt):
     # CTA 0 or a producer; those claim their first.
     SLOC = bool(kc.SLOC) and not STREAM and not XQ
     DQ = SLOC or CLOC
+    LATE_G2 = bool(kc.LATE_G2) and not XQ
     X1S = int(getattr(kc, "X1S", 0)) if DQ else 0
     if const_expr(DQ):
         R1S, R2S = kc.R1S, kc.R2S
@@ -1586,22 +1589,18 @@ def gemm_queue(kc, n_mt):
                 ).select(fx.Int32(1), fx.Int32(0))
             )
         g1_next = (u < U1) & (go2 == fx.Int32(0))
+        if const_expr(XQ):
+            head = fx.Int32(g1_next.select(x_head, q_head))
+        elif const_expr(DQ):
+            head = fx.Int32((s_steal != fx.Int32(0)).select(s_oth, s_own))
+        else:
+            head = q_head
+        claims_now = is_t0
+        if const_expr(LATE_G2):
+            claims_now = is_t0 & (ue < U1)
         claim = _buffer_atomic_add_ret(
             rsrc_ctl,
-            fx.Int32(
-                is_t0.select(
-                    (
-                        fx.Int32(g1_next.select(x_head, q_head))
-                        if XQ
-                        else (
-                            fx.Int32((s_steal != fx.Int32(0)).select(s_oth, s_own))
-                            if DQ
-                            else q_head
-                        )
-                    ),
-                    fx.Int32(_OOB),
-                )
-            ),
+            fx.Int32(claims_now.select(head, fx.Int32(_OOB))),
             1,
             SCOPE_DEV,
         )
@@ -1767,6 +1766,9 @@ def gemm_queue(kc, n_mt):
             else:
                 g2_task(*args2, mt_idx, n)
         if is_t0:
+            if const_expr(LATE_G2):  # noqa: SIM102 - preserve DSL staging
+                if ue >= U1:
+                    claim = _buffer_atomic_add_ret(rsrc_ctl, head, 1, SCOPE_DEV)
             if const_expr(XQ):
                 nxq = U1 + claim
                 # go2: the claim was on the GEMM2 head already.
@@ -1987,6 +1989,162 @@ def reduce_rows(kc, comb_base):
                 one(t, first + chunk * fx.Int32(R), valid, comb, token_base)
 
 
+def _wave_sum(lane, v):
+    """The fp32 sum of ``v`` over the wave, on every lane, in a fixed order."""
+    for s in (16, 8, 4, 2, 1):
+        far = ds_bpermute(
+            T.i32, (lane ^ fx.Int32(s)) * fx.Int32(4), v.bitcast(fx.Int32)
+        )
+        v = v + fx.Int32(far).bitcast(fx.Float32)
+    return v
+
+
+@device_fn
+def reduce_norm(kc):
+    """The reduce with the layer boundary behind it: y = the routed sum (and
+    the external shared plane), then ``x_out = bf16(y + residual)`` and
+    ``xn_out = bf16((y + residual) * rsqrt(mean((y + residual)^2) + eps) *
+    weight)``, the arithmetic of ops.rmsnorm.rmsnorm2d_fwd_with_add on the
+    bf16 y the plain reduce stores.
+
+    A CTA takes one token at a time; each lane holds every 128th group of 8
+    elements, and the waves add their squares through LDS.
+    """
+    H, K, E = kc.H, kc.K, kc.E
+    lane, tid, wave, bid, tok = kc.lane, kc.tid, kc.wave, kc.bid, kc.tok
+    ar, eps, n_ctas = kc.ar, kc.NEXT_EPS, kc.G
+    stride, sh = int(kc.comb_slot_stride), kc.sh_args
+    comb_base = kc.peer_va(kc.rank, kc.off_comb_inp)
+    peer_close, epr, shared_on = kc.PEER_CLOSE, kc.EPR, kc.RED_SHARED
+    scale = kc.RED_SCALE
+
+    def plane(i, rows):
+        return create_buffer_resource_from_addr(
+            fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, sh[i]))),
+            num_records_bytes=rows * fx.Int32(H * 2),
+        )
+
+    res_in, gain = plane(0, tok), plane(1, fx.Int32(1))
+    x_out, xn_out = plane(2, tok), plane(3, tok)
+    if const_expr(shared_on):
+        shared = plane(8, tok)
+    groups = H // (8 * 128)
+    cols = [(tid + fx.Int32(128 * j)) * fx.Int32(4) for j in range(groups)]
+    gains = [
+        fx.Vector(buffer_load(gain, c, vec_width=4, dtype=T.i32))
+        .bitcast(fx.BFloat16)
+        .to(fx.Float32)
+        for c in cols
+    ]
+    ids = create_buffer_resource_from_addr(
+        kc.addr_ids, num_records_bytes=tok * fx.Int32(K * 4)
+    )
+    use = lane < fx.Int32(K)
+
+    def load(t, live):
+        # A masked lane addresses past its bounded resource: no memory access,
+        # and zeros.
+        expert = fx.Int32(
+            buffer_load(
+                ids, t * fx.Int32(K) + lane, vec_width=1, dtype=T.i32, mask=use & live
+            )
+        )
+        routed = use & live & (expert >= fx.Int32(0)) & (expert < fx.Int32(E))
+        valid = fx.Int32(ballot(T.i32, routed))
+        if const_expr(peer_close == 1):
+            pe = fx.Int32(routed.select(expert, fx.Int32(0))) // fx.Int32(epr)
+            wait_close(kc, pe, routed)
+        comb = create_buffer_resource_from_addr(
+            comb_base + fx.Int64(t) * fx.Int64(K * stride),
+            num_records_bytes=K * stride,
+        )
+        slots = []
+        for k in range_constexpr(K):
+            keep = (valid & fx.Int32(1 << k)) != fx.Int32(0)
+            for j in range_constexpr(groups):
+                slots.append(
+                    buffer_load(
+                        comb,
+                        cols[j] + fx.Int32(k * (stride // 4)),
+                        vec_width=4,
+                        dtype=T.i32,
+                        mask=keep,
+                        cache_modifier=SCOPE_SYS,
+                    )
+                )
+        row = t * fx.Int32(H // 2)
+        old = [
+            buffer_load(res_in, row + c, vec_width=4, dtype=T.i32, mask=live)
+            for c in cols
+        ]
+        extra = []
+        if const_expr(shared_on):
+            extra = [
+                buffer_load(
+                    shared,
+                    row + c,
+                    vec_width=4,
+                    dtype=T.i32,
+                    mask=live,
+                    cache_modifier=SCOPE_DEV,
+                )
+                for c in cols
+            ]
+        return row, slots, old, extra
+
+    def f32(raw):
+        return fx.Vector(raw).bitcast(fx.BFloat16).to(fx.Float32)
+
+    if bid < tok:
+        # The next token's loads are in flight across this one's arithmetic.
+        cur = load(bid, bid < tok)
+        turn = fx.Int32(0)
+        for t in range(bid, tok, n_ctas):
+            t_next = t + fx.Int32(n_ctas)
+            more = t_next < tok
+            nxt = load(fx.Int32(more.select(t_next, t)), more)
+            row, slots, old, extra = cur
+            sums, squares = [], fx.Float32(0.0)
+            for j in range_constexpr(groups):
+                acc = fx.full(8, 0.0, fx.Float32)
+                for k in range_constexpr(K):
+                    acc = acc + f32(slots[k * groups + j])
+                if const_expr(scale != 1.0):
+                    acc = acc * fx.Float32(scale)
+                y = acc.to(fx.BFloat16).to(fx.Float32)
+                if const_expr(shared_on):
+                    y = (y + f32(extra[j])).to(fx.BFloat16).to(fx.Float32)
+                y = y + f32(old[j])
+                buffer_store(y.to(fx.BFloat16).bitcast(fx.Int32), x_out, row + cols[j])
+                for i in range_constexpr(8):
+                    squares = squares + y[i] * y[i]
+                sums.append(y)
+            part = _wave_sum(lane, squares)
+            # Two sets of slots: a wave may store its next token's sum before
+            # a slower one has read this token's.
+            at = ar + turn * fx.Int32(16)
+            if lane == fx.Int32(0):
+                comm_ops.store_i32_lds(
+                    fx.Int64(at + wave * fx.Int32(4)), part.bitcast(fx.Int32)
+                )
+            rocdl.s_wait_dscnt(0)
+            rocdl.s_barrier_signal(-1)
+            rocdl.s_barrier_wait(-1)
+            total = fx.Float32(0.0)
+            for w in range_constexpr(4):
+                total = total + fx.Int32(
+                    comm_ops.load_i32_lds(fx.Int64(at + fx.Int32(4 * w)))
+                ).bitcast(fx.Float32)
+            rcp = fx.math.rsqrt(total / fx.Float32(float(H)) + fx.Float32(eps))
+            for j in range_constexpr(groups):
+                out = sums[j] * rcp * gains[j]
+                buffer_store(
+                    out.to(fx.BFloat16).bitcast(fx.Int32), xn_out, row + cols[j]
+                )
+            turn = turn ^ fx.Int32(1)
+            cur = nxt
+
+
 @device_fn
 def reduce(kc):
     """5. REDUCE: once every peer closed, sum each token's top-k slots."""
@@ -2014,7 +2172,10 @@ def reduce(kc):
             rocdl.s_wait_dscnt(0)
             rocdl.s_barrier_signal(-1)
             rocdl.s_barrier_wait(-1)
-        reduce_rows(kc, peer_va(rank, off_comb_inp))
+        if const_expr(kc.NEXT_EPS is not None):
+            reduce_norm(kc)
+        else:
+            reduce_rows(kc, peer_va(rank, off_comb_inp))
         if const_expr(kc.PEER_CLOSE == 1):  # noqa: SIM102 - preserve DSL staging
             # A rank with zero output, or no token addressed to a slow
             # peer, still joins the reuse fence. Other waves have already
@@ -2035,6 +2196,9 @@ def reduce(kc):
     rocdl.s_wait_dscnt(0)
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
+    if const_expr(kc.NEXT_EPS is not None):
+        reduce_norm(kc)
+        return
     # RED_B64: each token's top-k slots get their own resource from its 64-bit
     # base (past ~14.6 k tokens x top-9 the region outgrows i32 offsets);
     # otherwise one resource and i32 offsets.
