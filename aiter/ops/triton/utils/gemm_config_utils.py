@@ -260,6 +260,52 @@ def compute_splitk_params(config: dict, K: int) -> dict:
     return config
 
 
+def compute_a8wfp4_splitk_params(config: dict, M: int, K: int) -> dict:
+    """Derive the packed FP4 split parameters for both tuning and lookup."""
+    if M <= 128:
+        (
+            config["SPLITK_BLOCK_SIZE"],
+            config["BLOCK_SIZE_K"],
+            config["NUM_KSPLIT"],
+        ) = _get_a8wfp4_splitk(K, config["BLOCK_SIZE_K"], config["NUM_KSPLIT"])
+    else:
+        config["SPLITK_BLOCK_SIZE"] = 2 * K
+    return config
+
+
+def _get_a8wfp4_splitk(K: int, BLOCK_SIZE_K: int, NUM_KSPLIT: int):
+    # heuristics for make "EVEN_K == True" as much as possible
+    NUM_KSPLIT_STEP = 4
+    BLOCK_SIZE_K_STEP = 4
+    SPLITK_BLOCK_SIZE = (
+        triton.cdiv((2 * triton.cdiv(K, NUM_KSPLIT)), BLOCK_SIZE_K) * BLOCK_SIZE_K
+    )
+    while NUM_KSPLIT > 1 and BLOCK_SIZE_K > 16:
+        if (
+            K % (SPLITK_BLOCK_SIZE // 2) == 0
+            and SPLITK_BLOCK_SIZE % BLOCK_SIZE_K == 0
+            and K % (BLOCK_SIZE_K // 2) == 0
+        ):
+            break
+        elif K % (SPLITK_BLOCK_SIZE // 2) != 0 and NUM_KSPLIT > 1:
+            NUM_KSPLIT = NUM_KSPLIT // NUM_KSPLIT_STEP
+        elif SPLITK_BLOCK_SIZE % BLOCK_SIZE_K != 0:
+            if NUM_KSPLIT > 1:
+                NUM_KSPLIT = NUM_KSPLIT // NUM_KSPLIT_STEP
+            elif BLOCK_SIZE_K > 16:
+                BLOCK_SIZE_K = BLOCK_SIZE_K // BLOCK_SIZE_K_STEP
+        elif K % (BLOCK_SIZE_K // 2) != 0 and BLOCK_SIZE_K > 16:
+            BLOCK_SIZE_K = BLOCK_SIZE_K // BLOCK_SIZE_K_STEP
+        else:
+            break
+
+        SPLITK_BLOCK_SIZE = (
+            triton.cdiv((2 * triton.cdiv(K, NUM_KSPLIT)), BLOCK_SIZE_K) * BLOCK_SIZE_K
+        )
+
+    return SPLITK_BLOCK_SIZE, BLOCK_SIZE_K, NUM_KSPLIT
+
+
 def clamp_num_buffers(
     num_buffers: int, k_tiles: int, prefetch_all: bool = False
 ) -> int:

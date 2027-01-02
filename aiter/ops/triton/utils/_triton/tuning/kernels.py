@@ -408,6 +408,7 @@ def gemm_a16w16(shape, backend):
     import torch
 
     from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16 as gemm
+    from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
     from op_tests.triton_tests.gemm.basic.test_gemm_a16w16 import (
         generate_gemm_a16w16_inputs,
     )
@@ -418,8 +419,8 @@ def gemm_a16w16(shape, backend):
     )
 
     def call(config, x, w, bias, y):
-        if backend == "triton":
-            add_splitk_block_size(config, K)
+        if config is not None and backend == "triton":
+            compute_splitk_params(config, K)
         return gemm(
             x, w, bias=bias, dtype=torch.bfloat16, y=y, config=config, backend=backend
         )
@@ -890,6 +891,7 @@ def gemm_a8wfp4(shape, backend):
     import torch
 
     from aiter.ops.triton.gemm.basic.gemm_a8wfp4 import gemm_a8wfp4 as gemm
+    from aiter.ops.triton.utils.gemm_config_utils import compute_a8wfp4_splitk_params
     from aiter.ops.triton.utils.types import get_fp8_dtypes
     from op_tests.triton_tests.gemm.basic.test_gemm_a8wfp4 import (
         generate_gemm_a8wfp4_inputs,
@@ -902,7 +904,8 @@ def gemm_a8wfp4(shape, backend):
     )
 
     def call(config, x, w, x_scales, w_scales, y):
-        add_splitk_block_size(config, K)
+        if config is not None:
+            compute_a8wfp4_splitk_params(config, M, K)
         return gemm(x, w, y, x_scales, w_scales, dtype=torch.float16, config=config)
 
     return call, (x, w, x_scales, w_scales, y), None
