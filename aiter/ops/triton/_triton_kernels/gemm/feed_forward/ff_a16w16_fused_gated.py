@@ -8,8 +8,9 @@ from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
     remap_xcd,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
-from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config, has_gemm_config
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 
 _ff_a16w16_fused_gated_repr = make_kernel_repr(
     "_ff_a16w16_fused_gated",
@@ -221,7 +222,5 @@ def _get_config(
     N: int,
     K: int,
 ):
-    family = "FF-A16W16-fused-gated"
-    if not has_gemm_config(family):
-        family = "FF-A16W16-fused"
+    family = "FF-A16W16-fused-gated" if get_arch() == "gfx1100" else "FF-A16W16-fused"
     return get_gemm_config(family, M, N, K, bounds=(4, 8, 64, 256, 512, 1024, 4096))
