@@ -7,10 +7,11 @@ The compact-plan alignment lookup and fused_moe both ask
 win only when that flag is set. A lookup that leaves it false stays on the
 generic row, and the plan alignment would disagree with the fused GEMM.
 
-Requires torch (importing aiter pulls it in). No GPU: ``GPU_ARCHS`` and
-``CU_NUM`` stand in for the device.
+Requires torch (importing aiter pulls it in) and a gfx1250 GPU: the lookup
+keys on the live arch (``get_gfx_runtime``), which ``GPU_ARCHS`` does not
+override. ``CU_NUM`` stands in for the CU count.
 
-Run:
+Run, on a gfx1250 GPU host:
     GPU_ARCHS=gfx1250 CU_NUM=256 python3 -m unittest \
         op_tests.tuning_tests.test_grouped_ep_fused_lookup -v
 """
@@ -172,6 +173,9 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
             "q_dtype_w": str(dtypes.fp4x2),
             "q_type": "QuantType.per_1x32",
             "ep_fused": "",
+            # A row names its tile: one with a blank tile_m is no row
+            # (tests/test_mega_moe_gfx1250_recipe.py).
+            "tile_m": "64",
             "us": "0",
         }
         row.update(overrides)

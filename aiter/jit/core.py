@@ -1005,6 +1005,9 @@ class AITER_CONFIG:
                     elif merge_name == "tuned_grouped_fmoe":
                         # Grouped-MoE readers treat a blank cell as "use the
                         # default"; "0" would override defaults that are not 0.
+                        # Except tile_m: a row with a blank tile_m is not used
+                        # at all (_find_grouped_config misses on it), so a table
+                        # without a tile_m column adds no row the lookup applies.
                         df[c] = ""
                     else:
                         df[c] = str(_FILL_DEFAULTS.get(c, 0))
