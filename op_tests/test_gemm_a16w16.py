@@ -5,6 +5,7 @@ import argparse
 import os
 import random
 from functools import lru_cache
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -438,6 +439,24 @@ def test_skinny_gemm():
     return df
 
 
+def test_skinny_small_m(m=4, n=4096, k=2048):
+    """Skinny solution 3 runs on its gfx942 shape and matches an FP32 reference."""
+    if (get_gfx(), get_cu_num()) != ("gfx942", 304):
+        aiter.logger.info("skinny solution 3: skipped, tuned for gfx942 with 304 CUs")
+        return []
+    x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
+    w = torch.randn(n, k, dtype=dtypes.bf16, device="cuda")
+    kernel = aiter.skinny_small_m_bf16
+    with mock.patch.object(aiter, "skinny_small_m_bf16", side_effect=kernel) as launch:
+        out = tgemm.mm(x, w, otype=dtypes.bf16)
+    assert launch.call_count == 1, f"solution 3 ran {launch.call_count} times"
+    ref = F.linear(x.float(), w.float()).to(dtypes.bf16)
+    case = f"skinny solution 3 {(m, n, k)}"
+    err = checkAllclose(ref, out, msg=f"{case} vs FP32: ")
+    assert err == 0, f"{case}: {err:.2%} of the output is off the FP32 reference"
+    return [{"case": case, "err vs FP32": err}]
+
+
 def check_graph(dtype, m, n, k, otype):
     """Capture the asm split-K GEMM in a HIP graph, replay it, compare against eager.
 
@@ -831,11 +850,20 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
-    default=["normal", "asm_4g"],
+    choices=[
+        "normal",
+        "skinny",
+        "skinny_small_m",
+        "out",
+        "empty",
+        "compile",
+        "asm_4g",
+    ],
+    default=["normal", "skinny_small_m", "asm_4g"],
     help="""Select test to run.
-    e.g.: -t normal asm_4g    # default
+    e.g.: -t normal skinny_small_m asm_4g    # default
           or -t skinny
+          or -t skinny_small_m    # gfx942: skinny solution 3 against FP32
           or -t out    # tgemm.mm(out=) on every backend
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
@@ -926,6 +954,8 @@ for test in args.test:
     elif test == "skinny":
         ret = test_skinny_gemm()
         df += ret
+    elif test == "skinny_small_m":
+        df += test_skinny_small_m()
     elif test == "out":
         df += test_gemm_out()
     elif test == "empty":
