@@ -955,11 +955,21 @@ def _get_config(
     config = load_config_json(f"{cfg_dir}/{cfg_file}")
     fwd_cfg = config["fwd"]
     has_dropout_or_fp32 = enable_dropout or dtype == torch.float32
+    # fp32 inputs can have their own values: "fp32" without dropout, "fp32_dropout"
+    # with it ("pe_fp32", "pe_fp32_dropout" with a pe head). A config without the key
+    # keeps them on the value shared with bf16 / fp16 dropout.
+    fp32_key = None
+    if dtype == torch.float32:
+        fp32_key = "fp32_dropout" if enable_dropout else "fp32"
     # TODO: pe + dropout is not tuned on every arch.
-    if has_pe and has_dropout_or_fp32 and "pe_dropout_or_fp32" in fwd_cfg:
+    if has_pe and fp32_key and f"pe_{fp32_key}" in fwd_cfg:
+        return fwd_cfg[f"pe_{fp32_key}"]
+    elif has_pe and has_dropout_or_fp32 and "pe_dropout_or_fp32" in fwd_cfg:
         return fwd_cfg["pe_dropout_or_fp32"]
     elif has_pe and "pe" in fwd_cfg:
         return fwd_cfg["pe"]
+    elif fp32_key in fwd_cfg:
+        return fwd_cfg[fp32_key]
     elif enable_dropout or dtype == torch.float32:
         return fwd_cfg["dropout_or_fp32"]
     elif (
@@ -973,6 +983,19 @@ def _get_config(
         # pathology on this backend (e.g. ~3x slower at d64). Using num_stages=3
         # recovers performance and is numerically verified for these dims, but
         # regresses d128 and miscompiles d<=16, so only 16 < d <= 64 uses this path.
+        large = fwd_cfg.get("small_head_large_grid")
+        if (
+            large is not None
+            and head_dim_v == 64
+            and dtype in (torch.float16, torch.bfloat16)
+            and not causal
+            and max_seqlen_q is not None
+            and max_seqlen_q == max_seqlen_k
+            and large["min_seqlen"] <= max_seqlen_q <= large["max_seqlen"]
+            and batch_heads is not None
+            and batch_heads >= large["min_batch_heads"]
+        ):
+            return large["config"]
         return fwd_cfg["small_head"]
     elif (
         head_dim_v is not None
