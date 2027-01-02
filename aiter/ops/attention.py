@@ -45,6 +45,22 @@ MD_NAME = "module_attention"
 _PA_FWD_ASM_SUPPORTED_ARCHS = ("gfx942", "gfx950")
 
 
+@compile_ops("module_mla_decode_a16w8_qh16_gfx942", ffi_type="ctypes")
+def mla_decode_a16w8_qh16_gfx942_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    kv_indices: torch.Tensor,
+    work_indptr: torch.Tensor,
+    work_info_set: torch.Tensor,
+    softmax_scale: float,
+    logits: torch.Tensor,
+    attn_lse: torch.Tensor,
+    out: torch.Tensor,
+    kv_scale: torch.Tensor,
+) -> None:
+    """gfx942 MLA decode stage 1: q [total_q, 16, 576] bf16, kv [pages, 1, 1, 576] fp8, out bf16."""
+
+
 @_functools.cache
 def pa_fwd_asm_supports_arch() -> bool:
     """Whether the paged-attention ASM backend supports the current GPU."""

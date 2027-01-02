@@ -3,7 +3,10 @@
 Frameworks call `aiter.mla.mla_decode_fwd` and select the KV byte layout with
 `kv_layout`. Each layout keeps its own native launcher in `module_mla_asm`:
 `token_major` uses the existing `mla_decode_stage1_asm_fwd` dispatch and
-`kv_shuffled` uses `mla_ps64_qh128_fp8_asm_fwd`.
+`kv_shuffled` uses `mla_ps64_qh128_fp8_asm_fwd`. On gfx942, persistent
+`token_major` decode with BF16 Q, FP8 KV, 16 heads (after folding), one query per
+sequence and page size 1 uses `mla_decode_a16w8_qh16_gfx942_fwd` instead;
+`AITER_MLA_DECODE_GFX942_HIP=0` keeps it on `mla_decode_stage1_asm_fwd`.
 
 | `kv_layout` | Query heads / queries per sequence | KV storage | Metadata | Scheduling |
 | --- | --- | --- | --- | --- |
@@ -77,7 +80,7 @@ GPU scales must be finite.
 The two layouts take disjoint metadata (page-level CSR plus split workspaces
 versus dense `seq_lens`/`page_table`), so each keeps a launcher whose signature
 holds only its own arguments. `mla_decode_fwd` validates and routes in Python;
-the `token_major` path is unchanged. `mla_ps64_qh128_fp8_asm_fwd` launches the
+the `token_major` path on gfx1250 is unchanged. `mla_ps64_qh128_fp8_asm_fwd` launches the
 shuffled 88-byte ABI and does not allocate workspaces or convert metadata.
 
 `mla_decode_fwd_qh128_asm` remains available for callers with preallocated

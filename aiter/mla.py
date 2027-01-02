@@ -14,7 +14,7 @@ import triton.language as tl
 
 import aiter
 from aiter import dtypes
-from aiter.jit.core import is_experimental_enabled
+from aiter.jit.core import env_flag_atoi, is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.asm.asm_utils import get_gfx_from_device
@@ -723,6 +723,39 @@ def _fold_seqlen_indptr(indptr, fold_factor, *, total_q=None):
     cumsum = torch.cumsum(folded_lens, dim=0).to(indptr.dtype)
     out = torch.nn.functional.pad(cumsum, (1, 0), value=0)
     return out
+
+
+def _use_mla_decode_a16w8_qh16_gfx942(
+    q,
+    kv_buffer,
+    o,
+    nhead_kv,
+    page_size,
+    kv_scale,
+    cp_world_size,
+):
+    """gfx942 bf16-Q / fp8-KV 16-head qlen-1 decode: the HIP stage 1, bit-identical to
+    the asm one. AITER_MLA_DECODE_GFX942_HIP=0 keeps the asm kernel."""
+    return (
+        env_flag_atoi("AITER_MLA_DECODE_GFX942_HIP", "1")
+        and get_gfx_runtime() == "gfx942"
+        and q.dtype == dtypes.bf16
+        and o.dtype == dtypes.bf16
+        and nhead_kv == 1
+        and page_size == 1
+        and isinstance(kv_scale, torch.Tensor)
+        and kv_scale.dtype == torch.float32
+        and kv_scale.is_cuda
+        and cp_world_size <= 1
+        and q.shape == (o.shape[0], 16, 576)
+        and o.shape[-1] == 512
+        and kv_buffer.shape[-1] == 576
+        and kv_buffer.numel() == kv_buffer.shape[0] * 576
+        and q.is_contiguous()
+        and kv_buffer.is_contiguous()
+        and kv_buffer.numel() <= (1 << 32)
+        and o.is_contiguous()
+    )
 
 
 def _use_persistent_mla_decode(bs, nhead, max_seqlen_q, q_dtype, kv_dtype):
@@ -1917,6 +1950,38 @@ def _mla_decode_fwd_native(
                 logits,
                 attn_lse,
                 o,
+            )
+        elif (
+            kv_buffer.dtype == dtypes.fp8
+            and nhead == 16
+            and max_seqlen_q == 1
+            and work_indptr is not None
+            and work_info_set is not None
+            and kv_indices.dtype == torch.int32
+            and num_kv_splits_indptr is None
+            and final_lse is None
+            and g_kv_indptr is None
+            and _use_mla_decode_a16w8_qh16_gfx942(
+                q,
+                kv_buffer,
+                o,
+                nhead_kv,
+                page_size,
+                kv_scale,
+                cp_world_size,
+            )
+        ):
+            aiter.mla_decode_a16w8_qh16_gfx942_fwd(
+                q,
+                kv_buffer,
+                kv_indices,
+                work_indptr,
+                work_info_set,
+                sm_scale,
+                logits,
+                attn_lse,
+                o,
+                kv_scale,
             )
         else:
             require_gfx1250_asm("mla_decode_stage1_asm_fwd")
