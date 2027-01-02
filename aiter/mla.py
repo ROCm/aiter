@@ -1499,6 +1499,40 @@ def _mla_decode_fwd_native(
             num_kv_splits, num_kv_splits_indptr = get_meta_param(
                 num_kv_splits, bs, total_kv, nhead, max_seqlen_q, q.dtype
             )
+        # With one KV split these gfx950 stage-1 kernels write the final output
+        # directly and no LSE, so the returned LSE would be uninitialized memory.
+        # Two splits run the stage-2 merge, which writes the same output and the LSE.
+        split_for_lse = (
+            return_lse
+            and num_kv_splits == 1
+            and not kv_shuffled_flag
+            and get_gfx_runtime() == "gfx950"
+            and q.dtype == kv_buffer.dtype
+            and (
+                (
+                    q.dtype == dtypes.bf16
+                    and (
+                        (nhead == 8 and max_seqlen_q == 2)
+                        or (nhead == 16 and max_seqlen_q in (2, 3, 4))
+                        or nhead == 64
+                        or (nhead == 128 and causal and max_seqlen_q > 1)
+                    )
+                )
+                or (
+                    q.dtype == dtypes.fp8
+                    and (
+                        nhead in (8, 128)
+                        or (nhead == 16 and (causal or max_seqlen_q <= 2))
+                    )
+                )
+            )
+        )
+        if split_for_lse:
+            num_kv_splits = 2
+            num_kv_splits_indptr = torch.arange(
+                0, (bs + 1) * num_kv_splits, num_kv_splits,
+                dtype=torch.int32, device=device,
+            )  # fmt: skip
         mgc = (
             64
             if nhead in [8, 16]
@@ -1737,7 +1771,12 @@ def _mla_decode_fwd_native(
             mgc=mgc,
             CAUSAL_PER_QUERY=bool(
                 causal
-                and (kv_shuffled_flag or masked_qh128_bf16 or gfx950_fp8_gqa16_qlen4)
+                and (
+                    kv_shuffled_flag
+                    or masked_qh128_bf16
+                    or gfx950_fp8_gqa16_qlen4
+                    or (split_for_lse and max_seqlen_q > 1)
+                )
             ),
             # One (token, head) per CTA, no cross-lane reduction: the merge is
             # memory-latency bound, so max occupancy (num_warps=1) beats wider
