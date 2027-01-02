@@ -163,6 +163,50 @@ __device__ inline void subtract_k_mean(floatxvec_t& af,
         af[i] -= mrow[i];
 }
 
+template <int vec_size>
+__device__ __forceinline__ void hadamard_rotate_hd128_in_place(
+    opus::vector_t<float, vec_size>& af, const int32_t tid)
+{
+    constexpr int intra_thread_loop = __builtin_ctz(vec_size);
+    opus::static_for<intra_thread_loop>([&](auto i) {
+        constexpr int h = 1 << i.value;
+        opus::static_for<vec_size / 2>([&](auto j) {
+            constexpr int group  = j.value / h;
+            constexpr int offset = j.value % h;
+            constexpr int i0     = group * (2 * h) + offset;
+            constexpr int i1     = i0 + h;
+            float x0             = af[i0];
+            float x1             = af[i1];
+            af[i0]               = x0 + x1;
+            af[i1]               = x0 - x1;
+        });
+    });
+
+    constexpr int inter_thread_loop = __builtin_ctz(kHeadDim) - intra_thread_loop;
+    opus::static_for<inter_thread_loop>([&](auto i) {
+        constexpr int group_size = 2 << i.value;
+        opus::static_for<vec_size>([&](auto j) {
+            float x = swap_thread_data<group_size>(af[j.value]);
+            af[j.value] =
+                tid % group_size < group_size / 2 ? af[j.value] + x : x - af[j.value];
+        });
+    });
+}
+
+__device__ __forceinline__ void zero_trailing_slack(uint8_t* __restrict__ ptr,
+                                                    const int64_t offset,
+                                                    const int64_t slack_bytes)
+{
+    if(slack_bytes <= 0)
+        return;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for(int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < slack_bytes;
+        i += stride)
+    {
+        ptr[offset + i] = 0;
+    }
+}
+
 template <typename DTYPE_I, int vec_size = 16>
 __global__ void hadamard_rotate_activation_hd128_kernel(DTYPE_I* __restrict__ out,
                                                          DTYPE_I const* __restrict__ input,
@@ -198,30 +242,7 @@ __global__ void hadamard_rotate_activation_hd128_kernel(DTYPE_I* __restrict__ ou
     // K-smoothing: remove the per-(batch, head, channel) token mean before rotating.
     subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, seq_heads, m);
 
-    constexpr int intra_thread_loop = __builtin_ctz(vec_size);
-    opus::static_for<intra_thread_loop>([&](auto i) {
-        constexpr int h = 1 << i.value;
-        opus::static_for<vec_size / 2>([&](auto j) {
-            constexpr int group  = j.value / h;
-            constexpr int offset = j.value % h;
-            constexpr int i0     = group * (2 * h) + offset;
-            constexpr int i1     = i0 + h;
-            float x0             = af[i0];
-            float x1             = af[i1];
-            af[i0]               = x0 + x1;
-            af[i1]               = x0 - x1;
-        });
-    });
-
-    constexpr int inter_thread_loop = __builtin_ctz(dim) - intra_thread_loop;
-    opus::static_for<inter_thread_loop>([&](auto i) {
-        constexpr int group_size = 2 << i.value;
-        opus::static_for<vec_size>([&](auto j) {
-            float x = swap_thread_data<group_size>(af[j.value]);
-            af[j.value] = threadIdx.x % group_size < group_size / 2 ? af[j.value] + x
-                                                                    : x - af[j.value];
-        });
-    });
+    hadamard_rotate_hd128_in_place<vec_size>(af, threadIdx.x);
 
     if(row < m)
     {
@@ -252,6 +273,29 @@ __global__ void hadamard_rotate_activation_hd128_kernel(DTYPE_I* __restrict__ ou
     }
 }
 
+// Byte offsets of an hd256 MXFP8 K record: `channel` is the logical head's, `token` the sequence's.
+__device__ __forceinline__ int64_t mxfp8_hd256_k_record(const int64_t batch,
+                                                        const int32_t half_head,
+                                                        const int32_t half_heads,
+                                                        const int32_t tiles,
+                                                        const int32_t token)
+{
+    return ((batch * (half_heads / 2) + half_head / 2) * tiles + token / kMxfp8Hd256KTileTokens) *
+           kMxfp8Hd256KTileBytes;
+}
+
+__device__ __forceinline__ int32_t mxfp8_hd256_k_data(const int32_t channel, const int32_t token)
+{
+    const int32_t subtile = (token % kMxfp8Hd256KTileTokens) / 32;
+    return (channel % 64) / 32 * kMxfp8Hd256C1Offset + ((channel / 64) * 2 + subtile) * 1024 +
+           ((channel % 32) / 16 * 32 + token % 32) * 16;
+}
+
+__device__ __forceinline__ int32_t mxfp8_hd256_k_tail(const int32_t token)
+{
+    return kMxfp8Hd256ScaleTail + (token % 32) * 16 + (token % kMxfp8Hd256KTileTokens) / 32 * 8;
+}
+
 template <typename DTYPE_I, int vec_size = 16, bool Hd256Records = false>
 __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
     opus::fp8_t* __restrict__ out,
@@ -265,7 +309,8 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
     const int32_t seq_heads       = 0,
     const int32_t sequence        = 0,
     const int32_t half_heads      = 0,
-    const int32_t tiles           = 0)
+    const int32_t tiles           = 0,
+    const int64_t scale_slack     = 0)
 {
     constexpr int dim         = 128;
     constexpr int warp_size   = opus::get_warp_size();
@@ -291,30 +336,7 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
 
     subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, seq_heads, m);
 
-    constexpr int intra_thread_loop = __builtin_ctz(vec_size);
-    opus::static_for<intra_thread_loop>([&](auto i) {
-        constexpr int h = 1 << i.value;
-        opus::static_for<vec_size / 2>([&](auto j) {
-            constexpr int group  = j.value / h;
-            constexpr int offset = j.value % h;
-            constexpr int i0     = group * (2 * h) + offset;
-            constexpr int i1     = i0 + h;
-            float x0             = af[i0];
-            float x1             = af[i1];
-            af[i0]               = x0 + x1;
-            af[i1]               = x0 - x1;
-        });
-    });
-
-    constexpr int inter_thread_loop = __builtin_ctz(dim) - intra_thread_loop;
-    opus::static_for<inter_thread_loop>([&](auto i) {
-        constexpr int group_size = 2 << i.value;
-        opus::static_for<vec_size>([&](auto j) {
-            float x = swap_thread_data<group_size>(af[j.value]);
-            af[j.value] = threadIdx.x % group_size < group_size / 2 ? af[j.value] + x
-                                                                    : x - af[j.value];
-        });
-    });
+    hadamard_rotate_hd128_in_place<vec_size>(af, threadIdx.x);
 
     float abs_max = 0.0f;
 #pragma unroll
@@ -349,20 +371,15 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
             const int32_t token     = (row / half_heads) % sequence;
             const int64_t batch     = row / (static_cast<int64_t>(half_heads) * sequence);
             const int32_t channel   = (half_head % 2) * dim + lane * vec_size;
-            const int32_t subtile   = (token % kMxfp8Hd256KTileTokens) / 32;
-            uint8_t* record         = reinterpret_cast<uint8_t*>(out) +
-                                      ((batch * (half_heads / 2) + half_head / 2) * tiles +
-                                       token / kMxfp8Hd256KTileTokens) *
-                                          kMxfp8Hd256KTileBytes;
-            const int32_t data      = (channel % 64) / 32 * kMxfp8Hd256C1Offset +
-                                      ((channel / 64) * 2 + subtile) * 1024 +
-                                      ((channel % 32) / 16 * 32 + token % 32) * 16;
-            *reinterpret_cast<fp8xvec_t*>(record + data) = packed;
+            uint8_t* record =
+                reinterpret_cast<uint8_t*>(out) +
+                mxfp8_hd256_k_record(batch, half_head, half_heads, tiles, token);
+            *reinterpret_cast<fp8xvec_t*>(record + mxfp8_hd256_k_data(channel, token)) = packed;
             if((lane & 1) == 0)
             {
                 const int32_t block = channel / 32;
-                uint8_t* tail = record + kMxfp8Hd256ScaleTail + (token % 32) * 16 + subtile * 8;
-                tail[block]   = scale_exp;
+                uint8_t* tail       = record + mxfp8_hd256_k_tail(token);
+                tail[block]         = scale_exp;
                 // Region 1 is shifted one block for lanes 32-63; its bytes 3 and 7 go unread.
                 if(block % 4 != 0)
                     tail[512 + block - 1] = scale_exp;
@@ -378,9 +395,75 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
         if((lane & 1) == 0)
             scale[static_cast<int64_t>(row) * 4 + lane / 2] = scale_exp;
     }
+
+    if constexpr(Hd256Records)
+    {
+        const int32_t pad_tokens = tiles * kMxfp8Hd256KTileTokens - sequence;
+        if(pad_tokens > 0)
+        {
+            const int64_t batches   = m / (static_cast<int64_t>(sequence) * half_heads);
+            const int64_t pad_slots = batches * half_heads * pad_tokens * (dim / vec_size);
+            const int64_t step      = static_cast<int64_t>(gridDim.x) * blockDim.x;
+            const fp8xvec_t zero_vec{};
+            for(int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                idx < pad_slots;
+                idx += step)
+            {
+                const int32_t p_lane      = idx % (dim / vec_size);
+                const int64_t pad_row     = idx / (dim / vec_size);
+                const int32_t p_half_head = pad_row % half_heads;
+                const int64_t t_flat      = pad_row / half_heads;
+                const int32_t p_token     = sequence + static_cast<int32_t>(t_flat % pad_tokens);
+                const int64_t p_batch     = t_flat / pad_tokens;
+                const int32_t p_channel   = (p_half_head % 2) * dim + p_lane * vec_size;
+                uint8_t* p_record =
+                    reinterpret_cast<uint8_t*>(out) +
+                    mxfp8_hd256_k_record(p_batch, p_half_head, half_heads, tiles, p_token);
+                *reinterpret_cast<fp8xvec_t*>(p_record + mxfp8_hd256_k_data(p_channel, p_token)) =
+                    zero_vec;
+                if((p_lane & 1) == 0)
+                {
+                    const int32_t p_block = p_channel / 32;
+                    uint8_t* p_tail       = p_record + mxfp8_hd256_k_tail(p_token);
+                    p_tail[p_block]       = 0;
+                    p_tail[512 + p_block] = 0;
+                }
+            }
+        }
+    }
+    else
+    {
+        zero_trailing_slack(scale, static_cast<int64_t>(m) * 4, scale_slack);
+    }
 }
 
-template <typename DTYPE_I, int vec_size = 16, bool KCoalesced = false>
+__device__ __forceinline__ void mxfp6_k_zero_pad_group(uint8_t* __restrict__ out,
+                                                       const int32_t batch,
+                                                       const int32_t head,
+                                                       const int32_t heads,
+                                                       const int32_t tiles,
+                                                       const int32_t pad_token,
+                                                       const int32_t group,
+                                                       const int32_t head_split)
+{
+    using uint4_t = uint32_t __attribute__((ext_vector_type(4)));
+    using uint2_t = uint32_t __attribute__((ext_vector_type(2)));
+    const uint4_t zero4{};
+    const uint2_t zero2{};
+    const int64_t pad_base = mxfp6_k_record(batch, head, heads, tiles, pad_token, head_split);
+    *reinterpret_cast<uint4_t*>(out + pad_base +
+                                mxfp6_k_data(head, pad_token, group, false, head_split)) = zero4;
+    *reinterpret_cast<uint2_t*>(out + pad_base +
+                                mxfp6_k_data(head, pad_token, group, true, head_split))  = zero2;
+    out[pad_base + mxfp6_k_tail(head, pad_token, 0, group, head_split)]                  = 0;
+    if(group > 0)
+        out[pad_base + mxfp6_k_tail(head, pad_token, 1, group - 1, head_split)] = 0;
+    else
+        out[mxfp6_k_record(batch, head, heads, tiles, pad_token - 1, head_split) +
+            mxfp6_k_tail(head, pad_token - 1, 1, 3, head_split)] = 0;
+}
+
+template <typename DTYPE_I, int vec_size = 16>
 __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
     uint8_t* __restrict__ out,
     uint8_t* __restrict__ scale,
@@ -388,11 +471,7 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
     const int32_t m,
     const int32_t stride,
     const float multiplier,
-    const int32_t sequence = 0,
-    const int32_t heads    = 0,
-    const int32_t tiles    = 0,
-    float const* __restrict__ mean = nullptr,
-    const int32_t head_split       = 1)
+    const int64_t scale_slack)
 {
     constexpr int dim         = 128;
     constexpr int warp_size   = opus::get_warp_size();
@@ -416,32 +495,7 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
     for(int i = 0; i < vec_size; i++)
         af[i] = static_cast<float>(a[i]);
 
-    subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, sequence * heads, m);
-
-    constexpr int intra_thread_loop = __builtin_ctz(vec_size);
-    opus::static_for<intra_thread_loop>([&](auto i) {
-        constexpr int h = 1 << i.value;
-        opus::static_for<vec_size / 2>([&](auto j) {
-            constexpr int group  = j.value / h;
-            constexpr int offset = j.value % h;
-            constexpr int i0     = group * (2 * h) + offset;
-            constexpr int i1     = i0 + h;
-            float x0             = af[i0];
-            float x1             = af[i1];
-            af[i0]               = x0 + x1;
-            af[i1]               = x0 - x1;
-        });
-    });
-
-    constexpr int inter_thread_loop = __builtin_ctz(dim) - intra_thread_loop;
-    opus::static_for<inter_thread_loop>([&](auto i) {
-        constexpr int group_size = 2 << i.value;
-        opus::static_for<vec_size>([&](auto j) {
-            float x = swap_thread_data<group_size>(af[j.value]);
-            af[j.value] = threadIdx.x % group_size < group_size / 2 ? af[j.value] + x
-                                                                    : x - af[j.value];
-        });
-    });
+    hadamard_rotate_hd128_in_place<vec_size>(af, threadIdx.x);
 
     float abs_max = 0.0f;
 #pragma unroll
@@ -479,68 +533,147 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
         packed_t packed{};
 #endif
         const int32_t group = lane / 2;
-        if constexpr(KCoalesced)
+        *reinterpret_cast<packed_t*>(out + static_cast<int64_t>(row) * 96 + group * 24) = packed;
+        scale[static_cast<int64_t>(row) * 4 + group]                                    = scale_exp;
+    }
+    zero_trailing_slack(scale, static_cast<int64_t>(m) * 4, scale_slack);
+}
+
+// Each block packs 32 consecutive tokens of one (batch, head), so its stores coalesce.
+template <typename DTYPE_I, int vec_size = 16>
+__global__ __launch_bounds__(256) void hadamard_rotate_activation_mxfp6_quant_k_kernel(
+    uint8_t* __restrict__ out,
+    uint8_t* __restrict__ scale,
+    DTYPE_I const* __restrict__ input,
+    const float multiplier,
+    const int32_t sequence,
+    const int32_t heads,
+    const int32_t tiles,
+    const int32_t token_blocks,
+    float const* __restrict__ mean,
+    const int32_t head_split,
+    const int64_t out_payload,
+    const int64_t out_slack)
+{
+    constexpr int dim         = kHeadDim;
+    constexpr int wave_size   = 64;
+    constexpr int m_block     = vec_size * wave_size / dim; // 8 tokens per wave
+    constexpr float dim_rsqrt = 0.08838834764831845f;
+    using floatxvec_t         = opus::vector_t<float, vec_size>;
+    using packed_t            = uint32_t __attribute__((ext_vector_type(6)));
+    using uint4_t             = uint32_t __attribute__((ext_vector_type(4)));
+    using uint2_t             = uint32_t __attribute__((ext_vector_type(2)));
+
+    const int32_t bh_idx     = blockIdx.x / token_blocks;
+    const int32_t token_blk  = blockIdx.x % token_blocks;
+    const int32_t batch      = bh_idx / heads;
+    const int32_t head       = bh_idx % heads;
+    const int32_t wave       = threadIdx.x / wave_size;
+    const int32_t tid        = threadIdx.x % wave_size;
+    const int32_t token_base = token_blk * (4 * m_block) + wave * m_block;
+
+    if(token_base < sequence)
+    {
+        const int32_t sub         = tid / (dim / vec_size);
+        const int32_t lane        = tid % (dim / vec_size);
+        const int32_t m_oob       = sequence - token_base < m_block ? sequence - token_base : m_block;
+        const int64_t row_base    = (static_cast<int64_t>(batch) * sequence + token_base) * heads + head;
+        const int32_t load_offset = sub * heads * dim + lane * vec_size;
+        const int64_t extent =
+            (static_cast<int64_t>(m_oob - 1) * heads + 1) * dim * static_cast<int64_t>(sizeof(DTYPE_I));
+        auto g_a = opus::make_gmem<DTYPE_I>(input + row_base * dim, static_cast<int32_t>(extent));
+        auto a   = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+
+        floatxvec_t af;
+#pragma unroll
+        for(int i = 0; i < vec_size; i++)
+            af[i] = static_cast<float>(a[i]);
+
+        const bool valid = sub < m_oob;
+        if(mean != nullptr && valid)
         {
-            using uint4_t = uint32_t __attribute__((ext_vector_type(4)));
-            using uint2_t = uint32_t __attribute__((ext_vector_type(2)));
-            const int32_t head       = row % heads;
-            const int32_t token_flat = row / heads;
-            const int32_t token      = token_flat % sequence;
-            const int32_t batch      = token_flat / sequence;
-            auto record = [&](int32_t t) {
-                return mxfp6_k_record(batch, head, heads, tiles, t, head_split);
-            };
-            const int64_t base = record(token);
-            const int64_t c0   = base + mxfp6_k_data(head, token, group, false, head_split);
-            const int64_t c1   = base + mxfp6_k_data(head, token, group, true, head_split);
+            float const* mh = mean + static_cast<int64_t>(bh_idx) * dim + lane * vec_size;
+#pragma unroll
+            for(int i = 0; i < vec_size; i++)
+                af[i] -= mh[i];
+        }
+
+        hadamard_rotate_hd128_in_place<vec_size>(af, tid);
+
+        float abs_max = 0.0f;
+#pragma unroll
+        for(int i = 0; i < vec_size; i++)
+        {
+            af[i]   = static_cast<float>(static_cast<DTYPE_I>(af[i] * dim_rsqrt * multiplier));
+            abs_max = fmaxf(abs_max, fabsf(af[i]));
+        }
+        auto max_op                 = [](float a, float b) { return fmaxf(a, b); };
+        abs_max                     = multithread_reduce(abs_max, max_op, 2);
+        const uint32_t abs_max_bits = __builtin_bit_cast(uint32_t, abs_max);
+        const uint32_t abs_max_exp  = (abs_max_bits >> 23) & 0xFF;
+        const uint32_t scale_exp    = abs_max == 0.0f ? 127u : abs_max_exp - 2u;
+        const float mx_scale        = __builtin_bit_cast(float, scale_exp << 23);
+
+        floatxvec_t peer;
+#pragma unroll
+        for(int i = 0; i < vec_size; i++)
+            peer[i] = swap_thread_data<2>(af[i]);
+
+        if((lane & 1) == 0 && valid)
+        {
+            using float16_t = float __attribute__((ext_vector_type(16)));
+            float16_t lo;
+            float16_t hi;
+#pragma unroll
+            for(int i = 0; i < vec_size; i++)
+            {
+                lo[i] = af[i];
+                hi[i] = peer[i];
+            }
+#if defined(__gfx950__)
+            packed_t packed = cvt_scalef32_2xpk16_fp6(lo, hi, mx_scale);
+#else
+            packed_t packed{};
+#endif
+            const int32_t token = token_base + sub;
+            const int64_t row   = row_base + static_cast<int64_t>(sub) * heads;
+            const int32_t group = lane / 2;
+            const int64_t base  = mxfp6_k_record(batch, head, heads, tiles, token, head_split);
+            const int64_t c0    = base + mxfp6_k_data(head, token, group, false, head_split);
+            const int64_t c1    = base + mxfp6_k_data(head, token, group, true, head_split);
             *reinterpret_cast<uint4_t*>(out + c0) = *reinterpret_cast<uint4_t*>(&packed);
             *reinterpret_cast<uint2_t*>(out + c1) =
                 *reinterpret_cast<uint2_t*>(reinterpret_cast<uint8_t*>(&packed) + 16);
 
-            const uint8_t stored_scale = scale_exp;
-            scale[static_cast<int64_t>(row) * 4 + group] = stored_scale;
+            const uint8_t stored_scale          = scale_exp;
+            scale[row * 4 + group]              = stored_scale;
             out[base + mxfp6_k_tail(head, token, 0, group, head_split)] = stored_scale;
-            // Tail B is shifted by one scale byte so MFMA op_sel needs no runtime shuffle.
             if(group > 0)
                 out[base + mxfp6_k_tail(head, token, 1, group - 1, head_split)] = stored_scale;
             else if(token > 0)
-                out[record(token - 1) + mxfp6_k_tail(head, token - 1, 1, 3, head_split)] =
-                    stored_scale;
-            if(token == sequence - 1)
-            {
-                const uint4_t zero4{};
-                const uint2_t zero2{};
-                for(int32_t pad_token = sequence; pad_token < tiles * 128; pad_token++)
-                {
-                    const int64_t pad_base = record(pad_token);
-                    *reinterpret_cast<uint4_t*>(
-                        out + pad_base + mxfp6_k_data(head, pad_token, group, false, head_split)) =
-                        zero4;
-                    *reinterpret_cast<uint2_t*>(
-                        out + pad_base + mxfp6_k_data(head, pad_token, group, true, head_split)) =
-                        zero2;
-                    out[pad_base + mxfp6_k_tail(head, pad_token, 0, group, head_split)] = 0;
-                    if(group > 0)
-                        out[pad_base + mxfp6_k_tail(head, pad_token, 1, group - 1, head_split)] =
-                            0;
-                    else
-                        out[record(pad_token - 1) +
-                            mxfp6_k_tail(head, pad_token - 1, 1, 3, head_split)] = 0;
-                }
-                if(group == 3)
-                {
-                    const int32_t last = tiles * 128 - 1;
-                    out[record(last) + mxfp6_k_tail(head, last, 1, 3, head_split)] = 0;
-                }
-            }
-        }
-        else
-        {
-            *reinterpret_cast<packed_t*>(out + static_cast<int64_t>(row) * 96 + group * 24) =
-                packed;
-            scale[static_cast<int64_t>(row) * 4 + group] = scale_exp;
+                out[mxfp6_k_record(batch, head, heads, tiles, token - 1, head_split) +
+                    mxfp6_k_tail(head, token - 1, 1, 3, head_split)] = stored_scale;
         }
     }
+
+    // No real token writes these bytes, so the head's final block needs no sync to zero them.
+    if(token_blk == token_blocks - 1)
+    {
+        const int32_t pad_items = (tiles * 128 - sequence) * 4;
+        for(int32_t item = threadIdx.x; item < pad_items; item += 256)
+        {
+            const int32_t pad_token = sequence + item / 4;
+            const int32_t group     = item % 4;
+            mxfp6_k_zero_pad_group(out, batch, head, heads, tiles, pad_token, group, head_split);
+        }
+        if(threadIdx.x == 0)
+        {
+            const int32_t last = tiles * 128 - 1;
+            out[mxfp6_k_record(batch, head, heads, tiles, last, head_split) +
+                mxfp6_k_tail(head, last, 1, 3, head_split)] = 0;
+        }
+    }
+    zero_trailing_slack(out, out_payload, out_slack);
 }
 
 template <typename DTYPE_I, int vec_size = 16, bool KCoalesced = false>
@@ -551,11 +684,12 @@ __global__ void hadamard_rotate_activation_mxfp4_quant_kernel(
     const int32_t m,
     const int32_t stride,
     const float multiplier,
-    const int32_t sequence = 0,
-    const int32_t heads    = 0,
-    const int32_t tiles    = 0,
+    const int32_t sequence         = 0,
+    const int32_t heads            = 0,
+    const int32_t tiles            = 0,
     float const* __restrict__ mean = nullptr,
-    const int32_t head_split       = 1)
+    const int32_t head_split       = 1,
+    const int64_t scale_slack      = 0)
 {
     constexpr int dim         = 128;
     constexpr int warp_size   = opus::get_warp_size();
@@ -581,30 +715,7 @@ __global__ void hadamard_rotate_activation_mxfp4_quant_kernel(
 
     subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, sequence * heads, m);
 
-    constexpr int intra_thread_loop = __builtin_ctz(vec_size);
-    opus::static_for<intra_thread_loop>([&](auto i) {
-        constexpr int h = 1 << i.value;
-        opus::static_for<vec_size / 2>([&](auto j) {
-            constexpr int group  = j.value / h;
-            constexpr int offset = j.value % h;
-            constexpr int i0     = group * (2 * h) + offset;
-            constexpr int i1     = i0 + h;
-            float x0             = af[i0];
-            float x1             = af[i1];
-            af[i0]               = x0 + x1;
-            af[i1]               = x0 - x1;
-        });
-    });
-
-    constexpr int inter_thread_loop = __builtin_ctz(dim) - intra_thread_loop;
-    opus::static_for<inter_thread_loop>([&](auto i) {
-        constexpr int group_size = 2 << i.value;
-        opus::static_for<vec_size>([&](auto j) {
-            float x = swap_thread_data<group_size>(af[j.value]);
-            af[j.value] = threadIdx.x % group_size < group_size / 2 ? af[j.value] + x
-                                                                    : x - af[j.value];
-        });
-    });
+    hadamard_rotate_hd128_in_place<vec_size>(af, threadIdx.x);
 
     float abs_max = 0.0f;
 #pragma unroll
@@ -658,6 +769,7 @@ __global__ void hadamard_rotate_activation_mxfp4_quant_kernel(
         if((lane & 1) == 0)
             scale[static_cast<int64_t>(row) * 4 + lane / 2] = scale_exp;
     }
+    zero_trailing_slack(scale, static_cast<int64_t>(m) * 4, scale_slack);
 }
 
 __device__ __forceinline__ int32_t fp6_p_v_token(const int32_t lane_group,
@@ -687,12 +799,21 @@ __global__ __launch_bounds__(64) void quantize_v_mxfp4_kernel(
     const int32_t sequence,
     const int32_t heads,
     const int32_t tiles,
-    const int32_t head_split)
+    const int32_t head_split,
+    const int64_t out_payload,
+    const int64_t out_slack,
+    const int64_t scale_payload,
+    const int64_t scale_slack)
 {
     const int32_t pair        = threadIdx.x / 4;
     const int32_t token_slice = threadIdx.x % 4;
     if(blockIdx.x == 0)
-        out[static_cast<int64_t>(gridDim.x / 16) * kMxfp4KTileBytes + threadIdx.x] = 0;
+    {
+        for(int64_t i = threadIdx.x; i < out_slack; i += blockDim.x)
+            out[out_payload + i] = 0;
+        for(int64_t i = threadIdx.x; i < scale_slack; i += blockDim.x)
+            scale[scale_payload + i] = 0;
+    }
 
     const int32_t unit          = blockIdx.x % 16;
     const int32_t tile          = (blockIdx.x / 16) % tiles;
@@ -804,7 +925,9 @@ __global__ __launch_bounds__(256) void quantize_v_mxfp6_fp6_p_kernel(
     const int32_t sequence,
     const int32_t heads,
     const int32_t tiles,
-    const int32_t head_split)
+    const int32_t head_split,
+    const int64_t scale_payload,
+    const int64_t scale_slack)
 {
     using float16_t = float __attribute__((ext_vector_type(16)));
     using packed_t  = uint32_t __attribute__((ext_vector_type(6)));
@@ -813,16 +936,19 @@ __global__ __launch_bounds__(256) void quantize_v_mxfp6_fp6_p_kernel(
     if(group_idx >= groups)
         return;
 
-    const int32_t kv_block   = group_idx % 4;
-    const int32_t physical_d = (group_idx / 4) % kHeadDim;
+    // Order each tile's 512 groups by (unit, lane_group) so every 64-lane wave stores 64
+    // contiguous 24-byte slots into one PV unit.
     const int64_t head_tile  = group_idx / (4 * kHeadDim);
+    const int32_t tile_group = static_cast<int32_t>(group_idx % (4 * kHeadDim));
     const int32_t tile       = head_tile % tiles;
     const int64_t batch_head = head_tile / tiles;
     const int32_t head       = batch_head % heads;
     const int32_t batch      = batch_head / heads;
-    const int32_t n          = physical_d / 32;
-    const int32_t k          = kv_block / 2;
-    const int32_t lane_group = (kv_block % 2) * 32 + physical_d % 32;
+    const int32_t unit_slot  = tile_group / 64;
+    const int32_t lane_group = tile_group % 64;
+    const int32_t n          = unit_slot / 2;
+    const int32_t k          = unit_slot % 2;
+    const int32_t physical_d = n * 32 + lane_group % 32;
 
     float16_t even;
     float16_t odd;
@@ -864,26 +990,31 @@ __global__ __launch_bounds__(256) void quantize_v_mxfp6_fp6_p_kernel(
         head_split == 1
             ? head_tile
             : ((static_cast<int64_t>(batch) * (heads / 2) + head / 2) * tiles + tile) * 2 + k;
-    const int32_t unit = head_split == 1 ? n * 2 + k : (head % 2) * 4 + n;
+    const int32_t unit = head_split == 1 ? unit_slot : (head % 2) * 4 + n;
     const int64_t data_offset = record * kMxfp6VTileBytes + unit * 1536 + lane_group * 24;
     *reinterpret_cast<packed_t*>(out + data_offset) = packed;
 
-    const int32_t scale_lane = physical_d % 32 + 32 * (kv_block % 2);
     const int64_t scale_offset =
         head_split == 1
-            ? head_tile * kMxfp6VScaleBytes + k * 256 + scale_lane * 4 + n
-            : record * kMxfp6VScaleBytes + (head % 2) * 256 + scale_lane * 4 + n;
+            ? head_tile * kMxfp6VScaleBytes + k * 256 + lane_group * 4 + n
+            : record * kMxfp6VScaleBytes + (head % 2) * 256 + lane_group * 4 + n;
     scale[scale_offset] = scale_exp;
 
     if(group_idx < kMxfp6BufferSlack)
         out[groups * 24 + group_idx] = 0;
+    if(blockIdx.x == 0)
+    {
+        for(int64_t i = threadIdx.x; i < scale_slack; i += blockDim.x)
+            scale[scale_payload + i] = 0;
+    }
 }
 
 // K-mean gate, pass 1: one (batch*head, chunk) block sums its rows of the strided sample into
 // HEAD_DIM per-channel sums plus one sum of squares. Fixed-order reductions keep it deterministic.
-template <typename DTYPE_I, int kDim, int kVec>
+// When FusedGate is true (chunks == 1), the same block finishes the gate directly into `out`.
+template <typename DTYPE_I, int kDim, int kVec, bool FusedGate = false>
 __global__
-    __launch_bounds__(256) void k_smooth_mean_moments_kernel(float* __restrict__ partial,
+    __launch_bounds__(256) void k_smooth_mean_moments_kernel(float* __restrict__ out_buf,
                                                              DTYPE_I const* __restrict__ input,
                                                              const int64_t stride_b,
                                                              const int64_t stride_s,
@@ -891,7 +1022,8 @@ __global__
                                                              const int32_t heads,
                                                              const int32_t rows,
                                                              const int32_t row_step,
-                                                             const int32_t chunk_rows)
+                                                             const int32_t chunk_rows,
+                                                             const float min_common_sq = 0.0f)
 {
     constexpr int32_t kLanes       = kDim / kVec;
     constexpr int32_t kRowsPerPass = 256 / kLanes;
@@ -906,8 +1038,8 @@ __global__
     DTYPE_I const* base = input + (bh / heads) * stride_b + (bh % heads) * stride_h + lane * kVec;
     float sum[kVec]     = {};
     float sq            = 0.0f;
-    const int32_t first = blockIdx.y * chunk_rows;
-    const int32_t last  = first + chunk_rows < rows ? first + chunk_rows : rows;
+    const int32_t first = FusedGate ? 0 : blockIdx.y * chunk_rows;
+    const int32_t last  = FusedGate ? rows : (first + chunk_rows < rows ? first + chunk_rows : rows);
     for(int32_t r = first + sub; r < last; r += kRowsPerPass)
     {
         const vec_t v =
@@ -930,7 +1062,58 @@ __global__
         squares[threadIdx.x / WARP_SIZE] = sq;
     __syncthreads();
 
-    float* out = partial + (static_cast<int64_t>(bh) * gridDim.y + blockIdx.y) * (kDim + 1);
+    if constexpr(FusedGate)
+    {
+        static_assert(kDim <= 256, "one thread per channel");
+        __shared__ float norm[256];
+        __shared__ float row_sq[256];
+        __shared__ bool gate;
+        float value = 0.0f;
+        float local = 0.0f;
+        if(threadIdx.x < kDim)
+        {
+            float total = 0.0f;
+#pragma unroll
+            for(int32_t r = 0; r < kRowsPerPass; r++)
+                total += sums[r][threadIdx.x];
+            value = total / rows;
+            local = value * value;
+        }
+        norm[threadIdx.x] = local;
+        float total_sq    = 0.0f;
+        if(threadIdx.x == 0)
+        {
+#pragma unroll
+            for(int32_t i = 0; i < kWaves; i++)
+                total_sq += squares[i];
+        }
+        row_sq[threadIdx.x] = total_sq;
+        __syncthreads();
+        if(threadIdx.x < WARP_SIZE)
+        {
+            float mean_sq = 0.0f;
+            float sq_sum  = 0.0f;
+            for(int32_t i = threadIdx.x; i < 256; i += WARP_SIZE)
+            {
+                mean_sq += norm[i];
+                sq_sum += row_sq[i];
+            }
+#pragma unroll
+            for(int32_t width = WARP_SIZE / 2; width > 0; width /= 2)
+            {
+                mean_sq += __shfl_xor(mean_sq, width);
+                sq_sum += __shfl_xor(sq_sum, width);
+            }
+            if(threadIdx.x == 0)
+                gate = mean_sq > min_common_sq * (sq_sum / rows);
+        }
+        __syncthreads();
+        if(threadIdx.x < kDim)
+            out_buf[static_cast<int64_t>(bh) * kDim + threadIdx.x] = gate ? value : 0.0f;
+        return;
+    }
+
+    float* out = out_buf + (static_cast<int64_t>(bh) * gridDim.y + blockIdx.y) * (kDim + 1);
     for(int32_t c = threadIdx.x; c < kDim; c += 256)
     {
         float total = 0.0f;
@@ -1017,16 +1200,31 @@ void launch_k_smooth_mean(aiter_tensor_t& out,
     const int32_t bh         = static_cast<int32_t>(partial.size(0));
     const int32_t chunks     = static_cast<int32_t>(partial.size(1));
     const int32_t chunk_rows = (rows + chunks - 1) / chunks;
-    k_smooth_mean_moments_kernel<DTYPE_I, kDim, kVec><<<dim3(bh, chunks), dim3(256), 0, stream>>>(
-        reinterpret_cast<float*>(partial.data_ptr()),
-        reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
-        input.stride(0),
-        input.stride(1),
-        input.stride(2),
-        heads,
-        rows,
-        row_step,
-        chunk_rows);
+    if(chunks == 1)
+    {
+        k_smooth_mean_moments_kernel<DTYPE_I, kDim, kVec, true><<<dim3(bh), dim3(256), 0, stream>>>(
+            reinterpret_cast<float*>(out.data_ptr()),
+            reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
+            input.stride(0),
+            input.stride(1),
+            input.stride(2),
+            heads,
+            rows,
+            row_step,
+            chunk_rows,
+            min_common_sq);
+        return;
+    }
+    k_smooth_mean_moments_kernel<DTYPE_I, kDim, kVec, false>
+        <<<dim3(bh, chunks), dim3(256), 0, stream>>>(reinterpret_cast<float*>(partial.data_ptr()),
+                                                     reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
+                                                     input.stride(0),
+                                                     input.stride(1),
+                                                     input.stride(2),
+                                                     heads,
+                                                     rows,
+                                                     row_step,
+                                                     chunk_rows);
     k_smooth_mean_gate_kernel<kDim>
         <<<dim3(bh), dim3(256), 0, stream>>>(reinterpret_cast<float*>(out.data_ptr()),
                                              reinterpret_cast<float const*>(partial.data_ptr()),
@@ -1079,12 +1277,12 @@ void check_inputs(aiter_tensor_t& out,
                 "input, out, and scale must be on the same device");
     const int64_t m = input.numel() / dim;
     // K-variant callers pass the logical (unpadded) out/scale numel (aiter_tensor_t
-    // has no as_strided); other callers use the tensors' own numel (out_numel < 0).
+    // has no as_strided); scale may also hold trailing gather slack that the kernel zeroes.
     AITER_CHECK((out_numel < 0 ? static_cast<int64_t>(out.numel()) : out_numel) ==
                     m * bytes_per_row,
                 "out must have ", bytes_per_row, " bytes per row");
-    AITER_CHECK((scale_numel < 0 ? static_cast<int64_t>(scale.numel()) : scale_numel) == m * 4,
-                "scale must have 4 bytes per row");
+    AITER_CHECK((scale_numel < 0 ? static_cast<int64_t>(scale.numel()) : scale_numel) >= m * 4,
+                "scale must have at least 4 bytes per row");
 }
 
 template <typename Kernel>
@@ -1195,8 +1393,12 @@ void rotate_activation_mxfp8_quant(aiter_tensor_t& out,
                                    const aiter_tensor_t& mean)
 {
     check_inputs<128, AITER_DTYPE_fp8>(out, scale, input);
+    const int64_t m64         = input.numel() / kHeadDim;
+    const int64_t scale_slack = static_cast<int64_t>(scale.numel()) - m64 * 4;
+    if(m64 == 0)
+        return;
     int32_t mean_heads     = 1;
-    int32_t mean_seq_heads = static_cast<int32_t>(input.numel() / kHeadDim);
+    int32_t mean_seq_heads = static_cast<int32_t>(m64);
     const float* mean_ptr  = check_k_mean(mean, input, mean_heads, mean_seq_heads);
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "rotate_activation_mxfp8_quant", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
@@ -1214,7 +1416,11 @@ void rotate_activation_mxfp8_quant(aiter_tensor_t& out,
                 factor,
                 mean_ptr,
                 mean_heads,
-                mean_seq_heads);
+                mean_seq_heads,
+                0,
+                0,
+                0,
+                scale_slack);
         });
     });
 }
@@ -1234,6 +1440,8 @@ void rotate_activation_mxfp8_quant_k_hd256(aiter_tensor_t& out,
     AITER_CHECK(out.numel() == batch * (half_heads / 2) * tiles * kMxfp8Hd256KTileBytes,
                 "out must have one hd256 MXFP8 K record per batch, head, and 64-token tile");
     check_inputs<128, AITER_DTYPE_fp8>(out, scale, input, m * 128, -1);
+    if(m == 0)
+        return;
     int32_t mean_heads     = 1;
     int32_t mean_seq_heads = static_cast<int32_t>(m);
     const float* mean_ptr  = check_k_mean(mean, input, mean_heads, mean_seq_heads);
@@ -1270,6 +1478,10 @@ void rotate_activation_mxfp6_quant(aiter_tensor_t& out,
                                    const double multiplier)
 {
     check_inputs<96>(out, scale, input);
+    const int64_t m64         = input.numel() / kHeadDim;
+    const int64_t scale_slack = static_cast<int64_t>(scale.numel()) - m64 * 4;
+    if(m64 == 0)
+        return;
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "rotate_activation_mxfp6_quant", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
         launch_quant(out, scale, input, multiplier, [&](dim3 grid,
@@ -1283,7 +1495,8 @@ void rotate_activation_mxfp6_quant(aiter_tensor_t& out,
                 reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
                 m,
                 128,
-                factor);
+                factor,
+                scale_slack);
         });
     });
 }
@@ -1304,35 +1517,42 @@ void rotate_activation_mxfp6_quant_k(aiter_tensor_t& out,
     AITER_CHECK((head_split == 1 || head_split == 2) && heads % head_split == 0,
                 "head_split must be 1 or 2 and divide the head count");
     const int64_t record_bytes = head_split == 1 ? kMxfp6KTileBytes : kMxfp6Hd256KTileBytes;
-    AITER_CHECK(out.numel() == batch * heads * tiles * record_bytes + kMxfp6BufferSlack,
+    const int64_t out_payload  = batch * heads * tiles * record_bytes;
+    AITER_CHECK(out.numel() == out_payload + kMxfp6BufferSlack,
                 "out must have one packed K record per batch, head, and tile plus 256-byte slack");
     AITER_CHECK(scale.numel() == m * 4 + kMxfp6ScaleSlack,
                 "scale must have four bytes per row plus 64-byte slack");
     // aiter_tensor_t has no as_strided; pass the logical (unpadded) out/scale numel
     // so check_inputs validates the m*96 / m*4 layout without a strided view.
     check_inputs<96>(out, scale, input, m * 96, m * 4);
+    if(m == 0)
+        return;
     int32_t mean_heads     = 1;
     int32_t mean_seq_heads = static_cast<int32_t>(m);
     const float* mean_ptr  = check_k_mean(mean, input, mean_heads, mean_seq_heads);
+    const int64_t out_slack    = head_split == 2 ? kMxfp6BufferSlack : 0;
+    const int64_t token_blocks = (sequence + 31) / 32;
+    const int64_t blocks       = batch * heads * token_blocks;
+    AITER_CHECK(blocks <= 0x00FFFFFF && heads <= (1 << 20),
+                "K has too many heads or batches for one launch");
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "rotate_activation_mxfp6_quant_k", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
-        constexpr int32_t block_size = WARP_SIZE;
-        constexpr int32_t m_block    = 16 * WARP_SIZE / 128;
-        const dim3 grid((m + m_block - 1) / m_block);
         HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        hadamard_rotate_activation_mxfp6_quant_kernel<DTYPE_I, 16, true>
-            <<<grid, dim3(block_size), 0, stream>>>(reinterpret_cast<uint8_t*>(out.data_ptr()),
-                                                    reinterpret_cast<uint8_t*>(scale.data_ptr()),
-                                                    reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
-                                                    m,
-                                                    128,
-                                                    1.0f,
-                                                    sequence,
-                                                    heads,
-                                                    tiles,
-                                                    mean_ptr,
-                                                    static_cast<int32_t>(head_split));
+        hadamard_rotate_activation_mxfp6_quant_k_kernel<DTYPE_I, 16>
+            <<<dim3(static_cast<uint32_t>(blocks)), dim3(256), 0, stream>>>(
+                reinterpret_cast<uint8_t*>(out.data_ptr()),
+                reinterpret_cast<uint8_t*>(scale.data_ptr()),
+                reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
+                1.0f,
+                static_cast<int32_t>(sequence),
+                static_cast<int32_t>(heads),
+                static_cast<int32_t>(tiles),
+                static_cast<int32_t>(token_blocks),
+                mean_ptr,
+                static_cast<int32_t>(head_split),
+                out_payload,
+                out_slack);
     });
 }
 
@@ -1356,18 +1576,20 @@ void quantize_v_mxfp6_fp6_p(aiter_tensor_t& out,
     AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id,
                 "input, out, and scale must be on the same device");
 
-    const int64_t batch    = input.size(0);
-    const int64_t sequence = input.size(1);
-    const int64_t heads    = input.size(2);
-    const int64_t tiles    = (sequence + tile - 1) / tile;
-    const int64_t groups   = batch * heads * tiles * kHeadDim * 4;
+    const int64_t batch         = input.size(0);
+    const int64_t sequence      = input.size(1);
+    const int64_t heads         = input.size(2);
+    const int64_t tiles         = (sequence + tile - 1) / tile;
+    const int64_t groups        = batch * heads * tiles * kHeadDim * 4;
+    const int64_t scale_payload = batch * heads * tiles * kMxfp6VScaleBytes;
     AITER_CHECK(sequence > 0, "sequence must be positive");
     AITER_CHECK((head_split == 1 || head_split == 2) && heads % head_split == 0,
                 "head_split must be 1 or 2 and divide the head count");
     AITER_CHECK(out.numel() == batch * heads * tiles * kMxfp6VTileBytes + kMxfp6BufferSlack,
                 "out must have one 12288-byte tile per batch and head plus 256-byte slack");
-    AITER_CHECK(scale.numel() == batch * heads * tiles * kMxfp6VScaleBytes,
-                "scale must have 512 bytes per tile");
+    AITER_CHECK(scale.numel() >= scale_payload,
+                "scale must have at least 512 bytes per tile");
+    const int64_t scale_slack = static_cast<int64_t>(scale.numel()) - scale_payload;
 
     constexpr int32_t block_size = 256;
     const dim3 grid((groups + block_size - 1) / block_size);
@@ -1383,7 +1605,9 @@ void quantize_v_mxfp6_fp6_p(aiter_tensor_t& out,
             sequence,
             heads,
             tiles,
-            static_cast<int32_t>(head_split));
+            static_cast<int32_t>(head_split),
+            scale_payload,
+            scale_slack);
     });
 }
 
@@ -1393,6 +1617,10 @@ void rotate_activation_mxfp4_quant(aiter_tensor_t& out,
                                    const double multiplier)
 {
     check_inputs<64>(out, scale, input);
+    const int64_t m64         = input.numel() / kHeadDim;
+    const int64_t scale_slack = static_cast<int64_t>(scale.numel()) - m64 * 4;
+    if(m64 == 0)
+        return;
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "rotate_activation_mxfp4_quant", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
         launch_quant(out, scale, input, multiplier, [&](dim3 grid,
@@ -1406,7 +1634,13 @@ void rotate_activation_mxfp4_quant(aiter_tensor_t& out,
                 reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
                 m,
                 128,
-                factor);
+                factor,
+                0,
+                0,
+                0,
+                nullptr,
+                1,
+                scale_slack);
         });
     });
 }
@@ -1423,20 +1657,24 @@ void rotate_activation_mxfp4_quant_k(aiter_tensor_t& out,
     const int64_t sequence = input.size(1);
     const int64_t heads    = input.size(2);
     const int64_t tiles    = (sequence + tile - 1) / tile;
+    const int64_t m64      = input.numel() / tile;
     AITER_CHECK((head_split == 1 || head_split == 2) && heads % head_split == 0,
                 "head_split must be 1 or 2 and divide the head count");
     AITER_CHECK(out.numel() >= batch * heads * tiles * kMxfp4KTileBytes,
                 "out must have one padded 8192-byte tile per batch and head");
     // aiter_tensor_t has no as_strided; pass the logical (unpadded) out numel.
     check_inputs<64>(out, scale, input, static_cast<int64_t>(input.numel()) / 2);
+    const int64_t scale_slack = static_cast<int64_t>(scale.numel()) - m64 * 4;
+    if(m64 == 0)
+        return;
     int32_t mean_heads     = 1;
-    int32_t mean_seq_heads = static_cast<int32_t>(input.numel() / kHeadDim);
+    int32_t mean_seq_heads = static_cast<int32_t>(m64);
     const float* mean_ptr  = check_k_mean(mean, input, mean_heads, mean_seq_heads);
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "rotate_activation_mxfp4_quant_k", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
         constexpr int32_t block_size = WARP_SIZE;
         constexpr int32_t m_block    = 16 * WARP_SIZE / 128;
-        const int32_t m              = input.numel() / 128;
+        const int32_t m              = static_cast<int32_t>(m64);
         const dim3 grid((m + m_block - 1) / m_block);
         HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
@@ -1451,7 +1689,8 @@ void rotate_activation_mxfp4_quant_k(aiter_tensor_t& out,
                                                     heads,
                                                     tiles,
                                                     mean_ptr,
-                                                    static_cast<int32_t>(head_split));
+                                                    static_cast<int32_t>(head_split),
+                                                    scale_slack);
     });
 }
 
@@ -1475,19 +1714,23 @@ void quantize_v_mxfp4_impl(aiter_tensor_t& out,
     AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id,
                 "input, out, and scale must be on the same device");
 
-    const int64_t batch    = input.size(0);
-    const int64_t sequence = input.size(1);
-    const int64_t heads    = input.size(2);
-    const int64_t tiles    = (sequence + kHeadDim - 1) / kHeadDim;
-    const int64_t blocks   = batch * heads * tiles * 16;
+    const int64_t batch         = input.size(0);
+    const int64_t sequence      = input.size(1);
+    const int64_t heads         = input.size(2);
+    const int64_t tiles         = (sequence + kHeadDim - 1) / kHeadDim;
+    const int64_t blocks        = batch * heads * tiles * 16;
+    const int64_t out_payload   = batch * heads * tiles * kMxfp4KTileBytes;
+    const int64_t scale_payload = batch * heads * tiles * kMxfp4VScaleBytes;
     AITER_CHECK(sequence > 0, "sequence must be positive");
     AITER_CHECK((head_split == 1 || head_split == 2) && heads % head_split == 0,
                 "head_split must be 1 or 2 and divide the head count");
     // >= rather than ==: hd256 owns a longer buffer with its own gather slack.
-    AITER_CHECK(out.numel() >= batch * heads * tiles * kMxfp4KTileBytes + kMxfp4VBufferSlack,
+    AITER_CHECK(out.numel() >= out_payload + kMxfp4VBufferSlack,
                 "out must have one 8192-byte tile per batch and head plus 64-byte slack");
-    AITER_CHECK(scale.numel() >= batch * heads * tiles * kMxfp4VScaleBytes,
+    AITER_CHECK(scale.numel() >= scale_payload,
                 "scale must have 512 bytes per tile");
+    const int64_t out_slack   = static_cast<int64_t>(out.numel()) - out_payload;
+    const int64_t scale_slack = static_cast<int64_t>(scale.numel()) - scale_payload;
 
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
@@ -1500,7 +1743,11 @@ void quantize_v_mxfp4_impl(aiter_tensor_t& out,
             sequence,
             heads,
             tiles,
-            static_cast<int32_t>(head_split));
+            static_cast<int32_t>(head_split),
+            out_payload,
+            out_slack,
+            scale_payload,
+            scale_slack);
     });
 }
 

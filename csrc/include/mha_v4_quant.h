@@ -16,7 +16,8 @@ void rotate_activation_hd128(aiter_tensor_t& out,
                              aiter_tensor_t& partial_amax);
 
 // Rotate hd128 rows and emit token-major MX data plus one E8M0 scale per 32 values. `mean` is
-// the optional K mean documented above; pass an empty tensor for Q.
+// the optional K mean documented above; pass an empty tensor for Q. The slack past a
+// payload that attention gathers read is zeroed here too.
 void rotate_activation_mxfp8_quant(aiter_tensor_t& out,
                                    aiter_tensor_t& scale,
                                    const aiter_tensor_t& input,

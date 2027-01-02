@@ -110,7 +110,7 @@ def _scale_padding_size(role, codec, role_sequence, valid_kv_len, heads_local):
     )
 
     # The ASM Q-scale gather is unguarded over a whole 256-row query tile, and the
-    # mha_v4 launcher requires that backing (see mha_v4_quant.query_block_scale).
+    # mha_v4 launcher requires that backing (see mha_v4_quant.block_scale_storage).
     if role == 0 and codec in ("mxfp4", "mxfp6", "mxfp8"):
         rounded = (
             (role_sequence + MHA_V4_QUERY_TILE_ROWS - 1) // MHA_V4_QUERY_TILE_ROWS

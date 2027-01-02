@@ -1084,6 +1084,84 @@ def test_mha_v4_per_tensor_quantization_handles_zero(quantize):
     assert torch.equal(scale, torch.ones_like(scale))
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 MX producer slack folding")
+def test_mha_v4_mx_producers_zero_slack_in_kernel():
+    """MX producers zero their gather slack inside their own HIP kernels (no .zero_() launch),
+    and single-chunk k_smooth_mean finishes in one launch."""
+    import aiter.ops.mha_v4_quant as quant_module
+
+    torch.manual_seed(73)
+    q = torch.randn((1, 129, 3, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    k2 = torch.randn((1, 129, 2, 256), device="cuda", dtype=torch.bfloat16)
+    v2 = torch.randn_like(k2)
+    mult = mha_v4_q_multiplier(128**-0.5)
+
+    # Warm up JIT modules before profiling.
+    quant_module.quantize_mxfp8_q(q, mult)
+    quant_module.k_smooth_mean(k, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON)
+    torch.cuda.synchronize()
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        quant_module.quantize_mxfp8_q(q, mult)
+        quant_module.quantize_mxfp6_q(q, mult)
+        quant_module.quantize_mxfp4_q(q, mult)
+        quant_module.quantize_mxfp6_k(k)
+        quant_module.quantize_mxfp4_k(k)
+        quant_module.quantize_v_mxfp6_fp6_p(v)
+        quant_module.quantize_v_mxfp4_fp6_p(v)
+        quant_module.quantize_mxfp8_k_hd256(k2)
+        quant_module.quantize_mxfp6_k_hd256(k2)
+        quant_module.quantize_mxfp4_k_hd256(k2)
+        quant_module.quantize_v_mxfp4_fp6_p_hd256(v2)
+        torch.cuda.synchronize()
+    fills = [ev.name for ev in prof.events() if "FillFunctor" in ev.name]
+    assert not fills, f"unexpected .zero_() kernel launches: {fills}"
+
+    # The slack must come out zero from allocations that start dirty.
+    def dirty_new_empty(self, *args, **kwargs):
+        out = torch._C.TensorBase.new_empty(self, *args, **kwargs)
+        out.view(torch.uint8).fill_(0xA5)
+        return out
+
+    torch.Tensor.new_empty = dirty_new_empty
+    try:
+        scales = (
+            quant_module.quantize_mxfp8_q(q, mult)[1],
+            quant_module.quantize_mxfp6_q(q, mult)[1],
+            quant_module.quantize_mxfp4_q(q, mult)[1],
+            quant_module.quantize_mxfp4_k(k)[1],
+            quant_module.quantize_v_mxfp6_fp6_p(v)[1],
+            quant_module.quantize_v_mxfp4_fp6_p(v)[1],
+            quant_module.quantize_mxfp4_k_hd256(k2)[1],
+            quant_module.quantize_v_mxfp4_fp6_p_hd256(v2)[1],
+        )
+    finally:
+        del torch.Tensor.new_empty
+    for scale in scales:
+        storage = scale.untyped_storage()
+        full = torch.empty(0, dtype=torch.uint8, device="cuda").set_(storage)
+        assert full.numel() > scale.numel()
+        assert torch.count_nonzero(full[scale.numel() :]) == 0
+
+    # Single-chunk k_smooth_mean (seq <= 256 at hd128) runs in one HIP launch.
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as km_prof:
+        quant_module.k_smooth_mean(k, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON)
+        torch.cuda.synchronize()
+    km_kernels = [
+        ev.name
+        for ev in km_prof.events()
+        if ev.device_type == torch.autograd.DeviceType.CUDA
+        and "k_smooth_mean" in ev.name
+    ]
+    assert len(km_kernels) == 1, km_kernels
+
+
 def test_mha_v4_raw_buffer_sizes_are_stable():
     assert fp6_k_raw_buffer_sizes(1, 128, 1) == (17408 + 256, 128 * 4 + 64)
     assert fp6_k_raw_buffer_sizes(2, 129, 3) == (
