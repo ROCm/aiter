@@ -6704,6 +6704,13 @@ def flash_attn_fp8_pertensor_func(
             flash_attn_func as flash_attn_func_v3_triton,
         )
 
+        # Triton's FP8 kernel reads one descale per (batch, KV head), contiguous
+        # over heads; a per-tensor scale is the same for all of them.
+        batch, nheads_k = q.shape[0], k.shape[2]
+        q_descale, k_descale, v_descale = (
+            s if s is None or s.numel() != 1 else s.expand(batch, nheads_k).contiguous()
+            for s in (q_descale, k_descale, v_descale)
+        )
         return flash_attn_func_v3_triton(
             q=q,
             k=k,
