@@ -168,10 +168,10 @@ def gemm_afp4wfp4_(
     ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
 
     # Archs without native FP4 instructions can lower this Triton dot_scaled
-    # kernel, see is_sw_emulated_fp4_avail(). Other FP4 entry points need their
+    # kernel, see is_sw_emulated_afp4wfp4_avail(). Other FP4 entry points need their
     # own configs and validation before they can run on these targets.
     assert arch_info.is_fp4_avail() or (
-        backend == "triton" and arch_info.is_sw_emulated_fp4_avail()
+        backend == "triton" and arch_info.is_sw_emulated_afp4wfp4_avail()
     ), "MXFP4 is not available on your device"
 
     if backend == "gluon":

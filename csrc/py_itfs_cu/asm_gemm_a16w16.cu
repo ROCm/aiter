@@ -56,6 +56,15 @@ struct __attribute__((packed)) KernelArgs
     p2 _p21;
 };
 
+// Whether one bf16gemm kernel can serve N with this preshuffle / bias setting.
+// The heuristic below and gemm_a16w16_asm_has_kernel share it, so "has a kernel"
+// means exactly "the auto-selecting heuristic finds one".
+static bool bf16gemm_cfg_fits(const bf16gemmConfig& cfg, int N, bool bpreshuffle, int add_bias)
+{
+    return N % cfg.tileN == 0 && cfg.bPreshuffle == (bpreshuffle ? 1 : 0) &&
+           (add_bias == 0 || cfg.bias == 1);
+}
+
 std::tuple<std::string, int>
 get_heuristic_kernel(int M,
                      int N,
@@ -124,8 +133,7 @@ get_heuristic_kernel(int M,
             }
         }
         // auto select splitk or kernel
-        if(N % cfg.tileN == 0 && cfg.bPreshuffle == (bpreshuffle ? 1 : 0) &&
-           (add_bias == 0 || cfg.bias == 1))
+        if(bf16gemm_cfg_fits(cfg, N, bpreshuffle, add_bias))
         {
             // 1. select splitk
             int split_K = 1;
@@ -191,6 +199,29 @@ AiterAsmKernel* get_or_load_kernel(const std::string& selectedKernelName,
 
 AITER_CTYPES_ERROR_DEF
 
+// 1 when gemm_a16w16_asm's auto-selecting heuristic (no kernelName) finds a kernel
+// for N on `arch` (the caller's runtime arch; the device's when null or empty),
+// else 0. The CFG map holds only the arches this module was built for
+// (GPU_ARCHS), so a build without that arch answers 0 for every shape instead
+// of failing inside the launch. The tuned-config lookup asks it with the arch
+// it already has: it also runs in AOT replays, which hide the GPUs.
+AITER_CTYPES_DEFINE_ENTRYPOINT(gemm_a16w16_asm_has_kernel,
+                               (const char* arch,
+                                int N,
+                                int bpreshuffle,
+                                int add_bias,
+                                hipStream_t stream),
+                               (arch, N, bpreshuffle, add_bias, stream))
+{
+    (void)stream;
+    const std::string arch_id = asm_arch_id_or_device(arch);
+    for(const auto& el : cfg_bf16gemm_fp32bf16)
+        if(el.first.find(arch_id) == 0 &&
+           bf16gemm_cfg_fits(el.second, N, bpreshuffle != 0, add_bias))
+            return 1;
+    return 0;
+}
+
 AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     gemm_a16w16_asm,
     (aiter_tensor_t* A,
@@ -211,6 +242,16 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     AITER_CHECK(out->dtype() == AITER_DTYPE_fp32 || out->dtype() == AITER_DTYPE_bf16,
                 "GEMM A16W16 asm: out must be Float32 or Bf16, got ", AiterDtype_to_str(out->dtype()));
 
+    // out may be a column slice of a wider row-major tensor: its row stride is the kernel's ldd.
+    // A single row's stride is arbitrary in torch (a contiguous [1, N] may have any), so it keeps N.
+    const int64_t ldd = A->size(0) > 1 ? out->stride(0) : B->size(0);
+    // Split-K reduces a bf16 out with 32-bit atomics (global_atomic_pk_add_bf16): rows must be 4-byte aligned.
+    AITER_CHECK(out->dim() == 2 && out->size(0) == A->size(0) && out->size(1) == B->size(0) &&
+                    out->stride(1) == 1 && ldd >= B->size(0) &&
+                    (ldd * out->element_size()) % 4 == 0 &&
+                    reinterpret_cast<uintptr_t>(out->ptr) % 4 == 0,
+                "GEMM A16W16 asm: out must be [M, N] with unit column stride, a row stride >= N, and a 4-byte "
+                "aligned base address and row stride in bytes");
     const HipDeviceGuard device_guard(A->device_id);
 
     std::string arch_id = get_gpu_arch();
@@ -231,7 +272,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     args.beta       = 0.0f;
     args.stride_A0  = A->stride(0) * A->element_size();
     args.stride_B0  = B->stride(0) * B->element_size();
-    args.stride_C0 = args.stride_D0 = Ndim * out->element_size();
+    args.stride_C0 = args.stride_D0 = ldd * out->element_size();
     args.M                          = Mdim;
     args.N                          = Ndim;
     args.K                          = Kdim;
