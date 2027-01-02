@@ -601,6 +601,227 @@ def test_rmsnorm_hip_refuses_partial_words():
             assert bool((buf == g).all()), f"[row bound] {name}, n = {n}: wrote {what}"
 
 
+def _strided_views():
+    """(label, x, row stride for opus, HIP serves it) per layout. The row stride is what
+    opus addresses the view with, None where it has to copy it.
+
+    The first two transposes lie in larger buffers. Code that takes stride(-2) for the row
+    stride reads other elements there, and none past the end."""
+    bf16, fp16, fp32 = dtypes.bf16, dtypes.fp16, dtypes.fp32
+
+    def randn(*shape, dtype=bf16):
+        return torch.randn(shape, dtype=dtype, device="cuda")
+
+    return (
+        ("3d slice", randn(4, 5, 16)[:, :2, :], None, False),
+        ("3d transpose", randn(8, 2, 4, 16)[0].transpose(0, 1), None, False),
+        ("3d size1 transpose", randn(8, 1, 4, 16)[0].transpose(0, 1), 16, False),
+        (
+            "3d size1 stride0",
+            randn(4, 1, 16).as_strided((4, 1, 16), (16, 0, 1)),
+            16,
+            False,
+        ),
+        ("3d size1 slice", randn(4, 5, 16)[:, :1, :], 80, False),
+        ("3d last-dim slice", randn(2, 4, 32)[:, :, :16], 32, False),
+        ("3d leading-size1 slice", randn(1, 4, 32)[:, :, :16], 32, False),
+        ("3d last-dim step", randn(2, 4, 32)[:, :, ::2], None, False),
+        ("hidden1 transpose", randn(1, 4).transpose(0, 1), 1, False),
+        ("hidden1 step", randn(4, 8).transpose(0, 1)[::2, :1], 2, False),
+        ("2d fp32 row-strided", randn(4, 32, dtype=fp32)[:, :16], 32, False),
+        ("2d bf16 row-strided", randn(4, 32)[:, :16], 32, True),
+        ("2d bf16 last-dim step", randn(4, 2048)[:, ::2], None, False),
+        ("2d fp16 last-dim step", randn(4, 32, dtype=fp16)[:, ::2], None, False),
+        ("2d bf16 last-dim expand", randn(4, 16)[:, :1].expand(4, 16), None, False),
+        ("2d bf16 transpose", randn(16, 4).transpose(0, 1), None, False),
+    )
+
+
+def _check_strided_view(label, x, row_stride, hip):
+    eps = 1e-5
+    hidden = x.shape[-1]
+    atol = 1e-4 if x.dtype == dtypes.fp32 else 0.03
+    w = torch.randn(hidden, dtype=x.dtype, device="cuda")
+    res = torch.randn(x.shape, dtype=x.dtype, device="cuda")
+    out = torch.full(x.shape, float("nan"), dtype=x.dtype, device="cuda")
+    res_out = torch.full(x.shape, float("nan"), dtype=x.dtype, device="cuda")
+    aiter.rmsnorm2d_fwd_with_add(out, x, res, res_out, w, eps)
+    out_plain = aiter.rms_norm(x, w, eps)
+    added = x.float() + res.float()
+    for name, got, expected in (
+        ("add out", out, F.rms_norm(added, (hidden,), w.float(), eps)),
+        ("add residual_out", res_out, added),
+        ("plain out", out_plain, F.rms_norm(x.float(), (hidden,), w.float(), eps)),
+    ):
+        err = checkAllclose(
+            expected,
+            got.float(),
+            atol=atol,
+            tol_err_ratio=0,
+            msg=f"[{label}] {name}",
+        )
+        assert err == 0, f"[{label}] {name}"
+    # The opus wrapper alone and the fake op of torch.compile return the same layout.
+    for make in (rmsnorm_ops.rmsnorm2d_fwd_opus, rmsnorm_ops._rms_norm_fwd_fake):
+        got = make(x, w, eps).stride()
+        assert got == out_plain.stride(), f"[{label}] {make.__name__}: strides {got}"
+    # The values are right with a needless copy or on the slower kernel too.
+    got = rmsnorm_ops._opus_row_stride(x)
+    assert got == row_stride, f"[{label}] row stride {got}, expected {row_stride}"
+    got = rmsnorm_ops._use_hip_common(x, 0)
+    assert got == hip, f"[{label}] expected on {'HIP' if hip else 'opus'}"
+
+
+def test_rmsnorm2d_opus_strided():
+    """rms_norm and rmsnorm2d_fwd_with_add read strided and size-1-axis views right.
+
+    opus takes one row stride: a view that matches row * in_s + col is passed as it is and
+    any other one is copied. The HIP kernel takes 2-D views with adjacent row elements.
+    """
+    for case in _strided_views():
+        _check_strided_view(*case)
+
+
+def test_rmsnorm2d_model_sensitive_views():
+    """T5 uses the same input row strides and contiguous result layout as plain RMSNorm."""
+    eps = 1e-5
+    for label, x, _, hip in _strided_views():
+        w = torch.randn(x.shape[-1], dtype=x.dtype, device=x.device)
+        res = torch.randn(x.shape, dtype=x.dtype, device=x.device)
+        out, res_out = torch.empty_like(res), torch.empty_like(res)
+        assert rmsnorm_ops._use_hip_common(x, 1, hip_model_sensitive=True) == hip, label
+        y = aiter.rmsnorm2d_fwd(x, w, eps, 1)
+        assert y.is_contiguous(), label
+        assert (
+            y.stride() == rmsnorm_ops._rms_norm_fwd_fake(x, w, eps, 1).stride()
+        ), label
+        _check_t5(x, w, eps, y, label)
+        aiter.rmsnorm2d_fwd_with_add(
+            out, x, res, res_out, w, eps, use_model_sensitive_rmsnorm=1
+        )
+        assert torch.equal(res_out, (x.float() + res.float()).to(x.dtype)), label
+        _check_t5(x, w, eps, out, label, res)
+
+
+def test_rmsnorm_empty_stepped_view():
+    """With zero rows even a unit column stride must not select a zero-block HIP launch."""
+    w = torch.ones(32, dtype=dtypes.bf16, device="cuda")
+    buf = torch.empty((0, 64), dtype=dtypes.bf16, device="cuda")
+    for x, t5 in itertools.product((buf[:, :32], buf[:, ::2]), (1, 0)):
+        assert not rmsnorm_ops._use_hip_common(
+            x, t5, hip_model_sensitive=True
+        ), "empty view selected HIP"
+        assert aiter.rms_norm(x, w, 1e-5, t5).shape == (0, 32)
+        out, res_out = torch.empty_like(x), torch.empty_like(x)
+        aiter.rmsnorm2d_fwd_with_add(
+            out, x, x, res_out, w, 1e-5, use_model_sensitive_rmsnorm=t5
+        )
+    assert float(torch.ones(1, device="cuda").add_(1)) == 2
+
+
+# The operands of each op whose layout is checked. The first four are the HIP entry points;
+# the smoothquant op runs on opus only.
+_ROW_OPERANDS = {
+    "rmsnorm": ("out", "input", "weight"),
+    "add_rmsnorm": ("out", "input", "residual_in", "residual_out", "weight"),
+    "rmsnorm_quant": ("out", "input", "weight", "scale"),
+    "add_rmsnorm_quant": (
+        "out",
+        "input",
+        "residual_in",
+        "residual_out",
+        "weight",
+        "scale",
+    ),
+    "rmsnorm2d_fwd_with_dynamicquant": ("out", "input"),
+    "rmsnorm2d_fwd_with_add_smoothquant": (
+        "out",
+        "input",
+        "residual_in",
+        "residual_out",
+        "unquant",
+        "scale",
+        "xscale",
+    ),
+}
+
+
+def _refuses_stepped_row(op, stepped, step=2, m=4, n=64):
+    """Call `op` with a view of a wider buffer as its operand `stepped`: every second element
+    of each row, or its first element n times with step = 0."""
+    msg = f"[stepped row] {op}, {stepped}, step {step}"
+    quant, opus = "quant" in op, op.endswith("smoothquant")
+    dtype = dtypes.fp32 if opus else dtypes.bf16
+    written, args = [], {}
+    for name in ("out", "input", "residual_in", "residual_out", "unquant", "weight"):
+        shape = (n,) if name == "weight" else (m, n)
+        wide = (*shape[:-1], 2 * n) if name == stepped else shape
+        if name in ("out", "residual_out", "unquant"):
+            dt = dtypes.i8 if quant and name == "out" else dtype
+            buf = torch.full(wide, 77, dtype=dt, device="cuda")
+            written.append((name, buf))
+        else:
+            buf = torch.randn(wide, dtype=dtype, device="cuda")
+        if name == stepped:
+            buf = buf[..., ::2] if step else buf[..., :1].expand(shape)
+        args[name] = buf
+    a, eps = args, 1e-5
+    call = [a["out"], a["input"]]
+    if "add" in op:
+        call += [a["residual_in"], a["residual_out"]]
+    if opus:
+        cols = 2 if stepped == "xscale" else 1
+        call.append(torch.ones(cols * n, dtype=dtypes.fp32, device="cuda")[::cols])
+    if quant:
+        cols = 2 if stepped == "scale" else 1
+        scale = torch.full((m, cols), 77.0, dtype=dtypes.fp32, device="cuda")
+        call.append(scale[:, ::cols])
+        written.append(("scale", scale))
+    call += [a["weight"], eps]
+    if opus:
+        call.append(a["unquant"])
+    try:
+        getattr(rmsnorm_ops, op)(*call)
+    except (RuntimeError, AssertionError) as exc:
+        assert "adjacent elements" in str(exc) or "contiguous" in str(exc), exc
+    else:
+        raise AssertionError(f"{msg}: accepted")
+    torch.cuda.synchronize()
+    for name, buf in written:
+        assert bool((buf == 77).all()), f"{msg}: wrote {name}"
+
+
+def test_rmsnorm_refuses_stepped_rows():
+    """An operand whose row elements are not adjacent, or a scale that is not packed, is
+    refused with nothing written where no kernel can address it: by the four HIP entry points
+    and by the fused quant on opus."""
+    for op, operands in _ROW_OPERANDS.items():
+        for stepped in operands:
+            _refuses_stepped_row(op, stepped)
+    for op in ("rmsnorm", "add_rmsnorm", "rmsnorm_quant", "add_rmsnorm_quant"):
+        _refuses_stepped_row(op, "weight", step=0)
+
+
+def test_rmsnorm_transposed_shuffled_scale():
+    """With shuffle_scale the kernel writes the scale of group g, row r at g * m + r, so a
+    (m, groups) scale may be the transpose of a packed (groups, m) buffer."""
+    m, n, group = 4, 256, 128
+    x = torch.randn((m, n), dtype=dtypes.bf16, device="cuda")
+    w = torch.ones(n, dtype=dtypes.bf16, device="cuda")
+    out = torch.empty((m, n), dtype=dtypes.i8, device="cuda")
+    res_out = torch.empty_like(x)
+    for name, rows in (
+        ("rmsnorm_quant", (out, x)),
+        ("add_rmsnorm_quant", (out, x, x, res_out)),
+    ):
+        op = getattr(rmsnorm_ops, name)
+        packed = torch.full((m, n // group), -1.0, dtype=dtypes.fp32, device="cuda")
+        turned = torch.full((n // group, m), -2.0, dtype=dtypes.fp32, device="cuda").t()
+        op(*rows, packed, w, 1e-5, group)
+        op(*rows, turned, w, 1e-5, group, True)
+        assert torch.equal(packed, turned), f"[shuffled scale] {name}"
+
+
 def test_rmsnorm2d_fuseAdd_deterministic(dtype, m, n, runs=5):
     """The block reduction does not race: repeated calls on the same inputs agree bit for bit."""
     x = torch.randn((m, n), dtype=dtype, device="cuda")
@@ -870,6 +1091,11 @@ def main():
         test_rmsnorm2d_row_bound(dtype, 7, 769)  # the shape reported in #5044
         test_rmsnorm2d_fuseAdd_deterministic(dtype, 8192, 65536)
     test_rmsnorm_hip_refuses_partial_words()
+    test_rmsnorm2d_opus_strided()
+    test_rmsnorm2d_model_sensitive_views()
+    test_rmsnorm_refuses_stepped_rows()
+    test_rmsnorm_transposed_shuffled_scale()
+    test_rmsnorm_empty_stepped_view()
 
     print("\nstart plain rms_norm test")
     l_n_plain = (

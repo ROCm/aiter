@@ -452,6 +452,8 @@ void fused_qk_rmsnorm(aiter_tensor_t& q,
                        aiter_tensor_t& q_out,
                        aiter_tensor_t& k_out)
 {
+    // A failed check has to reach Python as an exception, not abort() the interpreter.
+    aiter_detail::AiterThrowGuard throw_guard;
     AITER_CHECK(q.dim() == 2, "q must be 2D: [M, N1]");
     AITER_CHECK(k.dim() == 2, "k must be 2D: [M, N2]");
     AITER_CHECK(q_weight.dim() == 1, "q_weight must be 1D: [N1]");
@@ -464,6 +466,12 @@ void fused_qk_rmsnorm(aiter_tensor_t& q,
                 "q, k, q_weight and k_weight must share dtype");
     AITER_CHECK(q.dtype() == AITER_DTYPE_fp16 || q.dtype() == AITER_DTYPE_bf16,
                 "fused_qk_rmsnorm only supports float16 or bfloat16");
+    // The kernels address element c of row r at r * stride(0) + c.
+    for(const aiter_tensor_t* t : {&q, &k, &q_out, &k_out})
+        AITER_CHECK(t->stride(-1) == 1,
+                    __func__,
+                    " needs rows of adjacent elements, got a last-dim stride of ",
+                    t->stride(-1));
 
     int m        = q.size(0);
     int q_n      = q.size(1);

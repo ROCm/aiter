@@ -886,6 +886,20 @@ __global__ void add_rmsnorm_quant_kernel(
                     " input bytes, ", out_row_bytes, " output bytes per row)");
     }
 
+    // The kernels address element c of row r at r * stride(0) + c, so the elements of a row
+    // have to be next to each other. A view with another last-dim stride, such as x[:, ::2],
+    // would be read or written at the wrong elements with no error. Refuse it.
+    // aiter/ops/rmsnorm.py sends such an input to opus wherever opus serves the op.
+    static inline void check_row_adjacent(const char* func,
+                                          std::initializer_list<const aiter_tensor_t*> operands)
+    {
+        for(const aiter_tensor_t* t : operands)
+            AITER_CHECK(t->stride(-1) == 1,
+                        func,
+                        " needs rows of adjacent elements, got a last-dim stride of ",
+                        t->stride(-1));
+    }
+
     // A zero-element placeholder for optional operands (residual / scale) that a
     // given entry point does not use. The kernel never dereferences these when
     // the corresponding ADD_RESIDUAL / FUSE_QUANT path is disabled; only
@@ -923,6 +937,10 @@ __global__ void add_rmsnorm_quant_kernel(
         int n = input.size(1);
         int m = input.numel() / n;
         check_row_words(__func__, input, out, n);
+        check_row_adjacent(__func__, {&out, &input, &residual_in, &residual_out, &weight});
+        // The scale is written as one packed buffer. A caller of shuffle_scale may view it
+        // transposed.
+        AITER_CHECK(shuffle_scale || scale.is_contiguous(), __func__, " needs a contiguous scale");
         int input_stride = input.stride(0);
         int residual_in_stride = residual_in.stride(0);
         int residual_out_stride = residual_out.stride(0);
@@ -1011,6 +1029,10 @@ __global__ void add_rmsnorm_quant_kernel(
         int n = input.size(1);
         int m = input.numel() / n;
         check_row_words(__func__, input, out, n);
+        check_row_adjacent(__func__, {&out, &input, &weight});
+        // The scale is written as one packed buffer. A caller of shuffle_scale may view it
+        // transposed.
+        AITER_CHECK(shuffle_scale || scale.is_contiguous(), __func__, " needs a contiguous scale");
         int residual_in_stride = residual_in.stride(0);
         int residual_out_stride = residual_out.stride(0);
         int input_stride = input.stride(0);
@@ -1090,6 +1112,7 @@ __global__ void add_rmsnorm_quant_kernel(
         int n = input.size(1);
         int m = input.numel() / n;
         check_row_words(__func__, input, out, n);
+        check_row_adjacent(__func__, {&out, &input, &residual_in, &residual_out, &weight});
         int residual_in_stride = residual_in.stride(0);
         int residual_out_stride = residual_out.stride(0);
         int input_stride = input.stride(0);
@@ -1161,6 +1184,7 @@ __global__ void add_rmsnorm_quant_kernel(
         int n = input.size(1);
         int m = input.numel() / n;
         check_row_words(__func__, input, out, n);
+        check_row_adjacent(__func__, {&out, &input, &weight});
         int residual_in_stride = residual_in.stride(0);
         int residual_out_stride = residual_out.stride(0);
         int input_stride = input.stride(0);

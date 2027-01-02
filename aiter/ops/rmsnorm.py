@@ -72,11 +72,33 @@ def _check(input: Tensor, weight: Tensor, allow_row_stride: bool = False):
     assert weight.dtype == input.dtype, "rms_norm_opus: weight dtype must match input"
     # allow_row_stride: row-contiguous is enough (kernel takes a row stride); else fully contiguous.
     if allow_row_stride:
-        assert input.stride(-1) == 1, "rms_norm_opus: last dim must be contiguous"
+        assert (
+            input.stride(-1) == 1 or input.shape[-1] == 1 or input.numel() == 0
+        ), "rms_norm_opus: last dim must be contiguous"
     else:
         assert input.is_contiguous(), "rms_norm_opus: contiguous only"
     assert weight.is_contiguous(), "rms_norm_opus: weight must be contiguous"
     assert weight.shape[-1] == input.shape[-1], "rms_norm_opus: weight length != hidden"
+
+
+def _opus_row_stride(input: Tensor) -> int | None:
+    """Return the flat row stride if `input` matches `row * in_s + col`, else None."""
+    hidden = input.shape[-1]
+    if input.is_contiguous():
+        return hidden
+    if hidden > 1 and input.stride(-1) != 1:
+        return None
+    in_s: int | None = None
+    expected: int | None = None
+    for size, stride in zip(reversed(input.shape[:-1]), reversed(input.stride()[:-1])):
+        if size == 1:
+            continue
+        if in_s is None:
+            in_s = stride
+        elif stride != expected:
+            return None
+        expected = stride * size
+    return in_s
 
 
 def rms_norm_opus(
@@ -89,12 +111,12 @@ def rms_norm_opus(
 ) -> None:
     """out = rmsnorm(input) * (weight [+ 1 if gemma_norm]) (fp32 accumulate)."""
     hidden = input.shape[-1]
-    # The kernel takes a row stride, so a 2-D row-strided view (e.g. a torch.split slice)
-    # needs no copy; anything else non-contiguous is materialized.
-    row_strided_2d = input.dim() == 2 and input.stride(-1) == 1
-    if not (input.is_contiguous() or row_strided_2d):
+    # Kernel addresses row r at r * in_s + col; keep zero-copy whenever one flat
+    # row stride matches every element, otherwise materialize.
+    in_s = _opus_row_stride(input)
+    if in_s is None:
         input = input.contiguous()
-    in_s = input.stride(-2) if input.dim() >= 2 else hidden
+        in_s = hidden
     _check(input, weight, allow_row_stride=True)
     assert out.dtype == input.dtype and out.is_contiguous(), "rms_norm_opus: bad out"
     rows = input.numel() // hidden
@@ -145,7 +167,7 @@ def fused_add_rms_norm_opus(
 def rmsnorm2d_fwd_opus(
     input: Tensor, weight: Tensor, epsilon: float, use_model_sensitive_rmsnorm: int = 0
 ) -> Tensor:
-    out = torch.empty_like(input)
+    out = torch.empty_like(input, memory_format=torch.contiguous_format)
     rms_norm_opus(out, input, weight, epsilon, use_model_sensitive_rmsnorm)
     return out
 
@@ -166,10 +188,12 @@ def rmsnorm2d_fwd_with_add_opus(
     path vLLM/SGLang/ATOM call, so staging copies were a ~2x regression.
     """
     hidden = input.shape[-1]
-    # kernel takes an input row stride; only a non-unit last-dim stride needs materializing.
-    if input.stride(-1) != 1:
+    # Kernel addresses row r at r * in_s + col; keep zero-copy whenever one flat
+    # row stride matches every element, otherwise materialize.
+    in_s = _opus_row_stride(input)
+    if in_s is None:
         input = input.contiguous()
-    in_s = input.stride(-2) if input.dim() >= 2 else hidden
+        in_s = hidden
     _check(input, weight, allow_row_stride=True)
     assert (
         out.dtype == input.dtype and out.is_contiguous()
@@ -244,6 +268,8 @@ def _quant(
 ):
     # residual = residual_in (read); residual_out (write) enables out-of-place add
     # in the kernel -- no host staging copy. In-place when residual_out is None.
+    for t in (out, yscale, xscale, residual, residual_out, unquant):
+        assert t is None or t.is_contiguous(), "rms_norm_quant_opus: contiguous only"
     _check(input, weight)
     qmax, out_code = _qmax_outcode(out.dtype)
     hidden = input.shape[-1]
@@ -384,7 +410,7 @@ def _rms_norm_fwd_fake(
     epsilon: float,
     use_model_sensitive_rmsnorm: int = 0,
 ) -> Tensor:
-    return torch.empty_like(input)
+    return torch.empty_like(input, memory_format=torch.contiguous_format)
 
 
 def _use_hip_common(
@@ -401,8 +427,6 @@ def _use_hip_common(
     # (rmsnorm and add + rmsnorm without quant); the per-token quant paths keep T5 on opus.
     # The group, shuffle and e8m0 quant paths call the HIP quant kernels, which have no T5
     # variant, without the flag.
-    # The kernel takes only the row stride, so T5 also needs a unit column stride;
-    # opus handles the other layouts.
     # The HIP kernel moves each row in 16-byte vectors and relies on the buffer bounds
     # check to drop the part of the last vector that lies past the row. On gfx1250 that
     # check drops the whole vector, so the last N % 8 elements are never read or written.
@@ -412,13 +436,14 @@ def _use_hip_common(
     # N is odd, and up to 3 bytes are written past the row of an 8-bit output when
     # N % 4 != 0. Those widths stay off the HIP kernel too. ``out_itemsize`` is the
     # element size of the kernel's output (2 without quant, 1 for fp8 / int8).
+    # Both HIP variants address element c of row r at r * stride(0) + c.
+    # Send other column strides to opus, including for non-T5 calls.
     n = input.shape[-1]
     return (
-        (
-            use_model_sensitive_rmsnorm == 0
-            or (hip_model_sensitive and input.stride(-1) == 1)
-        )
+        (use_model_sensitive_rmsnorm == 0 or hip_model_sensitive)
         and input.dim() == 2
+        and input.numel() != 0  # opus returns before launching a zero-sized grid
+        and input.stride(-1) == 1
         and input.element_size() == 2
         and n <= 8192
         and n % 2 == 0
@@ -457,7 +482,7 @@ def _rms_norm_fwd_dispatch(
     # Flat one-guard dispatch: common (bf16/fp16, hidden<=8192, 2-D) -> fast HIP
     # module_rmsnorm_quant; opus generic otherwise. rms_norm and rmsnorm2d_fwd both call this
     # directly (not each other) so the vLLM no-add path pays a single torch_compile_guard.
-    out = torch.empty_like(input)
+    out = torch.empty_like(input, memory_format=torch.contiguous_format)
     if _use_hip_common(input, use_model_sensitive_rmsnorm, hip_model_sensitive=True):
         if use_model_sensitive_rmsnorm:
             # The HIP kernel reads N weights without checking them; T5 keeps the opus checks.
