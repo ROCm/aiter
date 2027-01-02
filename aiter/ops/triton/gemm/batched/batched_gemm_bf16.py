@@ -429,21 +429,22 @@ def batched_gemm_bf16(
         # Tile offsets inside one batch must fit in int32.
         out = YQ if num_ksplit == 1 else y_pp
         tile_major = tile_major and _fits_int32_per_batch(XQ, WQ, out)
+        num_tiles = (
+            num_ksplit
+            * triton.cdiv(M, config["BLOCK_SIZE_M"])
+            * triton.cdiv(N, config["BLOCK_SIZE_N"])
+        )
+        # HIP requires grid.x * block.x < 2**32. Only query the device when
+        # the tile count could reach that limit with 64 lanes per warp.
+        if tile_major and num_tiles * config["num_warps"] * 64 >= 2**32:
+            warp_size = torch.cuda.get_device_properties(XQ.device).warp_size
+            block_x = config["num_warps"] * warp_size
+            tile_major = num_tiles * block_x < 2**32
+            if not tile_major and (B * block_x >= 2**32 or num_tiles >= 2**31):
+                raise ValueError("Batched GEMM grid exceeds the launch limits")
+
         config["TILE_MAJOR"] = tile_major
-        if tile_major:
-            grid = lambda META: (
-                META["NUM_KSPLIT"]
-                * triton.cdiv(M, META["BLOCK_SIZE_M"])
-                * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-                B,
-            )
-        else:
-            grid = lambda META: (
-                B,
-                META["NUM_KSPLIT"]
-                * triton.cdiv(M, META["BLOCK_SIZE_M"])
-                * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-            )
+        grid = (num_tiles, B) if tile_major else (B, num_tiles)
 
         _batched_gemm_bf16_kernel[grid](
             XQ,
