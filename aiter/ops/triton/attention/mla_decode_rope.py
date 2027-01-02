@@ -193,7 +193,9 @@ def decode_attention_fwd_grouped_rope(
         use_rope (Optional[bool]): Apply rotary position encoding.
         is_neox_style (Optional[bool]): Use NeoX-style RoPE (interleaved) vs GPT-J style (block).
         config (Optional[dict]): Kernel tuning parameters (fwd_grouped_kernel_stage1_rope,
-            fwd_kernel_stage2).
+            fwd_kernel_stage2). Stage 1 can use an optional _fp32 config when
+            any floating-point tensor is FP32. An optional _all_fp32 config
+            takes precedence when every floating-point tensor is FP32.
 
     Returns:
         torch.Tensor: Output tensor o with shape (batch, num_q_heads, v_head_dim).
@@ -211,23 +213,20 @@ def decode_attention_fwd_grouped_rope(
         # below write derived fields into its sub-configs — work on a copy.
         config = copy.deepcopy(_get_config())
 
-    is_fp32: bool = any(
-        float_tensor is not None and float_tensor.dtype == torch.float32
-        for float_tensor in (
-            q,
-            k_buffer,
-            v_buffer,
-            o,
-            k_pe_tokens,
-            cos_sin_cache,
-            attn_logits,
-        )
-    )
-    base_config_key: str = "fwd_grouped_kernel_stage1_rope"
-    fp32_config_key: str = f"{base_config_key}_fp32"
-    config_key: str = (
-        fp32_config_key if is_fp32 and fp32_config_key in config else base_config_key
-    )
+    tensors = (q, k_buffer, v_buffer, o, k_pe_tokens, cos_sin_cache, attn_logits)
+    base_key = "fwd_grouped_kernel_stage1_rope"
+    fp32_key = f"{base_key}_fp32"
+    all_fp32_key = f"{base_key}_all_fp32"
+    if all_fp32_key in config and all(
+        t is None or t.dtype == torch.float32 for t in tensors
+    ):
+        config_key = all_fp32_key
+    elif fp32_key in config and any(
+        t is not None and t.dtype == torch.float32 for t in tensors
+    ):
+        config_key = fp32_key
+    else:
+        config_key = base_key
 
     _decode_grouped_att_m_fwd_rope(
         q,
