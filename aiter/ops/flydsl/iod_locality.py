@@ -540,9 +540,9 @@ def place(
         from aiter.jit.utils.hip_runtime import get_hip_runtime_version
 
         version = get_hip_runtime_version()
-        if (version is None or tuple(version) < _MIN_HIP_RUNTIME) and partition(
-            w.device.index or 0
-        ) == _PARTITION:
+        if version is not None and tuple(version) < _MIN_HIP_RUNTIME:
+            return None
+        if version is None and partition(w.device.index or 0) == _PARTITION:
             return _fallback(
                 weight,
                 scale,
