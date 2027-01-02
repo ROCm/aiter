@@ -6,8 +6,20 @@ import torch
 from torch import Tensor
 
 from ..jit.core import compile_ops
+from ..jit.utils.chip_info import get_gfx_runtime
 
 MD_NAME = "module_fused_split_gdr_update"
+
+
+def _require_wave64_capable() -> None:
+    # Checked before the JIT module is loaded: the module is built with
+    # -mwavefrontsize64 (its 64-thread block must be one wave), which the
+    # compiler rejects for wave32-only gfx1250 with a raw build error.
+    gfx = get_gfx_runtime()
+    if gfx.startswith("gfx1250"):
+        raise RuntimeError(
+            f"fused_split_gdr_update requires a wave64-capable GPU, got {gfx}"
+        )
 
 
 @compile_ops(
@@ -68,6 +80,7 @@ def fused_split_gdr_update(
     # The C side no longer allocates memory (Python owns all I/O). Pre-allocate
     # the output buffer and default index tensor here, then forward to the
     # de-torched binding which writes into `output` in-place.
+    _require_wave64_capable()
     B = mixed_qkv.shape[0]
     T = mixed_qkv.shape[2]
     HV = num_heads_v

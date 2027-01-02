@@ -101,7 +101,8 @@ __device__ __forceinline__ float fast_log2(float x) { return __builtin_amdgcn_lo
 //   32    v_permlane32_swap (gfx950)
 // -DKPOOL_LDS_XCHG falls back to ds_swizzle / ds_bpermute for 4..32; selected
 // automatically for every device pass that is not gfx950 (permlane*_swap
-// exist on gfx950 only).
+// exist on gfx950 only). On gfx11/gfx12 (wave64 via -mwavefrontsize64)
+// ds_bpermute does not cross the 32-lane halves, so 32 uses v_permlane64.
 #if !defined(KPOOL_LDS_XCHG) && !defined(__gfx950__)
 #define KPOOL_LDS_XCHG
 #endif
@@ -130,7 +131,11 @@ __device__ __forceinline__ float xor_lane(float v, int lane) {
   } else if constexpr (MASK < 32) {
     r = __builtin_amdgcn_ds_swizzle(iv, (MASK << 10) | 0x1F);  // bitmode xor MASK
   } else {
+#if defined(__GFX11__) || defined(__GFX12__)
+    r = (int)__builtin_amdgcn_permlane64((unsigned)iv);
+#else
     r = __shfl_xor(iv, MASK, 64);
+#endif
 #endif
   }
   return __int_as_float(r);
