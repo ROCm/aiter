@@ -201,6 +201,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "num_stages",
         "ALL_DECODE",
         "SHUFFLED_KV_CACHE",
+        "CG_KV_LOADS",
         "IS_Q_FP8",
         "IS_KV_FP8",
         "LENGTH_AWARE_SPLIT",
@@ -283,6 +284,7 @@ class AttentionConfig:
         stride_v_cache_3,
         HEAD_SIZE_LO,
         HEAD_SIZE_HI,
+        CG_KV_LOADS=False,
     ):
         self.NUM_QUERY_HEADS = tl.constexpr(NUM_QUERY_HEADS)
         self.NUM_QUERIES_PER_KV = tl.constexpr(NUM_QUERIES_PER_KV)
@@ -309,7 +311,9 @@ class AttentionConfig:
         self.GRID_3D = tl.constexpr(GRID_3D)
         # needed to use exp2 (exp2 -> exp conversion)
         self.RCP_LN2 = tl.constexpr(1.4426950408889634)
-        self.KV_CACHE_MODIFIER = tl.constexpr(".cg" if ALL_DECODE else "")
+        self.KV_CACHE_MODIFIER = tl.constexpr(
+            ".cg" if ALL_DECODE or CG_KV_LOADS else ""
+        )
         self.stride_k_cache_3 = tl.constexpr(stride_k_cache_3)
         self.stride_v_cache_3 = tl.constexpr(stride_v_cache_3)
         # Q.K as two dots, over HEAD_SIZE_LO and HEAD_SIZE_HI columns, instead of
@@ -1205,6 +1209,7 @@ def kernel_unified_attention(
     decode_widths_ptr=None,
     HEAD_SIZE_LO: tl.constexpr = 0,  # int, first QK head chunk; 0 = one padded chunk
     HEAD_SIZE_HI: tl.constexpr = 0,  # int, HEAD_SIZE - HEAD_SIZE_LO
+    CG_KV_LOADS: tl.constexpr = False,  # bool, decode's .cg KV loads for q > 1
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
@@ -1285,6 +1290,7 @@ def kernel_unified_attention(
         stride_v_cache_3,
         HEAD_SIZE_LO,
         HEAD_SIZE_HI,
+        CG_KV_LOADS,
     )
 
     if DECODE_SEGMENTS:
