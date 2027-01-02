@@ -1966,6 +1966,33 @@ def test_a_warm_up_replays_its_module_once_and_stamps_it(
     assert warm_up_env.commands[-1][0][-2:] == ["--cu-num", "80"]
 
 
+def test_a_unified_attention_settings_edit_replays_the_warm_up_again(
+    warm_up_env, monkeypatch, tmp_path
+):
+    from aiter.aot.flydsl import aot_warm_up
+    from aiter.ops.flydsl import unified_attention_settings
+
+    real = aot_warm_up._aiter_root() / aot_warm_up._UA_SETTINGS
+    assert real == unified_attention_settings.SETTINGS_PATH
+    # A package of the settings file alone, so that the real one is not edited.
+    copy = tmp_path / "package" / aot_warm_up._UA_SETTINGS
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(real.read_bytes())
+    monkeypatch.setattr(aot_warm_up, "_aiter_root", lambda: tmp_path / "package")
+    # Each new process hashes again.
+    monkeypatch.setattr(aot_warm_up, "_sources", aot_warm_up._sources.__wrapped__)
+
+    def warm_up():
+        warm_up_env.new_process()
+        return aot_warm_up.warm_up_module("unified_attention")
+
+    assert warm_up() == aot_warm_up.WARMED_UP
+    assert warm_up() == aot_warm_up.ALREADY_WARMED_UP
+    copy.write_bytes(real.read_bytes() + b"\n")
+    assert warm_up() == aot_warm_up.WARMED_UP
+    assert len(warm_up_env.commands) == 2
+
+
 def test_fmha_only_replays_configured_model_on_miss(warm_up_env, monkeypatch):
     from aiter.aot.flydsl import aot_cache, fmha
 
@@ -2456,6 +2483,15 @@ def test_warm_up_all_says_what_each_module_came_to(warm_up_env, monkeypatch, cap
     assert main("no_such_module")[0] == 2
     monkeypatch.setenv(aot_warm_up.ENV, "0")
     assert main("conv") == (1, "conv: off\n")
+
+
+def test_unified_attention_jobs_replay_the_key_they_are_named_for():
+    """A job's replay arguments (batch size included) must reach its claimed
+    threshold, chunks, interleave hint and split cap, else the key stays unbuilt."""
+    from aiter.aot.flydsl import unified_attention
+
+    jobs = unified_attention.default_jobs()
+    assert jobs and unified_attention.key_mismatches(jobs) == []
 
 
 def test_the_unified_attention_launch_asks_for_its_warm_up_once(monkeypatch):

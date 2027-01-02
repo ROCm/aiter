@@ -31,6 +31,7 @@ ADAPTER_MOD = ROOT / "aiter/ops/flydsl/unified_attention.py"
 ROUTER_MOD = ROOT / "aiter/ops/unified_attention.py"
 AOT_MOD = ROOT / "aiter/aot/flydsl/muse_attention.py"
 SOURCES_MOD = ROOT / "aiter/aot/flydsl/sources.py"
+SETTINGS_MOD = ROOT / "aiter/ops/flydsl/unified_attention_settings.py"
 
 # k_row_permutation(32) evaluated on FlyDSL 0.5.5.
 PERM32 = [
@@ -461,6 +462,8 @@ def _install_stubs(*, run_only=False, adapter_fn=None, public_ua_fn=None):
     pkg("flydsl.compiler")
     mod("aiter", logger=logging.getLogger("test"))
     pkg("aiter.ops")
+    # The real module: standard library only, and the kernels bind its values.
+    _load_file("aiter.ops.flydsl.unified_attention_settings", SETTINGS_MOD)
     if public_ua_fn is None:
         mod("aiter.ops.unified_attention", _pa_decode_env=lambda: None)
     else:
@@ -508,6 +511,10 @@ def _install_stubs(*, run_only=False, adapter_fn=None, public_ua_fn=None):
     mod(
         "aiter.ops.flydsl.kernels.fmha_gfx950.flash_attn_fp8_gfx950",
         build_flash_attn_dualwave_swp_fp8_module=lambda **k: None,
+    )
+    mod(
+        "aiter.ops.flydsl.kernels.fmha_gfx950.op_combine",
+        dualwave_splitk_workspace_elems=lambda *a: 1,
     )
     mod(
         "aiter.ops.flydsl.kernels.fmha_gfx950.pipeline",
@@ -2179,6 +2186,34 @@ def test_muse_split_workspace_s8_sizes_and_extend_auto_bound():
             kernels._MUSE_SPLIT_WORKSPACES.clear()
 
 
+def test_settings_rows_first_match():
+    with _stubbed_modules():
+        settings = _load_file(
+            "aiter.ops.flydsl.unified_attention_settings", SETTINGS_MOD
+        )
+    rows = [
+        {"mode": "a", "max_grid": 4, "min_query_len": 9, "segments": 8},
+        {"mode": "a", "max_grid": 4, "segments": 4},
+        {"mode": "a", "segments": 1},
+    ]
+
+    def match(mode="a", **values):
+        values = {"tiles": 1, "seqs": 1, **values}
+        return settings.first_match(settings.prepare_rows(rows), mode, **values)
+
+    # Bounds are inclusive; the first row that matches wins.
+    assert match(grid=4, query_len=9) == 8
+    assert match(grid=4, query_len=8) == 4
+    assert match(grid=5, query_len=9) == 1
+    with pytest.raises(ValueError, match="no settings row"):
+        match(mode="b", grid=1, query_len=1)
+    for field in ("max_grids", "grid", "below_tiles"):
+        # Also in a row of another mode.
+        bad = [{"mode": "b", field: 1, "segments": 2}, *rows]
+        with pytest.raises(ValueError, match="unknown field"):
+            settings.prepare_rows(bad)
+
+
 def test_reduce_host_validation_and_gate_args():
     torch = pytest.importorskip("torch")
     with _stubbed_modules():
@@ -2907,7 +2942,7 @@ def test_balanced_try_routing_matrix():
             hit.append(("fp8", k.get("max_seqlen_q")))
             return a[3]
 
-        kernels._muse_fp8_extend_ok = lambda *a, **k: True
+        kernels._muse_extend_decline = lambda *a, **k: None
         kernels._route_muse_balanced = route_bal
         kernels._route_muse_fp8_extend = route_fp8
 

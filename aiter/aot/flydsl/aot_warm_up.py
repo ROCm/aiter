@@ -192,10 +192,25 @@ def _aiter_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+# Data a source reads: a warm-up that depends on the source depends on it too.
+# Named one by one, so that another op's data files invalidate nothing.
+_UA_SETTINGS = os.path.join(
+    "ops",
+    "flydsl",
+    "configs",
+    "unified_attention",
+    "gfx950",
+    "unified_attention.json",
+)
+_SOURCE_DATA = {
+    os.path.join("ops", "flydsl", "unified_attention_settings.py"): _UA_SETTINGS,
+}
+
+
 @functools.cache
 def _sources() -> tuple:
-    """A hash of the aiter sources a replay runs, and the variables they
-    name."""
+    """A hash of the aiter sources a replay runs and the data they read, and
+    the variables they name."""
     h = hashlib.sha256()
     names: set = set()
     root = _aiter_root()
@@ -203,7 +218,8 @@ def _sources() -> tuple:
         root / part for part in ("ops", "aot/flydsl", "jit/utils", "moev2", "utility")
     ]
     files = sorted({p for tree in trees for p in tree.rglob("*.py") if p.is_file()})
-    for path in [*files, *sorted(root.glob("*.py"))]:
+    data = [root / path for path in _SOURCE_DATA.values()]
+    for path in [*files, *sorted(root.glob("*.py")), *data]:
         source = path.read_bytes()
         h.update(str(path.relative_to(root)).encode())
         h.update(source)
@@ -266,14 +282,17 @@ def imported_sources() -> list:
 
 
 def replay_deps(sources, reads: dict, named=()) -> dict:
-    """What a replay depended on: the ``sources`` it imported, the tuned
-    tables it read (``reads``) and the files the call names (``named``), and
-    the names of the variables those sources name (``env_names``), whose
-    values the waiting process records (:func:`with_parent_env`): the replay
-    process's own differ from them by design (``common.replay_env``)."""
+    """What a replay depended on: the ``sources`` it imported and the data
+    they read, the tuned tables it read (``reads``) and the files the call
+    names (``named``), and the names of the variables those sources name
+    (``env_names``), whose values the waiting process records
+    (:func:`with_parent_env`): the replay process's own differ from them by
+    design (``common.replay_env``)."""
     root = _aiter_root()
     hashes, names = {}, set()
-    for rel in sorted(set(sources)):
+    sources = set(sources)
+    sources |= {data for source, data in _SOURCE_DATA.items() if source in sources}
+    for rel in sorted(sources):
         try:
             source = (root / rel).read_bytes()
         except OSError:

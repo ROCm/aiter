@@ -986,6 +986,23 @@ def _stamped_deps(tmp_path, monkeypatch):
     return aot_warm_up.with_parent_env(aot_warm_up.replay_deps(["op.py"], {}))
 
 
+def test_a_call_stamp_depends_on_the_data_its_sources_read(tmp_path, monkeypatch):
+    from aiter.aot.flydsl import aot_warm_up
+
+    monkeypatch.setattr(aot_warm_up, "_aiter_root", lambda: tmp_path)
+    monkeypatch.setattr(aot_warm_up, "_source_digest", aot_warm_up._read_digest)
+    [(source, data)] = aot_warm_up._SOURCE_DATA.items()
+    for rel in (source, data, "op.py"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("{}\n")
+    deps = aot_warm_up.replay_deps([source], {})
+    assert set(deps["sources"]) == {source, data}
+    assert set(aot_warm_up.replay_deps(["op.py"], {})["sources"]) == {"op.py"}
+    assert aot_warm_up.deps_changed(deps) is None
+    (tmp_path / data).write_text("{} \n")
+    assert aot_warm_up.deps_changed(deps)[0] == "sources"
+
+
 @pytest.mark.parametrize("change", ["none", "env", "sources", "unreadable"])
 def test_a_call_stamp_holds_while_its_deps_do(tmp_path, monkeypatch, change):
     """One that no longer holds (variables, sources, a torn file) is kept:
