@@ -3,6 +3,7 @@
 
 import argparse
 import random
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -10,6 +11,7 @@ import torch
 import aiter
 from aiter import dtypes, pertoken_quant
 from aiter import paged_attn as ops
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops import attention
 from aiter.test_common import (
     benchmark,
@@ -972,6 +974,151 @@ def test_paged_attention(
     }
 
 
+def test_paged_attn_decode(
+    seq_lens: list[int],
+    num_kv_heads: int,
+    queries_per_kv: int,
+    name: str = "paged_attn_decode",
+) -> None:
+    from aiter.ops.asm import paged_attn_decode as decode
+
+    op = getattr(decode, name)
+    gen = torch.Generator("cuda").manual_seed(0)
+    num_seqs, num_heads = len(seq_lens), num_kv_heads * queries_per_kv
+    blocks = -(-max(seq_lens) // 64) * 4
+    table = torch.randperm(num_seqs * blocks, generator=gen, device="cuda")
+    table = table.int().view(num_seqs, blocks)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=gen, device="cuda")
+
+    # A slice of a wider row, as a fused QKV projection leaves it.
+    qkv = rand(num_seqs, num_heads + 2 * num_kv_heads, 128).to(dtypes.bf16)
+    q = qkv[:, :num_heads]
+    k = rand(num_seqs * blocks, num_kv_heads, 8, 16, 16).to(dtypes.fp8)
+    v = rand(num_seqs * blocks, num_kv_heads, 128, 16).to(dtypes.fp8)
+    k_scale, v_scale = torch.tensor([[0.75], [1.25]], device="cuda")
+    lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
+    scale = 128**-0.5
+    out = op(q, k, v, table, lens, max(seq_lens), scale, k_scale, v_scale)
+    given = torch.empty_like(out)
+    res = op(q, k, v, table, lens, max(seq_lens), scale, k_scale, v_scale, given)
+    assert res is given and torch.equal(given, out)
+
+    ref = torch.empty(num_seqs, num_kv_heads, queries_per_kv, 128, device="cuda")
+    keys, values = k.float() * k_scale, v.float() * v_scale
+    for i, n in enumerate(seq_lens):
+        idx = table[i, : -(-n // 16)].long()
+        key = keys[idx].permute(1, 0, 3, 2, 4).reshape(num_kv_heads, -1, 128)[:, :n]
+        value = values[idx].permute(1, 0, 3, 2).reshape(num_kv_heads, -1, 128)[:, :n]
+        logits = q[i].float().view(num_kv_heads, -1, 128) @ key.mT * scale
+        ref[i] = logits.softmax(-1) @ value
+    ref = ref.view(num_seqs, num_heads, 128)
+    err = ((out.float() - ref).norm(dim=-1) / ref.norm(dim=-1)).max().item()
+    assert err < 5e-3, f"{seq_lens=} {num_kv_heads=} {queries_per_kv=} {err=}"
+    print(f"{name} {num_seqs=} {num_kv_heads=} {queries_per_kv=} {err=:.2e}")
+
+
+def test_paged_attn_decode_supports(served: bool) -> None:
+    from aiter.ops.asm import paged_attn_decode as decode
+
+    def zeros(*shape: int, dtype: torch.dtype = dtypes.fp8) -> torch.Tensor:
+        return torch.zeros(shape, dtype=dtype, device="cuda")
+
+    def refused(name: str, kwargs: dict, **out: torch.Tensor) -> bool:
+        try:
+            getattr(decode, name)(**kwargs, scale=1.0, **out)
+        except ValueError:
+            return True
+        return False
+
+    i32, bf16, n = torch.int32, dtypes.bf16, 4100
+    q, one = zeros(1, 64, 128, dtype=bf16), torch.ones(1, device="cuda")
+    k, v = zeros(n, 4, 8, 16, 16), zeros(n, 4, 128, 16)
+    table, lens = zeros(1, n + 4, dtype=i32)[:, :n], zeros(1, dtype=i32)
+    good = {
+        "q": q,
+        "key_cache": k,
+        "value_cache": v,
+        "block_table": table,
+        "seq_lens": lens,
+        "max_seq_len": 65537,
+        "k_scale": one,
+        "v_scale": one,
+    }
+    far_k = k[:1].as_strided((1, 4, 8, 16, 16), (1 << 32, 2048, 256, 16, 1))
+    far_v = v[:1].as_strided((1, 4, 128, 16), (1 << 32, 2048, 16, 1))
+    both = [
+        {"q": q[0, 0]},
+        {
+            "q": q[:0],
+            "block_table": zeros(0, n, dtype=i32),
+            "seq_lens": lens[:0],
+        },
+        {"q": q[..., :64]},
+        {"q": zeros(1, 64, 256, dtype=bf16)[..., :128]},
+        {"q": q.half()},
+        {"q": q[:, :16]},
+        {"q": zeros(1, 66, 128, dtype=bf16)},
+        {"key_cache": k[:, :, :4]},
+        {"key_cache": k.view(torch.int8)},
+        {"key_cache": k.cpu()},
+        {"value_cache": v[:, :, :64]},
+        {
+            "key_cache": zeros(n, 4, 8, 16, 32)[..., :16],
+            "value_cache": zeros(n, 4, 128, 32)[..., :16],
+        },
+        {"value_cache": v.view(torch.int8)},
+        {"value_cache": v.cpu()},
+        {"value_cache": v[:-4]},
+        {"value_cache": zeros(n, 8, 128, 16)[:, :4]},
+        {"key_cache": k[:0], "value_cache": v[:0]},
+        {"key_cache": far_k, "value_cache": far_v},
+        {"block_table": table[0]},
+        {"block_table": table.long()},
+        {"block_table": zeros(2, n, dtype=i32)},
+        {"block_table": zeros(1, 2 * n, dtype=i32)[:, ::2]},
+        {"block_table": table.cpu()},
+        {"block_table": table[:, :-1]},
+        {"seq_lens": lens.long()},
+        {"seq_lens": zeros(2, dtype=i32)},
+        {"seq_lens": lens.cpu()},
+        {"k_scale": one.double()},
+        {"k_scale": one.expand(2)},
+        {"v_scale": one.cpu()},
+        {"max_seq_len": 0},
+        {"max_seq_len": 262145, "block_table": zeros(1, 16388, dtype=i32)},
+        {a: t.cpu() if torch.is_tensor(t) else t for a, t in good.items()},
+    ]
+    long_only = [
+        {"q": q[:, :32]},
+        {
+            "q": zeros(2, 64, 128, dtype=bf16),
+            "block_table": zeros(2, n, dtype=i32),
+            "seq_lens": zeros(2, dtype=i32),
+        },
+        {"max_seq_len": 65536},
+        {"max_seq_len": 131074, "block_table": zeros(1, 8196, dtype=i32)},
+    ]
+    outs = (q.half(), q[:, :32], zeros(1, 64, 256, dtype=bf16)[..., :128], q.cpu())
+    for name in ("paged_attn_decode", "paged_attn_decode_long"):
+        supports = getattr(decode, f"{name}_supports")
+        assert supports(**good) == served, name
+        for change in both + long_only:
+            if name == "paged_attn_decode" and any(change is c for c in long_only):
+                assert supports(**(good | change)) == served, f"{name} {change.keys()}"
+                continue
+            assert not supports(**(good | change)), f"{name} {change.keys()}"
+            assert refused(name, good | change), f"{name} {change.keys()}"
+        for out in outs:
+            assert refused(name, good, out=out), f"{name} {out.shape} {out.dtype}"
+        for gate in ({"get_gfx_from_device": lambda device: "gfx950"}, {"_NUM_CU": 0}):
+            decode._layouts_supported.cache_clear()
+            with mock.patch.multiple(decode, **gate):
+                assert not supports(**good), f"{name} {gate.keys()}"
+        decode._layouts_supported.cache_clear()
+
+
 df = []
 
 parser = argparse.ArgumentParser(
@@ -1014,6 +1161,20 @@ for num_heads in args.num_heads:
                 ctx_len, 128, num_heads, 128, False, 16, dtype, "auto", 0, "cuda:0"
             )
             df.append(ret)
+gpu = torch.cuda.get_device_properties(0)
+served = get_gfx_runtime() == "gfx942" and gpu.multi_processor_count == 304
+test_paged_attn_decode_supports(served)
+if served:
+    for num_kv_heads, queries_per_kv in [(1, 8), (8, 8), (2, 16), (4, 16)]:
+        test_paged_attn_decode(args.ctx_len, num_kv_heads, queries_per_kv)
+    for longest in (9000, 20000, 70001, 140000):
+        test_paged_attn_decode([longest], 1, 8)
+    for num_seqs, longest in [(1, 70001), (4, 131073), (16, 65600), (64, 16500)]:
+        lens = [random.randint(1, longest) for _ in range(num_seqs - 1)] + [longest]
+        test_paged_attn_decode(lens, 4, 16, "paged_attn_decode_long")
+else:
+    print("paged_attn_decode skipped: not a gfx942 with 304 CUs")
+
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("pa summary (markdown):\n%s", df_md)
