@@ -186,6 +186,7 @@ def ref_compute_full_fwd(
     positions,
     use_rope,
     device="cuda",
+    logits_dtype=None,
 ):
 
     B, H = q.shape[0], q.shape[1]
@@ -229,7 +230,12 @@ def ref_compute_full_fwd(
     device = q_input.device
 
     attn_logits = torch.empty(
-        B, H, num_kv_splits, kv_lora_rank + 1, dtype=q_input.dtype, device=device
+        B,
+        H,
+        num_kv_splits,
+        kv_lora_rank + 1,
+        dtype=logits_dtype or q_input.dtype,
+        device=device,
     )
     o = torch.empty(B, H, kv_lora_rank, dtype=q_input.dtype, device=device)
 
@@ -499,6 +505,51 @@ def test_op_fwd_rope_integration(
     use_rope,
     equal_seqlens,
     is_neox_style,
+):
+    _check_rope_integration(
+        B,
+        H,
+        S,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        rotary_dim,
+        dtype,
+        use_rope,
+        equal_seqlens,
+        is_neox_style,
+        logits_dtype=dtype,
+    )
+
+
+def test_op_fwd_rope_fp32_logits():
+    _check_rope_integration(
+        1,
+        16,
+        1024,
+        512,
+        64,
+        64,
+        torch.bfloat16,
+        use_rope=True,
+        equal_seqlens=True,
+        is_neox_style=True,
+        logits_dtype=torch.float32,
+        num_kv_splits=8,
+    )
+
+
+def _check_rope_integration(
+    B,
+    H,
+    S,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    rotary_dim,
+    dtype,
+    use_rope,
+    equal_seqlens,
+    is_neox_style,
+    logits_dtype,
     num_kv_splits=2,
     sm_scale=1.0,
     logit_cap=0.0,
@@ -522,6 +573,9 @@ def test_op_fwd_rope_integration(
             equal_seqlens=equal_seqlens,
         )
     )
+
+    if attn_logits.dtype != logits_dtype:
+        attn_logits = torch.empty_like(attn_logits, dtype=logits_dtype)
 
     # we need to return the rope'd k_pe_tokens to be saved in cache
     k_pe_tokens = torch.empty(B, qk_rope_head_dim, dtype=kv_cache.dtype, device=device)
@@ -566,6 +620,7 @@ def test_op_fwd_rope_integration(
         positions,
         use_rope,
         device="cuda",
+        logits_dtype=logits_dtype,
     )
 
     if use_rope:
