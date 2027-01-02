@@ -1658,6 +1658,10 @@ def main():
             torch.bfloat16, nhead=128, tile=16, qlen=4, causal=True
         )
         aiter.logger.info("bf16 gqa128 short-KV multi-split merge: passed")
+        # Causal fp8 gqa16 qlen 3-4 kernel, 64-token tiles.
+        for qlen in (3, 4):
+            check_merges_only_written_splits(dtypes.fp8, nhead=16, tile=64, qlen=qlen)
+        aiter.logger.info("fp8 gqa16 qlen 3-4 short-KV multi-split merge: passed")
     if get_gfx() == "gfx950":
         check_fp8_gqa16_multi_tile_output()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")

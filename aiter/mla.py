@@ -1560,6 +1560,19 @@ def _mla_decode_fwd_native(
             and get_gfx() == "gfx950"
         ):
             mgc = 128
+        # gfx950 causal fp8 gqa16 qlen 3-4 kernel (a8w8_qh64_qseqlen4) does the same
+        # with SUB_KV=64 tiles, and leaves NaN in a split whose tokens are all past
+        # a query's last one.
+        gfx950_fp8_gqa16_qlen4 = (
+            causal
+            and nhead == 16
+            and q.dtype == dtypes.fp8
+            and kv_buffer.dtype == dtypes.fp8
+            and max_seqlen_q in (3, 4)
+            and get_gfx_runtime() == "gfx950"
+        )
+        if gfx950_fp8_gqa16_qlen4:
+            mgc = 64
 
         # QH64's BF16 direct-output epilogue does not write LSE. Request FP32
         # partials and merge even a single split when the caller needs LSE.
@@ -1722,7 +1735,10 @@ def _mla_decode_fwd_native(
             BLOCK_DV=BLOCK_DV,
             Lv=Lv,
             mgc=mgc,
-            CAUSAL_PER_QUERY=bool(causal and (kv_shuffled_flag or masked_qh128_bf16)),
+            CAUSAL_PER_QUERY=bool(
+                causal
+                and (kv_shuffled_flag or masked_qh128_bf16 or gfx950_fp8_gqa16_qlen4)
+            ),
             # One (token, head) per CTA, no cross-lane reduction: the merge is
             # memory-latency bound, so max occupancy (num_warps=1) beats wider
             # tiles. Measured 1.7-1.9x over num_warps=4 on gfx950 decode shapes.
