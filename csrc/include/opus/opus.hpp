@@ -1773,8 +1773,8 @@ OPUS_D constexpr auto buffer_default_config() {
     return 0x00020000;
 #elif defined(__gfx103__)
     return 0x31014000;
-// gfx1200/gfx1201 (Navi 44/48) listed explicitly -- __gfx11__/__gfx12__ are typos (clang predefines only uppercase __GFX11__/__GFX12__), so without this gfx1200/gfx1201 fall into the 0xffffffff sentinel and make_gmem<> stores silently drop.
-#elif defined(__gfx11__) || defined(__gfx12__) || defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__gfx1201__) || defined(__gfx1200__)
+// clang predefines only the upper-case family macros (__GFX11__); __gfx103__ and __gfx12__ exist only after CK's ck_tile/core/config.hpp. Without CK (ENABLE_CK=0, stand-alone OPUS) a target that is not matched here gets the 0xffffffff sentinel: on gfx1151, make_gmem<> loads then return wrong data and stores are dropped, with no error.
+#elif defined(__GFX11__) || defined(__gfx12__) || defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__gfx1201__) || defined(__gfx1200__)
     return 0x31004000;
 #else
     return 0xffffffff;
