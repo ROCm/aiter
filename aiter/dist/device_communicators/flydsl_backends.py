@@ -2,8 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The FlyDSL backends of the communicators: the quantized plain all-reduce
 (``FlyDSLQuickAllReduce``), the fused all-reduce + RMSNorm
-(``FlyDSLAllReduceRMSNorm``) and the exact Gemma all-reduce + RMSNorm on
-graph-registered inputs (``FlyDSLPullAllReduceRMSNorm``).
+(``FlyDSLAllReduceRMSNorm``), the exact Gemma all-reduce + RMSNorm on
+graph-registered inputs (``FlyDSLPullAllReduceRMSNorm``) and the fused
+all-reduce + AttnRes read (``FlyDSLAllReduceAttnRes``).
 
 The message size windows come from the policies, ``resolve_family_policy`` and
 ``resolve_fused_policy``, and ``AITER_FLY_AR_<ALG>_{MIN,MAX}_BYTES`` and
@@ -784,6 +785,482 @@ class FlyDSLAllReduceRMSNorm:
             except (AttributeError, RuntimeError):
                 pass
         self._engines = {}
+        self.disabled = True
+
+    def __del__(self):
+        try:
+            self.close()
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+
+class FlyDSLAllReduceAttnRes:
+    """FlyDSL all-reduce with the attention-residual (AttnRes) read fused on:
+    ``OneShotAllReduceAttnRes`` up to ``FUSED_MAX_TOKENS`` tokens,
+    ``FlyAllReduceAttnResPrefill`` above, where the measured policy
+    (``allreduce_policy.fused_attn_res_takes``) says it pays.
+
+    The same contract as ``FlyDSLAllReduceRMSNorm``:
+
+    * The ranks vote a digest of the policy they resolved before anything is
+      built; a rank that declines or disagrees disables the path on every rank.
+    * Engines are per (hidden, eps). A width is made ready before HIP graph
+      capture by ``hiddens=`` / ``AITER_FLY_AR_ATTN_RES_HIDDENS`` at construction,
+      by :meth:`prime`, or by its first eager call. Making it ready builds the
+      engines (IPC buffers, a collective that votes its own failures), compiles
+      every launch the policy can run without launching it, has every rank
+      agree that all of them compiled, and only then runs one call on zeros per
+      launch on every rank, which keeps the launch handles.
+    * If any rank fails, every rank marks the width failed and declines it from
+      then on (``None``): the caller's own all-reduce and read serve the call.
+    * Inside a capture an unready width declines instead of building.
+    """
+
+    def __init__(
+        self,
+        group: ProcessGroup,
+        device: torch.device,
+        *,
+        hiddens: tuple[int, ...] = (),
+    ):
+        self.disabled = True
+        self._tag = "FlyDSL fused AR+AttnRes"
+        self._decode: dict[int, Any] = {}
+        self._prefill: dict[int, Any] = {}
+        # (hidden, eps) widths that are ready / failed on some rank; the same on
+        # every rank, only _prepare's agreement changes them.
+        self._ready: set[tuple] = set()
+        self._failed: set[tuple] = set()
+        self._warned_capture = False
+
+        world_size = dist.get_world_size(group=group)
+        digest = _POLICY_DECLINED
+        arch = link = platform = None
+        if not _FLY_IMPORT_OK:
+            logger.debug("%s disabled: flydsl is not importable.", self._tag)
+        elif not fly_policy.enabled():
+            # off unless AITER_FLY_AR=1, like the other FlyDSL backends; the vote below still runs on every rank
+            logger.debug("%s disabled: AITER_FLY_AR is not 1.", self._tag)
+        else:
+            from aiter.jit.utils.chip_info import get_gfx_runtime
+
+            try:
+                arch = get_gfx_runtime()
+                link = fly_policy.detect_link()
+                platform = fly_policy.fused_attn_res_platform(
+                    arch=arch, link=link, world_size=world_size
+                )
+                if platform:
+                    digest = _digest(
+                        (
+                            _flydsl_version(),
+                            arch,
+                            link,
+                            world_size,
+                            sorted(platform.items(), key=lambda kv: kv[0]),
+                            fly_policy.fused_hiddens(
+                                hiddens, fly_policy.ATTN_RES_HIDDENS_ENV
+                            ),
+                        )
+                    )
+                else:
+                    logger.debug(
+                        "%s disabled: no rules for %s/%s/TP%d.",
+                        self._tag,
+                        arch,
+                        link,
+                        world_size,
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("%s disabled: %s", self._tag, e)
+        if not vote_on_digest(digest, group, tag=self._tag):
+            return
+
+        self.group = group
+        self.device = device
+        self.rank = dist.get_rank(group=group)
+        self.world_size = world_size
+        self._cell = {"arch": arch, "link": link, "world_size": world_size}
+        self.disabled = False
+        logger.info(
+            "%s enabled: TP%d on %s, widths %s.",
+            self._tag,
+            world_size,
+            link,
+            sorted(platform),
+        )
+        for h in fly_policy.fused_hiddens(hiddens, fly_policy.ATTN_RES_HIDDENS_ENV):
+            self.prime(h)
+
+    def accepts(self, inp, residual, bank, nvb, cw, ow) -> bool:
+        """Whether the inputs have the dtypes and layouts the kernels take;
+        anything else is the caller's path (None), not an error. Never raises."""
+        if self.disabled:
+            return False
+        try:
+            m, h = inp.shape
+            bf16 = torch.bfloat16
+            dev = inp.device
+            return (
+                inp.dtype == bf16
+                and residual.dtype == bf16
+                and bank.dtype == bf16
+                and tuple(residual.shape) == (m, h)
+                and inp.is_contiguous()
+                and residual.is_contiguous()
+                and bank.dim() == 3
+                and bank.shape[0] >= m
+                and 1 <= int(nvb) <= bank.shape[1]
+                and bank.shape[2] == h
+                and bank.stride(2) == 1
+                and bank.stride(0) % 2 == 0
+                and bank.stride(1) % 2 == 0
+                and cw.is_floating_point()
+                and ow.is_floating_point()
+                and tuple(cw.shape) == (h,)
+                and tuple(ow.shape) == (h,)
+                and residual.device == dev
+                and bank.device == dev
+                and cw.device == dev
+                and ow.device == dev
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def takes(self, place, num_tokens, nvb, hidden, *, graph) -> bool:
+        """Whether the policy fuses this call (the same answer on every rank)."""
+        if self.disabled:
+            return False
+        from aiter.ops.flydsl.one_shot_allreduce import ATTN_RES_MAX_NVB
+
+        if not 1 <= int(nvb) <= ATTN_RES_MAX_NVB:
+            # _prepare builds decode and prefill launches for nvb 1..ATTN_RES_MAX_NVB only; another nvb would
+            # compile lazily, without a vote, possibly inside a capture
+            return False
+        if num_tokens > self._decode_max() and (
+            hidden % 512
+            or num_tokens
+            > fly_policy.fused_attn_res_max_tokens(hidden=hidden, **self._cell)
+        ):
+            # the prefill buffers are sized from the policy's largest token count
+            return False
+        return fly_policy.fused_attn_res_takes(
+            place, num_tokens, nvb, graph=graph, hidden=hidden, **self._cell
+        )
+
+    @staticmethod
+    def _decode_max():
+        from aiter.ops.flydsl.one_shot_allreduce import ATTN_RES_MAX_TOKENS
+
+        return ATTN_RES_MAX_TOKENS
+
+    def prime(
+        self, hidden: int, score_eps: float = 1e-6, out_eps: float = 1e-6
+    ) -> bool:
+        """Make *hidden* ready on every rank (a collective, outside capture).
+        False when the policy has no rules for it or it failed on some rank."""
+        if self.disabled:
+            return False
+        return self._prepare(int(hidden), (float(score_eps), float(out_eps)))
+
+    def _plan(self, hidden):
+        """What _prepare builds for *hidden*, from the policy alone: the decode
+        (m, nvb) launches, the prefill launch config, its nvbs and the largest
+        prefill it takes. None when no rule fuses this width."""
+        from aiter.ops.flydsl.one_shot_allreduce import (
+            ATTN_RES_MAX_NVB as MAX_NVB,
+        )
+
+        top = fly_policy.fused_attn_res_max_tokens(hidden=hidden, **self._cell)
+        if top <= 0 or hidden % 512:
+            return None
+        entry = fly_policy.fused_attn_res_platform(**self._cell)[hidden]
+        modes = [
+            (mode, rule)
+            for place in fly_policy.ATTN_RES_PLACES
+            for mode in ("graph", "eager")
+            for rule in entry.get(place, {}).get(mode, [])
+        ]
+        rules = [rule for _, rule in modes]
+        dmax = self._decode_max()
+        decode = [
+            (m, nvb)
+            for m in range(1, dmax + 1)
+            for nvb in range(1, MAX_NVB + 1)
+            if any(
+                r["min_tokens"] <= m <= r["max_tokens"] and nvb >= r["min_nvb"]
+                for r in rules
+            )
+        ]
+        cfg = fly_policy.fused_attn_res_prefill_config(hidden=hidden, **self._cell)
+        prefill_nvbs = []
+        if cfg is not None:
+            prefill_nvbs = [
+                nvb
+                for nvb in range(1, MAX_NVB + 1)
+                if any(r["max_tokens"] > dmax and nvb >= r["min_nvb"] for r in rules)
+            ]
+        # the largest prefill the policy fuses, rounded up to whole rows per rank
+        max_tokens = -(-top // self.world_size) * self.world_size
+        # a prefill fused under a graph capture also runs the in-place launch (no copy-in)
+        graph_prefill = bool(prefill_nvbs) and any(
+            mode == "graph" and r["max_tokens"] > dmax for mode, r in modes
+        )
+        return decode, cfg, prefill_nvbs, max_tokens, graph_prefill
+
+    def _prepare(self, hidden: int, eps: tuple) -> bool:
+        """Make (hidden, eps) ready on every rank, or on none of them."""
+        key = (hidden, eps)
+        if key in self._ready:
+            return True
+        if key in self._failed:
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        # 1. local: the plan and the imports, agreed before any collective
+        ok, plan = True, None
+        try:
+            from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
+                FlyAllReduceAttnResPrefill,
+            )
+            from aiter.ops.flydsl.one_shot_allreduce import (
+                OneShotAllReduceAttnRes,
+            )
+
+            plan = self._plan(hidden)
+        except Exception:
+            logger.warning(
+                "%s: no plan for hidden=%d.", self._tag, hidden, exc_info=True
+            )
+            ok = False
+        if not all_ranks_agree(ok, self.group):
+            return self._fail(key, ok)
+        if plan is None:  # no rule fuses this width, on any rank (same policy)
+            self._failed.add(key)
+            return False
+        decode, cfg, prefill_nvbs, max_tokens, graph_prefill = plan
+        # the prefill launch of each nvb (policy by_nvb), and its in-place twin when a graph may capture it
+        pf_cfgs = {
+            nvb: fly_policy.fused_attn_res_prefill_config(
+                hidden=hidden, nvb=nvb, **self._cell
+            )
+            for nvb in prefill_nvbs
+        }
+
+        def pf_launches(nvb):
+            got = [self._pf_launch(pf_cfgs[nvb], eps)]
+            if graph_prefill:
+                got.append(self._pf_launch(pf_cfgs[nvb], eps, graph=True))
+            return got
+
+        # 2. the engines, in steps that each end in an agreement every rank joins: a rank that fails in a local
+        # step tells its peers there instead of leaving them waiting in the next collective
+        #   a. local: the decode object and its kernel specs
+        #   b. collectives (each votes its own setup failure and raises on every rank together): the decode
+        #      engines, then the prefill heaps
+        #   c. local: every launch compiled without running it
+        state = {"dec": self._decode.get(hidden), "pf": self._prefill.get(hidden)}
+
+        def decode_specs():
+            if state["dec"] is None:
+                state["dec"] = self._decode[hidden] = OneShotAllReduceAttnRes(
+                    group=self.group,
+                    device=self.device,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    hidden=hidden,
+                    link=self._cell["link"],
+                )
+            state["dec"].specs()
+
+        def prefill_heaps():
+            if state["pf"] is None:
+                state["pf"] = self._prefill[hidden] = FlyAllReduceAttnResPrefill(
+                    self.group,
+                    self.device,
+                    self.rank,
+                    max_tokens * hidden,
+                    world=self.world_size,
+                    data_mem=cfg["data_mem"],
+                )
+
+        def compile_all():
+            for m, nvb in decode:
+                state["dec"].compile_only(m, nvb, eps)
+            for nvb in prefill_nvbs:
+                for launch in pf_launches(nvb):
+                    state["pf"].compile_only(hidden, nvb, *launch)
+
+        steps = []
+        if decode:
+            steps += [("decode kernels", decode_specs)]
+            steps += [("decode engines", lambda: state["dec"].engines())]
+        if prefill_nvbs:
+            steps += [("prefill heaps", prefill_heaps)]
+        steps += [("compile", compile_all)]
+        for what, fn in steps:
+            if not self._step(key, what, fn):
+                return False
+        dec, pf = state["dec"], state["pf"]
+        # 3. every rank compiled everything: one call per launch on zeros keeps
+        # the handles, so calls inside a capture only launch. The zeros are
+        # allocated first and agreed on, so no rank fails between the peers'
+        # launches of these collective kernels.
+        ok = True
+        try:
+            dec_zeros = [(m, nvb, dec.zeros(m, nvb)) for m, nvb in decode]
+            pf_zeros = [(nvb, pf._zeros(hidden, nvb)) for nvb in prefill_nvbs]
+        except Exception:
+            logger.warning(
+                "%s: could not allocate the warm-up of hidden=%d.",
+                self._tag,
+                hidden,
+                exc_info=True,
+            )
+            ok = False
+        if not all_ranks_agree(ok, self.group):
+            return self._abort(key, ok)
+        for m, nvb, z in dec_zeros:
+            dec.warm(m, nvb, eps, z)
+        for nvb, z in pf_zeros:
+            for launch in pf_launches(nvb):
+                pf.warm(hidden, nvb, *launch, zeros=z)
+        torch.cuda.synchronize(self.device)
+        self._ready.add(key)
+        self._plans = getattr(self, "_plans", {})
+        self._plans[hidden] = (pf_cfgs, max_tokens)
+        return True
+
+    @staticmethod
+    def _pf_launch(cfg, eps, graph=False):
+        """The prefill launch arguments; graph: the in-place launch a captured call runs (no copy-in)."""
+        from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
+            FlyAllReduceAttnResPrefill as P,
+        )
+
+        knobs = P._knobs(cfg["knobs"])
+        return (
+            cfg["nwg"],
+            cfg["nwaves"],
+            eps[0],
+            eps[1],
+            P.graph_knobs(knobs) if graph else cfg["knobs"],
+            cfg["wpe"],
+        )
+
+    def capture(self):
+        """Around every graph capture on every rank (when custom all-reduce registers graph inputs): the prefill
+        calls captured inside read the ranks' inputs in place, registered when it exits.
+        """
+        import contextlib
+
+        stack = contextlib.ExitStack()
+        if not self.disabled:
+            for hidden in sorted(self._prefill):
+                stack.enter_context(self._prefill[hidden].capture())
+        return stack
+
+    def _step(self, key, what, fn) -> bool:
+        """Run one local step or self-voting collective of _prepare, then agree on it; False (and the width's
+        new engines released) if it failed on any rank."""
+        ok = True
+        try:
+            fn()
+        except Exception:
+            logger.warning(
+                "%s: %s failed for hidden=%d.", self._tag, what, key[0], exc_info=True
+            )
+            ok = False
+        if all_ranks_agree(ok, self.group):
+            return True
+        return self._abort(key, ok)
+
+    def _abort(self, key, ok_here) -> bool:
+        """A failed _prepare of key: release the width's engines unless another eps of the width is ready and
+        serving (it shares them; the failed key only added local compiled launches), then decline key.
+        """
+        hidden = key[0]
+        if not any(k[0] == hidden for k in self._ready):
+            self._close_width(hidden)
+        return self._fail(key, ok_here)
+
+    def _fail(self, key, ok_here) -> bool:
+        self._failed.add(key)
+        logger.warning(
+            "%s: hidden=%d eps=%s failed on %s; every rank declines it.",
+            self._tag,
+            key[0],
+            key[1],
+            "a peer rank" if ok_here else "this rank",
+        )
+        return False
+
+    def _close_width(self, hidden):
+        """Release a width's engines on every rank (all of them are here). Every eps of the width leaves _ready."""
+        self._ready = {k for k in self._ready if k[0] != hidden}
+        for engines in (self._decode, self._prefill):
+            eng = engines.pop(hidden, None)
+            if eng is not None:
+                try:
+                    eng.close()
+                except Exception:
+                    logger.warning("%s: close failed.", self._tag, exc_info=True)
+
+    def _capture_blocked(self, key) -> bool:
+        """Whether this call would have to build, with a capture already open."""
+        if key in self._ready or not torch.cuda.is_current_stream_capturing():
+            return False
+        if not self._warned_capture:
+            self._warned_capture = True
+            logger.warning(
+                "%s: declining hidden=%d inside a graph capture because it is "
+                "not built yet, so this capture will not fuse. Pre-build it "
+                "with AITER_FLY_AR_ATTN_RES_HIDDENS=%d or a warmup call before "
+                "capture.",
+                self._tag,
+                key[0],
+                key[0],
+            )
+        return True
+
+    def ready(self, hidden, score_eps=1e-6, out_eps=1e-6) -> bool:
+        """Whether (hidden, eps) is ready; makes it ready outside capture."""
+        key = (int(hidden), (float(score_eps), float(out_eps)))
+        if self.disabled or key in self._failed or self._capture_blocked(key):
+            return False
+        return self._prepare(*key)
+
+    def run(self, inp, residual, bank, nvb, cw, ow, score_eps, out_eps):
+        """``(out, prefix)``. Only call after takes() and ready() said yes."""
+        m, hidden = int(inp.shape[0]), int(inp.shape[1])
+        # one rule for both engines: fp32 weights, converted here
+        cw = cw.float().contiguous()
+        ow = ow.float().contiguous()
+        if m <= self._decode_max():
+            return self._decode[hidden](
+                inp, residual, bank, nvb, cw, ow, score_eps, out_eps
+            )
+        pf_cfgs, _ = self._plans[hidden]
+        cfg = pf_cfgs.get(int(nvb)) or fly_policy.fused_attn_res_prefill_config(
+            hidden=hidden, nvb=int(nvb), **self._cell
+        )
+        out = torch.empty_like(inp)
+        prefix = torch.empty_like(inp)
+        self._prefill[hidden].fused(
+            inp.contiguous(),
+            residual.contiguous(),
+            bank[:, :nvb],
+            cw,
+            ow,
+            out,
+            prefix,
+            *self._pf_launch(cfg, (score_eps, out_eps)),
+        )
+        return out, prefix
+
+    def close(self):
+        for hidden in list(set(self._decode) | set(self._prefill)):
+            self._close_width(hidden)
         self.disabled = True
 
     def __del__(self):

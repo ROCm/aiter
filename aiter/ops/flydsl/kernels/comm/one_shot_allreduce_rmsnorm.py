@@ -319,6 +319,7 @@ class OneShotRMSNormEpilogue:
         eps,
         xchg_ptr,
         wrap,
+        **_unused,
     ):
         """*wrap* is the schedule's colour rotation, ``color mod n_colors``."""
         return _BoundOneShotRMSNorm(

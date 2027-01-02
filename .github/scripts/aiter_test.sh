@@ -91,6 +91,10 @@ skip_tests=(
     "op_tests/multigpu_tests/test_custom_allreduce_graph_buffer_reuse.py"
     "op_tests/multigpu_tests/test_reuse_identical_rank_groups.py"
     "op_tests/multigpu_tests/test_init_dist_env.py"
+    # The fused all-reduce + AttnRes test takes ~73 s even in its default run, mostly compiling every nvb launch.
+    # Run it locally when changing the AttnRes fusion:
+    # python3 op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8   (add --full for the sweeps)
+    "op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py"
     # The big-M cases time out on the CI runner (watchdog error code 1, then memory
     # faults at exit) but pass on local MI355 nodes, also in a container set up like the
     # CI one. Skipped until that is resolved; run it locally with the command in the
