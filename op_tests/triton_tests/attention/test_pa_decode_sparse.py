@@ -248,6 +248,59 @@ def _reduce_partials_torch(
     return out
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("kv_splits", [1, 4])
+def test_pa_decode_sparse_orthogonal_query(dtype, kv_splits):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if arch_info.get_arch() in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("exercises the Triton flat-pool kernel")
+
+    # Each pair cancels exactly. With one valid key and sink logit zero,
+    # the expected attention weight is exactly one half.
+    q = torch.tensor([3, 5], device="cuda", dtype=dtype).repeat(1, 8, 32)
+    kv = torch.tensor([5, -3], device="cuda", dtype=dtype).repeat(1, 32)
+    ids = torch.tensor([-1, 0], device="cuda", dtype=torch.int32)
+    ptr = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+    sink = torch.zeros(8, device="cuda", dtype=torch.float32)
+    out = pa_decode_sparse(
+        q, kv, ids, ptr, sink, 0.125, block_h=16, kv_splits=kv_splits
+    )
+    torch.testing.assert_close(out, (0.5 * kv).expand_as(q), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kv_splits", [1, 4])
+@pytest.mark.parametrize(
+    "q_value,kv_value,scale",
+    [(2.0**62, 2.0**60, 0.125), (179 * 2.0**54, 254 * 2.0**52, 1.0)],
+    ids=["raw_dot", "base2_scale"],
+)
+def test_pa_decode_sparse_bf16_overflow(kv_splits, q_value, kv_value, scale):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if arch_info.get_arch() in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("exercises the Triton flat-pool kernel")
+
+    # The first pair overflows in the raw dot; the second only after base-2 scaling.
+    # With one key and sink zero, the weights round to 1, 0 and 0.5.
+    q = torch.full((1, 8, 64), q_value, dtype=torch.bfloat16, device="cuda")
+    q[:, 1].neg_()
+    q[:, 2:].zero_()
+    # An orthogonal head on the same tile must retain its finite raw score.
+    q[:, 2, :3] = q.new_tensor([3, 5, -8])
+    kv = torch.full((1, 64), kv_value, dtype=q.dtype, device=q.device)
+    ids = torch.tensor([0], dtype=torch.int32, device=q.device)
+    ptr = torch.tensor([0, 1], dtype=torch.int32, device=q.device)
+    sink = torch.zeros(8, device=q.device, dtype=torch.float32)
+    out = pa_decode_sparse(
+        q, kv, ids, ptr, sink, scale, block_h=16, kv_splits=kv_splits
+    )
+    expected = (kv * 0.5).expand_as(q).clone()
+    expected[:, 0] = kv
+    expected[:, 1] = 0
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("T", [1, 64, 256, 2437])
 @pytest.mark.parametrize("H", [16, 32, 64, 128])
 @pytest.mark.parametrize("D", [512])
