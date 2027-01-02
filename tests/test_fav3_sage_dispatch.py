@@ -6,9 +6,11 @@
 import inspect
 
 import pytest
-import torch
+from conftest import requires_built_aiter
 
-from aiter.ops.triton.attention import fav3_sage as sage
+requires_built_aiter()
+torch = pytest.importorskip("torch")
+sage = pytest.importorskip("aiter.ops.triton.attention.fav3_sage")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
