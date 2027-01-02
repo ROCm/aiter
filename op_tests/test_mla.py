@@ -219,6 +219,138 @@ def check_fp8_gqa16_multi_tile_output() -> None:
     assert num_bad == 0, f"{num_bad} of 128 rows wrong after a cache flush"
 
 
+PS16_CASES = [
+    ("B1 8K", [8192], {}, True),
+    ("B16 2K", [2048] * 16, {}, True),
+    ("B16 8K", [8192] * 16, {}, True),
+    ("B32 8K causal", [8192] * 32, {"causal": True}, True),
+    ("B64 64", [64] * 64, {}, True),
+    ("B64 1000", [1000] * 64, {}, True),
+    ("B64 8K", [8192] * 64, {}, True),
+    ("B128 mixed", [1, 17, 300, 2048, 5000, 9000, 31, 4096] * 16, {}, True),
+    ("B256 2K", [2048] * 256, {}, True),
+    ("B16 32K", [32768] * 16, {}, True),
+    ("B16 2K, metadata for 1024 requests", [2048] * 16, {"max_bs": 1024}, True),
+    ("B16 one 100K", [100000] + [1000] * 15, {"max_bs": 1024}, True),
+    ("B16 2K q/kv scale", [2048] * 16, {"q_scale": 0.5, "kv_scale": 0.37}, True),
+    ("B16 2K KV rows past 4 GiB", [2048] * 16, {"pool": 4_200_000}, True),
+    ("B16 2K return_lse", [2048] * 16, {"return_lse": True}, False),
+    ("B16 2K 32 heads", [2048] * 16, {"nhead": 32}, False),
+    ("B16 2K two KV rows per page", [2048] * 16, {"rows": 2}, False),
+    ("B16 2K num_kv_splits_indptr given", [2048] * 16, {"splits": 32}, False),
+]
+
+
+def check_ps16_prebuilt_decode(name, kv_lens, kw, expect_used):
+    """AITER_MLA_DECODE_PS16=1 vs =0 through mla_decode_fwd, bit for bit; changing one KV row must change the output."""
+    nhead, d, dv = kw.get("nhead", 16), 576, 512
+    bs, total = len(kv_lens), sum(kv_lens)
+    rows = kw.get("rows", 1)
+    pool = max(kw.get("pool", total), total) * rows
+    torch.manual_seed(bs)
+    q = (torch.randn(bs, nhead, d) * 0.5).to(torch.bfloat16)
+    kv = (torch.randn(pool, d) * 0.5).to(torch.bfloat16)
+    qo = torch.arange(bs + 1, dtype=torch.int32)
+    kvp = torch.tensor([0] + kv_lens, dtype=torch.int32).cumsum(0).to(torch.int32)
+    kvi = (pool // rows - total + torch.randperm(total)).to(torch.int32)
+    lpl = torch.ones(bs, dtype=torch.int32)
+    q_scale = torch.full((1,), kw.get("q_scale", 1.0))
+    kv_scale = torch.full((1,), kw.get("kv_scale", 1.0))
+    work = [
+        torch.empty(sz, dtype=dt)
+        for sz, dt in aiter.get_mla_metadata_info_v1(
+            kw.get("max_bs", bs),
+            1,
+            nhead,
+            torch.bfloat16,
+            torch.bfloat16,
+            is_sparse=False,
+            fast_mode=True,
+        )
+    ]
+    aiter.get_mla_metadata_v1(
+        qo,
+        kvp,
+        lpl,
+        nhead,
+        1,
+        False,
+        *[work[i] for i in (0, 2, 1, 3, 4, 5)],
+        page_size=1,
+        kv_granularity=16,
+        max_seqlen_qo=1,
+        uni_seqlen_qo=1,
+        fast_mode=True,
+        dtype_q=torch.bfloat16,
+        dtype_kv=torch.bfloat16,
+    )
+    stage1 = aiter.mla_decode_stage1_asm_fwd
+    calls = []
+    # The default path has no defined output for metadata plus num_kv_splits_indptr:
+    # only check which kernel is called.
+    route_only = "splits" in kw
+
+    def spy(*a, **k):
+        calls.append(1)
+        return None if route_only else stage1(*a, **k)
+
+    def run(flag, kv_):
+        os.environ["AITER_MLA_DECODE_PS16"] = flag
+        o = torch.full((bs, nhead, dv), 7.0, dtype=torch.bfloat16)
+        ret = aiter.mla.mla_decode_fwd(
+            q,
+            kv_.view(-1, rows, 1, d),
+            o,
+            qo,
+            kvp,
+            kvi,
+            lpl,
+            1,
+            sm_scale=d**-0.5,
+            q_scale=q_scale,
+            kv_scale=kv_scale,
+            causal=kw.get("causal", False),
+            work_meta_data=work[0],
+            work_indptr=work[1],
+            work_info_set=work[2],
+            reduce_indptr=work[3],
+            reduce_final_map=work[4],
+            reduce_partial_map=work[5],
+            return_lse=kw.get("return_lse", False),
+            num_kv_splits=kw.get("splits"),
+            num_kv_splits_indptr=qo * kw["splits"] if "splits" in kw else None,
+        )
+        torch.cuda.synchronize()
+        lse = ret[1] if kw.get("return_lse") else torch.zeros(1)
+        return o.view(torch.int16).clone(), lse.view(torch.int32).clone()
+
+    saved = os.environ.get("AITER_MLA_DECODE_PS16")
+    aiter.mla_decode_stage1_asm_fwd = spy
+    try:
+        ref_o, ref_l = run("0", kv)
+        n0 = len(calls)
+        new_o, new_l = run("1", kv)
+        used = len(calls) == n0
+        kv_bad = kv.clone()
+        kv_bad[kvi[0] * rows] += 1.0
+        bad_o, _ = run("1", kv_bad)
+    finally:
+        aiter.mla_decode_stage1_asm_fwd = stage1
+        if saved is None:
+            os.environ.pop("AITER_MLA_DECODE_PS16", None)
+        else:
+            os.environ["AITER_MLA_DECODE_PS16"] = saved
+    nd_o, nd_l = int((ref_o != new_o).sum()), int((ref_l != new_l).sum())
+    nd_bad = int((ref_o[0] != bad_o[0]).sum())
+    same = route_only or (nd_o == 0 and nd_l == 0 and nd_bad > 0)
+    ok = same and used == expect_used
+    print(
+        f"[ps16 {name}] prebuilt kernel {'used' if used else 'not used'}: output diff {nd_o}, "
+        f"lse diff {nd_l}, changed-KV-row diff {nd_bad}: {'pass' if ok else 'FAIL'}"
+    )
+    return ok
+
+
 def cal_diff(
     x: torch.Tensor, y: torch.Tensor, name: str, use_fp8: bool = False
 ) -> None:
@@ -1646,6 +1778,13 @@ def main():
         aiter.logger.info("mla_decode_stage1_asm_fwd width checks: passed")
         check_merges_only_written_splits(torch.bfloat16, nhead=32, tile=32)
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
+    if args == parser.parse_args([]):
+        if get_gfx_runtime() == "gfx942":
+            ps16 = [check_ps16_prebuilt_decode(*c) for c in PS16_CASES]
+            assert all(ps16), "gfx942 prebuilt MLA decode stage 1 failed"
+            aiter.logger.info("gfx942 prebuilt MLA decode stage 1: passed")
+        else:
+            aiter.logger.info("gfx942 prebuilt MLA decode stage 1: skipped, not gfx942")
     # Stage 1 picks the gqa128 kernel from the live device, whatever GPU_ARCHS says.
     if get_gfx_runtime() == "gfx950":
         check_merges_only_written_splits(torch.bfloat16, nhead=128, tile=32)
