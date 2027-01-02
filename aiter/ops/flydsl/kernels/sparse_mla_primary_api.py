@@ -117,6 +117,8 @@ def build_primary_api(
     tdm_partial_output=False,
     split_prefetch_two=False,
     split_uniform_csr=False,
+    fixed_split_count=0,
+    split_skip_setup_barrier=False,
 ):
     """Build a shared computation template with distinct complete GPU ABIs."""
     if kv_tile not in (32, 64):
@@ -125,6 +127,8 @@ def build_primary_api(
         raise ValueError("The split primary supports one or two disjoint head groups")
     width, heads, waves = 512, 64, (4 // split_head_groups if split_output else 4)
     group_heads = heads // split_head_groups
+    if fixed_split_count < 0 or (fixed_split_count and not split_output):
+        raise ValueError("A fixed split count requires the split specialization")
     if split_prefetch_two and not split_output:
         raise ValueError("The two-pending ring is a split specialization")
     ring_slots = 3 if split_prefetch_two else 2
@@ -291,7 +295,15 @@ def build_primary_api(
         pre_start, ext_start = pre_begin, ext_begin
         pre_stop, ext_stop = pre_begin + pre_length, ext_begin + ext_length
         if fx.const_expr(split_output):
-            chunk = fx.ceildiv(fx.ceildiv(pre_length + ext_length, num_splits), 64) * 64
+            # The normal host factory owns the specialization's split count.
+            # Keep the runtime field and all partial-output addressing live.
+            # Only partition division uses the already-known constant.
+            divisor = (
+                fx.Int32(fixed_split_count)
+                if fx.const_expr(fixed_split_count > 0)
+                else num_splits
+            )
+            chunk = fx.ceildiv(fx.ceildiv(pre_length + ext_length, divisor), 64) * 64
             lo, hi = split * chunk, (split + 1) * chunk
             pre_start = pre_begin + fx.min(lo, pre_length)
             pre_stop = pre_begin + fx.min(hi, pre_length)
@@ -442,7 +454,11 @@ def build_primary_api(
         extend_tiles = fx.ceildiv(ext_stop - ext_start, kv_tile)
         tile_count = prefix_tiles + extend_tiles
         masks = [fx.Int32(0) for _ in range_constexpr(probability_blocks)]
-        gpu.barrier()
+        # The preceding WG barrier completes all query LDS readers.
+        # No LDS/TDM operation occurs before this second rendezvous.
+        # Only the N8/S5 specialization elides the redundant setup pair.
+        if fx.const_expr(not (split_output and split_skip_setup_barrier)):
+            gpu.barrier()
         if prefix_tiles > 0:
             masks = gather(
                 prefix,

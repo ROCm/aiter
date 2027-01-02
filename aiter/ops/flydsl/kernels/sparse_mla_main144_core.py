@@ -38,7 +38,9 @@ def build_sparse_mla_main144(
         split_head_groups=head_groups,
         tdm_partial_output=tokens * num_splits < 256,
         split_prefetch_two=(tokens, num_splits) == (16, 5),
-        split_uniform_csr=(tokens, num_splits) == (4, 10),
+        split_uniform_csr=(tokens, num_splits) in ((4, 10), (8, 5)),
+        fixed_split_count=5 if (tokens, num_splits) == (8, 5) else 0,
+        split_skip_setup_barrier=(tokens, num_splits) == (8, 5),
     )
 
     @flyc.jit
