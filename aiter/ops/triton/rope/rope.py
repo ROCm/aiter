@@ -28,6 +28,7 @@ from aiter.ops.triton._triton_kernels.rope.rope import (
     _rope_kernel_thd_cached_2c_fwd,
     _rope_kernel_thd_fwd,
 )
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 __all__ = [
@@ -437,6 +438,13 @@ def rope_thd_bwd(
 
 
 # TODO: For now BLOCK_D is assumed to be power of 2. Expand to handle other value of D.
+def _get_cached_fwd_config(rotate_style: int) -> dict:
+    """Tiles of the cached sbhd forward kernel for one rotate style."""
+    config_dir = resolve_config_dir("rope", "ROPE_CACHED_FWD")
+    style = "neox" if rotate_style == RotateStyle.NEOX else "gptj"
+    return dict(load_config_json(f"{config_dir}/DEFAULT.json", required=True)[style])
+
+
 def _rope_cached_fwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -469,11 +477,10 @@ def _rope_cached_fwd(
         BLOCK_D = d
         BLOCK_D_HALF = d // 2
 
-    # TODO: performance optimization
-    BLOCK_S = 32
-    num_warps = 4
-    waves_per_eu = 0
-    grid = (b, h, triton.cdiv(s, BLOCK_S))
+    config = _get_cached_fwd_config(rotate_style)
+    BLOCK_S = config.pop("BLOCK_S")
+    BLOCK_H = min(config.pop("BLOCK_H"), h)
+    grid = (b, triton.cdiv(h, BLOCK_H), triton.cdiv(s, BLOCK_S))
 
     pos_stride = positions.stride() if positions is not None else (1, 1)
     _rope_kernel_sbhd_cached_fwd[grid](
@@ -488,6 +495,7 @@ def _rope_cached_fwd(
         *pos_stride,
         *out.stride(),
         s,
+        h,
         HAVE_NOPE=have_nope,
         NOPE_FIRST=nope_first,
         INPLACE=inplace,
@@ -496,10 +504,10 @@ def _rope_cached_fwd(
         HAVE_POS=(positions is not None),
         HAVE_OFFS=(offsets is not None),
         BLOCK_S=BLOCK_S,
+        BLOCK_H=BLOCK_H,
         BLOCK_D=BLOCK_D,
         BLOCK_D_HALF=BLOCK_D_HALF,
-        num_warps=num_warps,
-        waves_per_eu=waves_per_eu,
+        **config,
     )
 
     return out
