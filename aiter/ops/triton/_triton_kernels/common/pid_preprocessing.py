@@ -82,6 +82,64 @@ def pid_grid(pid: int, num_pid_m: int, num_pid_n: int, GROUP_SIZE_M: tl.constexp
     return pid_m, pid_n
 
 
+def pid_grid_magic_number(num_pid_m: int, num_pid_n: int, GROUP_SIZE_M: int = 1):
+    """Host side of ``pid_grid_magic``: ceil(2^32 / (GROUP_SIZE_M * num_pid_n)).
+
+    Returns None if ``pid_grid_magic`` does not apply: when num_pid_m is not a multiple of
+    GROUP_SIZE_M (the last group is shorter), or when the grid is too large for the 32-bit
+    multiply-high to give the exact quotient.
+    """
+    if num_pid_m % GROUP_SIZE_M:
+        return None
+    d = GROUP_SIZE_M * num_pid_n
+    # magic * d = 2^32 + e with 0 <= e < d, so pid * e < 2^32 for each pid of the grid.
+    if num_pid_m * num_pid_n * d >= 1 << 32:
+        return None
+    return -(-(1 << 32) // d)
+
+
+@triton.jit
+def pid_grid_magic(pid, num_pid_n, magic, GROUP_SIZE_M: tl.constexpr = 1):
+    """
+    ``pid_grid`` without a runtime integer division, for a grid in which each group of
+    GROUP_SIZE_M rows is full. A multiply-high by ``magic`` gives pid // (GROUP_SIZE_M *
+    num_pid_n), and the other divisions are by the constexpr GROUP_SIZE_M.
+
+    Args:
+        - pid: 1D pid
+        - num_pid_n: grid n size
+        - magic: pid_grid_magic_number(num_pid_m, num_pid_n, GROUP_SIZE_M), not None
+        - GROUP_SIZE_M: tl.constexpr: default is 1
+    """
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = ((pid.to(tl.int64) * magic) >> 32).to(tl.int32)
+    pid_in_group = pid - group_id * num_pid_in_group
+    pid_m = group_id * GROUP_SIZE_M + pid_in_group % GROUP_SIZE_M
+    pid_n = pid_in_group // GROUP_SIZE_M
+    return pid_m, pid_n
+
+
+@triton.jit
+def tile_half_starts(xcd, pid_m, pid_n, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    """
+    The order in which a workgroup loads the two halves of its A tile and of its B tile, for
+    kernels that load each tile as two halves. XCDs whose numbers differ in bit 0 start on
+    different halves of an A tile, and bit 1 does the same for B tiles. Bit 0 of pid_m and of
+    pid_n mixes the four starts in each XCD, which spreads the C stores over the memory.
+
+    Args:
+        - xcd: the XCD of the workgroup, program_id % NUM_XCDS
+        - pid_m, pid_n: the tile of the workgroup
+        - BLOCK_M, BLOCK_N: tl.constexpr: the tile size
+
+    Returns the offsets in the tile of the half loaded first and of the other half:
+    rows (m_first, m_second) of A and columns (n_first, n_second) of B.
+    """
+    m_first = ((xcd ^ pid_m) & 1) * (BLOCK_M // 2)
+    n_first = (((xcd >> 1) ^ pid_n) & 1) * (BLOCK_N // 2)
+    return m_first, BLOCK_M // 2 - m_first, n_first, BLOCK_N // 2 - n_first
+
+
 @triton.jit
 def pid_grid_3d(pid: int, num_pid_m: int, num_pid_n: int, num_pid_k):
     """

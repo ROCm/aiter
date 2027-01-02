@@ -6,7 +6,11 @@ import torch
 import torch.nn.functional as F
 from triton import knobs
 
-from aiter.ops.triton.gemm.basic.gemm_a16w16 import _is_gluon_available, gemm_a16w16
+from aiter.ops.triton.gemm.basic.gemm_a16w16 import (
+    _gluon_gfx950_unsupported_reason,
+    _is_gluon_available,
+    gemm_a16w16,
+)
 from aiter.ops.triton.gemm.basic.gemm_a16w16_atomic import gemm_a16w16_atomic
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 from op_tests.triton_tests.utils.test_common_utils import (
@@ -19,6 +23,26 @@ from op_tests.triton_tests.utils.types import str_to_torch_dtype
 def is_gluon_supported():
     """gluon a16w16 kernels are only available on supported archs (gfx1250)."""
     return _is_gluon_available()
+
+
+def _skip_unsupported_gluon(
+    backend, kernel_type, M, N, K, layout="TN", activation=None
+):
+    """Skip gluon cases that no gluon kernel on this architecture covers."""
+    if backend != "gluon":
+        return
+    from aiter.ops.triton.utils._triton.arch_info import is_cdna4
+
+    if is_cdna4():
+        # The gfx950 config selects the compute_bound kernel, for the TN layout only.
+        if layout != "TN":
+            pytest.skip("gfx950 gluon a16w16 supports the TN layout only")
+        reason = _gluon_gfx950_unsupported_reason(M, N, K, activation=activation)
+        if reason:
+            pytest.skip(f"gfx950 gluon a16w16: {reason}")
+        return
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
 
 
 def _skip_if_triton_on_gfx1250(backend):
@@ -69,8 +93,7 @@ def generate_gemm_a16w16_inputs(M, N, K, dtype, layout="TN", output=True, bias=F
 def test_gemm_a16_w16(M: int, N: int, K: int, backend, kernel_type):
     if backend == "triton" and kernel_type != "bandwidth_bound":
         pytest.skip("kernel_type only applies to the gluon backend")
-    if backend == "gluon" and not is_gluon_supported():
-        pytest.skip("Gluon not supported on this architecture")
+    _skip_unsupported_gluon(backend, kernel_type, M, N, K)
     _skip_if_triton_on_gfx1250(backend)
 
     x, w, _, _out_dtype, _y = generate_gemm_a16w16_inputs(
@@ -125,8 +148,7 @@ def test_gemm_a16_w16_activation(
 ):
     if backend == "triton" and kernel_type != "bandwidth_bound":
         pytest.skip("kernel_type only applies to the gluon backend")
-    if backend == "gluon" and not is_gluon_supported():
-        pytest.skip("Gluon not supported on this architecture")
+    _skip_unsupported_gluon(backend, kernel_type, M, N, K, activation=activation)
     _skip_if_triton_on_gfx1250(backend)
 
     x, w, _, out_dtype, y = generate_gemm_a16w16_inputs(
@@ -166,8 +188,7 @@ def test_gemm_a16_w16_activation(
 def test_gemm_a16_w16_layout(M: int, N: int, K: int, layout, backend, kernel_type):
     if backend == "triton" and kernel_type != "bandwidth_bound":
         pytest.skip("kernel_type only applies to the gluon backend")
-    if backend == "gluon" and not is_gluon_supported():
-        pytest.skip("Gluon not supported on this architecture")
+    _skip_unsupported_gluon(backend, kernel_type, M, N, K, layout=layout)
     _skip_if_triton_on_gfx1250(backend)
 
     torch.cuda.empty_cache()  # Helps avoid hangs in large tests
@@ -483,3 +504,107 @@ def test_gemm_a16w16_router_layouts(layout):
     gemm_a16w16(x, w, y=y, backend="gluon")
 
     torch.testing.assert_close(y, F.linear(x, w), atol=1e-1, rtol=1e-2)
+
+
+def _gluon_ref(x, w, b):
+    """fp32 reference in the input dtype, as the other a16w16-family tests build it
+    (e.g. test_fused_gemm_a16w16_mul_add)."""
+    return F.linear(x.float(), w.float(), None if b is None else b.float()).to(x.dtype)
+
+
+# One case for each tile of the gfx950 config, and the shortest K loop of the 256x256 tile.
+# Together they run each dtype, and with and without bias.
+@pytest.mark.parametrize(
+    "M, N, K, dtype, bias",
+    [
+        (64, 2048, 1024, torch.bfloat16, False),  # 64x256 tile
+        (128, 2048, 1024, torch.float16, True),  # 128x256 tile
+        (4096, 4096, 8192, torch.bfloat16, True),  # 256x256 tile, long K loop
+        (1024, 1024, 256, torch.float16, False),  # 256x256 tile, one K loop iteration
+    ],
+)
+def test_gemm_a16_w16_gluon_compute_bound(M: int, N: int, K: int, dtype, bias):
+    _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
+    x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(M, N, K, dtype, output=False)
+    b = torch.randn((N,), dtype=dtype, device="cuda") if bias else None
+    torch_out = _gluon_ref(x, w, b)
+    out = gemm_a16w16(
+        x, w, b, out_dtype, None, backend="gluon", kernel_type="compute_bound"
+    )
+    torch.testing.assert_close(out, torch_out, atol=1e-1, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "M, N, K, bias",
+    [
+        (1000, 2048, 512, False),  # ragged M
+        (512, 1016, 512, True),  # ragged N (a multiple of 8, not of any tile)
+        (256, 256, 1032, False),  # ragged K, one tail chunk
+        (256, 256, 1000, True),  # ragged K, two tail chunks, K not a multiple of 16
+        (475, 1016, 1000, True),  # all three ragged
+        (100, 72, 264, False),  # smaller than the tile
+        (57, 19360, 4096, False),  # a production shape with a ragged M
+    ],
+)
+def test_gemm_a16_w16_gluon_compute_bound_ragged(M, N, K, bias):
+    """Ragged M, N and K give the right result. The output starts as NaN, so an
+    element that the kernel does not write makes the test fail."""
+    _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
+    x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(
+        M, N, K, torch.bfloat16, output=False
+    )
+    b = torch.randn((N,), dtype=torch.bfloat16, device="cuda") if bias else None
+    y = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device="cuda")
+    torch_out = _gluon_ref(x, w, b)
+    out = gemm_a16w16(
+        x, w, b, out_dtype, y, backend="gluon", kernel_type="compute_bound"
+    )
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out, torch_out, atol=1e-1, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "N, stride",
+    [
+        (512, 2),
+        # A 4 GiB buffer: bias[255] is more than 2**31 elements after bias[0].
+        (256, 8421512),
+    ],
+)
+def test_gemm_a16_w16_gluon_strided_bias(N, stride):
+    """A strided bias view gives the right result. With the large stride, the offset
+    of the last bias element in a 256-wide tile needs more than 32 bits."""
+    from aiter.ops.triton.utils._triton.arch_info import is_cdna4
+
+    if not is_cdna4():
+        pytest.skip("this checks the gfx950 path")
+    M, K = 256, 512
+    _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
+    x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(
+        M, N, K, torch.bfloat16, output=False
+    )
+    b = torch.empty(((N - 1) * stride + 1,), dtype=torch.bfloat16, device="cuda")
+    b = b[::stride]
+    b.copy_(torch.randn((N,), dtype=torch.bfloat16, device="cuda"))
+    out = gemm_a16w16(x, w, b, out_dtype, None, backend="gluon")
+    torch.testing.assert_close(out, _gluon_ref(x, w, b), atol=1e-1, rtol=1e-2)
+
+
+def test_gemm_a16_w16_gluon_tile_span_2gib():
+    """The kernel uses 32-bit offsets in a tile. An x whose 256-row tile spans just
+    under 2 GiB gives the right result."""
+    from aiter.ops.triton.utils._triton.arch_info import is_cdna4
+
+    if not is_cdna4():
+        pytest.skip("only the gfx950 kernel has this limit")
+    M = N = K = 256
+    _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
+    # 255 row strides and one row of 256 BF16 elements: just under 2 GiB.
+    row_stride = (2**30 - 256) // (M - 1) // 8 * 8
+    x = torch.empty_strided(
+        (M, K), (row_stride, 1), dtype=torch.bfloat16, device="cuda"
+    )
+    x.copy_(torch.randn((M, K), dtype=torch.bfloat16, device="cuda"))
+    w = torch.randn((N, K), dtype=torch.bfloat16, device="cuda")
+    out = gemm_a16w16(x, w, None, torch.bfloat16, None, backend="gluon")
+    torch.testing.assert_close(out, _gluon_ref(x, w, None), atol=1e-1, rtol=1e-2)
