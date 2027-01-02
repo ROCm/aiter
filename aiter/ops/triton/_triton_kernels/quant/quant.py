@@ -76,7 +76,8 @@ def _dynamic_per_tensor_quant_fp8_i8_kernel(
     NUM_COL_POW2: tl.constexpr,
     DTYPE_MAX: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    # int64: a row offset can reach 2**31 elements.
+    pid = tl.program_id(axis=0).to(tl.int64)
     tl.assume(pid > 0)
     tl.assume(x_in_stride_r > 0)
 
@@ -92,6 +93,7 @@ _dynamic_per_token_quant_fp8_i8_repr = make_kernel_repr(
     "_dynamic_per_token_quant_fp8_i8_kernel",
     [
         "NUM_COL_POW2",
+        "SAME_ROW_STRIDE",
     ],
 )
 
@@ -103,16 +105,20 @@ def _dynamic_per_token_quant_fp8_i8_kernel(
     x_in_ptr,
     cols: int,
     x_in_stride_r: int,
+    qx_stride_r: int,
     NUM_COL_POW2: tl.constexpr,
     DTYPE_MAX: tl.constexpr,
+    SAME_ROW_STRIDE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    # int64: a row offset can reach 2**31 elements.
+    pid = tl.program_id(axis=0).to(tl.int64)
     tl.assume(pid > 0)
     tl.assume(x_in_stride_r > 0)
 
-    offs = pid * x_in_stride_r + tl.arange(0, NUM_COL_POW2)
-    mask = tl.arange(0, NUM_COL_POW2) < cols
-    x = tl.load(x_in_ptr + offs, mask=mask, cache_modifier=".cg")
+    offs = tl.arange(0, NUM_COL_POW2)
+    mask = offs < cols
+    x_row_offs = pid * x_in_stride_r
+    x = tl.load(x_in_ptr + x_row_offs + offs, mask=mask, cache_modifier=".cg")
 
     m = tl.max(tl.abs(x), axis=-1)
     scale_out = m.to(tl.float32) / DTYPE_MAX
@@ -124,7 +130,13 @@ def _dynamic_per_token_quant_fp8_i8_kernel(
     scale_offs = pid
     tl.store(scale_out_ptr + scale_offs, scale_out)
 
-    tl.store(qx_ptr + offs, qx, mask=mask, cache_modifier=".cs")
+    # Equal row strides share one row offset. A second offset was slower on gfx1151
+    # for FP8 output of shape (1024, 4096).
+    if SAME_ROW_STRIDE:
+        qx_row_offs = x_row_offs
+    else:
+        qx_row_offs = pid * qx_stride_r
+    tl.store(qx_ptr + qx_row_offs + offs, qx, mask=mask, cache_modifier=".cs")
 
 
 @triton.jit
@@ -992,8 +1004,10 @@ def _dynamic_mxfp8_quant_n32k4_mbn_kernel(
     n_groups: tl.constexpr = BLOCK_SIZE_N // QUANT_BLOCK_SIZE
 
     for row_idx in tl.range(row_start, R, NUM_PRGMS, num_stages=2):
+        # int64: a row offset can reach 2**31 elements.
+        row_idx_i64 = row_idx.to(tl.int64)
         x = tl.load(
-            x_ptr + row_idx * stride_xm + col_offsets * stride_xn,
+            x_ptr + row_idx_i64 * stride_xm + col_offsets * stride_xn,
             mask=mask,
             other=0.0,
         ).to(tl.float32)
@@ -1005,7 +1019,7 @@ def _dynamic_mxfp8_quant_n32k4_mbn_kernel(
         qx = tl.reshape(qx_2d, (BLOCK_SIZE_N,))
         y = qx.to(y_ptr.type.element_ty)
         tl.store(
-            y_ptr + row_idx * stride_ym + col_offsets * stride_yn,
+            y_ptr + row_idx_i64 * stride_ym + col_offsets * stride_yn,
             y,
             mask=mask,
         )
@@ -1071,7 +1085,8 @@ def _fp8_legacy_to_mxfp8_kernel(
     For each 1x32 block, dequantize fnuz fp8 values using the corresponding
     1x128 fp32 scale, derive the e8m0 (1x32) scale, then re-quantize to fp8 fn.
     """
-    pid_m = tl.program_id(0)
+    # int64: a row offset can reach 2**31 elements.
+    pid_m = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1)
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
