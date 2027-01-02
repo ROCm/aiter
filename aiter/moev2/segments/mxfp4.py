@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Segments of the MXFP4 (`per_1x32` fp4) FlyDSL kernels: FlyDSL 2-stage and MXMOE.
+"""Segments of the FlyDSL 2-stage kernels (including per-token FP8) and MXMOE.
 
 Which buffers a stage writes depends on its kernel name (a fused fp4 output, the v2
 scales of a layout GEMM2, the MXMOE scales), so each kind is its own segment and
@@ -52,13 +52,15 @@ from .base import (
     UntunedFallback,
     with_clamps,
 )
-from .ck import a16w16_caps
+from .ck import _require_silu_clamp_alignment, a8w8_per_token_caps, a16w16_caps
 from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_nt, tunable
 from .flydsl import (
+    _PT_FP8_TILE_M,
     _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
     _check_reduction_routes,
     _flydsl_mxfp4_layout_is_compatible,
+    _flydsl_per_token,
     _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
@@ -67,6 +69,9 @@ from .flydsl import (
     _get_flydsl_moe_kernels,
     _needs_swiglu_bias_support,
     _opus_a8w4_stage1_layout_mismatch,
+    _pt_fp8_require_layout,
+    _pt_fp8_require_tiles,
+    _pt_fp8_untuned_kernels,
     _stage1_inter_dim_pad,
 )
 from .mxmoe import (
@@ -263,6 +268,14 @@ def mxfp8_caps(pads=False):
     )
 
 
+def _per_token_fp8_caps():
+    """The separated per-token pair, including full-width padded projections."""
+    return tuple(
+        replace(cap, arch=frozenset({"gfx950"}), g1u1=frozenset({True}))
+        for cap in a8w8_per_token_caps()
+    )
+
+
 def _row_names(row):
     return (
         str(row.get("kernelName1", "") or "").strip(),
@@ -341,6 +354,18 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
         return RowRejection(
             f"[fused_moe] discarding FlyDSL tuned config for unsupported "
             f"activation {activation}; using default heuristics"
+        )
+    # A SiLU row found without the activation key can pair an ASM first stage
+    # with a per-token second stage. Only a FlyDSL first stage applies the clamp.
+    if (
+        p.quant_type == QuantType.per_Token
+        and activation == ActivationType.Swiglu
+        and kn2.endswith("_pt")
+        and not kn1.endswith("_pt")
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding per-token FP8 config for {activation}; "
+            "using default heuristics"
         )
     # Bias and gate/up layout are absent from the row key. A16W4 stage 1
     # reads separated weights, and only SwiGLU forwards the bias.
@@ -600,8 +625,7 @@ def flydsl_a16w4_runs(p) -> bool:
 
 
 def flydsl_default_kernels(p) -> DefaultKernels | None:
-    """The legacy heuristic FlyDSL fallback (`use_mxfp4_flydsl` without a tuned row);
-    None where no untuned kernel runs the problem."""
+    """The legacy FlyDSL pair without a tuned row, or None without a default."""
     from aiter.ops.flydsl.moe_kernels import (
         flydsl_kernel_name,
         get_flydsl_kernel_params,
@@ -609,6 +633,26 @@ def flydsl_default_kernels(p) -> DefaultKernels | None:
     )
 
     token = p.shape.m
+    if p.quant_type == QuantType.per_Token:
+        if p.cu_num != 256 or not p.fully_shuffled:
+            return None
+        s = p.shape
+        if p.activation.kind == "silu" and p.activation.swiglu_limit is not None:
+            _require_silu_clamp_alignment(
+                s.inter_dim, p.activation.swiglu_limit, p.quant_type
+            )
+        kn1, kn2, tile_m = _pt_fp8_untuned_kernels(
+            token,
+            s.topk,
+            s.experts,
+            s.inter_dim,
+            p.extras.get("block_size_M"),
+            p.out_dtype,
+        )
+        warning = UntunedFallback(
+            p.log_keys(), f"the per_Token fp8 untuned default (kn1={kn1}, kn2={kn2})"
+        )
+        return DefaultKernels(kn1, kn2, tile_m, 0, warning)
     if p.w1.dtype == dtypes.i4x2:
         return _a16wi4_default_kernels(p)
     if p.quant_type == QuantType.No:
@@ -758,6 +802,7 @@ def _flydsl_stage2_args(run):
     if (
         c["expert_mask"] is not None
         or stage2_keywords.get("skip_dropped_routes")
+        or c.quant_type == QuantType.per_Token
         or _check_reduction_routes(run.q_dtype_a, c["w1"].dtype)
     ):
         args["topk_ids"] = run.values["sorted"].topk_ids
@@ -902,6 +947,30 @@ def _flydsl_layout_candidates(a, b, model_dim, inter_dim) -> tuple:
     return tuple(out_list)
 
 
+@functools.cache
+def _pt_fp8_candidates(model_dim, inter_dim) -> tuple:
+    """The tuner's per-token pair. Only the second stage can use half a sort block."""
+    s1 = _flydsl_kernels("get_flydsl_stage1_kernels_pt")
+    s2 = _flydsl_kernels("get_flydsl_stage2_kernels", "fp8", "fp8", "bf16")
+    out = []
+    for block_m in _PT_FP8_TILE_M:
+        for name, k in s1.items():
+            if (
+                k["tile_m"] == block_m
+                and inter_dim % k["tile_n"] == 0
+                and _split_k_fits(k, model_dim)
+            ):
+                out.append((1, name + "_pt", block_m))
+        for name, k in s2.items():
+            if k["tile_m"] not in (block_m, block_m // 2):
+                continue
+            if inter_dim % k["tile_k"] or model_dim % k["tile_n"]:
+                continue
+            sbm = "" if k["tile_m"] == block_m else f"_sbm{block_m}"
+            out.append((2, name + sbm + "_pt", block_m))
+    return tuple(out)
+
+
 def _a16w16_tuned(p) -> bool:
     """bf16 x bf16 into bf16, as the legacy tuner lists FlyDSL a16w16 candidates."""
     return (
@@ -915,8 +984,18 @@ def _a16w16_tuned(p) -> bool:
 
 def flydsl_candidates(p, layout) -> tuple:
     """The legacy tuner's FlyDSL candidates for `p`: the layout ones (`layout`), else
-    the token-major, a16w16 and int4 ones."""
+    the token-major, per-token FP8, a16w16 and int4 ones."""
     s = p.shape
+    if (
+        not layout
+        and p.quant_type == QuantType.per_Token
+        and (p.arch, p.cu_num) == ("gfx950", 256)
+        and p.act_in.dtype == p.w1.dtype == dtypes.fp8
+        and p.out_dtype == dtypes.bf16
+        and p.activation.activation in (ActivationType.Silu, ActivationType.Swiglu)
+        and "doweight_stage1" not in p.features
+    ):
+        return _pt_fp8_candidates(s.model_dim, s.inter_dim)
     if not layout and _a16w16_tuned(p):
         return _flydsl_candidates("bf16", "bf16", "bf16", s.model_dim, s.inter_dim)
     if p.quant_type != QuantType.per_1x32:
@@ -1188,6 +1267,17 @@ def mxmoe_param_space(segment, p) -> tuple:
     return tuple(out)
 
 
+def _flydsl_row_params(p, row, stage):
+    """A per-token row and an MX row never share a scale layout."""
+    name = row[f"kernelName{stage}"]
+    if p.quant_type == QuantType.per_Token or name.endswith("_pt"):
+        _flydsl_per_token(stage, name, p.quant_type, p.act_in.dtype, p.w1.dtype)
+        _pt_fp8_require_layout(
+            p.fully_shuffled, p.extras.get("block_size_M"), row["block_m"]
+        )
+    return {"tuned": True}
+
+
 class _FlydslStage1(Stage1):
     prefixes = (kernel_names.FLYDSL,)
 
@@ -1220,12 +1310,19 @@ class _FlydslStage1(Stage1):
         return None
 
     def row_params(self, p, row):
-        return {"tuned": True}
+        return _flydsl_row_params(p, row, 1)
 
     def build(self, p, params):
-        # As in legacy: a tuned row gets the pad its stage 2 skips, the untuned
-        # fallbacks the full pad.
-        if params.get("tuned", False):
+        # Per-token quantization reads the whole intermediate, padded columns
+        # included. Otherwise skip only the pad that stage 2 skips.
+        model_dim_pad = p.layout.hidden_pad
+        if p.quant_type == QuantType.per_Token:
+            if not params.get("tuned", False):
+                _pt_fp8_require_tiles(
+                    p.shape.model_dim, p.shape.inter_dim, p.extras.get("block_size_M")
+                )
+            inter_dim_pad = model_dim_pad = 0
+        elif params.get("tuned", False):
             inter_dim_pad = _stage1_inter_dim_pad(
                 params.kernel2,
                 p.shape.inter_dim,
@@ -1239,7 +1336,7 @@ class _FlydslStage1(Stage1):
             kernelName=params.kernel,
             activation=p.activation.activation,
             inter_dim_pad=inter_dim_pad,
-            model_dim_pad=p.layout.hidden_pad,
+            model_dim_pad=model_dim_pad,
         )
 
     def metadata_fields(self, p, params):
@@ -1277,7 +1374,8 @@ class FlydslGemm1(_FlydslStage1):
             with_doweight(super().capabilities)
             + a16w4_caps()
             + a16wi4_caps()
-            + a16w16_caps(),
+            + a16w16_caps()
+            + _per_token_fp8_caps(),
             RUNTIME_CLAMPS,
         )
 
@@ -1522,6 +1620,7 @@ class FlydslGemm2(Stage2):
             + a16wi4_caps()
             + a8w4_gfx942_caps()
             + a16w16_caps()
+            + _per_token_fp8_caps()
         )
 
     def owns(self, kernel) -> bool:
@@ -1548,15 +1647,16 @@ class FlydslGemm2(Stage2):
         return None if kernels is None else Params(kernel=kernels.kernel2)
 
     def build(self, p, params):
+        full_width = p.quant_type == QuantType.per_Token
         return functools.partial(
             _flydsl_stage2_wrapper,
             kernelName=params.kernel,
-            inter_dim_pad=p.layout.intermediate_pad,
-            model_dim_pad=p.layout.hidden_pad,
+            inter_dim_pad=0 if full_width else p.layout.intermediate_pad,
+            model_dim_pad=0 if full_width else p.layout.hidden_pad,
         )
 
     def row_params(self, p, row):
-        return {"tuned": True}
+        return _flydsl_row_params(p, row, 2)
 
     def metadata_fields(self, p, params):
         return {"stage2_has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}

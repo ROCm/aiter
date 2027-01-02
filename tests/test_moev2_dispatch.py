@@ -1995,18 +1995,101 @@ def test_int8_defaults_run_asm_stage1_and_int4_runs_ck(monkeypatch):
     assert res.metadata.stage1.func.__name__ == "ck_moe_stage1"
 
 
+def _assert_pt_fp8_plan(problem, resolution):
+    """The native plan selects the same pair and sort block as legacy."""
+    assert resolution.plan is not None, resolution.declined
+    assert resolution.plan.structure()[0] == (
+        "sort",
+        "quant.a1",
+        "flydsl.gemm1",
+        "quant.inter",
+        "flydsl.gemm2",
+    )
+    args, kwargs = problem.legacy_key()
+    expected = legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
+    md = resolution.metadata
+    assert md.block_m == expected.block_m
+    assert md.stage1.keywords == expected.stage1.keywords
+    assert md.stage2.keywords == expected.stage2.keywords
+    assert not md.run_1stage and md.ksplit == 0
+    assert md.stage1.func is legacy._flydsl_stage1_wrapper
+    assert md.stage2.func is legacy._flydsl_stage2_wrapper
+    assert md.stage1.keywords["activation"] == problem.activation.activation
+    for stage in (md.stage1, md.stage2):
+        assert stage.keywords["kernelName"].endswith("_pt")
+
+
+def test_per_token_flydsl_sort_and_scale_layout(monkeypatch):
+    from aiter.moev2.migration import a8w8_ptok
+
+    p = _problem(token=2, quant=QuantType.per_Token)
+    row = {
+        "kernelName1": "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w3_pt",
+        "kernelName2": "flydsl_moe2_afp8_wfp8_bf16_t32x128x256_atomic_pt",
+        "block_m": 32,
+        "ksplit": 0,
+    }
+    _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+    res = resolver.resolve(p, a8w8_ptok.SEGMENTS)
+    _assert_pt_fp8_plan(p, res)
+    assert res.plan.source == "tuned"
+    # A packed FP8 route output is never requested by these kernels.
+    for force in (False, True):
+        facts = CallFacts(stage2_fp8=True, force_reduce=force)
+        plan = resolver.for_call(dataclasses.replace(p, call=facts), res)
+        assert plan.params.route_reduce is force
+    for arg, error in (
+        ({"block_size_M": 64}, ValueError),
+        ({"opus_weights_shuffled": False}, RuntimeError),
+    ):
+        args, kwargs = p.legacy_key()
+        with pytest.raises(error) as expected:
+            legacy.get_2stage_cfgs.__wrapped__(*args, **{**kwargs, **arg})
+        with pytest.raises(error) as actual:
+            a8w8_ptok.LOCAL.dispatch_record(args, {**kwargs, **arg})
+        assert str(actual.value) == str(expected.value)
+    # The same stage-2 tile without the suffix would read MX block scales.
+    wrong = {**row, "kernelName2": row["kernelName2"].removesuffix("_pt")}
+    with pytest.raises(ValueError, match="quantization"):
+        resolver.resolve(p, a8w8_ptok.SEGMENTS, row=wrong)
+
+
+def test_bypassed_per_token_row_uses_the_same_default_as_a_miss(monkeypatch):
+    from aiter.moev2.migration import a8w8_ptok
+
+    p = _problem(token=2, quant=QuantType.per_Token)
+    # A recognized one-stage row reaches two-stage ranking on bypass.
+    row = {
+        **_ROW_1STAGE,
+        "kernelName1": "_ZN5aiter45fmoe_bf16_pertokenFp8_g1u1_vs_silu_1tg_32x192E",
+    }
+    _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
+    _assert_pt_fp8_plan(p, resolver.resolve(p, a8w8_ptok.SEGMENTS))
+    args, kwargs = p.legacy_key()
+    md = legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
+    assert md.stage1.keywords["kernelName"] != row["kernelName1"]
+    for pin in (16, 256):
+        pinned = {**kwargs, "block_size_M": pin}
+        with pytest.raises(ValueError, match="block_size_M"):
+            legacy.get_2stage_cfgs.__wrapped__(*args, **pinned)
+        with pytest.raises(ValueError, match="block_size_M"):
+            a8w8_ptok.LOCAL.dispatch_record(args, pinned)
+
+
 def test_swiglu_and_gelutanh_defaults_run_two_stages_with_the_activation(
     monkeypatch,
 ):
     from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok, a16w16
 
-    _patch_lookup(monkeypatch, lambda problem: None)
+    _both_read(monkeypatch, ({}, {}))
     i8, fp8, bf16 = dtypes.i8, dtypes.fp8, dtypes.bf16
-    # Legacy's heuristic: CK stage 1, ASM for int8 weights; no 1-stage kernel.
+    # Legacy uses the FlyDSL pair for per-token fp8, ASM stage 1 for int8,
+    # and CK stage 1 for the other calls. There is no 1-stage kernel.
     cases = (
         (a8w8_pt, QuantType.per_Tensor, fp8, fp8, "ck_moe_stage1"),
         (a8w8_pt, QuantType.per_Tensor, i8, i8, "asm_stage1"),
-        (a8w8_ptok, QuantType.per_Token, fp8, fp8, "ck_moe_stage1"),
+        (a8w8_ptok, QuantType.per_Token, fp8, fp8, "_flydsl_stage1_wrapper"),
         (a8w8_ptok, QuantType.per_Token, i8, i8, "asm_stage1"),
         (a8w8_ptok, QuantType.per_Token, fp8, torch.uint32, "ck_moe_stage1"),
         (a8w8_blockscale, QuantType.per_1x128, fp8, fp8, "ck_moe_stage1"),
@@ -2020,7 +2103,11 @@ def test_swiglu_and_gelutanh_defaults_run_two_stages_with_the_activation(
                 args += (False, 0, 0)
                 p = MoeProblem.from_legacy_key(*args, arch="gfx950", cu_num=256)
                 assert path.takes(p), (path.NAME, activation)
-                metadata = resolver.resolve(p, path.SEGMENTS).metadata
+                res = resolver.resolve(p, path.SEGMENTS)
+                if stage1 == "_flydsl_stage1_wrapper":
+                    _assert_pt_fp8_plan(p, res)
+                    continue
+                metadata = res.metadata
                 case = (path.NAME, activation, token)
                 assert not metadata.run_1stage, case
                 assert metadata.stage1.func.__name__ == stage1, case
@@ -2061,6 +2148,15 @@ def test_per_token_fp8_defaults_run_1stage_fmoe_in_its_region(monkeypatch):
     res = _default_resolve(monkeypatch, 16, QuantType.per_Token, inter_dim=192)
     _assert_default_1stage(res)
     res = _default_resolve(monkeypatch, 16, QuantType.per_Token)
+    assert res.plan.structure()[0] == (
+        "sort",
+        "quant.a1",
+        "flydsl.gemm1",
+        "quant.inter",
+        "flydsl.gemm2",
+    )
+    assert (res.metadata.block_m, res.metadata.ksplit) == (32, 0)
+    res = _default_resolve(monkeypatch, 16, QuantType.per_Token, cu_num=128)
     assert res.plan.structure()[0] == (
         "sort", "quant.a1", "ck.gemm1", "quant.inter", "ck.gemm2"
     )  # fmt: skip
@@ -2803,7 +2899,6 @@ def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
         (64, {"inter_dim": 256}, None),
         (64, {"doweight": True}, None),
         (64, {"opus_weights_shuffled": False}, None),
-        (64, {"arch": "gfx950"}, None),
         # Where the backend would refuse the call: a shape its config does not run,
         # or a caller's block size other than the config's.
         (64, {"model_dim": 2176}, None),
@@ -2853,6 +2948,19 @@ def test_a_per_token_clamp_ck_cannot_apply_runs_legacys_default_whole_graph(
     assert res.plan.source == "default"
     assert [line for _, line in res.logs][-1].startswith(f"[fused_moe] using {name!r}")
     assert not any(line.startswith("run_1stage") for _, line in res.logs)
+
+
+def test_per_token_silu_clamp_requires_an_aligned_intermediate_on_gfx950():
+    from aiter.moev2.migration import a8w8_ptok
+
+    args = (64, 4096, 192, 64, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+    args += (QuantType.per_Token, True, ActivationType.Silu, False, 0, 0)
+    kwargs = {"is_shuffled": True, "swiglu_limit": 3.0}
+    with pytest.raises(NotImplementedError, match="inter_dim=192") as expected:
+        legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
+    with pytest.raises(NotImplementedError) as actual:
+        a8w8_ptok.LOCAL.dispatch_record(args, kwargs)
+    assert str(actual.value) == str(expected.value)
 
 
 def test_a_bf16_clamp_on_partly_shuffled_weights_has_no_flydsl_default():
@@ -2923,12 +3031,12 @@ def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
 @pytest.mark.parametrize(
     "quant", [QuantType.per_Tensor, QuantType.per_Token, QuantType.per_1x128]
 )
-def test_an_8bit_swiglu_clamp_ck_does_not_apply_is_declined(monkeypatch, quant):
-    """CK and ASM apply Swiglu's built-in 7.0 only; legacy runs them for any limit
-    (a legacy bug), v2 declines another one (inf: none) where no kernel applies it."""
+def test_only_flydsl_applies_custom_8bit_swiglu_clamps_on_gfx950(monkeypatch, quant):
+    """CK and ASM apply Swiglu's built-in 7.0 only. The gfx950 per-token
+    FlyDSL pair applies the caller's clamp."""
     from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok
 
-    _patch_lookup(monkeypatch, lambda problem: None)
+    _both_read(monkeypatch, ({}, {}))
     path = {QuantType.per_1x128: a8w8_blockscale, QuantType.per_Tensor: a8w8_pt}
     args = (64, 7168, 256, 256, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8, quant, True)
     args += (ActivationType.Swiglu, False, 0, 0)
@@ -2937,7 +3045,9 @@ def test_an_8bit_swiglu_clamp_ck_does_not_apply_is_declined(monkeypatch, quant):
             *args, arch="gfx950", cu_num=256, swiglu_limit=limit
         )
         res = resolver.resolve(p, path.get(quant, a8w8_ptok).SEGMENTS)
-        if limit in (3.0, math.inf):
+        if quant == QuantType.per_Token:
+            _assert_pt_fp8_plan(p, res)
+        elif limit in (3.0, math.inf):
             assert res.plan is None, (limit, res.plan.structure())
         else:
             assert res.plan is not None, (limit, res.declined)
@@ -5906,7 +6016,7 @@ _DISCARD_1STAGE = "its kernels cannot run silu clamped at 7; using default heuri
         ("blockscale_heuristic", "", None),
         ("flydsl_default", "impl__flydsl_gfx942__16_128_64_False:default:0", None),
         ("flydsl_default_ep", None, None),
-        ("one_stage_heuristic", "", None),
+        ("one_stage_heuristic", "_pt", None),
         ("per_tensor", "", None),
     ],
 )
@@ -5916,7 +6026,8 @@ def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
     """A SiLU clamp (7.0) on the a8w8 paths runs on CK stage 1 without split-K, which
     the segments' caps say clamps it: its swiglu_limit table row, a row whose kernels
     cannot clamp it discarded with a warning (split-K, ASM 1-stage), else the CK
-    default; CK hands the clamp to its kernel. Where CK cannot clamp (inter_dim not a
+    default. On gfx950, the per-token FlyDSL pair takes over from 1-stage ASM
+    for a clamped SiLU. Where CK cannot clamp (inter_dim not a
     multiple of 128), a gfx942 per-token call runs the FlyDSL whole graph legacy runs
     there by default, and one under expert parallelism, which legacy runs on neither,
     is declined."""
@@ -5933,11 +6044,17 @@ def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
         _both_read_limit(monkeypatch, "swiglu_limit=7", {key: limit} if limit else {})
         out, logs = _outcome(path.LOCAL.dispatch_record, args, kwargs)
         res = resolver.resolve(p, path.SEGMENTS)
+        if kernel == "_pt":
+            _assert_pt_fp8_plan(p, res)
+            for stage in ("stage1", "stage2"):
+                assert out[stage]["kw"]["kernelName"].endswith("_pt")
     discards = [m for _, m in logs if "discarding" in m]
     if discarded is None:
         assert not discards
     else:
         assert len(discards) == 1 and discards[0].endswith(discarded)
+    if kernel == "_pt":
+        return
     if kernel is None:
         assert out is None
         assert res.declined.startswith("ranking ")
@@ -8490,7 +8607,13 @@ def test_asm_1stage_runs_the_formats_only_a_tuned_row_reaches(monkeypatch):
             assert one_stage.accepts(p) and not default_1stage(p), (arch, p)
             _patch_lookup(monkeypatch, lambda problem: None)
             res = resolver.resolve(p, segments)
-            assert "asm.fmoe_1stage" not in res.plan.structure()[0], (arch, p)
+            if arch == "gfx950" and quant == QuantType.per_Token and q == dtypes.fp8:
+                # A tuned row can run 1-stage GELU with stage-1 weights. Its
+                # untuned fallback on gfx950 is the FlyDSL pair.
+                monkeypatch.setattr(legacy, "cfg_2stages", ({}, {}))
+                _assert_pt_fp8_plan(p, res)
+            else:
+                assert "asm.fmoe_1stage" not in res.plan.structure()[0], (arch, p)
             params = one_stage.param_space(p)[0]
             row = {
                 **_ROW_1STAGE,

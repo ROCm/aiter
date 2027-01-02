@@ -29,7 +29,7 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter import fused_moe as fused_moe_mod
 from aiter.fused_moe import fused_moe, get_quant, moe_sorting
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
 E, TOPK, HIDDEN, INTER, BLOCK_M = 512, 10, 2560, 640, 16
 
@@ -328,28 +328,18 @@ def test_fused_moe_matches_generic(m, monkeypatch):
         assert (f - a).abs().max().item() <= max(noise, peak * 2**-6)
 
 
-def test_another_fp8_format_keeps_the_generic_path(monkeypatch):
-    """`_fused_moe_impl` tests `quant_type == QuantType.per_1x128` inline; the route,
-    plan and tensor parts of the gate do not read the quant type. So an fp8 per_Token
-    call of this shape on the same CK 2-stage, block_m 16, no split-K plan must not
-    launch the fused op (it would get per-1x128 activation scales). block_m is pinned
-    to the route's 16; gfx950 fp8 per_Token CK reads shuffled weights. The call stops
-    at the generic sort: the decision is made by then, and the per_Token CK stage 1
-    has no block_m 16 instance to run after it."""
+class _GenericSort(Exception):
+    pass
+
+
+@pytest.fixture
+def fp8_decode(monkeypatch):
+    """Capture real decode plans and stop at the generic sort before either GEMM."""
     from aiter.ops.shuffle import shuffle_weight
 
     m = 8
-    g = torch.Generator(device="cuda").manual_seed(7)
-    w1, w2 = (shuffle_weight(t, (16, 16)) for t in _weights(7)[:2])
-    s1 = torch.rand(E, 2 * INTER, 1, device="cuda", generator=g) * 2e-3 + 1e-3
-    s2 = torch.rand(E, HIDDEN, 1, device="cuda", generator=g) * 2e-3 + 1e-3
     x, ids, w = _routes(m, seed=m)
     nloc = torch.tensor([m], dtype=dtypes.i32, device="cuda")
-
-    def refuse(*a, **k):
-        raise AssertionError("an fp8 per_Token call took the per-1x128 fused path")
-
-    monkeypatch.setattr(aiter, "fp8_1x128_moe_sort_quant_fwd", refuse)
     plans = []
     get_cfgs = fused_moe_mod.get_2stage_cfgs
 
@@ -357,17 +347,20 @@ def test_another_fp8_format_keeps_the_generic_path(monkeypatch):
         plans.append(get_cfgs(*a, **k))
         return plans[-1]
 
+    def generic_sort(ids, weights, experts, hidden, dtype, block_size, *a, **k):
+        raise _GenericSort(block_size)
+
     monkeypatch.setattr(fused_moe_mod, "get_2stage_cfgs", spy)
-
-    class GenericSort(Exception):
-        pass
-
-    def generic_sort(*a, **k):
-        raise GenericSort
-
     monkeypatch.setattr(fused_moe_mod, "moe_sorting", generic_sort)
-    with pytest.raises(GenericSort):
-        fused_moe(
+
+    def run(quant_type, **kwargs):
+        w1, w2, s1, s2 = _weights(7)
+        if quant_type == QuantType.per_Token:
+            g = torch.Generator(device="cuda").manual_seed(7)
+            w1, w2 = (shuffle_weight(t, (16, 16)) for t in (w1, w2))
+            s1 = torch.rand(E, 2 * INTER, 1, device="cuda", generator=g) * 2e-3 + 1e-3
+            s2 = torch.rand(E, HIDDEN, 1, device="cuda", generator=g) * 2e-3 + 1e-3
+        return fused_moe(
             x,
             w1,
             w2,
@@ -375,19 +368,70 @@ def test_another_fp8_format_keeps_the_generic_path(monkeypatch):
             ids,
             None,
             ActivationType.Silu,
-            QuantType.per_Token,
+            quant_type,
             False,
             s1,
             s2,
             None,
             None,
-            block_size_M=BLOCK_M,
             num_local_tokens=nloc,
+            **kwargs,
         )
-    # Only meaningful if the call is on the plan the rest of the gate admits.
+
+    return run, plans
+
+
+def test_another_fp8_format_keeps_the_generic_path(monkeypatch, fp8_decode):
+    """Hold the CK plan fixed so only the quant type rules out fused sort+quant."""
+    run, plans = fp8_decode
+
+    class FusedSort(Exception):
+        pass
+
+    def fused_sort(*a, **k):
+        raise FusedSort
+
+    monkeypatch.setattr(aiter, "fp8_1x128_moe_sort_quant_fwd", fused_sort)
+    with pytest.raises(FusedSort):
+        run(QuantType.per_1x128)
     md = plans[-1]
     assert getattr(md.stage1, "func", md.stage1) is fused_moe_mod.ck_moe_stage1
     assert not md.run_1stage and md.full_impl is None and md.ksplit <= 1
+    assert md.block_m == BLOCK_M
+
+    # The real per-token plan would miss the gate on both stage 1 and block size.
+    # Reuse the plan that just reached the fused op. Neither GEMM will run.
+    def refuse(*a, **k):
+        raise AssertionError("an fp8 per_Token call took the per-1x128 fused path")
+
+    monkeypatch.setattr(aiter, "fp8_1x128_moe_sort_quant_fwd", refuse)
+    monkeypatch.setattr(fused_moe_mod, "get_2stage_cfgs", lambda *a, **k: md)
+    with pytest.raises(_GenericSort) as sort:
+        run(QuantType.per_Token, block_size_M=BLOCK_M)
+    assert sort.value.args == (BLOCK_M,)
+
+
+def test_per_token_decode_uses_the_flydsl_sort_block(fp8_decode):
+    if get_cu_num() != 256:
+        pytest.skip("per-token FlyDSL default requires 256 CUs")
+    run, plans = fp8_decode
+    with pytest.raises(_GenericSort) as sort:
+        run(QuantType.per_Token)
+    md = plans[-1]
+    assert sort.value.args == (32,) and md.block_m == 32
+    assert not md.run_1stage and md.full_impl is None and md.ksplit == 0
+    assert md.stage1.func is fused_moe_mod._flydsl_stage1_wrapper
+    assert md.stage2.func is fused_moe_mod._flydsl_stage2_wrapper
+    for stage in (md.stage1, md.stage2):
+        assert stage.keywords["kernelName"].endswith("_pt")
+
+
+def test_per_token_decode_rejects_the_fused_sort_block(fp8_decode):
+    if get_cu_num() != 256:
+        pytest.skip("per-token FlyDSL default requires 256 CUs")
+    run, _ = fp8_decode
+    with pytest.raises(ValueError, match=r"per_Token fp8 .*block_size_M .*got 16"):
+        run(QuantType.per_Token, block_size_M=BLOCK_M)
 
 
 def test_output_the_kernel_cannot_zero_is_copied_into(monkeypatch):

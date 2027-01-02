@@ -58,6 +58,11 @@ def compile_mixed_moe_gemm1(
     num_xcds: int = 8,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    per_token: bool = False,
+    _pt_n16: bool = False,
+    _pt_split_tokens: int = 0,
+    _pt_k128: bool = False,
+    _pt_prefetch: bool = False,
 ):
     """Compile an ordinary stage1 MoE kernel."""
     return compile_mixed_moe_gemm1_common(
@@ -88,6 +93,11 @@ def compile_mixed_moe_gemm1(
         num_xcds=num_xcds,
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
+        per_token=per_token,
+        _pt_n16=_pt_n16,
+        _pt_split_tokens=_pt_split_tokens,
+        _pt_k128=_pt_k128,
+        _pt_prefetch=_pt_prefetch,
     )
 
 
@@ -120,6 +130,8 @@ def compile_mixed_moe_gemm2(
     xcd_swizzle: int = 0,
     use_global_a: bool = True,
     num_xcds: int = 8,
+    per_token: bool = False,
+    _pt_reduce_tokens: int = 0,
 ):
     """Compile an ordinary stage2 MoE kernel."""
     return compile_mixed_moe_gemm2_common(
@@ -148,4 +160,6 @@ def compile_mixed_moe_gemm2(
         b_nt=b_nt,
         xcd_swizzle=xcd_swizzle,
         num_xcds=num_xcds,
+        per_token=per_token,
+        _pt_reduce_tokens=_pt_reduce_tokens,
     )

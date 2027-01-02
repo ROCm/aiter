@@ -4,9 +4,9 @@
 `Stage2` (GEMM2 through REDUCE), the base classes of the stage segments.
 
 Their `execute` launches the kernel `build` bound, with legacy `fused_moe_2stages`'
-arguments. A `per_1x32` plan takes legacy's MXFP4 branches: each family adds its
-kernel's arguments (`stage1_args`, `stage2_args`), and stage 1 takes both stages'
-arguments before it launches, as legacy does, since taking them may raise.
+arguments. In `per_1x32` and FlyDSL plans each family adds its kernel's arguments
+(`stage1_args`, `stage2_args`). Collect both sets before launching stage 1, as in
+legacy, since either step may raise.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -28,6 +28,7 @@ from .base import Params, Segment
 from .flydsl import (
     _flydsl_route_output_nbytes,
     _flydsl_stage1_wrapper,
+    _flydsl_stage2_wrapper,
     _is_a8w4_gfx942_stage1,
     _is_flydsl_stage2,
     _needs_swiglu_bias_support,
@@ -76,7 +77,7 @@ def _activation_args(c) -> ActivationArgs:
 
 
 class Stage1(Segment):
-    """A stage 1. A `per_1x32` plan, or a FlyDSL stage 1 of any format, launches as
+    """A stage 1. A `per_1x32` plan, or one with either FlyDSL stage, launches as
     legacy's FlyDSL and MXFP4 branches do (`_execute_mxfp4`). Otherwise it writes into a
     buffer of its own layout when it covers QUANT_INTER (`out_buffer`, `split_out`),
     else into a new one (zeroed for dynamic per-tensor quantization, which reads the
@@ -102,6 +103,7 @@ class Stage1(Segment):
         if (
             run.c.quant_type == QuantType.per_1x32
             or run.stage1_func is _flydsl_stage1_wrapper
+            or run.stage2_func is _flydsl_stage2_wrapper
         ):
             self._execute_mxfp4(run)
             return
@@ -227,8 +229,8 @@ class Stage2(Segment):
     """A stage 2: hands on the output `launch` returns as `run.values["out"]`."""
 
     def stage2_args(self, run, params: Params) -> dict:
-        """For `per_1x32`: the arguments this family's kernel takes beyond the standard
-        ones, `call_args` and the bias; taken by stage 1, before it launches."""
+        """Extra launch arguments of a `per_1x32` or FlyDSL second stage.
+        Stage 1 collects them alongside `call_args` and the bias."""
         return {}
 
     def check_call(self, run) -> None:

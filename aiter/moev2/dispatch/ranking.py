@@ -41,6 +41,7 @@ from ..segments.ck_tile import (
     fp8_gate_up_unsupported,
 )
 from ..segments.defaults import BLOCK_SIZE_M
+from ..segments.flydsl import _pt_fp8_flydsl_is_default
 from ..segments.whole_graph import flydsl_clamps_by_default
 from . import overrides
 from .ops import Op
@@ -195,6 +196,31 @@ def _mxmoe_fallback(p) -> bool:
     )
 
 
+def _pt_fp8_flydsl_default(p) -> bool:
+    """Match the untuned gfx950 per_Token fp8 FlyDSL pair on 256 CUs.
+    A SiLU clamp overrides the 1-stage ASM choice in legacy dispatch.
+    """
+    s = p.shape
+    run_1stage = (
+        _fmoe_1stage(p)
+        and (s.m_bucket > 16 or s.inter_dim % 128 != 0)
+        and not (p.activation.kind == "silu" and p.activation.swiglu_limit is not None)
+    )
+    return _pt_fp8_flydsl_is_default(
+        gfx=p.arch,
+        cu_num=p.cu_num,
+        has_tuned_row=False,
+        run_1stage=run_1stage,
+        dtype=p.out_dtype,
+        q_dtype_a=p.act_in.dtype,
+        q_dtype_w=p.w1.dtype,
+        q_type=p.quant_type,
+        activation=p.activation.activation,
+        is_shuffled=p.fully_shuffled,
+        use_g1u1=p.layout.g1u1,
+    )
+
+
 def _padded(p) -> bool:
     """The hidden or intermediate dimension carries padding."""
     return bool(p.layout.hidden_pad or p.layout.intermediate_pad)
@@ -214,6 +240,7 @@ PREDICATES = {
     "fp8_gate_up_unsupported": fp8_gate_up_unsupported,
     "flydsl_clamps_by_default": flydsl_clamps_by_default,
     "swiglu_other_clamp": _swiglu_other_clamp,
+    "pt_fp8_flydsl_default": _pt_fp8_flydsl_default,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}

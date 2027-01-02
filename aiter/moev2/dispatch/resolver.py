@@ -46,6 +46,7 @@ from ..segments.defaults import (
 )
 from ..segments.flydsl import (
     _flydsl_stage1_wrapper,
+    _is_flydsl_stage2,
     _needs_swiglu_bias_support,
     _stage2_runtime_uses_route_reduce,
 )
@@ -696,16 +697,10 @@ def _bypassed_row_route(cfg, structure) -> dict:
     return _opus_a8w4.route_bucket_metadata(cfg)
 
 
-def _require_shuffled_ck_fp8(problem, logs, explain, emit):
-    """Raise as the legacy code does, after the lines it has logged by then."""
-    try:
-        _require_shuffled_gfx950_fp8(
-            problem.arch, problem.w1.dtype, problem.quant_type, problem.fully_shuffled
-        )
-    except RuntimeError:
-        if emit:
-            Resolution(None, logs=tuple(logs), explain=tuple(explain or ())).emit()
-        raise
+def _require_shuffled_ck_fp8(problem):
+    _require_shuffled_gfx950_fp8(
+        problem.arch, problem.w1.dtype, problem.quant_type, problem.fully_shuffled
+    )
 
 
 # The keys of a stage 1's default params the resolver places itself; the rest are the
@@ -748,7 +743,20 @@ def _resolve(
     problem, segments, emit_on_raise, row, cells, default_structure
 ) -> Resolution:
     explain = [] if overrides.explain() else None
+    logs = []
+    try:
+        return _resolve_plan(
+            problem, segments, row, cells, default_structure, logs, explain
+        )
+    except (RuntimeError, ValueError):
+        # A stage can reject the layout or tile while the plan is built.
+        # Emit exactly the lines up to that point, just as for a CK layout error.
+        if emit_on_raise:
+            Resolution(None, logs=tuple(logs), explain=tuple(explain or ())).emit()
+        raise
 
+
+def _resolve_plan(problem, segments, row, cells, default_structure, logs, explain):
     def note(line):
         if explain is not None:
             explain.append(line)
@@ -813,7 +821,7 @@ def _resolve(
         file_logs.append((WARNING, f"{message}: {built.declined}"))
     for _, message in file_logs:
         note(message)
-    logs = list(file_logs)
+    logs.extend(file_logs)
     if default_structure is not None:
         cfg = selected = None
     elif row is None:
@@ -1105,7 +1113,7 @@ def _resolve(
         if not cfg.get("run_1stage", False) and any(
             "moe_ck2stages" in name for name in tuned_names
         ):
-            _require_shuffled_ck_fp8(problem, logs, explain, emit_on_raise)
+            _require_shuffled_ck_fp8(problem)
         block_m = cfg["block_m"]
         nt_override = overrides.nt_override() if row is None else -1
         ksplit = 0 if row is None and overrides.ksplit_disabled() else cfg["ksplit"]
@@ -1171,16 +1179,13 @@ def _resolve(
     )
     names = [s.name for s in structure]
     if "ck.gemm1" in names and "ck.gemm2" in names:
-        _require_shuffled_ck_fp8(problem, logs, explain, emit_on_raise)
+        _require_shuffled_ck_fp8(problem)
     options = NO_OPTIONS
     if source != "tuned":
         first, second = defaults[gemm1], defaults[gemm2]
         kernelName1, kernelName2 = first.kernel, second.kernel
         block_m, ksplit, use_non_temporal_load = first.block_m, first.ksplit, first.nt
         options = Params({k: v for k, v in first.items() if k not in _PLAN_DEFAULTS})
-        warning = gemm1.default_warning(problem)
-        if warning is not None:
-            logs.append((WARNING, warning))
     built = _two_stage_plan(
         problem,
         structure,
@@ -1194,6 +1199,10 @@ def _resolve(
         options,
         cfg if source == "tuned" else None,
     )
+    if source != "tuned":
+        warning = gemm1.default_warning(problem)
+        if warning is not None:
+            logs.append((WARNING, warning))
     if isinstance(built, str):
         return declined(f"the chosen kernels disagree: {built}")
     plan, metadata = built
@@ -1255,7 +1264,7 @@ def for_call(problem, resolution):
     """The plan of `resolution` (of `problem` with the call facts its segments'
     capabilities name, `LocalDispatch.call_plan`) as a 2-stage call of `problem` runs
     it: what legacy's `_fused_moe_impl` decides on every call, from `problem.call` and
-    the plan. For a `per_1x32` call:
+    the plan. For a `per_1x32` or per-token FlyDSL call:
 
     - Plan parameter `route_reduce`: stage 2 writes a row per route and reduces them
       (its kernel's mode, AITER_FLYDSL_FORCE_REDUCE, AITER_FLYDSL_STAGE2_FP8, or an
@@ -1272,10 +1281,11 @@ def for_call(problem, resolution):
     plan, metadata = resolution.plan, resolution.metadata
     if problem.quant_type == QuantType.per_1x128:
         return _with_fused_decode_fp8(problem, plan, metadata)
-    if (
-        problem.quant_type != QuantType.per_1x32
-        or metadata.run_1stage
-        or metadata.full_impl is not None
+    if metadata.run_1stage or metadata.full_impl is not None:
+        return plan
+    mx = problem.quant_type == QuantType.per_1x32
+    if not mx and not (
+        problem.quant_type == QuantType.per_Token and _is_flydsl_stage2(metadata.stage2)
     ):
         return plan
     facts = problem.call
@@ -1303,7 +1313,8 @@ def for_call(problem, resolution):
     )
     block_m = problem.extras.get("block_size_M", metadata.block_m)
     if not (
-        facts.decode_inputs
+        mx
+        and facts.decode_inputs
         and not metadata.output_aux
         and fused_decode_config(
             global_experts=problem.shape.experts,

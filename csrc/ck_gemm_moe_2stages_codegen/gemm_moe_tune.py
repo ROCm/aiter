@@ -81,6 +81,7 @@ from aiter.ops.flydsl.moe_kernels import (
     get_flydsl_stage1_kernels_a8w4_gfx942,
     get_flydsl_stage1_kernels_a16w16,
     get_flydsl_stage1_kernels_int4_bf16,
+    get_flydsl_stage1_kernels_pt,
     get_flydsl_stage2_kernels,
     get_flydsl_stage2_kernels_a16w16,
     get_flydsl_stage2_kernels_int4_bf16,
@@ -1554,6 +1555,7 @@ class FmoeTuner(TunerCommon):
             k_wave=kparams.get("k_wave", 1),
             in_dtype=kparams.get("in_dtype"),
             x_layout=kparams.get("x_layout"),
+            per_token=kparams.get("per_token", False),
         )
         if isinstance(result, tuple):
             out_raw = result[0]
@@ -1664,6 +1666,7 @@ class FmoeTuner(TunerCommon):
             xcd_swizzle=kparams.get("xcd_swizzle", 0),
             bias=bias,
             fp8_route_out=kparams.get("route_out_dtype") == "fp8",
+            per_token=kparams.get("per_token", False),
         )
 
     @staticmethod
@@ -4499,6 +4502,211 @@ class FmoeTuner(TunerCommon):
 
         return tasks_ck
 
+    def _gen_flydsl_pt_stage1_task(self, info, blockMs):
+        """Stage 1 candidates for per_Token fp8: the separated afp8_wfp8 tiles as `_pt`."""
+        tasks = []
+        (
+            _gfx,
+            _cu_num,
+            token,
+            model_dim,
+            inter_dim,
+            expert,
+            topk,
+            act_type,
+            dtype,
+            q_dtype_a,
+            q_dtype_w,
+            q_type,
+            use_g1u1,
+            doweight_stage1,
+        ) = info
+        for blockM in blockMs:
+            if blockM not in [32, 64, 128]:
+                continue
+            for kname, kparams in get_flydsl_stage1_kernels_pt().items():
+                _kw = kparams.get("k_wave", 1)
+                _tk = kparams["tile_k"]
+                if kparams["tile_m"] != blockM or inter_dim % kparams["tile_n"] != 0:
+                    continue
+                if model_dim % _tk != 0 or (
+                    _kw > 1 and (model_dim % _kw != 0 or (model_dim // _kw) % _tk != 0)
+                ):
+                    continue
+                s1_params = {**kparams, "per_token": True}
+                tasks.append(
+                    (
+                        (info, "stage1", kname + "_pt", blockM),
+                        FmoeTuner.generate_data_2stages,
+                        (
+                            token,
+                            model_dim,
+                            inter_dim,
+                            expert,
+                            topk,
+                            act_type,
+                            dtype,
+                            q_dtype_a,
+                            q_dtype_w,
+                            q_type,
+                            use_g1u1,
+                            doweight_stage1,
+                            blockM,
+                            1,
+                        ),
+                        FmoeTuner.run_flydsl_stage1_out,
+                        (
+                            [
+                                "a1_qt",
+                                "w1_qt_shffle_ck",
+                                "sorted_ids",
+                                "sorted_expert_ids",
+                                "sorted_weights",
+                                "num_valid_ids",
+                                "w1_scale_aiter",
+                                "a1_scale",
+                                "bias",
+                            ],
+                            dtype,
+                            topk,
+                            s1_params,
+                            blockM,
+                            q_dtype_a,
+                            q_type,
+                            act_type,
+                        ),
+                        {},
+                        FmoeTuner.run_torch_moe_stage1,
+                        (
+                            [
+                                "a1_qt",
+                                "w1_qt",
+                                "w2_qt",
+                                "topk_weights",
+                                "topk_ids",
+                                "a1_scale",
+                                "w1_scale",
+                                "sorted_ids",
+                                "num_valid_ids",
+                                "bias",
+                            ],
+                            dtype,
+                            act_type,
+                            q_type,
+                            doweight_stage1,
+                            topk,
+                            blockM,
+                        ),
+                        {},
+                        (None),
+                        0.01,
+                        0.01,
+                        None,
+                    )
+                )
+        return tasks
+
+    def _gen_flydsl_pt_stage2_task(self, info, blockMs):
+        """Stage 2 candidates for per_Token fp8: every afp8_wfp8 kernel as `_pt`."""
+        tasks = []
+        (
+            _gfx,
+            _cu_num,
+            token,
+            model_dim,
+            inter_dim,
+            expert,
+            topk,
+            act_type,
+            dtype,
+            q_dtype_a,
+            q_dtype_w,
+            q_type,
+            use_g1u1,
+            doweight_stage1,
+        ) = info
+        for blockM in blockMs:
+            if blockM not in [32, 64, 128]:
+                continue
+            for kname, kparams in get_flydsl_stage2_kernels(
+                "fp8", "fp8", "bf16"
+            ).items():
+                s2_tile_m = kparams["tile_m"]
+                if s2_tile_m != blockM and s2_tile_m != blockM // 2:
+                    continue
+                if inter_dim % kparams["tile_k"] != 0 or model_dim % kparams["tile_n"]:
+                    continue
+                s2_kparams = {**kparams, "sort_block_m": blockM, "per_token": True}
+                s2_kname = (
+                    kname if s2_tile_m == blockM else f"{kname}_sbm{blockM}"
+                ) + "_pt"
+                tasks.append(
+                    (
+                        (info, "stage2", s2_kname, blockM),
+                        FmoeTuner.generate_data_2stages,
+                        (
+                            token,
+                            model_dim,
+                            inter_dim,
+                            expert,
+                            topk,
+                            act_type,
+                            dtype,
+                            q_dtype_a,
+                            q_dtype_w,
+                            q_type,
+                            use_g1u1,
+                            doweight_stage1,
+                            blockM,
+                            2,
+                        ),
+                        FmoeTuner.run_flydsl_stage2_out,
+                        (
+                            [
+                                "a2_qt",
+                                "w2_qt_shffle_ck",
+                                "sorted_ids",
+                                "sorted_expert_ids",
+                                "sorted_weights",
+                                "num_valid_ids",
+                                "w2_scale_aiter",
+                                "a2_scale",
+                                "moe_buf",
+                                "bias",
+                            ],
+                            dtype,
+                            topk,
+                            s2_kparams,
+                            blockM,
+                            q_type,
+                            act_type,
+                        ),
+                        {},
+                        FmoeTuner.run_torch_moe_stage2,
+                        (
+                            [
+                                "a2_qt",
+                                "w1_qt",
+                                "w2_qt",
+                                "topk_weights",
+                                "topk_ids",
+                                "a2_scale",
+                                "w2_scale",
+                                "bias",
+                            ],
+                            dtype,
+                            q_type,
+                            doweight_stage1,
+                        ),
+                        {},
+                        (None),
+                        0.01,
+                        0.01,
+                        None,
+                    )
+                )
+        return tasks
+
     def gen_flydsl_2stages_task(self, info, blockMs):
         tasks_flydsl = []
         (
@@ -4534,6 +4742,21 @@ class FmoeTuner(TunerCommon):
             and not doweight_stage1
             and str(_gfx) in ("gfx942", "gfx950")
         )
+        # The per-token FP8 candidates target 256-CU gfx950. SiTUv2 has no
+        # matching per-token FlyDSL dispatch.
+        if (
+            q_type == QuantType.per_Token
+            and q_dtype_a == dtypes.fp8
+            and q_dtype_w == dtypes.fp8
+            and dtype == dtypes.bf16
+            and use_g1u1
+            and not doweight_stage1
+            and (str(_gfx), _cu_num) == ("gfx950", 256)
+            and act_type in (ActivationType.Silu, ActivationType.Swiglu)
+        ):
+            return self._gen_flydsl_pt_stage1_task(
+                info, blockMs
+            ) + self._gen_flydsl_pt_stage2_task(info, blockMs)
         if not is_a16w16 and (
             q_type != QuantType.per_1x32 or q_dtype_w not in (dtypes.fp4x2, dtypes.fp8)
         ):
@@ -6229,7 +6452,7 @@ class FmoeTuner(TunerCommon):
                         "--swiglu_limit supports only FP8 per_1x128 / per_Token / "
                         f"per_Tensor SiLU, got {line}"
                     )
-                # ASM, FlyDSL and Opus SiLU kernels for these quant types have no clamp.
+                # Only the CK tuning tasks pass the requested limit to stage 1.
                 print(f"--swiglu_limit={self.swiglu_limit:g}: tuning CK 2-stage only")
                 _opus_only, _tune_only = False, {"cktile"}
 

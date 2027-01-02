@@ -191,7 +191,9 @@ def _stage2_runtime_uses_route_reduce(
         parsed.get("b_dtype", ""),
         False,
         force_reduce=force_reduce,
-        stage2_fp8=stage2_fp8,
+        # The per-token launcher has no packed FP8 route output. Its atomic
+        # mode still needs the sort to clear the output when this switch is on.
+        stage2_fp8=False if parsed.get("per_token") else stage2_fp8,
         requires_reduce=requires_reduce,
     )
     return mode == "reduce"
@@ -213,7 +215,7 @@ def _stage2_uses_fp8_route_output(
     assert parsed is not None
     if not stage2_fp8 and parsed.get("route_out_dtype") != "fp8":
         return False
-    return parsed.get("b_dtype") in ("fp4", "fp8")
+    return not parsed.get("per_token") and parsed.get("b_dtype") in ("fp4", "fp8")
 
 
 def _flydsl_v2_stage2_fp8_route_out(
@@ -329,10 +331,10 @@ def _flydsl_stage1_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
-    # A16W4 stage 1 reads one expert ID per M tile. A different sort
+    # A16W4 and per-token FP8 stage 1 read one expert ID per M tile. A different sort
     # block can make it read the wrong expert's weights and bias.
     if (
-        kernelName.startswith("flydsl_moe1_abf16_wfp4_")
+        (kernelName.startswith("flydsl_moe1_abf16_wfp4_") or parsed.get("per_token"))
         and block_m is not None
         and int(block_m) != parsed["tile_m"]
     ):
@@ -350,6 +352,10 @@ def _flydsl_stage1_wrapper(
         act = "situv2"
     elif activation == ActivationType.Silu:
         act = "silu"
+    elif activation == ActivationType.Gelu and parsed.get("per_token"):
+        act = "gelu"
+    elif activation == ActivationType.GeluTanh and parsed.get("per_token"):
+        act = "gelu_tanh"
     else:
         raise ValueError(f"Unsupported activation for FlyDSL MoE stage1: {activation}")
     _a_scale_one = parsed.get("a_scale_one", False)
@@ -395,6 +401,7 @@ def _flydsl_stage1_wrapper(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=moe_kernels.a16w4_shared_tile_from_params(parsed),
+        per_token=parsed.get("per_token", False),
     )
 
 
@@ -501,6 +508,7 @@ def _flydsl_stage2_wrapper(
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
         requires_reduce=requires_reduce,
+        per_token=parsed.get("per_token", False),
     )
 
 
@@ -1079,6 +1087,157 @@ def _a16w4_flydsl_row_takes_bias(
 
 def _needs_swiglu_bias_support(dtype, quant_type):
     return dtype in [dtypes.bf16, dtypes.fp16] and quant_type == QuantType.per_1x32
+
+
+# Larger batches reach the pair when no single-stage kernel applies or a
+# SiLU clamp is requested. Size M tiles by the mean routes per expert.
+_PT_FP8_FEW_TOKENS = 16
+
+
+# M tiles the per_Token fp8 `_pt` kernels are registered with; a caller
+# ``block_size_M`` has to be one of them.
+_PT_FP8_TILE_M = (32, 64, 128)
+
+
+def _pt_fp8_untuned_kernels(
+    token, topk, expert, inter_dim, block_size_M=None, dtype=dtypes.bf16
+):
+    """FlyDSL per_Token fp8 (`_pt`) pair for an untuned call.
+
+    Returns ``(kernelName1, kernelName2, tile_m)``. Stage 2 defaults to atomic
+    scatter with the widest K tile dividing ``inter_dim``. For small batches
+    stage 1 widens its N tile with ``inter_dim``. Larger batches size the M
+    tile by the mean number of routes per expert. An explicit ``block_size_M``
+    pins that tile and the sort block. Both stages write the call's ``dtype``.
+    """
+    tile_k = 256 if inter_dim % 256 == 0 else 128
+    out = "f16" if dtype == dtypes.fp16 else "bf16"
+    name1 = f"flydsl_moe1_afp8_wfp8_{out}_t{{}}_pt".format
+    name2 = f"flydsl_moe2_afp8_wfp8_{out}_t{{}}_pt".format
+    few = token <= _PT_FP8_FEW_TOKENS
+    rows = token * topk / expert
+    if block_size_M is not None:
+        tile_m = int(block_size_M)
+    elif few or rows <= 32:
+        tile_m = 32
+    elif rows <= 64:
+        tile_m = 64
+    else:
+        tile_m = 128
+    if tile_m == 32:
+        if few:
+            tile_n = 128 if inter_dim >= 2048 else 64
+            stage1 = f"32x{tile_n}x256_w3"
+        else:
+            stage1 = "32x64x256_w4"
+        return name1(stage1), name2(f"32x128x{tile_k}_atomic"), 32
+    if tile_m == 64:
+        return name1("64x128x256_w3"), name2(f"64x128x{tile_k}_atomic"), 64
+    nt = "_bnt0" if rows >= 256 else ""
+    return (
+        name1(f"128x128x256_w3{nt}"),
+        name2(f"128x128x{tile_k}_atomic_bnt2"),
+        128,
+    )
+
+
+def _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M):
+    """Raise for a call the per_Token fp8 `_pt` pair has no tiles for.
+
+    Stage 1 can read a K128 tail directly or zero-pad it to K256. Stage 2
+    needs whole 128-wide K tiles and whole 128-column output tiles. A
+    caller ``block_size_M`` sizes the sort, so it has to be an M tile.
+    """
+    if model_dim % 128 or inter_dim % 128:
+        raise ValueError(
+            "fused_moe: per_Token fp8 2-stage on gfx950 needs model_dim and "
+            f"inter_dim multiples of 128, got model_dim={model_dim}, "
+            f"inter_dim={inter_dim}"
+        )
+    if block_size_M is not None and int(block_size_M) not in _PT_FP8_TILE_M:
+        raise ValueError(
+            "fused_moe: per_Token fp8 2-stage on gfx950 supports block_size_M "
+            f"{_PT_FP8_TILE_M}, got {block_size_M}"
+        )
+
+
+def _flydsl_per_token(stage, name, q_type, q_dtype_a, q_dtype_w):
+    """Check the scale layout before using a named FlyDSL stage.
+
+    The same FP8 tile with and without `_pt` reads different scale formats.
+    """
+    per_token = False
+    if not name.startswith("flydsl_moe2_layout_"):
+        parsed = _get_flydsl_moe_kernels().get_flydsl_kernel_params(name)
+        per_token = bool(parsed and parsed.get("per_token"))
+    if per_token != (
+        q_type == QuantType.per_Token and q_dtype_a == q_dtype_w == dtypes.fp8
+    ):
+        raise ValueError(
+            f"[fused_moe] FlyDSL stage {stage} {name!r} does not match the call's "
+            f"quantization ({q_type}, {q_dtype_a} x {q_dtype_w}): per_Token fp8 "
+            "needs a `_pt` afp8_wfp8 kernel and only that call can use one"
+        )
+    return per_token
+
+
+def _pt_fp8_require_layout(weights_shuffled, block_size_M, block_m):
+    """A tuned per-token stage uses the stored weight layout and sort block."""
+    if not weights_shuffled:
+        raise RuntimeError(
+            "per_Token fp8 FlyDSL MoE requires the shuffle_weight() layout "
+            "on both w1 and w2"
+        )
+    # Check before sorting. The first stage reads one expert per sort block.
+    if block_size_M is not None and int(block_size_M) != int(block_m):
+        raise ValueError(
+            f"fused_moe: per_Token fp8 block_size_M={block_size_M} does not "
+            f"match the tuned sort block {block_m}"
+        )
+
+
+def _pt_fp8_flydsl_is_default(
+    *,
+    gfx,
+    cu_num,
+    has_tuned_row,
+    run_1stage,
+    dtype,
+    q_dtype_a,
+    q_dtype_w,
+    q_type,
+    activation,
+    is_shuffled,
+    use_g1u1,
+):
+    """Whether an untuned per_Token fp8 call defaults to the FlyDSL `_pt` pair
+    instead of CK 2-stage.
+
+    gfx950 with 256 CUs only, where the pair was measured against CK, and only the
+    calls the default sends to the 2-stage path (``run_1stage`` is the default's
+    1-stage ASM choice). A tuned row keeps its route; bias and
+    stage-2 scatter raise in get_2stage_cfgs before this is asked. The pair applies
+    a runtime swiglu_limit itself and, as CK, computes padded columns in full and
+    reads w1 as separated gate / up whatever ``gate_mode`` says.
+    """
+    if gfx != "gfx950" or cu_num != 256 or has_tuned_row or run_1stage:
+        return False
+    # The caller checks tile support in _pt_fp8_require_tiles.
+    return (
+        q_type == QuantType.per_Token
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w == dtypes.fp8
+        and dtype in (dtypes.bf16, dtypes.fp16)
+        and activation
+        in (
+            ActivationType.Silu,
+            ActivationType.Swiglu,
+            ActivationType.Gelu,
+            ActivationType.GeluTanh,
+        )
+        and use_g1u1
+        and bool(is_shuffled)
+    )
 
 
 def _a16w4_reads_interleaved_w1(activation, gate_mode, gate_up_interleave=None):

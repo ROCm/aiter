@@ -35,6 +35,7 @@ from aiter.ops.flydsl.kernels.act import (
     SituParams,
     clamp_gate_up,
     gate_up_act,
+    silu_clamped_mul_batch,
     silu_mul_batch,
 )
 from aiter.ops.flydsl.kernels.kernels_common import default_f8_type
@@ -54,7 +55,7 @@ from .mfma_preshuffle_pipeline import (
     tile_chunk_coord_i32,
     xcd_remap_grid,
 )
-from .tensor_shim import ptr_rsrc
+from .tensor_shim import buf_copy_load, ptr_buf_tensor, ptr_rsrc
 
 _VALID_A_DTYPES = frozenset(("fp8", "fp16", "bf16", "int8", "fp4"))
 _VALID_B_DTYPES = frozenset(("fp8", "fp16", "int8", "int4", "fp4", "mxfp4"))
@@ -134,6 +135,35 @@ def _stage1_grid_x(w1_rows, inter_dim_pad, tile_n, gate_mode):
     return (w1_rows - 2 * skip + rows_per_block - 1) // rows_per_block
 
 
+def _pt_load_k128(buf, offset, stride, cache=0):
+    # A lane supplies two 16-byte vectors, one from each K64 cell.
+    lo = buf_copy_load(buf, offset, fx.Int32, 4, cache_modifier=cache)
+    hi = buf_copy_load(buf, offset + stride, fx.Int32, 4, cache_modifier=cache)
+    return fx.Vector.from_elements(
+        [lo[i] for i in range(4)] + [hi[i] for i in range(4)], fx.Int32
+    )
+
+
+def _pt_dot_k128(a, b, acc):
+    # The MFMA atom does not take packed i32x8 operands with inline E8M0 scales.
+    one = fx.Int32(0x7F7F7F7F)
+    return fx.Vector(
+        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+            T.f32x4, [a, b, acc, 0, 0, 0, one, 0, one]
+        )
+    )
+
+
+def _pt_direct_k128(model_dim, inter_dim, tile_m, tile_n, tile_k):
+    return (
+        tile_k == 256
+        and model_dim % tile_k == 128
+        and tile_m % 32 == 0
+        and tile_n in (32, 64, 128, 256)
+        and inter_dim % tile_n == 0
+    )
+
+
 def compile_mixed_moe_gemm1_common(
     *,
     model_dim: int,
@@ -165,8 +195,37 @@ def compile_mixed_moe_gemm1_common(
     shared_expert_id: int | None = None,
     clamp_shared: bool = True,
     v2_output_layout: bool = False,
+    per_token: bool = False,
+    _pt_n16: bool = False,
+    _pt_split_tokens: int = 0,
+    _pt_k128: bool = False,
+    _pt_prefetch: bool = False,
 ):
-    """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim]."""
+    """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
+
+    per_token: fp8 X x fp8 W with QuantType.per_Token scales instead of MX block
+    scales. arg_scale_x is fp32 [tokens] (one scale a token) and arg_scale_w fp32
+    [experts * 2 * inter_dim] (one scale a gate / up channel). The MFMA runs with
+    unit block scales and the gate / up sums are scaled before the activation.
+    """
+    per_token = bool(per_token)
+    if per_token:
+        if not (a_dtype == "fp8" and b_dtype == "fp8"):
+            raise ValueError("per_token stage1 requires a_dtype='fp8', b_dtype='fp8'")
+        if (
+            k_batch > 1
+            or gate_mode is not GateMode.SEPARATED
+            or enable_bias
+            or shared_expert_id is not None
+            or v2_output_layout
+            or str(out_dtype).strip().lower() not in ("bf16", "bfloat16", "f16")
+        ):
+            raise ValueError(
+                "per_token stage1 supports separated gate/up weights and bf16 or f16 "
+                "output only (no split-K, bias, shared expert or v2 output layout)"
+            )
+        # The block scale of X is the unit scale: reuse that path.
+        a_scale_one = True
     heterogeneous_b = shared_expert_id is not None
     if heterogeneous_b and shared_expert_id != experts - 1:
         raise ValueError(
@@ -189,7 +248,34 @@ def compile_mixed_moe_gemm1_common(
     is_f4_b = b_dtype == "fp4"
     is_f8_b = b_dtype == "fp8"
     sort_block_m = tile_m
-    num_waves = min(4, tile_n // 32)
+    pt_async = False
+    if (
+        per_token
+        and (_pt_n16 or _pt_k128 or _pt_prefetch)
+        and gpu_arch == "gfx950"
+        and use_async_copy
+    ):
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        pt_async = get_cu_num() == 256
+
+    pt_k128 = per_token and _pt_k128
+    if pt_k128:
+        if not (
+            pt_async
+            and k_wave == 1
+            and not model_dim_pad
+            and _pt_direct_k128(model_dim, inter_dim, tile_m, tile_n, tile_k)
+        ):
+            raise ValueError("Unsupported direct per_token stage1 K128 tail")
+        tile_k = 128
+        # Leave room for prefetched operands. The four-wave pipeline can
+        # hold 128 gate/up accumulators per lane without spilling.
+        if 2 * tile_m * tile_n > 4 * 64 * 128:
+            tile_n = min(tile_n, 128)
+    pt_n16 = pt_async and _pt_n16 and not pt_k128
+    pt_lookahead = pt_n16 or pt_k128
+    num_waves = tile_n // 16 if pt_n16 else min(4, tile_n // 32)
     # K-wave groups reduce accumulators in LDS before the epilogue.
     num_n_waves = num_waves
     num_waves_total = num_n_waves * k_wave
@@ -199,7 +285,7 @@ def compile_mixed_moe_gemm1_common(
     pack_M = 1 if tile_m < 32 else 2
     n_per_wave = tile_n // num_waves
     pack_N = min(2, n_per_wave // 16)
-    pack_K = 2
+    pack_K = 1 if pt_k128 else 2
     scale_mn_pack = 2
     elem_bytes = 1
     a_elem_bytes = 1
@@ -293,6 +379,8 @@ def compile_mixed_moe_gemm1_common(
     if xcd_swizzle > 0 and num_xcds != 8:
         xcd_tag += f"_nxcd{num_xcds}"
     v2out_tag = "_v2out" if v2_output_layout else ""
+    if per_token:
+        v2out_tag += "_pt_n16" if pt_n16 else "_pt"
     # Keep the historical name for silu; swiglu/situv2 get distinct symbols so
     # they cannot alias. SiTUv2 beta values are runtime kernel arguments and
     # therefore must not be part of the on-disk symbol/cache identity.
@@ -363,6 +451,50 @@ def compile_mixed_moe_gemm1_common(
         cur_lds = pong_field_bytes + ping_field_bytes
         if cur_lds < min_lds:
             ping_field_bytes += min_lds - cur_lds
+
+    pt_split = False
+    if pt_n16 and _pt_split_tokens:
+        # Keep two N32 panels together. Four gate/up pairs share one copy
+        # of X and the sort block, including the last partial DMA round.
+        pt_dma_round = 2 * total_threads * 16
+        pt_input_bytes = _pt_split_tokens * model_dim
+        pt_dma_bytes = _al(pt_input_bytes, pt_dma_round)
+        pt_slab = 16 * tile_n
+        pt_split = (
+            (tile_m, tile_n, tile_k) == (32, 64, 256)
+            and k_wave == 1
+            and persist_m == 1
+            and out_is_bf16
+            and act == "silu"
+            and not doweight_stage1
+            and not model_dim_pad
+            and model_dim % tile_k == 0
+            and inter_dim % tile_n == 0
+            and 0 < _pt_split_tokens <= 16
+            and 0 < pt_dma_bytes <= ping_field_bytes
+            and 2 * pt_slab * 4 <= lds_tid_offset_pong
+            and 0 < 2 * inter_dim * model_dim <= 0xFFFFFFFF
+            and 0 < experts * 2 * inter_dim * 4 <= 0xFFFFFFFF
+        )
+        if pt_split:
+            num_waves_total *= 2
+            total_threads = num_waves_total * 64
+            module_name += f"_pair{_pt_split_tokens}x{model_dim}"
+
+    ptpc_pipeline = False
+    if pt_async and _pt_prefetch and not pt_lookahead:
+        # With two waves per block, a third resident block can use the
+        # registers freed by interleaving the last pair of tiles.
+        ptpc_pipeline = (
+            out_is_bf16
+            and act == "silu"
+            and (tile_m, tile_n, tile_k) == (32, 64, 256)
+            and k_wave == 1
+            and model_dim_pad == 0
+            and klen >= 2 * tile_k
+            and klen % (2 * tile_k) == 0
+            and 3 * (pong_field_bytes + ping_field_bytes) <= lds_limit
+        )
 
     kpack_bytes = 16
     out_elem_bytes = 4 if out_is_f32 else 2
@@ -439,7 +571,8 @@ def compile_mixed_moe_gemm1_common(
         pipe_phases.append(phase)
 
     bi = 0
-    for _p in range(1, pipe_n_phases):
+    # Unit block scales leave the first phase free to load gate and up.
+    for _p in range(0 if pt_lookahead else 1, pipe_n_phases):
         rem_b = len(pipe_b_loads) - bi
         rem_p = pipe_n_phases - _p
         n_b = (rem_b + rem_p - 1) // rem_p if rem_p > 0 else 0
@@ -452,6 +585,13 @@ def compile_mixed_moe_gemm1_common(
     pp_a_reads = [p["a_reads"] for p in pipe_phases]
     pp_b_loads = [p["b_loads"] for p in pipe_phases]
     pp_has_scale = [p["has_scale"] for p in pipe_phases]
+
+    if ptpc_pipeline:
+        # Unit block scales leave phase zero free. Issue one K=128 slice
+        # of gate/up weights per phase, then read A as the old operands die.
+        half = len(pipe_b_loads) // 2
+        pp_b_loads = [pipe_b_loads[:half], pipe_b_loads[half:], [], []]
+        pp_a_reads = [[], [], *pipe_a_groups]
 
     gui_ratio = 1 if gate_up_interleave else 2
 
@@ -619,7 +759,11 @@ def compile_mixed_moe_gemm1_common(
             c32 = 32
             kblk_w = k_in // c32
             mn_w = experts * (2 * inter_dim)
-            sw_nbytes_idx = mn_w * kblk_w
+            # per_token: fp32 [experts * 2 * inter_dim] and fp32 [tokens].
+            sw_nbytes_idx = mn_w * (4 if per_token else kblk_w)
+            pt_ax_rsrc = (
+                ptr_rsrc(arg_scale_x, fx.Int32(tokens_in * 4)) if per_token else None
+            )
             sw_nbytes_i32 = fx.Int32(sw_nbytes_idx)
             sw_rsrc = ptr_rsrc(arg_scale_w, sw_nbytes_i32)
             shared_scale_rows = ((2 * inter_dim + 255) // 256) * 256
@@ -655,6 +799,192 @@ def compile_mixed_moe_gemm1_common(
             bx = bx_m = bx_m_i32 = blk_valid = None
             expert_i32 = expert_idx = exp_valid = is_shared_expert = None
 
+            if const_expr(pt_split or pt_k128):
+
+                @flyc.jit
+                def _pt_copy_sorted_ids():
+                    # Direct DMA avoids a register copy before the weight prefetch.
+                    # Wave zero covers the entire sort block, even for M > 64.
+                    if fx.Int32(tx) < 32:
+                        for off in range_constexpr(0, tile_m, 32):
+                            rocdl.raw_ptr_buffer_load_lds(
+                                sorted_rsrc,
+                                fx.to_llvm_ptr(lds_tid + fx.Int32(off)),
+                                fx.Int32(4),
+                                (fx.Int32(bx_m + tx) + off) * 4,
+                                fx.Int32(0),
+                                fx.Int32(0),
+                                fx.Int32(0),
+                            )
+
+            def _pt_stage_input():
+                tid = fx.Int32(tx)
+                wave = tid // 64
+                # Permute 16-byte vectors within each K64 by token. DMA adds
+                # the lane offset to the wave's LDS destination implicitly.
+                wave_base = rocdl.readfirstlane(T.i32, wave * (64 * 16))
+                for off in range_constexpr(0, pt_dma_bytes, pt_dma_round):
+                    dst = tid * 16 + off
+                    tok = fx.Uint32(dst) // model_dim
+                    src = dst ^ fx.Int32((tok & 3) * 16)
+                    if const_expr(off + pt_dma_round > pt_input_bytes):
+                        src = (src < x_nbytes_i32).select(src, x_nbytes_i32)
+                    # A direct buffer-to-LDS copy keeps the finite X bound
+                    # and avoids staging the whole token block in registers.
+                    rocdl.raw_ptr_buffer_load_lds(
+                        x_rsrc,
+                        fx.to_llvm_ptr(lds_x_ping + fx.Int32(wave_base) + off),
+                        fx.Int32(16),
+                        src,
+                        fx.Int32(0),
+                        fx.Int32(0),
+                        fx.Int32(0),
+                    )
+                _pt_copy_sorted_ids()
+                rocdl.sched_barrier(0)
+
+            def _pt_split_body():
+                # Each pair of waves computes the same 16 columns. The low
+                # wave bit selects the gate or up half of the expert's W1.
+                tid = fx.Int32(tx)
+                wave, lane = tid // 64, tid % 64
+                pair, projection = wave // 2, wave % 2
+                group, col16 = lane // 16, lane % 16
+                n16 = fx.Int32(by_n) // 16 + pair + projection * (inter_dim // 16)
+                expert_bytes = w_nbytes // experts
+                # Use a uniform base for the per-expert buffer descriptor.
+                expert = fx.Int32(rocdl.readfirstlane(T.i32, expert_i32))
+                w = ptr_buf_tensor(
+                    fx.Int64(fx.ptrtoint(arg_w)) + fx.Int64(expert) * expert_bytes,
+                    unit_elems=4,
+                    num_records_bytes=expert_bytes,
+                )
+                # Shuffled W1 has one 16-byte vector per lane per K64 cell.
+                w_base = n16 * model_dim + lane
+
+                def load_w(step):
+                    return _pt_load_k128(w, w_base + step * 128, 64, b_nt)
+
+                # Stream one K128 pair per MFMA, four loads per K256. Keep
+                # whole pairs in flight without staging a second projection.
+                steps = model_dim // 128
+                depth = min(8, steps)
+                weights = []
+                for i in range_constexpr(depth):
+                    weights.append(load_w(i))
+                    rocdl.sched_barrier(0)
+                # Each pair has exactly two younger 16-byte buffer loads.
+                barrier(vmcnt=2 * depth, lgkmcnt=0)
+                rocdl.sched_barrier(0)
+
+                # Sixteen lanes per sorted row, four consecutive BF16 outputs
+                # per lane. The IDs are ready before the projection exchange.
+                lanes_per_row = tile_n // 4
+                row, col = tid // lanes_per_row, (tid % lanes_per_row) * 4
+                fused = fx.Uint32(fx.ptr_load(lds_tid + row).ir_value())
+                x_scales = ptr_buf_tensor(
+                    arg_scale_x, fx.Float32, num_records_bytes=i32_tokens_in * 4
+                )
+                w_scales = ptr_buf_tensor(
+                    arg_scale_w, fx.Float32, num_records_bytes=mn_w * 4
+                )
+                channel = expert * (2 * inter_dim) + n16 * 16 + col16
+                w_scale = buf_copy_load(w_scales, channel, fx.Float32)
+                rows = min(4, _pt_split_tokens)
+                scales = [
+                    buf_copy_load(x_scales, group * 4 + i, fx.Float32)
+                    for i in range_constexpr(rows)
+                ]
+
+                # The MFMA's A rows are tokens, independent of the sort
+                # order. Unused rows read token zero and cannot be gathered.
+                token_a = (col16 < i32_tokens_in).select(col16, fx.Int32(0))
+                a_base = token_a * model_dim + (group ^ (token_a & 3)) * 16
+
+                def load_a(step):
+                    a_ptr = lds_x_ping + (a_base + step * 128)
+                    halves = [
+                        fx.Vector(
+                            fx.ptr_load(
+                                a_ptr + j,
+                                result_type=fx.Vector.make_type(16, fx.Uint8),
+                            )
+                        ).bitcast(fx.Int32)
+                        for j in (0, 64)
+                    ]
+                    return fx.Vector.from_elements(
+                        [v[i] for v in halves for i in range_constexpr(4)], fx.Int32
+                    )
+
+                acc = acc_init
+                a = load_a(0)
+                rocdl.sched_barrier(0)
+                for i in range_constexpr(steps):
+                    if const_expr(i + depth < steps):
+                        weights.append(load_w(i + depth))
+                        rocdl.sched_barrier(0)
+                    if const_expr(i + 1 < steps):
+                        ahead = load_a(i + 1)
+                        rocdl.sched_barrier(0)
+                    acc = _pt_dot_k128(a, weights[i], acc)
+                    rocdl.sched_barrier(0)
+                    if const_expr(i + 1 < steps):
+                        a = ahead
+
+                # Each projection owns a disjoint 16x64 FP32 slab. XOR the
+                # N16 index with the group of four rows so all four lane
+                # groups write different banks within a wave.
+                exchange = fx.recast_iter(fx.Float32, lds_x_pong)
+                base = (
+                    projection * pt_slab
+                    + group * (4 * tile_n)
+                    + (pair ^ group) * 16
+                    + col16
+                )
+                for i in range_constexpr(rows):
+                    scaled = fx.Vector(acc)[i] * w_scale * scales[i]
+                    fx.ptr_store(
+                        fx.Vector.from_elements([scaled], fx.Float32),
+                        exchange + (base + i * tile_n),
+                    )
+                gpu.barrier()
+
+                # Repeated tokens can have distinct routing slots.
+                token, slot = fused & 0xFFFFFF, fused >> 24
+                valid = (
+                    (fx.Uint32(bx_m_i32 + row) < fx.Uint32(num_valid_i32))
+                    & (token < fx.Uint32(i32_tokens_in))
+                    & (slot < fx.Uint32(topk))
+                )
+
+                @flyc.jit
+                def _store_route():
+                    if valid:
+                        src_col = col ^ (fx.Int32(token) // 4 * 16)
+                        src = fx.Int32(token) * tile_n + src_col
+                        gate = fx.ptr_load(exchange + src, result_type=vec4_f32)
+                        up = fx.ptr_load(
+                            exchange + (src + pt_slab), result_type=vec4_f32
+                        )
+                        values = silu_clamped_mul_batch(
+                            [gate[j] for j in range_constexpr(4)],
+                            [up[j] for j in range_constexpr(4)],
+                            swiglu_neg_limit,
+                        )
+                        frag = fx.Vector.from_elements(values, fx.Float32).to(
+                            fx.BFloat16
+                        )
+                        route = fx.Int64(token * topk + slot)
+                        elem = route * inter_dim + fx.Int64(by_n) + fx.Int64(col)
+                        addr = fx.Int64(fx.ptrtoint(arg_out)) + elem * out_elem_bytes
+                        fx.generic_store(
+                            _idx_to_fly_ptr(addr, frag, 4 * out_elem_bytes),
+                            frag,
+                            nontemporal=True,
+                        )
+
+                _store_route()
+
             def moe_gemm1_body(shared_b: bool = False):
                 body_k_base_idx = k_base_idx
                 body_lds_x_pong = lds_x_pong
@@ -676,6 +1006,13 @@ def compile_mixed_moe_gemm1_common(
                 else:
                     weight_expert_off_idx = expert_off_idx
                     weight_scale_rsrc = sw_rsrc
+
+                def load_w_block_scale(rsrc, offset, **load_kwargs):
+                    if const_expr(per_token):
+                        # Unit e8m0 block scales (127 = 2^0); the fp32 channel
+                        # scales are applied before the activation.
+                        return fx.Int32(0x7F7F7F7F)
+                    return buffer_ops.buffer_load(rsrc, offset, **load_kwargs)
 
                 def mixed_b_mfma(
                     a128,
@@ -1019,7 +1356,7 @@ def compile_mixed_moe_gemm1_common(
 
                 def rearrange_b_scale(raw_i32):
                     """Rearrange scale bytes for pack_N=1: extract n_half's k0,k1 bytes."""
-                    if const_expr(pack_N >= scale_mn_pack):
+                    if const_expr(pack_N >= scale_mn_pack or pt_n16):
                         return raw_i32
                     u = fx.Uint32(raw_i32)
                     b_k0 = (u >> bscale_shift) & scale_mask_lo
@@ -1052,7 +1389,7 @@ def compile_mixed_moe_gemm1_common(
                                 s = rearrange_a_scale(s)
                                 a_scale_tile.append(fx.Vector.from_elements([s], i32_t))
                         for ni in range_constexpr(num_acc_n_packed):
-                            gs = buffer_ops.buffer_load(
+                            gs = load_w_block_scale(
                                 weight_scale_rsrc,
                                 gate_scale_bases[ni] + k_off,
                                 vec_width=1,
@@ -1064,7 +1401,7 @@ def compile_mixed_moe_gemm1_common(
                             if const_expr(
                                 not mock_gate_only and not gate_up_interleave
                             ):
-                                us = buffer_ops.buffer_load(
+                                us = load_w_block_scale(
                                     weight_scale_rsrc,
                                     up_scale_bases[ni] + k_off,
                                     vec_width=1,
@@ -1374,11 +1711,12 @@ def compile_mixed_moe_gemm1_common(
                         return (a0, a1)
 
                 single_b_pipe = mock_gate_only or gate_up_interleave
-                # Must equal the VMEM loads interleaved_half issues after its async
-                # A copy (A and B scales, then one load per B cell): a larger count
-                # lets its barrier pass with the copy still in flight.
+                # Count only VMEM issued after the async A copy. All per-token
+                # paths use immediate block scales. Counting them as loads can
+                # let the barrier pass with the copy still in flight.
+                scale_phases = 0 if per_token else sum(pp_has_scale)
                 async_loads_after_copy = (
-                    sum(pp_has_scale)
+                    scale_phases
                     * k_unroll_packed
                     * (
                         (0 if a_scale_one else m_repeat_packed)
@@ -1546,7 +1884,7 @@ def compile_mixed_moe_gemm1_common(
                                         )
                                         new_as_list.append(rearrange_a_scale(raw_as))
                                 for gs_ni in range_constexpr(num_acc_n_packed):
-                                    gs_raw = buffer_ops.buffer_load(
+                                    gs_raw = load_w_block_scale(
                                         weight_scale_rsrc,
                                         gate_scale_bases[gs_ni] + ku_off,
                                         vec_width=1,
@@ -1556,7 +1894,7 @@ def compile_mixed_moe_gemm1_common(
                                     new_gs_list.append(rearrange_b_scale(gs_raw))
                                 if const_expr(not single_b_pipe):
                                     for us_ni in range_constexpr(num_acc_n_packed):
-                                        us_raw = buffer_ops.buffer_load(
+                                        us_raw = load_w_block_scale(
                                             weight_scale_rsrc,
                                             up_scale_bases[us_ni] + ku_off,
                                             vec_width=1,
@@ -1726,7 +2064,10 @@ def compile_mixed_moe_gemm1_common(
                     if tid_in_range:
                         _tid_then()
 
-                _tid_dispatch()
+                if const_expr(pt_k128):
+                    _pt_copy_sorted_ids()
+                else:
+                    _tid_dispatch()
 
                 acc_gate = [acc_init] * num_acc_n * m_repeat
                 acc_up = (
@@ -1735,22 +2076,35 @@ def compile_mixed_moe_gemm1_common(
 
                 k1 = body_k_base_idx + tile_k
                 rocdl.sched_barrier(0)
-                if const_expr(use_async_copy):
-                    prefetch_x_to_lds(k1, body_lds_x_ping)
+                if const_expr(pt_lookahead):
+                    # Keep the weight loads younger than their A copy.
+                    # A workgroup barrier alone does not constrain LLVM scheduling.
+                    gate_w0, up_w0 = load_b_tile(k0)
+                    rocdl.sched_barrier(0)
+                    barrier(vmcnt=async_loads_after_copy, lgkmcnt=0)
+                    rocdl.sched_barrier(0)
+                    if const_expr(klen > tile_k):
+                        prefetch_x_to_lds(k1, body_lds_x_ping)
+                        rocdl.sched_barrier(0)
+                        gate_ahead, up_ahead = load_b_tile(k1)
                 else:
-                    x_regs_prime = load_x_tile(k1)
-                    store_x_tile_to_lds(x_regs_prime, body_lds_x_ping)
+                    if const_expr(use_async_copy):
+                        prefetch_x_to_lds(k1, body_lds_x_ping)
+                    else:
+                        x_regs_prime = load_x_tile(k1)
+                        store_x_tile_to_lds(x_regs_prime, body_lds_x_ping)
 
-                k0_b = body_k_base_idx // b_byte_div
-                gate_w0, up_w0 = load_b_tile(k0_b)
-                if const_expr(use_async_copy):
-                    rocdl.s_waitcnt(0)
-                gpu.barrier()
+                    k0_b = body_k_base_idx // b_byte_div
+                    gate_w0, up_w0 = load_b_tile(k0_b)
+                    if const_expr(use_async_copy):
+                        rocdl.s_waitcnt(0)
+                    gpu.barrier()
                 rocdl.sched_barrier(0)
                 a_tile_pong = prefetch_full_a_from_lds(body_lds_x_pong)
 
                 rocdl.sched_barrier(0)
-                rocdl.s_waitcnt(6)
+                if const_expr(not pt_lookahead):
+                    rocdl.s_waitcnt(6)
 
                 num_k_tiles_py = int(klen) // int(tile_k)
                 odd_k_tiles = (num_k_tiles_py % 2) == 1
@@ -1764,7 +2118,56 @@ def compile_mixed_moe_gemm1_common(
 
                 rocdl.sched_barrier(0)
 
-                if const_expr(k_main2_py > 0):
+                if const_expr(pt_lookahead and num_k_tiles_py > 1):
+                    # Compute tile i while reading A[i+1] from LDS and fetching
+                    # both operands of tile i+2. All block scales are constant.
+                    lds_read, lds_write = body_lds_x_ping, body_lds_x_pong
+                    for next_k in range_constexpr(2 * tile_k, int(klen), tile_k):
+                        (
+                            a_tile_pong,
+                            gate_next,
+                            up_next,
+                            _,
+                            _,
+                            _,
+                            acc_gate,
+                            acc_up,
+                        ) = interleaved_half(
+                            lds_read,
+                            lds_write,
+                            next_k,
+                            next_k,
+                            a_tile_pong,
+                            gate_w_pong,
+                            up_w_pong,
+                            a_scale_pong,
+                            gate_bs_pong,
+                            up_bs_pong,
+                            acc_gate,
+                            acc_up,
+                        )
+                        gate_w_pong, gate_ahead = gate_ahead, gate_next
+                        up_w_pong, up_ahead = up_ahead, up_next
+                        lds_read, lds_write = lds_write, lds_read
+
+                    # The final A tile is already in flight. Read it while the
+                    # penultimate tile computes, then use the common epilogue.
+                    barrier(vmcnt=async_loads_after_copy, lgkmcnt=0)
+                    rocdl.sched_barrier(0)
+                    a_last = prefetch_full_a_from_lds(lds_read)
+                    acc_gate, acc_up, _ = compute_tile(
+                        acc_gate,
+                        acc_up,
+                        gate_w_pong,
+                        up_w_pong,
+                        a_tile_pong,
+                        a_scale_pong,
+                        gate_bs_pong,
+                        up_bs_pong,
+                    )
+                    a_tile_pong = a_last
+                    gate_w_pong, up_w_pong = gate_ahead, up_ahead
+                elif const_expr(k_main2_py > 0):
                     for k_iv_py in range_constexpr(0, k_main2_py, tile_k * 2):
                         next_k_load_1 = k_iv_py + tile_k
                         next_k_load_2 = k_iv_py + tile_k * 2
@@ -1819,7 +2222,7 @@ def compile_mixed_moe_gemm1_common(
                             acc_up,
                         )
 
-                if const_expr(odd_k_tiles):
+                if const_expr(pt_lookahead or odd_k_tiles):
                     acc_gate, acc_up, epilogue_pf = compute_tile(
                         acc_gate,
                         acc_up,
@@ -1831,6 +2234,32 @@ def compile_mixed_moe_gemm1_common(
                         up_bs_pong,
                         prefetch_epilogue=True,
                         ku_count=tail_ku if pad_ku_skip > 0 else k_unroll,
+                    )
+                elif const_expr(ptpc_pipeline):
+                    # Ping already holds the last A tile. Drain the pipeline
+                    # with its LDS reads and B loads, stopping DMA at klen.
+                    (
+                        a_tile_ping,
+                        gate_w_ping,
+                        up_w_ping,
+                        a_scale_ping,
+                        gate_bs_ping,
+                        up_bs_ping,
+                        acc_gate,
+                        acc_up,
+                    ) = interleaved_half(
+                        body_lds_x_ping,
+                        body_lds_x_pong,
+                        klen,
+                        klen - tile_k,
+                        a_tile_pong,
+                        gate_w_pong,
+                        up_w_pong,
+                        a_scale_pong,
+                        gate_bs_pong,
+                        up_bs_pong,
+                        acc_gate,
+                        acc_up,
                     )
                 else:
                     k_tail_rel = klen - tile_k
@@ -1880,6 +2309,8 @@ def compile_mixed_moe_gemm1_common(
                         )
                     else:
                         a_tile_ping = prefetch_full_a_from_lds(body_lds_x_ping)
+
+                if const_expr(not (pt_lookahead or odd_k_tiles)):
                     acc_gate, acc_up, epilogue_pf = compute_tile(
                         acc_gate,
                         acc_up,
@@ -2003,6 +2434,74 @@ def compile_mixed_moe_gemm1_common(
                             acc_up[ai] = su
                     # No trailing barrier: CShuffle's leading barrier already gates
 
+                if const_expr(per_token):
+                    # sum * (channel scale of W) * (scale of the row's token).
+                    for mi in range_constexpr(m_repeat):
+                        row_scales = []
+                        if const_expr(pt_lookahead):
+                            # The initial DMA barrier also publishes the sorted IDs.
+                            row_base = mi * 16 + lane_div_16 * 4
+                            tids = fx.ptr_load(
+                                lds_tid + fx.Int32(row_base),
+                                result_type=fx.Vector.make_type(4, fx.Int32),
+                            )
+                        for ii in range_constexpr(4):
+                            sorted_row_pt = bx_m + mi * 16 + lane_div_16 * 4 + ii
+                            if const_expr(pt_lookahead):
+                                tid_pt = tids[ii] & mask24
+                            else:
+                                tid_pt = buffer_ops.buffer_load(
+                                    sorted_rsrc, sorted_row_pt, vec_width=1, dtype=T.i32
+                                ) & fx.Int32(0xFFFFFF)
+                            # Padding rows carry no token: read token 0 (their
+                            # output row is never stored).
+                            tok_pt = (fx.Uint32(tid_pt) < fx.Uint32(tokens_i32)).select(
+                                tid_pt, fx.Int32(0)
+                            )
+                            row_sc = buffer_ops.buffer_load(
+                                pt_ax_rsrc, tok_pt, vec_width=1, dtype=T.f32
+                            )
+                            if const_expr(doweight_stage1):
+                                # The routed weight scales gate and up BEFORE the
+                                # activation (CK / torch_moe_stage1), not its result.
+                                if const_expr(
+                                    epilogue_pf is not None
+                                    and epilogue_pf[1] is not None
+                                ):
+                                    row_sc = row_sc * epilogue_pf[1][mi * 4 + ii]
+                                else:
+                                    row_sc = row_sc * buffer_ops.buffer_load(
+                                        sorted_w_rsrc,
+                                        sorted_row_pt,
+                                        vec_width=1,
+                                        dtype=f32,
+                                    )
+                            row_scales.append(row_sc)
+                        row_vec = fx.Vector.from_elements(row_scales, f32_t)
+                        for ni in range_constexpr(num_acc_n):
+                            aidx = mi * num_acc_n + ni
+                            bn = by_n + n_tile_base + (ni * 16) + lane_mod_16
+                            g_sc = buffer_ops.buffer_load(
+                                sw_rsrc, expert_off_idx + bn, vec_width=1, dtype=T.f32
+                            )
+                            acc_gate[aidx] = (
+                                acc_gate[aidx]
+                                * fx.Vector.from_elements([g_sc] * 4, f32_t)
+                                * row_vec
+                            )
+                            if const_expr(not mock_gate_only):
+                                u_sc = buffer_ops.buffer_load(
+                                    sw_rsrc,
+                                    expert_off_idx + inter_idx + bn,
+                                    vec_width=1,
+                                    dtype=T.f32,
+                                )
+                                acc_up[aidx] = (
+                                    acc_up[aidx]
+                                    * fx.Vector.from_elements([u_sc] * 4, f32_t)
+                                    * row_vec
+                                )
+
                 if const_expr(enable_bias and not is_splitk):
                     bias_up_vals = None
                     if const_expr(bias_pf is not None):
@@ -2082,7 +2581,8 @@ def compile_mixed_moe_gemm1_common(
                 if const_expr(lds_out is None):
                     raise RuntimeError("CShuffle epilogue requires lds_out")
 
-                apply_weight = doweight_stage1 and not is_splitk
+                # per_token already weighted gate / up before the activation.
+                apply_weight = doweight_stage1 and not is_splitk and not per_token
 
                 def write_row_to_lds(
                     *,
@@ -2636,7 +3136,9 @@ def compile_mixed_moe_gemm1_common(
             @flyc.jit
             def _gemm1_dispatch():
                 if blk_valid and exp_valid:
-                    if const_expr(heterogeneous_b):
+                    if const_expr(pt_split):
+                        _pt_split_body()
+                    elif const_expr(heterogeneous_b):
                         if is_shared_expert:
                             moe_gemm1_body(shared_b=True)
                         else:
@@ -2654,6 +3156,10 @@ def compile_mixed_moe_gemm1_common(
                 expert_i32 = buffer_ops.buffer_load(
                     expert_rsrc, bx, vec_width=1, dtype=T.i32
                 )
+                if const_expr(pt_split):
+                    # Issue both metadata reads before the independent X DMA.
+                    rocdl.sched_barrier(0)
+                    _pt_stage_input()
                 expert_idx = fx.Index(expert_i32)
                 exp_valid = fx.Uint32(expert_i32) < fx.Uint32(experts)
                 if const_expr(heterogeneous_b):
@@ -2661,7 +3167,8 @@ def compile_mixed_moe_gemm1_common(
                         shared_expert_id
                     )
                 _gemm1_dispatch()
-                gpu.barrier()
+                if const_expr(not pt_split):
+                    gpu.barrier()
 
             c0_p = fx.Index(0)
             c1_p = fx.Index(1)
@@ -2978,6 +3485,233 @@ def compile_mixed_moe_gemm1_common(
     return launch_mixed_moe_gemm1
 
 
+def _pt_gemm2_reduce_shape(
+    tokens, model_dim, inter_dim, experts, topk, tile_m, sort_block_m, tile_k
+):
+    # One wave per slot, with enough threads to inspect every padded sort
+    # row. Even a partial grid should supply a wave per SIMD in aggregate.
+    # Both K tiles stream whole K128 pairs from a byte-addressed W2 buffer.
+    blocks = tokens * (model_dim // 32)
+    return (
+        (sort_block_m or tile_m) == tile_m == 32
+        and 0 < topk <= 16
+        and 0 < tokens * tile_m <= 64
+        and model_dim % 32 == 0
+        and 2 * blocks >= 256
+        and blocks * topk >= 4 * 256
+        and tile_k in (128, 256)
+        and inter_dim % tile_k == 0
+        and 1 <= inter_dim // 128 <= 4
+        and 0 < experts * model_dim * inter_dim <= 0xFFFFFFFF
+    )
+
+
+def _compile_pt_gemm2_reduce(
+    *,
+    name,
+    tokens,
+    model_dim,
+    inter_dim,
+    experts,
+    topk,
+    weighted,
+    b_nt,
+    xcd_swizzle,
+    num_xcds,
+):
+    """Reduce a token's routes in the workgroup that computes its 32 columns."""
+    from .tensor_shim import buf_scalar_load
+
+    stripes = model_dim // 32
+    steps = inter_dim // 128
+    threads = topk * 64
+    per_xcd, extra = divmod(tokens * stripes, num_xcds)
+
+    @fx.struct
+    class RouteStorage:
+        expert: fx.Array[fx.Int32, topk]
+        weight: fx.Array[fx.Float32, topk]
+        pairs: fx.Array[fx.Int32, topk * 16]
+
+    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
+    def moe_gemm2_reduce(
+        arg_out: fx.Pointer,
+        arg_x: fx.Pointer,
+        arg_w: fx.Pointer,
+        arg_scale_x: fx.Pointer,
+        arg_scale_w: fx.Pointer,
+        arg_sorted_token_ids: fx.Pointer,
+        arg_expert_ids: fx.Pointer,
+        arg_sorted_weights: fx.Pointer,
+        arg_num_valid_ids: fx.Pointer,
+        row_capacity: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        wave = tid >> 6
+        lane = tid & 63
+        token = fx.Int32(gpu.block_id("y"))
+        stripe = fx.Int32(gpu.block_id("x"))
+        if const_expr(xcd_swizzle > 0):
+            # The M group in xcd_remap_grid is either one token or the
+            # entire grid here. Keep its divisor constant, including tails.
+            linear = fx.Uint32(token * stripes + stripe)
+            xcd = linear % num_xcds
+            start = xcd * per_xcd + fx.min(xcd, fx.Uint32(extra))
+            block = start + linear // num_xcds
+            if const_expr(xcd_swizzle >= tokens):
+                token = fx.Int32(block % tokens)
+                stripe = fx.Int32(block // tokens)
+            else:
+                token = fx.Int32(block // stripes)
+                stripe = fx.Int32(block % stripes)
+
+        lds = fx.SharedAllocator().allocate(RouteStorage).peek()
+        route_expert = lds.expert.ptr
+        route_weight = lds.weight.ptr
+        pairs = lds.pairs.ptr
+        num_ids = ptr_buf_tensor(arg_num_valid_ids, num_records_bytes=4)
+        valid = fx.Int32(buf_scalar_load(num_ids, fx.Int32(0)))
+        count = fx.max(fx.Int32(0), fx.min(valid, row_capacity))
+        if tid < topk:
+            route_expert[tid] = fx.Int32(-1)
+            route_weight[tid] = fx.Float32(0.0)
+
+        row = token * topk + wave
+        a_scale = ptr_buf_tensor(
+            arg_scale_x, fx.Float32, num_records_bytes=tokens * topk * 4
+        )[row]
+        x = ptr_buf_tensor(
+            arg_x, unit_elems=4, num_records_bytes=tokens * topk * inter_dim
+        )
+        # Replicate A2 along M. The route row is independent of the sort.
+        a_base = row * (inter_dim // 16) + (lane >> 4)
+        a = []
+        for step in range_constexpr(steps):
+            a.append(_pt_load_k128(x, a_base + step * 8, 4))
+
+        encoded = fx.Int32(-1)
+        expert = fx.Int32(-1)
+        weight = fx.Float32(1.0)
+        if tid < count:
+            encoded = ptr_buf_tensor(arg_sorted_token_ids, num_records_bytes=count * 4)[
+                tid
+            ]
+            expert = ptr_buf_tensor(
+                arg_expert_ids, num_records_bytes=((count + 31) >> 5) * 4
+            )[tid >> 5]
+            if const_expr(weighted):
+                weight = ptr_buf_tensor(
+                    arg_sorted_weights, fx.Float32, num_records_bytes=count * 4
+                )[tid]
+        gpu.barrier()
+
+        # A valid token/slot occurs once. Multiple slots may share an expert.
+        slot = fx.Uint32(encoded) >> 24
+        if (
+            ((encoded & 0xFFFFFF) == token)
+            & (slot < fx.Uint32(topk))
+            & (fx.Uint32(expert) < fx.Uint32(experts))
+        ):
+            route_expert[slot] = expert
+            route_weight[slot] = weight
+        gpu.barrier()
+
+        w = ptr_buf_tensor(
+            arg_w, unit_elems=4, num_records_bytes=experts * model_dim * inter_dim
+        )
+        channel_scale = ptr_buf_tensor(
+            arg_scale_w, fx.Float32, num_records_bytes=experts * model_dim * 4
+        )
+        expert_id = route_expert[wave]
+        present = expert_id >= fx.Int32(0)
+        safe_expert = present.select(expert_id, fx.Int32(0))
+        channel = safe_expert * model_dim + stripe * 32
+        col = lane & 15
+        scale0 = channel_scale[channel + col]
+        scale1 = channel_scale[channel + col + 16]
+        row_scale = route_weight[wave] * a_scale
+
+        # In 16-byte units the shuffled W2 layout is
+        # [expert, N/16, K/64, 4, 16], so each wave loads a contiguous cell.
+        b_base = channel * (inter_dim // 16) + lane
+        acc0 = fx.full(4, 0.0, fx.Float32)
+        acc1 = fx.full(4, 0.0, fx.Float32)
+        b0 = _pt_load_k128(w, b_base, 64, b_nt)
+        b1 = _pt_load_k128(w, b_base + inter_dim, 64, b_nt)
+        # Keep both N16 loads of the next step ahead of the current MFMAs.
+        # The copy atom alone allows the scheduler to drain VMEM per MFMA.
+        rocdl.sched_barrier(0)
+        for step in range_constexpr(steps):
+            if const_expr(step + 1 < steps):
+                next_b = b_base + (step + 1) * 128
+                next0 = _pt_load_k128(w, next_b, 64, b_nt)
+                next1 = _pt_load_k128(w, next_b + inter_dim, 64, b_nt)
+                rocdl.sched_barrier(0)
+            acc0 = _pt_dot_k128(a[step], b0, acc0)
+            acc1 = _pt_dot_k128(a[step], b1, acc1)
+            if const_expr(step + 1 < steps):
+                rocdl.sched_barrier(0)
+                b0, b1 = next0, next1
+
+        if lane < 16:
+            # Row zero contains both N16 results. Round each contribution at
+            # the same point as the per-slot BF16 store in the unfused path.
+            pair = fx.Vector.from_elements(
+                [(acc0[0] * scale0) * row_scale, (acc1[0] * scale1) * row_scale],
+                fx.Float32,
+            )
+            packed = pair.to(fx.BFloat16).bitcast(fx.Int32)[0]
+            pairs[wave * 16 + col] = present.select(packed, fx.Int32(0))
+        gpu.barrier()
+
+        if tid < 16:
+            total = fx.full(2, 0.0, fx.Float32)
+            for s in range_constexpr(topk):
+                word = fx.Vector.from_elements([pairs[s * 16 + tid]], fx.Int32)
+                total = total + word.bitcast(fx.BFloat16).to(fx.Float32)
+            result = total.to(fx.BFloat16)
+            out = ptr_buf_tensor(
+                arg_out, fx.BFloat16, num_records_bytes=tokens * model_dim * 2
+            )
+            dest = token * model_dim + stripe * 32 + tid
+            out[dest] = result[0]
+            out[dest + 16] = result[1]
+
+    @flyc.jit
+    def launch_mixed_moe_gemm2(
+        arg_out: fx.Pointer,
+        arg_x: fx.Pointer,
+        arg_w: fx.Pointer,
+        arg_scale_x: fx.Pointer,
+        arg_scale_w: fx.Pointer,
+        arg_sorted_token_ids: fx.Pointer,
+        arg_expert_ids: fx.Pointer,
+        arg_sorted_weights: fx.Pointer,
+        arg_num_valid_ids: fx.Pointer,
+        arg_bias: fx.Pointer,
+        i32_tokens_in: fx.Int32,
+        i32_x_rows: fx.Int32,
+        i32_n_in: fx.Int32,
+        i32_k_in: fx.Int32,
+        row_capacity: fx.Int32,
+        stream: fx.Stream,
+    ):
+        moe_gemm2_reduce(
+            arg_out,
+            arg_x,
+            arg_w,
+            arg_scale_x,
+            arg_scale_w,
+            arg_sorted_token_ids,
+            arg_expert_ids,
+            arg_sorted_weights,
+            arg_num_valid_ids,
+            row_capacity,
+        ).launch(grid=(stripes, tokens, 1), block=(threads, 1, 1), stream=stream)
+
+    return launch_mixed_moe_gemm2
+
+
 def compile_mixed_moe_gemm2_common(
     *,
     model_dim: int,
@@ -3006,15 +3740,33 @@ def compile_mixed_moe_gemm2_common(
     num_xcds: int = 8,
     shared_expert_id: int | None = None,
     use_global_a: bool = True,
+    per_token: bool = False,
+    _pt_reduce_tokens: int = 0,
 ):
-    """Compile stage2 kernel (moe_gemm2): A2 @ W2.T -> [tokens, model_dim], atomic-add."""
+    """Compile stage2 kernel (moe_gemm2): A2 @ W2.T -> [tokens, model_dim], atomic-add.
+
+    per_token: fp8 A x fp8 W with QuantType.per_Token scales instead of MX block
+    scales. arg_scale_x is fp32 [tokens * topk] (one scale a route, in A2's row
+    order) and arg_scale_w fp32 [experts * model_dim] (one scale an output
+    channel). The MFMA runs with unit block scales and the epilogue multiplies
+    each element by its channel scale and its row by the route scale (and by the
+    routed weight when doweight_stage2).
+    """
+    per_token = bool(per_token)
+    if per_token and not (a_dtype == "fp8" and b_dtype == "fp8"):
+        raise ValueError("per_token stage2 requires a_dtype='fp8' and b_dtype='fp8'")
+    if per_token and (enable_bias or shared_expert_id is not None):
+        raise ValueError("per_token stage2 supports neither bias nor a shared expert")
+    if per_token and str(out_dtype).strip().lower() == "fp8":
+        raise ValueError("per_token stage2 has no fp8 output")
+    # A row weight is staged in LDS for the routed weight and/or the route scale.
+    row_w = bool(doweight_stage2) or per_token
     heterogeneous_b = shared_expert_id is not None
     if heterogeneous_b and shared_expert_id != experts - 1:
         raise ValueError(
             "FHMoE stage2 requires shared_expert_id == experts - 1; "
             f"got {shared_expert_id=} and {experts=}"
         )
-    del b_nt
     _sort_block_m = tile_m if sort_block_m <= 0 else sort_block_m
     if const_expr(_sort_block_m != tile_m and _sort_block_m % tile_m != 0):
         raise ValueError(
@@ -3201,14 +3953,49 @@ def compile_mixed_moe_gemm2_common(
             f"{cumul_tag}{xcd_tag}{acc_tag}"
         )
     variant_tags += "_aglobal" if use_global_a else "_abuffer"
+    if per_token:
+        variant_tags += "_pt"
     module_name = (
         f"mfma_moe2_a{a_dtype}_w{b_dtype}_{out_s}_{epilog_tag}"
         f"_t{tile_m}x{tile_n}x{tile_k}{variant_tags}"
     ).replace("-", "_")
+    if per_token and _pt_reduce_tokens:
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        if not (
+            get_hip_arch() == "gfx950"
+            and get_cu_num() == 256
+            and not accumulate
+            and out_is_bf16
+            and not (model_dim_pad or inter_dim_pad)
+            and _pt_gemm2_reduce_shape(
+                _pt_reduce_tokens,
+                model_dim,
+                inter_dim,
+                experts,
+                topk,
+                tile_m,
+                sort_block_m,
+                tile_k,
+            )
+        ):
+            raise ValueError("Unsupported fused per_token stage2 reduction")
+        return _compile_pt_gemm2_reduce(
+            name=f"{module_name}_reduce{topk}_m{_pt_reduce_tokens}",
+            tokens=_pt_reduce_tokens,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            weighted=doweight_stage2,
+            b_nt=b_nt,
+            xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
+        )
     lds_x_bytes = 2 * int(tile_m) * int(lds_stride) * int(a_elem_bytes)
     lds_out_bytes = 2 * int(tile_m) * int(tile_n) if _use_cshuffle_epilog else 0
     lds_tid_bytes = int(tile_m) * 4
-    lds_tw_bytes = (int(tile_m) * 4) if bool(doweight_stage2) else 0
+    lds_tw_bytes = (int(tile_m) * 4) if row_w else 0
     lds_total_bytes = max(lds_x_bytes, lds_out_bytes) + lds_tid_bytes + lds_tw_bytes
     lds_total_elems = lds_total_bytes if a_elem_bytes == 1 else (lds_total_bytes // 2)
 
@@ -3319,7 +4106,7 @@ def compile_mixed_moe_gemm2_common(
             lds_tid = fx.recast_iter(fx.Int32, lds_x) + fx.Int64(lds_tid_off // 4)
             lds_tw = (
                 fx.recast_iter(fx.Float32, lds_x) + fx.Int64(lds_tw_off // 4)
-                if doweight_stage2
+                if row_w
                 else None
             )
 
@@ -3362,7 +4149,7 @@ def compile_mixed_moe_gemm2_common(
             num_valid_i32 = rocdl.ReadfirstlaneOp(T.i32, num_valid_i32).res
             num_valid_idx = fx.Index(num_valid_i32)
 
-            if const_expr(is_f4_a or is_f8_a):
+            if const_expr((is_f4_a or is_f8_a) and not per_token):
                 # #3476: use 256-padded K/32 to match host scale padding.
                 kblk = scale_kblk_padded
                 scale_rows = (num_valid_idx + 31) // 32 * 32
@@ -3376,7 +4163,8 @@ def compile_mixed_moe_gemm2_common(
 
             kblk_w = scale_kblk_padded
             mn_w = experts * model_dim
-            sw_nbytes_idx = mn_w * kblk_w
+            # per_token: fp32 [experts * model_dim].
+            sw_nbytes_idx = mn_w * (4 if per_token else kblk_w)
             sw_nbytes_i32 = fx.Int32(sw_nbytes_idx)
             sw_rsrc = ptr_rsrc(arg_scale_w, sw_nbytes_i32)
             shared_scale_rows = ((model_dim + 255) // 256) * 256
@@ -3780,6 +4568,10 @@ def compile_mixed_moe_gemm2_common(
                     return b_tile
 
                 def load_scale(arg_scale, rsrc, scale_info, ku, mni):
+                    if const_expr(per_token):
+                        # Unit e8m0 block scales (127 = 2^0) in every byte: the
+                        # fp32 scales are applied in the epilogue.
+                        return fx.Vector.from_elements([fx.Int32(0x7F7F7F7F)], i32_t)
                     k_lane = lane_div_16
                     n_lane = lane_mod_16
                     idx_pack = (
@@ -4019,7 +4811,22 @@ def compile_mixed_moe_gemm2_common(
                     acc_list = list(acc_in)
                     epilogue_pf = None
                     bias = None
+                    wsc = None
                     if const_expr(prefetch_epilogue):
+                        if const_expr(per_token):
+                            wsc = []
+                            for ni in range_constexpr(body_num_acc_n):
+                                global_n = (
+                                    body_by_n + n_tile_base + ni * 16 + lane_mod_16
+                                )
+                                wsc.append(
+                                    buffer_ops.buffer_load(
+                                        sw_rsrc,
+                                        expert_off_idx + global_n,
+                                        vec_width=1,
+                                        dtype=T.f32,
+                                    )
+                                )
                         if const_expr(enable_bias):
                             bias = []
                             for ni in range_constexpr(body_num_acc_n):
@@ -4029,7 +4836,7 @@ def compile_mixed_moe_gemm2_common(
                                 bias_offset = expert_off_idx + global_n
                                 bias.append(load_bias_scalar(bias_rsrc, bias_offset))
                         tw_pf = None
-                        if const_expr(doweight_stage2):
+                        if const_expr(row_w):
                             tw_pf = []
                             lane_div_16_mul4_pf = lane_div_16 * 4
                             T.vec(4, f32)
@@ -4057,7 +4864,7 @@ def compile_mixed_moe_gemm2_common(
                                     )
                                     for ii in range_constexpr(4):
                                         tw_pf.append(fx.Vector(tw_v4)[ii])
-                        epilogue_pf = (None, tw_pf, bias)
+                        epilogue_pf = (wsc, tw_pf, bias)
 
                     c0_i64 = fx.Int64(0)
 
@@ -4273,6 +5080,27 @@ def compile_mixed_moe_gemm2_common(
                             tw_val_m = buffer_ops.buffer_load(
                                 sorted_w_rsrc, tid_row, vec_width=1, dtype=f32
                             )
+                        if const_expr(per_token):
+                            # Route scale of A2 row t * topk + s; padded and
+                            # dropped rows read row 0 (their output is masked).
+                            t_pt = tid_val & fx.Int32(0xFFFFFF)
+                            s_pt = fx.Uint32(tid_val) >> 24
+                            pt_valid = (
+                                fx.Uint32(fx.Int32(tid_row)) < fx.Uint32(num_valid_i32)
+                            ) & (
+                                (fx.Uint32(t_pt) < fx.Uint32(tokens_i32_guard))
+                                & (s_pt < fx.Uint32(topk))
+                            )
+                            a_row_pt = pt_valid.select(
+                                t_pt * fx.Int32(topk) + fx.Int32(s_pt), fx.Int32(0)
+                            )
+                            a_sc_pt = buffer_ops.buffer_load(
+                                sx_rsrc, a_row_pt, vec_width=1, dtype=f32
+                            )
+                            if const_expr(doweight_stage2):
+                                tw_val_m = tw_val_m * a_sc_pt
+                            else:
+                                tw_val_m = a_sc_pt
                         if const_expr(use_buf_atomic_pre):
                             t_pre = tid_val & fx.Int32(0xFFFFFF)
                             s_pre = fx.Uint32(tid_val) >> 24
@@ -4294,7 +5122,7 @@ def compile_mixed_moe_gemm2_common(
                             fx.Vector.from_elements([stored_val], fx.Int32),
                             lds_tid + fx.Int32(tx),
                         )
-                        if const_expr(doweight_stage2):
+                        if const_expr(row_w):
                             fx.ptr_store(
                                 fx.Vector.from_elements([tw_val_m], fx.Float32),
                                 lds_tw + fx.Int32(tx),
@@ -4543,8 +5371,11 @@ def compile_mixed_moe_gemm2_common(
 
                 tw_pf = None
                 bias_pf = None
+                wsc_pf = None
                 if const_expr(epilogue_pf is not None):
-                    _, tw_pf, bias_pf = epilogue_pf
+                    wsc_pf, tw_pf, bias_pf = epilogue_pf
+                if const_expr(per_token and (wsc_pf is None or tw_pf is None)):
+                    raise RuntimeError("per_token stage2 needs the epilogue prefetch")
 
                 mask24_i32 = fx.Int32(0xFFFFFF)
                 topk_i32_v = topk_i32
@@ -4579,7 +5410,7 @@ def compile_mixed_moe_gemm2_common(
                     num_acc_n: int,
                     lds_out,
                 ):
-                    if const_expr(doweight_stage2):
+                    if const_expr(row_w):
                         tw_idx = (mi * 4) + ii
                         if const_expr(tw_pf is not None):
                             tw = tw_pf[tw_idx]
@@ -4592,10 +5423,12 @@ def compile_mixed_moe_gemm2_common(
                         col_local = col_base_local + (ni * 16)
                         acc_idx = mi * num_acc_n + ni
                         v = fx.Vector(acc[acc_idx])[ii]
+                        if const_expr(per_token):
+                            v = v * wsc_pf[ni]
                         if const_expr(enable_bias):
                             v = v + bias_pf[ni]
 
-                        if const_expr(doweight_stage2):
+                        if const_expr(row_w):
                             v = v * tw
                         out_ty = fx.Numeric.from_ir_type(out_elem())
                         v_out = v.to(out_ty)

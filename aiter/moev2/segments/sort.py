@@ -1050,6 +1050,19 @@ def _empty_bf16(device):
     return torch.empty((0,), dtype=dtypes.bf16, device=device)
 
 
+def uses_sort_scratch(quant_type, q_dtype_a, q_dtype_w, tokens, inter_dim):
+    """Which reductions can reuse the sort's zero fill for missing routes.
+
+    Leave potential fused reductions to the launcher. When fusion is not
+    possible it checks the route IDs before reducing.
+    """
+    return (q_dtype_a in (dtypes.fp4x2, dtypes.fp8) and q_dtype_w == dtypes.fp4x2) or (
+        quant_type == QuantType.per_Token
+        and q_dtype_a == q_dtype_w == dtypes.fp8
+        and (tokens > 2 or inter_dim > 512)
+    )
+
+
 def fp4_sort_scratch(
     stage2: Callable,
     ids: torch.Tensor,
@@ -1057,7 +1070,7 @@ def fp4_sort_scratch(
     dtype: torch.dtype,
     num_local_tokens: torch.Tensor | None,
 ) -> torch.Tensor | None:
-    """Let the ordinary Opus sort zero a small A4W4 or A8W4 reduction buffer.
+    """Let the ordinary Opus sort zero a small route reduction buffer.
 
     A separate route check costs more than the writes up to 1 MiB on gfx950.
     The sort clears only local tokens, so leave padded calls to the row check.
@@ -1086,7 +1099,7 @@ class Sorted(NamedTuple):
     (the rank-local ones where the sort wrote them); `moe_buf`: the sort's output buffer
     (empty where no stage accumulates into it); `m_indices`, `reverse_sorted`: the
     auxiliary outputs of `sort.aux`; `out`: the buffer the plan writes its output into
-    (`_sorted` sets it). For small A4W4 and A8W4 reductions `moe_buf` holds
+    (`_sorted` sets it). For small reductions `moe_buf` holds
     `zeroed_routes` instead of the final output."""
 
     ids: torch.Tensor
@@ -1103,10 +1116,9 @@ class Sorted(NamedTuple):
 
 def call_params(run) -> tuple[bool, bool]:
     """`route_reduce` and `local_topk_ids` of `run`'s plan, which `resolver.for_call`
-    sets on every `per_1x32` 2-stage plan; other plans use neither."""
-    if run.c.quant_type != QuantType.per_1x32 or run.metadata.run_1stage:
-        return False, False
-    return run.plan.params["route_reduce"], run.plan.params["local_topk_ids"]
+    sets for per-1x32 and per-token FlyDSL stages. Other plans use neither."""
+    params = run.plan.params
+    return params.get("route_reduce", False), params.get("local_topk_ids", False)
 
 
 def _sorted(run, routing):
@@ -1207,9 +1219,10 @@ class Sort(Segment):
         scratch = None
         if (
             route_reduce
-            and run.q_dtype_a in (dtypes.fp4x2, dtypes.fp8)
-            and c["w1"].dtype == dtypes.fp4x2
             and c.args.get("comm_fused") is None
+            and uses_sort_scratch(
+                c.quant_type, run.q_dtype_a, c["w1"].dtype, c.M, c.inter_dim
+            )
         ):
             scratch = fp4_sort_scratch(
                 run.metadata.stage2,

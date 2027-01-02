@@ -51,6 +51,7 @@ def _warn_tile_override(axis: str, inter_dim: int, requested: int, resolved: int
 
 _SUFFIX_RE = re.compile(
     r"(?:_kw(?P<kw>\d+))?(?P<fp4>_fp4)?(?P<fp8>_fp8)?(?:_sbm(?P<sbm>\d+))?"
+    r"(?P<pt>_pt)?"
     r"(?:_sh(?P<shm>\d+)x(?P<shn>\d+)x(?P<shk>\d+)(?:kw(?P<shkw>\d+))?)?$"
 )
 
@@ -296,6 +297,9 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
     """Lookup kernel params by name.
 
     Strips ``_kw{N}`` / ``_fp4`` / ``_fp8`` / ``_sbm{N}`` suffixes transparently.
+    ``_pt`` on an afp8_wfp8 kernel selects FP32 scales per token or route and
+    per output channel. Both stages write BF16 or FP16. Stage 1 requires
+    separated gate/up weights and no split-K.
     ``_sh{M}x{N}x{K}[kw{W}]`` gives the a16w4 shared-expert tile (``shared_tile_m/n/k``,
     ``shared_k_wave``). The kernel uses it only when the call gives shared weights.
     """
@@ -306,6 +310,10 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
     if m and m.group(0):
         base_name = name[: m.start()]
         params = _KERNEL_PARAMS.get(base_name)
+        if params is None and m.group("pt"):
+            # Match the whole stage-1 name. Stripping _kw here would admit
+            # K-wave counts excluded by the tile registry.
+            return _PT_STAGE1_PARAMS.get(name)
         if params is not None:
             extra: dict = {}
             if m.group("kw") is not None:
@@ -318,6 +326,20 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
                 extra[key] = "fp8"
             if m.group("sbm") is not None:
                 extra["sort_block_m"] = int(m.group("sbm"))
+            if m.group("pt"):
+                if not (
+                    params.get("a_dtype") == "fp8"
+                    and params.get("b_dtype") == "fp8"
+                    and params.get("stage") == 2
+                    and not (
+                        m.group("kw")
+                        or m.group("fp4")
+                        or m.group("fp8")
+                        or m.group("shm")
+                    )
+                ):
+                    return None
+                extra["per_token"] = True
             if m.group("shm") is not None:
                 extra["shared_tile_m"] = int(m.group("shm"))
                 extra["shared_tile_n"] = int(m.group("shn"))
@@ -953,8 +975,30 @@ def get_flydsl_stage2_kernels_a16w16(
     return kernels
 
 
+def get_flydsl_stage1_kernels_pt(out_dtype: str = "bf16") -> dict[str, dict]:
+    """{base name: params} of the per_Token fp8 stage 1 kernels (name = base + `_pt`).
+
+    QuantType.per_Token callers pass W1 in the plain shuffle_weight layout, gate
+    rows then up rows, so these are the afp8_wfp8 tiles with separated weights:
+    the registered `_gui` name without `_gui`. Split-K has no per_Token epilogue.
+    """
+    return {
+        name.replace("_gui", ""): {**params, "gate_mode": "separated"}
+        for name, params in get_flydsl_stage1_kernels("fp8", "fp8", out_dtype).items()
+        if params.get("k_batch", 1) == 1
+    }
+
+
+# Looked up only for a `_pt` name, so the separated forms are not offered to
+# the MX (block scale) callers of the same tiles.
+_PT_STAGE1_PARAMS: dict[str, dict] = {}
+
+
 def _register_all_configs():
     """Pre-populate _KERNEL_PARAMS with all supported configs at import time."""
+    for out in ("bf16", "f16"):
+        for name, params in get_flydsl_stage1_kernels_pt(out).items():
+            _PT_STAGE1_PARAMS[name + "_pt"] = {**params, "per_token": True}
     for a in ("fp8", "fp4", "fp16", "bf16"):
         for b in ("fp4",):
             for out in ("bf16", "f16"):
@@ -979,6 +1023,34 @@ def _register_all_configs():
 
 
 _register_all_configs()
+_PT_STAGE1_TILES = frozenset(
+    (p["tile_m"], p["tile_n"], p["tile_k"], p["k_wave"])
+    for p in _PT_STAGE1_PARAMS.values()
+)
+
+
+# Only immutable schedule parameters are cached. Callers expand the result
+# into fresh keyword arguments so no tensor or storage address is retained.
+@functools.lru_cache(maxsize=32)
+def _pt_stage1_options(n16, split_tokens, k128, prefetch):
+    options = {"per_token": True}
+    if n16:
+        options["_pt_n16"] = True
+        if split_tokens:
+            options["_pt_split_tokens"] = split_tokens
+    elif k128:
+        options["_pt_k128"] = True
+    elif prefetch:
+        options["_pt_prefetch"] = True
+    return options
+
+
+@functools.lru_cache(maxsize=4)
+def _pt_stage2_options(reduce_tokens):
+    options = {"per_token": True}
+    if reduce_tokens:
+        options["_pt_reduce_tokens"] = reduce_tokens
+    return options
 
 
 def compile_flydsl_moe_stage1(
@@ -1009,6 +1081,12 @@ def compile_flydsl_moe_stage1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
+    per_token: bool = False,
+    *,
+    _pt_n16: bool = False,
+    _pt_split_tokens: int = 0,
+    _pt_k128: bool = False,
+    _pt_prefetch: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -1079,6 +1157,11 @@ def compile_flydsl_moe_stage1(
             num_xcds=num_xcds,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
+            **(
+                _pt_stage1_options(_pt_n16, _pt_split_tokens, _pt_k128, _pt_prefetch)
+                if per_token
+                else {}
+            ),
         )
     else:
         raise ValueError(
@@ -1112,6 +1195,9 @@ def compile_flydsl_moe_stage2(
     enable_bias: bool = False,
     mode: str = "atomic",
     use_global_a: bool = True,
+    per_token: bool = False,
+    *,
+    _pt_reduce_tokens: int = 0,
 ):
     """Compile stage2 kernel (cached via underlying lru_cache)."""
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W) down-proj: build the ported gemm2
@@ -1170,14 +1256,15 @@ def compile_flydsl_moe_stage2(
             cu_num_mul=cu_num_mul,
             # Forward `b_nt` and `xcd_swizzle` from the kernel-name parser
             # so callers parsing the `_bnt{N}` / `_xcd{N}` registry suffixes
-            # don't need per-dtype special cases. This builder ignores
-            # `b_nt`; `xcd_swizzle` selects the XCD workgroup remap.
+            # don't need per-dtype special cases. The fused per-token
+            # reduction honors `b_nt` for the weight loads.
             b_nt=b_nt,
             xcd_swizzle=xcd_swizzle,
             num_xcds=num_xcds,
             model_dim_pad=model_dim_pad,
             inter_dim_pad=inter_dim_pad,
             enable_bias=enable_bias,
+            **(_pt_stage2_options(_pt_reduce_tokens) if per_token else {}),
         )
     else:
         raise ValueError(
@@ -1417,7 +1504,7 @@ def _clear_incomplete_rows(
     experts: int,
     use_valid_token_count: bool,
 ) -> None:
-    """Prepare A4W4 and A8W4 reduction scratch without a full write for ordinary routes."""
+    """Prepare reduction scratch without a full write for ordinary routes."""
     if not tokens:
         return
     # Only inspect the same packed IDs the sort read. A presorted call
@@ -1885,6 +1972,68 @@ def flydsl_silu_and_mul_interleaved(
     )
 
 
+def _pt_gfx950_256(device):
+    from aiter.jit.utils import chip_info
+
+    if os.getenv("AITER_AOT_REPLAY") == "1":
+        return chip_info.get_gfx_runtime() == "gfx950" and chip_info.get_cu_num() == 256
+    return (
+        device.type == "cuda"
+        and chip_info.get_gfx_runtime_device(device.index) == "gfx950"
+        and chip_info.get_cu_num_device(device.index) == 256
+    )
+
+
+def _pt_stage1_grid_size(w1_rows, inter_dim_pad, tile_n, grid_y, persist_m):
+    from .kernels.mixed_moe_gemm_2stage_common import _stage1_grid_x
+    from .moe_common import GateMode
+
+    # Use the launcher's bounds, including the skipped columns and persistent blocks.
+    gx = _stage1_grid_x(w1_rows, inter_dim_pad, tile_n, GateMode.SEPARATED)
+    gy = (grid_y + persist_m - 1) // persist_m
+    return gx * gy
+
+
+def _pt_vector_inputs(x, w):
+    return (
+        x.element_size() == w.element_size() == 1
+        and x.is_contiguous()
+        and w.is_contiguous()
+        and x.storage_offset() % 16 == w.storage_offset() % 16 == 0
+        and x.device == w.device
+    )
+
+
+def _pt_scale(scale, name, count, device):
+    """The kernel indexes FP32 scales linearly, with no stride argument."""
+    if (
+        scale is None
+        or scale.dtype != torch.float32
+        or scale.numel() != count
+        or scale.device != device
+    ):
+        got = None if scale is None else (scale.dtype, tuple(scale.shape), scale.device)
+        raise ValueError(
+            f"per_token needs {name} as fp32 with {count} values on {device}, got {got}"
+        )
+    return scale.contiguous()
+
+
+def _pt_dense_buffers(x, w, sx, sw, out, ids, experts, valid):
+    # The compact kernels use vector loads for X/W and flat descriptors
+    # for the scales and routing metadata. Keep these checks capture-safe.
+    return (
+        _pt_vector_inputs(x, w)
+        and out.dtype == torch.bfloat16
+        and ids.dtype == experts.dtype == valid.dtype == torch.int32
+        and valid.numel() > 0
+        and all(
+            t.device == x.device and t.is_contiguous()
+            for t in (sx, sw, out, ids, experts, valid)
+        )
+    )
+
+
 # Public API
 
 
@@ -1932,6 +2081,7 @@ def _flydsl_moe_stage1_impl(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    per_token: bool = False,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -2012,6 +2162,40 @@ def _flydsl_moe_stage1_impl(
     _v2_output_layout = _fuse_any_quant and not _is_splitk and v2_output_layout
 
     dev = a.device
+    if per_token:
+        if not (a_dtype == "fp8" and b_dtype == "fp8") or out_dtype not in (
+            "bf16",
+            "f16",
+        ):
+            raise NotImplementedError(
+                "per_token stage1 is fp8 x fp8 with bf16 or f16 output, got "
+                f"{a_dtype} x {b_dtype} -> {out_dtype}"
+            )
+        if bias is not None or _is_splitk or gate_mode != "separated":
+            raise NotImplementedError(
+                "per_token stage1 supports neither bias, split-K nor interleaved weights"
+            )
+        if (tile_m, tile_n, tile_k, k_wave) not in _PT_STAGE1_TILES:
+            raise ValueError(
+                f"unsupported per_token stage1 tile {tile_m}x{tile_n}x{tile_k} "
+                f"with k_wave={k_wave}"
+            )
+        if inter_dim % tile_n:
+            raise ValueError(
+                f"per_token stage1 needs inter_dim={inter_dim} divisible by tile_n={tile_n}"
+            )
+        if w1.shape != (E, 2 * inter_dim, model_dim):
+            raise ValueError(
+                f"per_token stage1 needs [{E}, {2 * inter_dim}, {model_dim}] weights"
+            )
+        if out is not None and not out.is_contiguous():
+            raise ValueError("per_token stage1 out must be contiguous")
+        a1_scale = _pt_scale(a1_scale, "a1_scale", token_num, dev)
+        w1_scale = _pt_scale(w1_scale, "w1_scale", E * inter_dim * 2, dev)
+        # The launch takes flat pointers. Even a flattenable view can have stride > 1.
+        a = a.contiguous()
+        w1 = w1.contiguous()
+
     # a16w-mix ported gemm1: bf16 A x {mxfp4 (a16w4), int4 (a16wi4), bf16 (a16w16)}
     # W -> bf16 sorted intermediate, threaded to stage2 unchanged. Tiles from the
     # CSV kernelName. fp4/int4 consume the standard (GGUU) N-major preshuffle, and
@@ -2251,6 +2435,31 @@ def _flydsl_moe_stage1_impl(
     kernel_bias = None if _is_splitk else bias
     # fp4 and fp8 weights both use the MX gemm kernel (bias/out_scale arg builder).
     use_mx_gemm = b_dtype in ("fp4", "fp8")
+    if per_token:
+        # Each K-wave must receive a whole number of tiles.
+        pt_k_step = tile_k * k_wave
+        pt_k_tail = model_dim % pt_k_step != 0
+        if pt_k_tail:
+            from .kernels.mixed_moe_gemm_2stage_common import _pt_direct_k128
+
+            # A K128 step covers two complete shuffled K64 cells at the original
+            # row stride of both operands.
+            pt_k128 = (
+                use_async_copy
+                and k_wave == 1
+                and not model_dim_pad
+                and _pt_direct_k128(model_dim, inter_dim, tile_m, tile_n, tile_k)
+                and _pt_vector_inputs(a, w1)
+                and _pt_gfx950_256(dev)
+            )
+            if not pt_k128:
+                # Storage may be reused, so rebuild the padded operands on each call.
+                _k_delta = pt_k_step - model_dim % pt_k_step
+                a = _mxscale_zero_pad_last(a, _k_delta)
+                w1 = _mxscale_pad_weight_k(
+                    w1.view(E, inter_dim * 2, -1), _k_delta, True, cache=False
+                )
+                model_dim += _k_delta
     _n_in = inter_dim * 2 if use_mx_gemm else inter_dim
     _k_in = model_dim
     _swiglu_limit_val = runtime_swiglu_limit(swiglu_limit, act)
@@ -2333,6 +2542,71 @@ def _flydsl_moe_stage1_impl(
         "num_xcds": num_xcds,
         "k_wave": k_wave,
     }
+    if per_token:
+        compile_kwargs["per_token"] = True
+        if pt_k_tail:
+            if pt_k128:
+                compile_kwargs["_pt_k128"] = True
+        elif (
+            out_dtype == "bf16"
+            and 0 < token_num <= 16
+            and (tile_n == 128 or (tile_n in (32, 64) and act == "silu"))
+            and use_async_copy
+            and tile_m == 32
+            and tile_k == 256
+            and k_wave == 1
+            and model_dim >= tile_k
+            and not model_dim_pad
+        ):
+            grid = _pt_stage1_grid_size(
+                _n_in, inter_dim_pad, tile_n, _grid_y, _persist_m
+            )
+            if tile_n == 128:
+                # Use two full N64 blocks per panel when both fit in one
+                # device-wide wave of workgroups. Each wave computes N16.
+                if (
+                    0 < 2 * grid <= 256
+                    and _persist_m == 1
+                    and not inter_dim_pad
+                    and inter_dim % tile_n == 0
+                    and sorted_weights is None
+                    and _pt_gfx950_256(dev)
+                ):
+                    compile_kwargs["tile_n"] = tile_n // 2
+                    compile_kwargs["_pt_n16"] = True
+            elif 0 < grid < 256 and _pt_gfx950_256(dev):
+                compile_kwargs["_pt_n16"] = True
+                # Two waves per N16 supply at least one wave per SIMD
+                # across the device without replicating the input tile.
+                if (
+                    2 * grid >= 256
+                    and tile_n == 64
+                    and inter_dim % tile_n == 0
+                    and _persist_m == 1
+                    and sorted_weights is None
+                    and out.numel() == token_num * topk * inter_dim
+                    and out.storage_offset() % 4 == 0
+                    and _pt_dense_buffers(
+                        a,
+                        w1,
+                        flat_a_scale,
+                        flat_w_scale,
+                        out,
+                        sorted_token_ids,
+                        sorted_expert_ids,
+                        num_valid_ids,
+                    )
+                ):
+                    compile_kwargs["_pt_split_tokens"] = int(token_num)
+            elif (
+                256 <= grid <= 3 * 256
+                and tile_n == 64
+                and model_dim % (2 * tile_k) == 0
+                and _pt_gfx950_256(dev)
+            ):
+                # The two-wave pipeline targets three resident blocks per CU.
+                # Keep the original load order once the grid exceeds that wave.
+                compile_kwargs["_pt_prefetch"] = True
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
@@ -2524,11 +2798,13 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    per_token: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
+    out: a caller-provided buffer must be contiguous for per-token FP8.
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
     For fp4 stage1, the `w1`/`w1_scale` layout depends on the branch:
 
@@ -2605,6 +2881,7 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        per_token=per_token,
     )
 
 
@@ -2651,10 +2928,26 @@ def _flydsl_moe_stage2_impl(
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
     zeroed_routes: torch.Tensor | None = None,
+    per_token: bool = False,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
     """Run stage2 with injectable compiler and launch-argument builders."""
+
+    if per_token:
+        if not (a_dtype == "fp8" and b_dtype == "fp8"):
+            raise NotImplementedError(
+                f"per_token stage2 is fp8 x fp8 only, got {a_dtype} x {b_dtype}"
+            )
+        if bias is not None or return_per_slot:
+            raise NotImplementedError(
+                "per_token stage2 supports neither bias nor return_per_slot"
+            )
+        if fp8_route_out:
+            raise ValueError("per_token stage2 does not support FP8 route output")
+        # Keep the mode in sync with the sort. Only the MX epilogue can
+        # pack FP8 route rows when AITER_FLYDSL_STAGE2_FP8 is enabled.
+        stage2_fp8 = False
 
     if fp8_route_out and (
         mode != "reduce"
@@ -2782,6 +3075,36 @@ def _flydsl_moe_stage2_impl(
     model_dim = w2.shape[1]
     inter_dim = inter_states.shape[2]
 
+    if per_token:
+        if inter_states.shape[1] != topk or w2.shape != (E, model_dim, inter_dim):
+            raise ValueError(
+                f"per_token stage2 needs [tokens, {topk}, {inter_dim}] activations "
+                f"and [{E}, {model_dim}, {inter_dim}] weights"
+            )
+        if out is not None and not out.is_contiguous():
+            raise ValueError("per_token stage2 out must be contiguous")
+        a2_scale = _pt_scale(a2_scale, "a2_scale", x_rows, inter_states.device)
+        w2_scale = _pt_scale(w2_scale, "w2_scale", E * model_dim, inter_states.device)
+        # Both the generic and fused reductions read packed operands.
+        inter_states = inter_states.contiguous()
+        w2 = w2.contiguous()
+
+    # Check the requested mode and K tile before applying runtime overrides.
+    pt_fused = False
+    if per_token and mode == "reduce":
+        from .kernels.mixed_moe_gemm_2stage_common import _pt_gemm2_reduce_shape
+
+        pt_fused = (
+            expert_mask is None
+            and not skip_dropped_routes
+            and not use_valid_token_count
+            and not model_dim_pad
+            and not inter_dim_pad
+            and _pt_gemm2_reduce_shape(
+                token_num, model_dim, inter_dim, E, topk, tile_m, sort_block_m, tile_k
+            )
+        )
+
     if stage2_fp8 is None:
         stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
     mode = resolve_flydsl_stage2_mode(
@@ -2802,6 +3125,13 @@ def _flydsl_moe_stage2_impl(
         inter_dim = inter_dim * 2
 
     tile_k = resolve_flydsl_stage2_tile_k(inter_dim, tile_k)
+    if per_token and (inter_dim % tile_k or model_dim % tile_n):
+        # The kernel walks K and N in whole tiles; a tail would be dropped.
+        raise ValueError(
+            "per_token stage2 needs inter_dim a multiple of its K tile "
+            f"({tile_k}) and model_dim a multiple of its N tile ({tile_n}), got "
+            f"inter_dim={inter_dim}, model_dim={model_dim}"
+        )
 
     torch_out_dtype = torch.bfloat16 if out_dtype == "bf16" else torch.float16
 
@@ -2873,7 +3203,30 @@ def _flydsl_moe_stage2_impl(
     )
     _s2_gemm_out_dtype = "fp8" if _s2_fp8_inter else out_dtype
 
-    if not accumulate:
+    if pt_fused:
+        pt_fused = (
+            _s2_gemm_out_dtype == "bf16"
+            and out.numel() == token_num * model_dim
+            and sw.dtype == torch.float32
+            and sw.device == dev
+            and sw.is_contiguous()
+            and _pt_dense_buffers(
+                inter_states,
+                w2,
+                flat_a_scale,
+                flat_w_scale,
+                out,
+                sorted_token_ids,
+                sorted_expert_ids,
+                num_valid_ids,
+            )
+            and _pt_gfx950_256(dev)
+        )
+    if pt_fused:
+        # The fused launcher takes the physical row capacity in place of
+        # the expert block count. The live row count stays on the device.
+        m_blocks = min(m_blocks * _sbm, sorted_token_ids.numel(), sw.numel())
+    elif not accumulate:
         if return_per_slot:
             target = out.view(-1)
         else:
@@ -2898,12 +3251,17 @@ def _flydsl_moe_stage2_impl(
                 if zeroed_routes is not None
                 else torch.empty(shape, device=out.device, dtype=dtype)
             )
-            # A8W4 fused_moe forwards the original IDs. Leave other callers
-            # of this launcher (e.g. FHMoE) on their own scratch contract.
-            if (
-                zeroed_routes is None
-                and b_dtype == "fp4"
-                and (a_dtype == "fp4" or (a_dtype == "fp8" and topk_ids is not None))
+            # Sorting can omit duplicate or dropped slots. The ordinary
+            # per-token reduction reads every slot, including omitted ones.
+            # Presorted calls without the original IDs clear the whole buffer.
+            if zeroed_routes is None and (
+                per_token
+                or (
+                    b_dtype == "fp4"
+                    and (
+                        a_dtype == "fp4" or (a_dtype == "fp8" and topk_ids is not None)
+                    )
+                )
             ):
                 # GEMM2 skips whole N tiles of padding. For A8W4 EP, the
                 # reduction masks remote experts and the IDs are global.
@@ -2984,10 +3342,13 @@ def _flydsl_moe_stage2_impl(
         inter_dim_pad=inter_dim_pad,
         xcd_swizzle=xcd_swizzle,
         enable_bias=(bias is not None),
+        **(_pt_stage2_options(int(token_num) if pt_fused else 0) if per_token else {}),
     )
     _run_compiled(exe, args)
 
     if not accumulate:
+        if pt_fused:
+            return out
         use_mask = expert_mask is not None
         if use_mask and topk_ids is None:
             raise ValueError(
@@ -3053,11 +3414,13 @@ def flydsl_moe_stage2(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    per_token: bool = False,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
     a: (token_num, topk, inter_dim), w1: (E, model_dim, inter_dim) pre-shuffled.
     Returns (token_num, model_dim) by default.
+    out: a caller-provided buffer must be contiguous for per-token FP8.
     bias: optional (E, model_dim) f32 bias added after GEMM.
 
     sort_block_m: block_size used by moe_sorting / stage1. When 0 (default),
@@ -3086,7 +3449,8 @@ def flydsl_moe_stage2(
     fp8_route_out: reduce mode with fp4/fp8 weights only; write the per-route
         rows as FP8 with e8m0 scales (the ``_fp8`` kernel-name suffix).
         ``stage2_fp8`` (AITER_FLYDSL_STAGE2_FP8=1) enables this for every
-        eligible kernel.
+        eligible kernel. Per-token FP8 uses BF16 or FP16 route output and
+        ignores this switch. It still honors ``force_reduce``.
 
     force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
         takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8
@@ -3134,6 +3498,7 @@ def flydsl_moe_stage2(
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
         requires_reduce=requires_reduce,
+        per_token=per_token,
     )
 
 
