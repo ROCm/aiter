@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 
 import aiter
-from aiter import dtypes
+from aiter import dtypes, mla_fast_bf16
 from aiter.jit.core import is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
@@ -1453,6 +1453,28 @@ def _mla_decode_fwd_native(
     total_s, nhead, v_head_dim = o.shape
     bs = qo_indptr.shape[0] - 1
     total_kv = kv_indices.shape[0]
+
+    # Opt-in fast gfx942 decode for a bf16 KV cache.
+    if (
+        work_meta_data is None
+        and not kv_shuffled_flag
+        and not return_logits
+        and not return_lse
+        and page_size == 1
+        and nhead_kv == 1
+        and cp_world_size <= 1
+        and mla_fast_bf16.decode(
+            q,
+            kv_buffer,
+            o,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            max_seqlen_q,
+            sm_scale,
+        )
+    ):
+        return o, None
 
     persistent_mode = work_meta_data is not None
 
