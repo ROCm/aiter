@@ -6,6 +6,7 @@ aiter/install_mode
 
 # FlyDSL cache a prebuild writes: JIT artifacts and AOT entries
 aiter/jit/flydsl_cache/
+aiter/jit/unsupported_archs.json
 
 # Prerequisites
 *.d

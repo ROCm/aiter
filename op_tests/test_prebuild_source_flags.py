@@ -62,14 +62,12 @@ class TestPrebuildSourceFlags(unittest.TestCase):
             },
         )
         self.build_module = mock.Mock()
-        self.prebuild = load_function(
-            REPO_ROOT / "setup.py",
+        build_one_module = load_function(
+            REPO_ROOT / "aiter/jit/utils/prebuild.py",
             "build_one_module",
-            {
-                "core": SimpleNamespace(build_module=self.build_module),
-                "PREBUILD_KERNELS": 1,
-            },
+            {"core": SimpleNamespace(build_module=self.build_module)},
         )
+        self.prebuild = lambda module: build_one_module(module, prebuild_kernels=1)
 
     def test_all_modules_preserve_source_flags(self):
         modules, _ = self.get_args("all")

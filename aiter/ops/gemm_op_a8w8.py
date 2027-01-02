@@ -2436,7 +2436,8 @@ def _gemm_a8w8_blockscale_native(
         else:
             assert 0, f"Unsupported libtype {libtype} for gemm_a8w8_blockscale"
 
-    if is_group32 or not _hip_blockscale_supported():
+    # CK is not supported on gfx1250.
+    if is_group32 or not _hip_blockscale_supported() or is_gfx1250_family(get_gfx()):
         return _blockscale_triton(
             XQ, WQ, x_scale, w_scale, dtype, group32=is_group32, split_k=split_k
         )

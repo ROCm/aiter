@@ -69,6 +69,10 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_mega_moe_gfx950_route_plan.py" \
                 "tests/test_mha_recipes.py" \
                 "tests/test_codegen_arch_order.py" \
+                "tests/test_arch_fallback.py" \
+                "tests/test_ck_gfx1250.py" \
+                "tests/test_jit_unsupported_arch.py" \
+                "tests/test_prebuild_archs.py" \
                 "tests/test_flydsl_aot_cache.py" \
                 "tests/test_flydsl_aot_launch.py" \
                 "tests/test_mori_sdma_bitcode.py" \

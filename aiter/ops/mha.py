@@ -19,7 +19,11 @@ from ..jit.core import (
     is_experimental_enabled,
 )
 from ..jit.utils.asm_guard import is_gfx1250_asm_supported, require_gfx1250_asm
-from ..jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
+from ..jit.utils.build_targets import is_gfx1250_family
+from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+# Dispatch follows the running GPU. GPU_ARCHS can name several archs.
+from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.mha_recipes import (
     _ck_targets_flag,
     compose_mha_fwd_variant_suffix_and_filter,
@@ -1214,6 +1218,8 @@ def _probe_fmha_arch() -> str | None:
 # module-level constant, which costs nothing per call and stays a plain constant
 # under torch.compile.
 _FMHA_ARCH = _probe_fmha_arch()
+# CK is not supported on gfx1250, so dispatch there as in a build without CK.
+ENABLE_CK = ENABLE_CK and not is_gfx1250_family(_FMHA_ARCH or "")
 _IS_GFX1250_ASM_DEVICE = (
     _FMHA_ARCH in ("gfx1250", "gfx1250-strict") and is_gfx1250_asm_supported()
 )
@@ -6068,11 +6074,7 @@ def flash_attn_varlen_func(
     if gfx950_inference:
         use_triton = not _FLYDSL_AVAILABLE or not cdna_varlen
     else:
-        # gfx1250-strict lacks the fp8 WMMA the CK varlen kernels use.
-        use_triton = not cdna_varlen and (
-            not ENABLE_CK
-            or (get_gfx_runtime() == "gfx1250-strict" and not has_all_descales)
-        )
+        use_triton = not cdna_varlen and not ENABLE_CK
     if use_triton:
         if has_all_descales:
             raise RuntimeError(
