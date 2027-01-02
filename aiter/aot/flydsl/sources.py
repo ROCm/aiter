@@ -501,6 +501,7 @@ AOT_CACHES = {
         "env": ("FLYDSL_K5_OPT_BV",),
     },
     "gdn_fused_prefill": {},
+    "gdn_two_pass_prefill": {"sources": ("kernels/gdn/gdn_fused_prefill.py",)},
     "fmha_dense_fwd": {"sources": ("kernels/fmha_dense",)},
     "fmha_dense_long_gfx950": {},
     "fmha_varlen_fwd": {"sources": ("kernels/fmha_varlen",)},
@@ -622,6 +623,10 @@ WARM_UP_MODULES = {
         "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
     },
     "gdn_fused_prefill": {"caches": ("gdn_fused_prefill",), "archs": ("gfx950",)},
+    "gdn_two_pass_prefill": {
+        "caches": ("gdn_two_pass_prefill",),
+        "archs": ("gfx950",),
+    },
     "fmha": {
         "caches": (
             "fmha_dense_fwd",
