@@ -7,6 +7,12 @@ import functools
 
 import pytest
 import torch
+import triton
+
+from op_tests.triton_tests.utils.qsa_test_utils import (
+    _make_bf16_gqa_metadata,
+    qsa_config_device,
+)
 
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -897,3 +903,151 @@ def test_qsa_imports_without_a_gpu():
         check=False,
     )
     assert done.returncode == 0, done.stderr[-4000:]
+
+
+# Qwen4 per-rank Q/KV heads for TP1, TP2 and TP4.
+_QWEN4_GQA_HEADS = [(16, 2), (8, 1), (4, 1)]
+
+
+def _bf16_gqa_reference(q, k, v, selected, table, requests):
+    """FP32 attention over the valid physical slots of each query."""
+    if q.shape[0] == 0 or selected.shape[1] == 0 or 0 in table.shape or k.shape[0] == 0:
+        return torch.zeros(q.shape, dtype=torch.float32, device="cuda")
+
+    logical = selected.long()
+    pages = logical // k.shape[1]
+    valid = (
+        (requests[:, None] >= 0)
+        & (requests[:, None] < table.shape[0])
+        & (logical >= 0)
+        & (pages < table.shape[1])
+    )
+    physical = table[
+        requests.long().clamp(0, table.shape[0] - 1)[:, None],
+        pages.clamp(0, table.shape[1] - 1),
+    ].long()
+    valid &= (physical >= 0) & (physical < k.shape[0])
+    physical = physical.clamp(0, k.shape[0] - 1)
+    offsets = logical % k.shape[1]
+    kv_mask = valid[:, :, None, None]
+    keys = k[physical, offsets].float().masked_fill(~kv_mask, 0.0)
+    values = v[physical, offsets].float().masked_fill(~kv_mask, 0.0)
+
+    # Keep the KV-head axis separate so shared K/V are not repeated per Q head.
+    group = q.shape[1] // k.shape[2]
+    query = q.float().reshape(q.shape[0], k.shape[2], group, q.shape[2])
+    scores = torch.einsum("thgd,tnhd->thgn", query, keys) / 16
+    score_mask = valid[:, None, None, :]
+    scores = scores.masked_fill(~score_mask, -float("inf"))
+    # Give empty rows a finite softmax input, then zero all their weights.
+    scores = torch.where(valid.any(dim=-1)[:, None, None, None], scores, 0.0)
+    probabilities = scores.softmax(-1).masked_fill(~score_mask, 0.0)
+    return torch.einsum("thgn,tnhd->thgd", probabilities, values).reshape(q.shape)
+
+
+def test_qsa_bf16_gqa_paged_strided_reference():
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    torch.manual_seed(321)
+    batch, query_tokens, heads, kv_heads, page_size = 2, 4, 8, 1, 16
+    pages = batch * triton.cdiv(8000, page_size)
+    q, selected, table, requests = _make_bf16_gqa_metadata(
+        batch, query_tokens, heads, page_size, 8000, pages
+    )
+    q = q.transpose(0, 1).contiguous().transpose(0, 1)
+    k = torch.randn(
+        pages, page_size, kv_heads, 512, dtype=torch.bfloat16, device="cuda"
+    )[..., ::2]
+    v = torch.randn_like(k.transpose(-1, -2)).transpose(-1, -2)
+    actual = qsa_sparse_paged_gqa(q, k, v, selected, table, requests)
+    expected = _bf16_gqa_reference(q, k, v, selected, table, requests)
+    torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=2e-2)
+
+
+@pytest.mark.parametrize("heads,kv_heads", _QWEN4_GQA_HEADS)
+def test_qsa_bf16_gqa_prefetch_reference(heads, kv_heads, monkeypatch):
+    from aiter.ops.triton.attention import qsa
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("the packaged prefetch configuration requires gfx942")
+    from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+    if get_gfx_runtime_for_device() != "gfx942":
+        pytest.skip("the packaged prefetch configuration requires gfx942")
+
+    torch.manual_seed(321)
+    batch, query_tokens, page_size, context = 8, 1, 1, 8000
+    pages = batch * triton.cdiv(context, page_size)
+    q, selected, table, requests = _make_bf16_gqa_metadata(
+        batch, query_tokens, heads, page_size, context, pages
+    )
+    k = torch.randn(
+        pages, page_size, kv_heads, 256, dtype=torch.bfloat16, device="cuda"
+    )
+    v = torch.randn_like(k)
+    # Use the shipped 80-CU config on any gfx942 CI GPU; keep its real ISA.
+    with qsa_config_device(monkeypatch):
+        actual = qsa.qsa_sparse_paged_gqa(q, k, v, selected, table, requests)
+    expected = _bf16_gqa_reference(q, k, v, selected, table, requests)
+    torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=2e-2)
+
+
+@pytest.mark.parametrize("splits", [1, 8], ids=["single-split", "split-reduction"])
+def test_qsa_bf16_gqa_splits_and_masks(splits):
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    torch.manual_seed(321)
+    heads, kv_heads = 8, 1
+    q, selected, table, requests = _make_bf16_gqa_metadata(8, 1, heads, 1, 8000, 64000)
+    k = torch.randn(64000, 1, kv_heads, 256, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    requests = requests.to(torch.int64)
+    table = table.to(torch.int64)
+    requests[0] = -1
+    requests[1] = table.shape[0]
+    selected[2].fill_(-1)
+    table[:, 0] = 2**40
+    selected[:, 0] = 0
+    actual = qsa_sparse_paged_gqa(q, k, v, selected, table, requests, kv_splits=splits)
+    expected = _bf16_gqa_reference(q, k, v, selected, table, requests)
+    torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=2e-2)
+    assert torch.count_nonzero(actual[:3]) == 0
+
+
+def test_qsa_bf16_gqa_large_offsets():
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    if torch.cuda.mem_get_info()[0] < 10 * 1024**3:
+        pytest.skip("needs two KV buffers larger than 4 GiB")
+    torch.manual_seed(321)
+    heads, kv_heads = 8, 1
+    first = 2**32 // (kv_heads * 256 * 2)
+    k = torch.empty(first + 8000, 1, kv_heads, 256, dtype=torch.bfloat16, device="cuda")
+    v = torch.empty_like(k)
+    k[first:].normal_()
+    v[first:].normal_()
+    q, selected, _, requests = _make_bf16_gqa_metadata(1, 4, heads, 1, 8000, 8000)
+    table = (first + torch.arange(8000, device="cuda")).int()[None, :]
+    actual = qsa_sparse_paged_gqa(q, k, v, selected, table, requests)
+    expected = _bf16_gqa_reference(q, k, v, selected, table, requests)
+    torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "rows,width", [(0, 2051), (8, 0)], ids=["empty-queries", "empty-selection"]
+)
+def test_qsa_bf16_gqa_empty_inputs(rows, width):
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    torch.manual_seed(321)
+    heads, page_size = 8, 1
+    pages = triton.cdiv(8000, page_size)
+    q, selected, table, requests = _make_bf16_gqa_metadata(
+        1, rows, heads, page_size, 8000, pages
+    )
+    selected = selected[:, :width]
+    k = torch.randn(pages, page_size, 1, 256, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    actual = qsa_sparse_paged_gqa(q, k, v, selected, table, requests)
+    expected = _bf16_gqa_reference(q, k, v, selected, table, requests)
+    torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=2e-2)

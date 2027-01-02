@@ -22,6 +22,7 @@ from aiter.ops.triton._triton_kernels.attention.qsa import (
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.qsa_config_utils import get_qsa_gqa_config
 
 try:  # A Triton without the Gluon AMD API keeps the Triton kernel.
     from aiter.ops.triton._gluon_kernels.gfx950.attention import qsa as _gluon_qsa
@@ -795,6 +796,19 @@ def qsa_sparse_paged_gqa(
 
     group_size = q.shape[1] // k_cache.shape[2]
     block_d = max(16, triton.next_power_of_2(q.shape[2]))
+    bf16_tile = None
+    if q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16:
+        bf16_tile = get_qsa_gqa_config(
+            q.shape[0],
+            q.shape[1],
+            k_cache.shape[2],
+            q.shape[2],
+            logical_indices.shape[1],
+            k_cache.shape[1],
+        )
+    auto_splits = kv_splits is None
+    if auto_splits and bf16_tile is not None:
+        kv_splits = bf16_tile["KV_SPLITS"]
     if kv_splits is None:
         split_rows = q.shape[0]
         if split_rows <= 0:
@@ -815,6 +829,16 @@ def qsa_sparse_paged_gqa(
     if tile is not None:
         block_n, num_warps = tile["BLOCK_N"], tile["num_warps"]
         num_stages, waves_per_eu = tile["num_stages"], tile["waves_per_eu"]
+    if bf16_tile is not None and auto_splits:
+        block_n, num_warps = bf16_tile["BLOCK_N"], bf16_tile["num_warps"]
+        num_stages, waves_per_eu = bf16_tile["num_stages"], bf16_tile["waves_per_eu"]
+    preload_width = triton.next_power_of_2(
+        triton.cdiv(logical_indices.shape[1], kv_splits * block_n) * block_n
+    )
+    prefetch_indices = (
+        bf16_tile is not None and preload_width <= bf16_tile["max_preload_width"]
+    )
+    launch_options = {"kpack": bf16_tile["kpack"]} if prefetch_indices else {}
     num_head_groups = (group_size + sub_group - 1) // sub_group
     block_m = max(16, triton.next_power_of_2(sub_group))
     if logical_indices.shape[1] == 0:
@@ -867,7 +891,11 @@ def qsa_sparse_paged_gqa(
         float(scale),
         TOPK=logical_indices.shape[1],
         PAGE_SIZE=k_cache.shape[1],
-        PAGE_TABLE_WIDTH=_table_width_bucket(block_table.shape[1]),
+        PAGE_TABLE_WIDTH=(
+            block_table.shape[1]
+            if prefetch_indices
+            else _table_width_bucket(block_table.shape[1])
+        ),
         NUM_KV_HEADS=k_cache.shape[2],
         GROUP_SIZE=group_size,
         HEAD_DIM=q.shape[2],
@@ -877,9 +905,12 @@ def qsa_sparse_paged_gqa(
         KV_SPLITS=kv_splits,
         SUB_GROUP=sub_group if sub_group < group_size else 0,
         KV_FP8=kv_fp8,
+        PREFETCH_INDICES=prefetch_indices,
+        PRELOAD_WIDTH=preload_width if prefetch_indices else 0,
         num_warps=num_warps,
         num_stages=num_stages,
         waves_per_eu=waves_per_eu,
+        **launch_options,
     )
     if kv_splits > 1:
         from aiter.ops.triton._triton_kernels.attention.mla import (
