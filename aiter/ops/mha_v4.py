@@ -742,7 +742,7 @@ def _mha_v4_manifest_path(gfx: str) -> str:
 
 @functools.cache
 def _mha_v4_dense_rows_from_manifest(mask: int = 0) -> frozenset[tuple[int, ...]]:
-    """Dense manifest rows of one `mask`, each as mha_v4_operands() + (hdim_q, ts_kv).
+    """Dense manifest rows of one `mask`, each as mha_v4_operands() + (hdim_q, ts_kv, kv_range).
 
     The head dimension is carried because the hd256 MX rows take the same operands as their hd128
     rows on a different KV tile.
@@ -769,7 +769,11 @@ def _mha_v4_dense_rows_from_manifest(mask: int = 0) -> frozenset[tuple[int, ...]
                             row["v_scale_mode"],
                             row.get("v_pack") or 0,
                         )
-                        + (int(row["hdim_q"]), int(row["ts_kv"]))
+                        + (
+                            int(row["hdim_q"]),
+                            int(row["ts_kv"]),
+                            int(row.get("kv_range") or 0),
+                        )
                     )
     except FileNotFoundError as error:
         raise ValueError(
@@ -803,7 +807,40 @@ def _mha_v4_dense_kv_tile_from_manifest(
         head_dim,
     )
     kv_tiles = {
-        row[-1] for row in _mha_v4_dense_rows_from_manifest(mask) if row[:-1] == head
+        row[-2] for row in _mha_v4_dense_rows_from_manifest(mask) if row[:-2] == head
+    }
+    if len(kv_tiles) > 1:
+        raise ValueError(
+            f"{get_gfx()} has dense rows on KV tiles {sorted(kv_tiles)} for one recipe"
+        )
+    return kv_tiles.pop() if kv_tiles else 0
+
+
+@torch_compile_guard()
+def _mha_v4_dense_kv_range_tile_from_manifest(
+    q_format: int,
+    k_format: int,
+    v_format: int,
+    q_scale_mode: int,
+    k_scale_mode: int,
+    v_scale_mode: int,
+    v_pack: int,
+    head_dim: int,
+) -> int:
+    head = (
+        q_format,
+        k_format,
+        v_format,
+        q_scale_mode,
+        k_scale_mode,
+        v_scale_mode,
+        v_pack,
+        head_dim,
+    )
+    kv_tiles = {
+        row[-2]
+        for row in _mha_v4_dense_rows_from_manifest(0)
+        if row[:-2] == head and row[-1] != 0
     }
     if len(kv_tiles) > 1:
         raise ValueError(
@@ -820,6 +857,18 @@ def _mha_v4_dense_kv_tile(operands, head_dim: int, mask: int = 0) -> int:
     its recipe's sparse geometry. `mask` 1 asks for the causal row.
     """
     return _mha_v4_dense_kv_tile_from_manifest(*operands, head_dim, mask)
+
+
+def _mha_v4_dense_slice_info(operands, head_dim: int) -> tuple[int, bool]:
+    """(kv_tile, native_dense_row) for in-kernel dense KV slicing, or (0, False) if unavailable."""
+    native_tile = _mha_v4_dense_kv_range_tile_from_manifest(*operands, head_dim)
+    if native_tile != 0:
+        return native_tile, True
+    if head_dim == MHA_V4_HD256:
+        causal_tile = _mha_v4_dense_kv_tile(operands, head_dim, 1)
+        if causal_tile != 0:
+            return causal_tile, False
+    return 0, False
 
 
 def _is_fp8_format(format: AttentionFormat) -> bool:
@@ -1828,10 +1877,7 @@ def _dense_slices(
         raise ValueError(
             f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
         )
-    # hd128 causal rows slice too, but dense slicing and its auto count are measured at hd256 only.
-    kv_tile = (
-        _mha_v4_dense_kv_tile(operands, head_dim, 1) if head_dim == MHA_V4_HD256 else 0
-    )
+    kv_tile, native = _mha_v4_dense_slice_info(operands, head_dim)
     reason = None
     if kv_tile == 0:
         reason = (
@@ -1840,9 +1886,9 @@ def _dense_slices(
         )
     elif lut:
         reason = "kv_splits does not combine with a block LUT yet"
-    elif key_lengths:
+    elif not native and key_lengths:
         reason = "kv_splits does not combine with seqlens_k yet"
-    elif query_length > key_length:
+    elif not native and query_length > key_length:
         reason = (
             "kv_splits slices these operands' dense launch through their causal row, which "
             f"needs at least as many keys as queries: got {key_length} for {query_length}"
@@ -2046,10 +2092,11 @@ def mha_v4_packed(
     causal masks a dense launch as mha_v4 describes, in blocks of causal_block tokens, on the
     operands' causal row. kv_splits then cuts every work-group's key walk into that many slices
     inside the one launch, merged by their LSE; "auto", or 0 across a launch op, is
-    mha_v4_kv_splits(causal=True). Without causal, kv_splits does the same at head dimension
-    256 for operands that have such a row, on it and under a block holding every key, which
-    masks nothing: for at least as many keys as queries, without seqlens_k or a block LUT.
-    "auto" stays whole where that does not hold.
+    mha_v4_kv_splits(causal=True). Without causal, kv_splits slices natively on dense rows that
+    declare kv_range (hd128 MXFP4/6/8 on gfx950, supporting seqlens_k and more queries than keys,
+    without a block LUT), or at head dimension 256 on the operands' causal row under a block
+    holding every key (requiring at least as many keys as queries, without seqlens_k or a block
+    LUT). "auto" stays whole where that does not hold.
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
     pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
@@ -2191,10 +2238,13 @@ def mha_v4_packed(
         raise ValueError(
             "causal_block sizes mha_v4_packed's causal mask; pass causal=True"
         )
-    elif kv_splits != 1:
+    native_dense_slice = False
+    if not causal and causal_block == 1 and kv_splits != 1:
+        operands = mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack)
+        _, native_dense_slice = _mha_v4_dense_slice_info(operands, logical_head_dim)
         slices = _dense_slices(
             kv_splits,
-            mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack),
+            operands,
             logical_head_dim,
             query_length,
             k.shape[1],
@@ -2212,9 +2262,14 @@ def mha_v4_packed(
                 q_format=q_format,
                 causal=True,
                 causal_block=k.shape[1],
+                head_dim=logical_head_dim,
             )
-    # A dense call's slices run on the causal row, under a block that holds every key.
-    block = causal_block if causal else k.shape[1] if slices > 1 else 0
+    # Native dense rows slice at block=0; borrowed hd256 rows run on the causal row with block=Sk.
+    block = (
+        causal_block
+        if causal
+        else 0 if (slices == 1 or native_dense_slice) else k.shape[1]
+    )
     if seqlens_k is not None:
         if kv_block_indices is not None:
             raise NotImplementedError(
@@ -2701,8 +2756,13 @@ def mha_v4_kv_splits(
     if causal:
         if causal_block >= key_length:
             rows = batch * query_length * query_heads
+            dense_cap = (
+                _MHA_V4_MAX_AUTO_KV_SPLITS
+                if head_dim == _MHA_V4_BASE_HEAD_DIM
+                else _MHA_V4_MAX_CAUSAL_KV_SPLITS
+            )
             most = min(
-                _MHA_V4_MAX_CAUSAL_KV_SPLITS,
+                dense_cap,
                 key_length // _MHA_V4_MIN_CAUSAL_SLICE_TOKENS,
             )
             shared = _MHA_V4_DENSE_SLICE_LOAD * work_groups * key_length / cus
@@ -3426,13 +3486,14 @@ def mha_v4(
     merge's Triton launch, and at the short sequences it targets an eager call is already bound
     by host time: BF16/FP8 on MI355X at [1, 4352, 3, 128] took 40 us replayed at 4 splits
     against 61 us unsplit, but 105 us eager against 66 us.
-    MXFP4, MXFP6 and MXFP8 operands at head dimension 256 on gfx950 pack K and V in tiles, so
-    their keys are not folded into the batch: ``kv_splits`` slices each work-group's key walk
-    inside the one launch, as under ``causal`` below, on the causal row with a block holding
-    every key, which masks nothing. For at least as many keys as queries, without
-    ``block_mask`` or ``seqlens_k``; a slice keeps at least one KV tile and a count has nothing
-    to divide. A key length that is not whole KV tiles ends on a tile of the approximate
-    softmax the full tiles use, where the unsplit call runs the exact one.
+    MXFP4, MXFP6 and MXFP8 operands on gfx950 pack K and V in tiles, so their keys are not folded
+    into the batch: ``kv_splits`` slices each work-group's key walk inside the one launch. At
+    head dimension 128, their dense rows declare ``kv_range`` and slice natively without
+    ``block_mask``, supporting ``seqlens_k`` (including empty slices) and more queries than keys.
+    At head dimension 256, dense ``kv_splits`` runs on the causal row with a block holding every
+    key, which masks nothing, for at least as many keys as queries and without ``block_mask`` or
+    ``seqlens_k``; a key length that is not whole KV tiles ends on the approximate softmax there.
+    In both cases a slice keeps at least one KV tile of K and a count has nothing to divide.
     ``cu_seqlens`` switches the operands to THD: whole documents concatenated along the token
     axis, Q ``[total, Hq, D]`` and K/V ``[total, Hkv, D]`` for any ``Hq % Hkv == 0``, delimited
     for Q and K alike by int32 ``cu_seqlens`` ``[batch + 1]``, with ``max_seqlen`` the longest
@@ -3541,18 +3602,13 @@ def mha_v4(
         )
         slices = _KV_SPLITS_AT_LAUNCH if kv_splits == "auto" else kv_splits
         kv_splits = 1
-    elif (
-        kv_splits != 1
-        and not sparse
-        and q.shape[-1] == MHA_V4_HD256
-        and not _kv_splits_fold(recipe, v_format)
-    ):
-        # Operands with a causal row slice a dense call's keys on it instead of folding ranges
-        # into the batch, which their packed K and V do not allow.
+    elif kv_splits != 1 and not sparse and not _kv_splits_fold(recipe, v_format):
+        # MX operands slice a dense call's keys inside the kernel (native on rows with kv_range,
+        # or on the causal row at hd256) instead of folding ranges into the batch.
         operands = mha_v4_operands(
             q_format, k_format, v_format, *recipe.scale_modes, recipe.v_pack
         )
-        if _mha_v4_dense_kv_tile(operands, q.shape[-1], 1) != 0:
+        if _mha_v4_dense_slice_info(operands, q.shape[-1])[0] != 0:
             slices = _dense_slices(
                 kv_splits,
                 operands,

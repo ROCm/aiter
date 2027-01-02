@@ -99,8 +99,9 @@ struct ScalarSlot
 // the caller to merge by LSE. Left zero, the row walks its keys once and writes in place.
 // cu_budget is read only by a row that declares pair_split: the CUs a causal pair's kv_splits + 1
 // work-groups must fit; left zero, such a row runs every pair on kv_splits work-groups.
-// A dense causal row that declares kv_range reads only count: its grid's x covers the Q tiles
-// times count, and slice i of batch b writes its O and LSE as output batch b * count + i.
+// A dense row (causal or non-causal) that declares kv_range reads only count: its grid's x covers
+// the Q tiles times count, and slice i of batch b writes its O and LSE as output batch
+// b * count + i.
 struct KvSplitSlot
 {
     uint32_t count;
@@ -154,7 +155,7 @@ struct __attribute__((packed)) FmhaV4Kernarg
     ConstPointerSlot ptr_kseq;
     ScalarSlot s_lse_Hs;
     // ptr_qseq_padding in the v1 layout. THD rows, whose documents carry no padding, and dense
-    // causal rows read their KV split from it.
+    // rows that declare kv_range read their KV split from it.
     KvSplitSlot kv_split;
     // ptr_kseq_padding in the v1 layout.
     CausalSlot causal;
@@ -1619,7 +1620,10 @@ void fmha_v4_fwd(const at::Tensor& q,
                                    : "[batch * kv_splits, nhead_q, seqlen_q]");
     if(causal_block > 0)
     {
-        args.causal.block   = fit_u32(causal_block, "causal block");
+        args.causal.block = fit_u32(causal_block, "causal block");
+    }
+    if(cfg.kv_range != 0)
+    {
         args.kv_split.count = fit_u32(kv_splits, "kv_splits");
     }
 

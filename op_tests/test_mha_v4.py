@@ -1934,7 +1934,7 @@ def test_mha_v4_kv_splits_auto_leaves_unsupported_calls_unsplit():
     q = torch.randn((1, 1024, 1, 128), device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q)
     v = torch.randn_like(q)
-    formats = (AttentionFormat.MXFP4,) * 3
+    formats = (AttentionFormat.FP8, AttentionFormat.FP8, AttentionFormat.MXFP6)
 
     assert torch.equal(
         mha_v4(q, k, v, *formats, kv_splits="auto"), mha_v4(q, k, v, *formats)
@@ -1986,12 +1986,6 @@ def test_mha_v4_kv_splits_auto_leaves_unsupported_calls_unsplit():
             NotImplementedError,
             "seqlens_k",
             id="seqlens-k",
-        ),
-        param(
-            {"kv_splits": 2, "formats": (AttentionFormat.MXFP4,) * 3},
-            NotImplementedError,
-            "per-tensor",
-            id="mxfp4",
         ),
         param(
             {
@@ -4916,12 +4910,6 @@ def test_mha_v4_mx_hd256_kv_splits_auto_slices_what_it_can(recipe):
             "at least as many keys as queries: got 512 for 768",
             id="more-queries-than-keys",
         ),
-        param(
-            {"kv_splits": 2, "head_dim": 128},
-            NotImplementedError,
-            "per-tensor",
-            id="hd128",
-        ),
     ],
 )
 def test_mha_v4_mx_hd256_kv_splits_rejects_what_it_cannot_slice(kwargs, error, match):
@@ -4937,6 +4925,109 @@ def test_mha_v4_mx_hd256_kv_splits_rejects_what_it_cannot_slice(kwargs, error, m
         kwargs["seqlens_k"] = kwargs["seqlens_k"].cuda()
     with expect_raises(error, match=match):
         mha_v4(q, k, k, *(AttentionFormat.MXFP4,) * 3, **kwargs)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 MX native dense kv_splits")
+@parametrize("recipe", ["mxfp4", "mxfp6", "mxfp8"])
+def test_mha_v4_mx_hd128_native_kv_splits(recipe):
+    """hd128 MX dense rows declare kv_range=1 and slice natively on the dense row, supporting
+    seqlens_k (including empty slices), more queries than keys, GQA, auto and fullgraph compile.
+    """
+    torch.manual_seed(73)
+    formats, scale_modes = _mx_recipe_args(recipe)
+    # GQA 6:1 with ragged seqlens_k (one short batch that leaves later slices empty)
+    q = torch.randn((2, 128, 6, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((2, 2064, 1, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([50, 2064], device="cuda", dtype=torch.int32)
+
+    base_out, base_lse = mha_v4(
+        q, k, v, *formats, seqlens_k=lengths, return_lse=True, **scale_modes
+    )
+    for splits in (2, 8):
+        out, lse = mha_v4(
+            q,
+            k,
+            v,
+            *formats,
+            seqlens_k=lengths,
+            kv_splits=splits,
+            return_lse=True,
+            **scale_modes,
+        )
+        assert not torch.isnan(out).any() and not torch.isnan(lse).any()
+        cos = torch.nn.functional.cosine_similarity(
+            out.float(), base_out.float(), dim=-1
+        ).min()
+        assert cos > 0.99, (recipe, splits, cos.item())
+        assert (lse - base_lse).abs().max().item() < 0.05
+
+    # auto picks > 1 on a 12-WG grid and matches explicit count bitwise
+    count = mha_v4_kv_splits(
+        2,
+        128,
+        6,
+        2064,
+        q.device,
+        q_format=formats[0],
+        causal=True,
+        causal_block=2064,
+        head_dim=128,
+    )
+    assert count > 1, count
+    assert torch.equal(
+        mha_v4(q, k, v, *formats, seqlens_k=lengths, kv_splits="auto", **scale_modes),
+        mha_v4(q, k, v, *formats, seqlens_k=lengths, kv_splits=count, **scale_modes),
+    )
+
+    # More queries than keys (rejected by hd256 causal borrow, supported natively at hd128)
+    long_q = torch.randn((1, 512, 2, 128), device="cuda", dtype=torch.bfloat16)
+    short_k = torch.randn((1, 300, 1, 128), device="cuda", dtype=torch.bfloat16)
+    short_v = torch.randn_like(short_k)
+    ref_sq = mha_v4(long_q, short_k, short_v, *formats, **scale_modes)
+    out_sq = mha_v4(long_q, short_k, short_v, *formats, kv_splits=2, **scale_modes)
+    assert (
+        torch.nn.functional.cosine_similarity(
+            out_sq.float(), ref_sq.float(), dim=-1
+        ).min()
+        > 0.99
+    )
+
+    # fullgraph=True with seqlens_k and kv_splits
+    torch._dynamo.reset()
+
+    def compiled_call(qt, kt, vt, sl):
+        return mha_v4(qt, kt, vt, *formats, seqlens_k=sl, kv_splits=4, **scale_modes)
+
+    c_out = torch.compile(compiled_call, fullgraph=True)(q, k, v, lengths)
+    e_out = compiled_call(q, k, v, lengths)
+    assert torch.equal(c_out, e_out)
+
+    # hd128 auto cap reaches up to 16 on tiny grids, while hd256 stays capped at 8
+    with _patched_cu_count(256):
+        c128 = mha_v4_kv_splits(
+            1,
+            128,
+            6,
+            66576,
+            q.device,
+            q_format=formats[0],
+            causal=True,
+            causal_block=66576,
+            head_dim=128,
+        )
+        c256 = mha_v4_kv_splits(
+            1,
+            128,
+            6,
+            66576,
+            q.device,
+            q_format=formats[0],
+            causal=True,
+            causal_block=66576,
+            head_dim=256,
+        )
+    assert 8 < c128 <= 16 and c256 == 8, (c128, c256)
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 validation")
@@ -5005,7 +5096,7 @@ def test_mha_v4_mx_hd256_kv_splits_compile_parity(recipe):
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 def test_mha_v4_launcher_refuses_dense_slices_it_cannot_merge():
-    """Only a causal row slices its keys, into `out` and `lse` sized for the count."""
+    """Only a dense row declaring kv_range slices its keys, into `out` and `lse` sized for the count."""
     q = torch.randn((2, 256, 4, 128), device="cuda", dtype=torch.bfloat16)
     sliced = torch.empty((4, 256, 4, 128), device="cuda", dtype=torch.bfloat16)
     lse = torch.empty((4, 4, 256), device="cuda", dtype=torch.float32)
@@ -5052,9 +5143,14 @@ def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch="gfx950"
     range_at, co_at = header.index("kv_range"), header.index("co_name")
 
     causal = [row for row in rows if row[mask_at] == "1" and row[mode_at] == "0"]
+    dense_sliced = [
+        row
+        for row in rows
+        if row[mask_at] == "0" and row[mode_at] == "0" and row[range_at] == "1"
+    ]
     assert causal, f"no dense causal {arch} rows"
     silent = []
-    for row in causal:
+    for row in causal + dense_sliced:
         listing = subprocess.run(
             [_llvm_objdump(), "-d", f"--mcpu={arch}", os.path.join(root, row[co_at])],
             capture_output=True,
@@ -5062,11 +5158,13 @@ def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch="gfx950"
             check=True,
         ).stdout
         listing = re.sub(r"//.*", "", listing)
-        slots = ["0x1f0"] + (["0x1e0"] if row[range_at] == "1" else [])
+        slots = (["0x1f0"] if row[mask_at] == "1" else []) + (
+            ["0x1e0"] if row[range_at] == "1" else []
+        )
         for slot in slots:
             if not re.search(rf"s_load_dword\s+s\d+, s\[0:1\], {slot}\b", listing):
                 silent.append((row[co_at], slot))
-    assert not silent, f"{arch} dense causal rows never load {silent}"
+    assert not silent, f"{arch} dense causal/kv_range rows never load {silent}"
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 per-batch key lengths")
