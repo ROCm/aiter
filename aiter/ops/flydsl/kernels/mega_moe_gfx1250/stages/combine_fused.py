@@ -3,6 +3,9 @@
 
 """The gemm2 epilogue's P2P scatter and the FlyDSL reduce as a combine stage."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
+
 import flydsl.expr as fx
 import torch
 
@@ -84,6 +87,53 @@ def _combine_tile(*, topk, hidden_dim, quant_bits):
         f"budget for topk={topk}, hidden_dim={hidden_dim}, "
         f"combine_quant_bits={quant_bits}"
     )
+
+
+@dataclass(frozen=True)
+class CombineTailArgs:
+    """What a combine-tail launcher needs (see ``register_combine_tail``).
+
+    Each rank's GEMM2 has scattered its routes into the source ranks' ``comb_inp``
+    slots ``token * topk + k``, weighted, on the bf16 wire. The launcher must:
+
+    - run the combine's cross-device barrier: push the phase in ``phase_flag``
+      into slot ``rank`` of every peer's barrier words at ``xdb_offset``, wait
+      until each peer's push into its own slots reaches it, and advance
+      ``phase_flag`` by one;
+    - return a bf16 [token_count, hidden] tensor with the bytes of the reduce it
+      stands in for: each token's ``topk`` slots summed in k order (fp32 from
+      +0), times ``scale``, rounded to bf16, plus its row of ``addend``, rounded
+      to bf16;
+    - or return None to decline, having launched nothing.
+    """
+
+    arena: int
+    xdb_offset: int
+    phase_flag: torch.Tensor
+    comb_inp: int
+    comb_inp_nbytes: int
+    slot_stride: int
+    topk: int
+    hidden: int
+    rank: int
+    world_size: int
+    max_tokens: int
+    token_count: int
+    addend: torch.Tensor
+    scale: float
+
+
+_COMBINE_TAIL: list = [None]
+
+
+def register_combine_tail(
+    launch: Callable[[CombineTailArgs], torch.Tensor | None],
+) -> None:
+    """Register the launcher that runs a bf16 step's combine in one launch of
+    its own, instead of the barrier and the reduce here, when the step adds one
+    shared output. Model-free: the addend and the scale are the step's
+    ``shared_add`` and ``routed_scale``. The last registration wins."""
+    _COMBINE_TAIL[0] = launch
 
 
 class _FusedScatterCombine:
@@ -288,6 +338,10 @@ class _FusedScatterCombine:
                 )
         if (self._post_norm or quant_bits) and routed_scale != 1.0:
             raise ValueError("routed_scale is applied only by the bf16-wire reduce")
+        if shared_count == 1 and not quant_bits and post_norm is None:
+            out = self._registered_tail(routing.token_count, shared_add, routed_scale)
+            if out is not None:
+                return out
         reduce = self._reduce(quant_bits, shared_count, routed_scale)
         stream = fx.Stream(torch.cuda.current_stream())
         # 1-block cross-device barrier, then the barrier-free reduce on the
@@ -372,6 +426,32 @@ class _FusedScatterCombine:
             weight,
             float(eps),
             zero_centered=self._zero_centered,
+        )
+
+    def _registered_tail(self, token_count, shared_add, routed_scale):
+        """The registered launcher's output for this step, or None: there is no
+        launcher, or it declined."""
+        launch = _COMBINE_TAIL[0]
+        if launch is None:
+            return None
+        config, arena = self.config, self.res.arena
+        return launch(
+            CombineTailArgs(
+                arena=arena.handle,
+                xdb_offset=arena.offset("cross_device_barrier"),
+                phase_flag=self._cross_device_flag,
+                comb_inp=arena.local_ptr("comb_inp"),
+                comb_inp_nbytes=arena.size("comb_inp"),
+                slot_stride=config.combine_slot_stride_for(0),
+                topk=config.topk,
+                hidden=config.hidden_dim,
+                rank=config.rank,
+                world_size=config.world_size,
+                max_tokens=config.max_tokens_per_rank,
+                token_count=token_count,
+                addend=shared_add.view(-1, config.hidden_dim)[:token_count],
+                scale=routed_scale,
+            )
         )
 
     def close(self) -> None:
