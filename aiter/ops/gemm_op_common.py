@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+
 from aiter import logger
 
 from ..jit.core import compile_ops
@@ -32,6 +33,10 @@ MXSCALE_W_SCALE_BLOCKS = ("32x32", "128x128", "1x32", "1x128")
 def mxscale_w_scale_block(w_scale_shape: tuple[int, ...], n: int, k: int) -> str:
     """The w_scale block of a [..., N / rows, K / cols] scale for an N x K weight."""
     n_blocks, k_blocks = w_scale_shape[-2], w_scale_shape[-1]
+    if n_blocks == 0 or k_blocks == 0:
+        raise ValueError(
+            f"w_scale {tuple(w_scale_shape)} of a {n} x {k} weight has no blocks"
+        )
     block = f"{n // n_blocks}x{k // k_blocks}"
     if n % n_blocks or k % k_blocks or block not in MXSCALE_W_SCALE_BLOCKS:
         raise ValueError(

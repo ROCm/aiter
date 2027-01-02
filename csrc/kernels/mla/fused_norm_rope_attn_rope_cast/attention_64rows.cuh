@@ -5,6 +5,7 @@
 #include "q_norm.cuh"
 
 #include <hip/hip_runtime.h>
+#include "mla_block_sync_lds.cuh"
 
 #include <bit>
 #include <opus/opus.hpp>
@@ -21,6 +22,9 @@ template <int Q_TILE_SIZE_  = 16,
           typename D_OUT_   = bf16_t>
 struct FusedNormRopeAttnRopeCastTraits
 {
+    static constexpr bool FULL_WINDOW   = false;
+    static constexpr bool COMBINE_ROWS  = false;
+    static constexpr bool CACHE_INDICES = false;
     static constexpr int Q_TILE_SIZE  = Q_TILE_SIZE_;
     static constexpr int KV_TILE_SIZE = KV_TILE_SIZE_;
     static constexpr int NUM_WARPS    = NUM_WARPS_;
@@ -653,6 +657,29 @@ __device__ inline auto scale_lds_bases(char* smem, const US& u_ss)
 
 // ------------------------------------------------------------------------------------ q / k / v
 
+// Load a Bytes-wide fp8 or scale fragment as dwords; assemble fragments in a dword
+// vector and bit_cast it once. Clang 24 (ROCm 10.3) puts a freeze on set_slice's
+// promoted local copies, which stops a byte-vector load from folding into a dword
+// load. If the result is used in a later basic block, every byte then takes its own
+// register and each dword is rebuilt with v_perm/v_bitop3.
+template <int Bytes, class D>
+__device__ __forceinline__ auto load_dwords(const D* ptr)
+{
+    static_assert(sizeof(D) == 1 && Bytes % 4 == 0);
+    // Global KV rows only guarantee 4-byte alignment.
+    typedef opus::vector_t<uint32_t, Bytes / 4> Words __attribute__((aligned(4), may_alias));
+    return *reinterpret_cast<const Words*>(ptr);
+}
+
+template <int Bytes, class D>
+__device__ __forceinline__ auto load_dwords(const opus::smem<D>& s, int offset)
+{
+    static_assert(sizeof(D) == 1 && Bytes % 4 == 0);
+    typedef opus::vector_t<uint32_t, Bytes / 4> Words __attribute__((may_alias));
+    return opus::vector_t<uint32_t, Bytes / 4>(
+        *reinterpret_cast<const OPUS_LDS_ADDR Words*>(s.ptr + offset));
+}
+
 template <class T, class UK>
 __device__ inline auto load_q(char* smem, const UK& u_rk, int warp_id)
 {
@@ -666,14 +693,15 @@ __device__ inline auto load_q(char* smem, const UK& u_rk, int warp_id)
     auto q_offsets = layout_to_offsets<T::VEC_KV>(u_rk);
     v_q_t<T> v_q;
     static_for<T::GEMM0_E_K>([&](auto ek) {
-        v_k_t<T> op;
+        vector_t<uint32_t, sizeof(v_k_t<T>) / 4> op;
         static_for<K_PIECES<T>>([&](auto h) {
+            constexpr int w = h.value * T::VEC_Q / 4;
             set_slice(op,
-                      load<T::VEC_Q>(s_q, q_offsets[h.value] + k_step_off<T, ek.value>),
-                      number<h.value * T::VEC_Q>{},
-                      number<(h.value + 1) * T::VEC_Q>{});
+                      load_dwords<T::VEC_Q>(s_q, q_offsets[h.value] + k_step_off<T, ek.value>),
+                      number<w>{},
+                      number<w + T::VEC_Q / 4>{});
         });
-        v_q[ek.value] = (op);
+        v_q[ek.value] = __builtin_bit_cast(v_k_t<T>, op);
     });
     return v_q;
 }
@@ -690,16 +718,17 @@ __device__ inline void load_k_step(char* smem, const UK& u_rk, VK& v_k)
     auto k_offsets = layout_to_offsets<T::VEC_KV>(u_rk);
 
     static_for<N_TILES_SUB<T>>([&](auto e2) {
-        v_k_t<T> op;
+        vector_t<uint32_t, sizeof(v_k_t<T>) / 4> op;
         static_for<K_PIECES<T>>([&](auto h) {
             constexpr int i = e2.value * K_PIECES<T> + h.value;
-            set_slice(
-                op,
-                load<T::VEC_KV>(s_k, k_offsets[i] + kv_sub_tile_off<T, ns> + k_step_off<T, ek>),
-                number<h.value * T::VEC_KV>{},
-                number<(h.value + 1) * T::VEC_KV>{});
+            constexpr int w = h.value * T::VEC_KV / 4;
+            set_slice(op,
+                      load_dwords<T::VEC_KV>(
+                          s_k, k_offsets[i] + kv_sub_tile_off<T, ns> + k_step_off<T, ek>),
+                      number<w>{},
+                      number<w + T::VEC_KV / 4>{});
         });
-        v_k[b][e2.value] = (op);
+        v_k[b][e2.value] = __builtin_bit_cast(v_k_t<T>, op);
     });
 }
 
@@ -1043,7 +1072,11 @@ __device__ inline void compute_pv(char* smem,
     constexpr int P_CHUNK_BYTES = T::WARP_SIZE * T::dwordx4_size;
     constexpr int SM_SLOTS      = (B2_STEP + 1) * (PV_GROUPS<T> - 1);
 
-    const auto fac = __builtin_bit_cast(vector_t<D_ACC, T::NUM_WARPS>, lds_read_b128_v(xchg.fac));
+    // SingleTileH64 has no previous PV result to rescale. Do not issue an unused
+    // inline LDS read whose destination could be reused before lgkmcnt retires it.
+    vector_t<D_ACC, T::NUM_WARPS> fac;
+    if constexpr(!T::COMBINE_ROWS)
+        fac = __builtin_bit_cast(decltype(fac), lds_read_b128_v(xchg.fac));
     load_v_tile<T, 0>(smem, u_rv, v_lane_off, v_v);
     p_chunk_t p_oth[PV_GROUPS<T> - 1][T::GEMM1_E_K];
     static_for<PV_GROUPS<T> - 1>([&](auto r) {
@@ -1057,10 +1090,13 @@ __device__ inline void compute_pv(char* smem,
     s_waitcnt_lgkmcnt(number<P_READS<T> + V_TR_PER_TILE<T>>{});
     __builtin_amdgcn_sched_barrier(0);
 
-    bool rescale = false;
-    static_for<PV_GROUPS<T>>([&](auto g) { rescale |= fac[g.value] != D_ACC(1.0f); });
-    if(__builtin_amdgcn_ballot_w64(rescale) != 0)
-        scale_o<T>(v_o, fac, warp_id);
+    if constexpr(!T::COMBINE_ROWS)
+    {
+        bool rescale = false;
+        static_for<PV_GROUPS<T>>([&](auto g) { rescale |= fac[g.value] != D_ACC(1.0f); });
+        if(__builtin_amdgcn_ballot_w64(rescale) != 0)
+            scale_o<T>(v_o, fac, warp_id);
+    }
 
     static_for<PV_STEPS<T>>([&](auto st) {
         constexpr int step    = st.value;
@@ -1087,11 +1123,12 @@ __device__ inline void compute_pv(char* smem,
                 else
                     return p_oth[r.value - 1][ks];
             }();
-            // Expose MFMA dependencies to LLVM for checked split segments.
-            if constexpr(CompilerMFMA)
+            // The first SingleTileH64 MFMA for each output starts at zero. Let LLVM
+            // encode it directly or enforce the VALU-to-MFMA delay on SrcC.
+            if constexpr(CompilerMFMA || (T::COMBINE_ROWS && ks == 0))
             {
                 auto acc = mfma_pv(p_op, v_op, o_tiles[ot]);
-                // Keep checked-path accumulators in VGPRs between compiler-visible
+                // Keep accumulators in VGPRs between compiler-visible
                 // MFMAs, without retaining a second full accumulator bank in AGPRs.
                 asm volatile("" : "+v"(acc));
                 o_tiles[ot] = acc;
@@ -1745,6 +1782,12 @@ struct CsrRange
 {
     int begin, end;
 };
+__device__ __forceinline__ bool empty_decode_row(const FusedNormRopeAttnRopeCastParams& a, int token)
+{
+    return a.kv_indptr_prefix[token] == a.kv_indptr_prefix[token + 1] &&
+           a.kv_indptr_extend[token] == a.kv_indptr_extend[token + 1];
+}
+
 template <class T, bool Split>
 __device__ __forceinline__ CsrRange csr_range(const FusedNormRopeAttnRopeCastParams& a,
                                               bool extend,
@@ -1812,7 +1855,9 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
     // The checked path retains independent segment traversal.
     constexpr bool merge_sources = CONTINUOUS && !CHECKED && !Extend;
     int extend_begin = 0, extend_len = 0;
-    if constexpr(merge_sources)
+    if constexpr(T::FULL_WINDOW)
+        extend_len = 128;
+    else if constexpr(merge_sources)
     {
         if(kargs.kv_indptr_extend)
         {
@@ -1822,7 +1867,9 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
         }
     }
     const int prefix_tiles = ceil_div(valid_kv_len, T::KV_TILE_SIZE);
-    const int num_kv_tiles = prefix_tiles + ceil_div(extend_len, T::KV_TILE_SIZE);
+    constexpr bool combine = T::COMBINE_ROWS && merge_sources;
+    const int num_kv_tiles = combine ? int(valid_kv_len + extend_len > 0)
+                                     : prefix_tiles + ceil_div(extend_len, T::KV_TILE_SIZE);
     if(num_kv_tiles <= 0)
         return;
 
@@ -1868,8 +1915,41 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
     int current_tile_begin     = 0;
     int current_stride         = Extend ? kargs.stride_kv_extend : kargs.stride_kv_prefix;
     int current_scale_stride = Extend ? kargs.stride_kv_scale_extend : kargs.stride_kv_scale_prefix;
-    auto load_row_ids        = [&](int tile_idx) {
-        if constexpr(merge_sources)
+    auto load_row_ids          = [&](int tile_idx) {
+        if constexpr(T::FULL_WINDOW)
+        {
+            const bool window = tile_idx >= prefix_tiles;
+            const auto* cache = reinterpret_cast<const OPUS_LDS_ADDR int*>(
+                opus::make_smem(smem + T::smem_bytes() + 2 * 68 * sizeof(int)).ptr);
+            current_data  = window ? reinterpret_cast<const D_ATTN*>(kargs.kv_ptr) : p_kv;
+            current_scale = window ? reinterpret_cast<const D_ATTN*>(kargs.kv_scale_ptr) : p_scale;
+            static_for<T::smem_n_sub_tile_rpt>([&](auto ig) {
+                const int row        = kv_rows[ig.value];
+                const int idx        = window ? 512 + min(tile_idx - prefix_tiles, 1) * 64 + row
+                                                       : min(tile_idx * 64 + row, valid_kv_len - 1);
+                kv_row_ids[ig.value] = cache[idx];
+            });
+        }
+        else if constexpr(combine && T::CACHE_INDICES)
+        {
+            const auto* cache = reinterpret_cast<const OPUS_LDS_ADDR int*>(
+                opus::make_smem(smem + T::smem_bytes() + 2 * 68 * sizeof(int)).ptr);
+            static_for<T::smem_n_sub_tile_rpt>([&](auto ig) {
+                const int row = min(kv_rows[ig.value], valid_kv_len + extend_len - 1);
+                kv_row_ids[ig.value] =
+                    row < valid_kv_len ? cache[row] : ~cache[512 + row - valid_kv_len];
+            });
+        }
+        else if constexpr(combine)
+        {
+            static_for<T::smem_n_sub_tile_rpt>([&](auto ig) {
+                const int i = min(tile_idx * 64 + kv_rows[ig.value], valid_kv_len + extend_len - 1);
+                kv_row_ids[ig.value] =
+                    i < valid_kv_len ? kv_indices[row_idx_begin + i]
+                                              : ~kargs.kv_indices_extend[extend_begin + i - valid_kv_len];
+            });
+        }
+        else if constexpr(merge_sources)
         {
             // Prefetch visits tiles in order; switch these bases once per query.
             if(extend_len > 0 && tile_idx == prefix_tiles)
@@ -1886,7 +1966,15 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
                 const int off =
                     min(kv_rows[ig.value] + (tile_idx - current_tile_begin) * T::KV_TILE_SIZE,
                         current_length - 1);
-                kv_row_ids[ig.value] = int64_t(current_indices[off]);
+                if constexpr(T::CACHE_INDICES)
+                {
+                    const auto* cache = reinterpret_cast<const OPUS_LDS_ADDR int*>(
+                        opus::make_smem(smem + T::smem_bytes() + 2 * 68 * sizeof(int)).ptr);
+                    const int source_offset = extend_len > 0 && tile_idx >= prefix_tiles ? 512 : 0;
+                    kv_row_ids[ig.value]    = cache[source_offset + off];
+                }
+                else
+                    kv_row_ids[ig.value] = int64_t(current_indices[off]);
             });
         }
         else
@@ -1933,7 +2021,9 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
         auto* flags   = reinterpret_cast<int*>(smem + T::smem_bytes()) + SLOT * 68;
         bool all_live = true;
         static_for<T::smem_n_sub_tile_rpt>([&](auto ig) {
-            const int64_t id = kv_row_ids[ig.value];
+            const int64_t encoded = kv_row_ids[ig.value];
+            const bool second     = combine && encoded < 0;
+            const int64_t id      = second ? ~encoded : encoded;
             int64_t data_off = 0, scale_off = 0;
             bool live = true;
             data_off =
@@ -1957,9 +2047,16 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
                                                                   : kargs.stride_kv_scale_prefix));
             }
             const auto* dp =
-                live ? data_base + data_off : reinterpret_cast<const D_ATTN*>(safe_kv.data);
+                live ? (combine ? (second ? reinterpret_cast<const D_ATTN*>(kargs.kv_ptr) : p_kv) +
+                                      id * 512
+                                : data_base + data_off)
+                     : reinterpret_cast<const D_ATTN*>(safe_kv.data);
             const auto* sp =
-                live ? scale_base + scale_off : reinterpret_cast<const D_ATTN*>(safe_kv.scales);
+                live ? (combine ? (second ? reinterpret_cast<const D_ATTN*>(kargs.kv_scale_ptr)
+                                          : p_scale) +
+                                      id * 16
+                                : scale_base + scale_off)
+                     : reinterpret_cast<const D_ATTN*>(safe_kv.scales);
             kv_gmem[ig.value]  = dp + (lane_id % 8) * 16;
             scl_gmem[ig.value] = sp + (lane_id % 4) * 4;
             if(CHECKED && !(lane_id % 8))
@@ -2005,7 +2102,8 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
                     smem, u_sv_dequant, deq_src, deq_scale, scale_rot);
         };
 
-        const int valid_rows = merge_sources && tile_idx >= prefix_tiles
+        const int valid_rows = combine ? valid_kv_len + extend_len - tile_idx * 64
+                               : merge_sources && tile_idx >= prefix_tiles
                                    ? extend_len - (tile_idx - prefix_tiles) * T::KV_TILE_SIZE
                                    : valid_kv_len - tile_idx * T::KV_TILE_SIZE;
         clear(v_s[CUR]);
@@ -2363,8 +2461,8 @@ __device__ __forceinline__ void pair_reduce(const FusedNormRopeAttnRopeCastParam
 
 // Shared device implementation for the source-compiled kernel specializations.
 template <class Traits, bool CHECKED, bool CONTINUOUS = false, bool Split = false>
-__device__ __forceinline__ void
-fused_norm_rope_attn_rope_cast_fwd_impl(FusedNormRopeAttnRopeCastParams kargs, char* smem)
+__device__ __forceinline__ void fused_norm_rope_attn_rope_cast_fwd_impl(
+    FusedNormRopeAttnRopeCastParams kargs, char* smem, int work_token = -1, int partial_base = 0)
 {
     using namespace opus;
     using namespace fused_norm_rope_attn_rope_cast_fwd;
@@ -2373,7 +2471,9 @@ fused_norm_rope_attn_rope_cast_fwd_impl(FusedNormRopeAttnRopeCastParams kargs, c
     using D_ACC  = typename T::D_ACC;
     using D_OUT  = typename T::D_OUT;
 
-    const int q_token_idx   = T::PAIR_FUSED ? split_token<T>() : block_id_x();
+    const int q_token_idx   = work_token >= 0 ? work_token
+                              : T::PAIR_FUSED ? split_token<T>()
+                                              : block_id_x();
     const int h_block_start = T::NUM_HEADS == T::HEAD_TILE ? 0 : block_id_y() * T::HEAD_TILE;
 
     int lane_id = thread_id_x() % T::WARP_SIZE;
@@ -2487,7 +2587,7 @@ fused_norm_rope_attn_rope_cast_fwd_impl(FusedNormRopeAttnRopeCastParams kargs, c
         // Store FP32 O as coalesced vectors: [register chunk][thread][4].
         // The last four floats per head hold m, l, true max and padding.
         float* partial = kargs.partial_ptr +
-                         ((int64_t(q_token_idx) * kargs.num_splits + split_index<T>()) * kargs.H +
+                         ((int64_t(q_token_idx - partial_base) * kargs.num_splits + split_index<T>()) * kargs.H +
                           h_block_start) *
                              516;
         if constexpr(T::PAIR_FUSED)
@@ -2569,11 +2669,13 @@ fused_norm_rope_attn_rope_cast_fwd_impl(FusedNormRopeAttnRopeCastParams kargs, c
 }
 
 template <class T, bool Split = false>
-__device__ __forceinline__ bool indices_valid(const FusedNormRopeAttnRopeCastParams& a)
+__device__ __forceinline__ bool indices_valid(const FusedNormRopeAttnRopeCastParams& a,
+                                              int work_token = -1)
 {
     __shared__ int invalid_wave[4];
-    const int t = fused_norm_rope_attn_rope_cast_fwd::split_token<T>(), lane = threadIdx.x % 64,
-              warp = threadIdx.x / 64;
+    const int t    = work_token >= 0 ? work_token
+                                     : fused_norm_rope_attn_rope_cast_fwd::split_token<T>(),
+              lane = threadIdx.x % 64, warp = threadIdx.x / 64;
     bool valid     = true;
     // Validate the independent row spaces before either tile loop can use them.
     // Read four contiguous indices per lane when the CSR range is aligned.
@@ -2608,9 +2710,9 @@ __device__ __forceinline__ bool indices_valid(const FusedNormRopeAttnRopeCastPar
     const bool bad = __builtin_amdgcn_ballot_w64(!valid) != 0;
     if(lane == 0)
         invalid_wave[warp] = bad;
-    __builtin_amdgcn_s_barrier();
+    mla_block_sync_lds();
     const bool good = !(invalid_wave[0] || invalid_wave[1] || invalid_wave[2] || invalid_wave[3]);
-    __builtin_amdgcn_s_barrier();
+    mla_block_sync_lds();
     return good;
 }
 

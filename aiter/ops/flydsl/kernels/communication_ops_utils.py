@@ -70,6 +70,8 @@ __all__ = [
     "spin_until_ge_i32_system",
     "spin_until_ge_i64",
     "spin_until_gt_i32",
+    "spin_until_reached_i32",
+    "spin_until_reached_i32_agent",
     "spin_until_shifted_eq_i64",
     "store_i32_global_agent_release",
     "store_i32_global_system_monotonic",
@@ -464,6 +466,45 @@ def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
     return cur
 
 
+def _load_i32_counter(addr_i64, system, acquire):
+    if system:
+        return fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+    return fx.Int32(load_i32_global_agent(addr_i64))
+
+
+@flyc.jit
+def spin_until_reached_i32(
+    addr_i64, target, *, system=False, acquire=False, max_iters=0
+):
+    """Spin until the i32 counter at ``addr_i64`` reaches ``target``, for a counter that is
+    never reset and wraps at 2**32 as ``target`` does: the wait compares their difference,
+    which stays within 2**31 of the target. The counter is agent-visible, or with ``system``
+    system-visible (one that a peer or a copy engine writes), where ``acquire`` makes every
+    poll an acquire. ``max_iters`` > 0 (compile-time, debug) traps the device after that
+    many polls, so a missing producer fails instead of hanging; 0 emits no counter."""
+    target = fx.Int32(target)
+    cur = _load_i32_counter(addr_i64, system, acquire)
+    if fx.const_expr(max_iters > 0):
+        polls = fx.Int32(0)
+        while cur - target < fx.Int32(0):
+            polls = polls + fx.Int32(1)
+            if polls >= fx.Int32(max_iters):
+                _device_trap()
+            fx.rocdl.s_sleep(1)
+            cur = _load_i32_counter(addr_i64, system, acquire)
+    else:
+        while cur - target < fx.Int32(0):
+            # FlyDSL has no typed sleep API; this wrapper emits s_sleep in the ISA.
+            fx.rocdl.s_sleep(1)
+            cur = _load_i32_counter(addr_i64, system, acquire)
+
+
+@flyc.jit
+def spin_until_reached_i32_agent(addr_i64, target):
+    """``spin_until_reached_i32`` on an agent-visible counter."""
+    spin_until_reached_i32(addr_i64, target)
+
+
 @flyc.jit
 def spin_until_eq_i32(addr_i64, val):
     """Spin until an i32 flag equals ``val``."""
@@ -556,7 +597,14 @@ def hw_xcc_id():
 
 
 def invalidate_l1():
-    """Invalidate this CU's vector L1 only (the XCD's L2 is untouched)."""
+    """``buffer_inv sc0``: a work-group-scope invalidate; the XCD's L2 is untouched.
+
+    On gfx950 it does not drop a line this CU already holds, so a plain load after it
+    can still return a value cached before another work-group or GPU overwrote the
+    word. It suffices only when the CU first reads the guarded data after the wait;
+    otherwise use an agent/system acquire (``buffer_inv sc1`` / ``sc0 sc1``) or loads
+    with sc0 | sc1.
+    """
     llvm.InlineAsmOp(
         None, [], "buffer_inv sc0\ns_waitcnt vmcnt(0)", "", has_side_effects=True
     )
@@ -701,6 +749,23 @@ def atomic_add_agent_acq_rel_av_none(addr_i64, val):
         '#llvm.mmra_tag<"amdgcn-av":"none">'
     )
     return op.res
+
+
+def atomic_add_agent_acq_rel(addr_i64, val):
+    """Agent-scope acq_rel global fetch-and-add under the plain memory model.
+
+    For targets without the AV protocol (RDNA4): the release makes the caller's
+    earlier stores available at agent scope and the acquire makes later loads
+    see them. No stable ``fx`` atomic takes an ordering, hence the raw LLVM op.
+    """
+    return llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.add,
+        _llvm_ptr_global(addr_i64),
+        arith.unwrap(val),
+        llvm.AtomicOrdering.acq_rel,
+        syncscope=fx.rocdl.SyncScope.Agent,
+        alignment=4,
+    ).res
 
 
 def atomic_add_agent_one_as(addr_i64, val):
