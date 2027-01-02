@@ -1,0 +1,9 @@
+{
+    "sort": {
+        "MIN_TOKENS": 17,
+        "MAX_TOKENS": 256,
+        "num_warps": 8,
+        "num_stages": 1,
+        "waves_per_eu": 0
+    }
+}

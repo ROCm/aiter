@@ -11,7 +11,8 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
     _ep_scatter_atomic_expt_data_kernel,
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk
-from aiter.ops.triton.utils._triton.arch_info import is_tdm_avail
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
+from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 # HERD (Hot-Expert Routing for Decode): when AITER_TRITON_USE_HERD is set, the flat-topk
 # path uses fused min-unique routing (top-(k+1) -> drop least-batch-popular -> keep-k)
@@ -158,6 +159,63 @@ def sort_tokens(expt_scal, expt_indx, n_expts_tot, bitmatrix, block_m, HIST_BLOC
     )
 
 
+def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m, config):
+    """Sort top4 decode gates for 128 experts in stable token order.
+
+    This path uses the configured token range and BM16 expert tiles. It returns the
+    histogram, gather/scatter indices, weights, offsets and block map.
+    """
+    n_tokens, topk = expt_scal.shape
+    config = config.copy()
+    min_tokens = config.pop("MIN_TOKENS")
+    max_tokens = config.pop("MAX_TOKENS")
+    assert min_tokens <= n_tokens <= max_tokens and topk == 4 and block_m == 16
+    n_expts = 128
+    n_gates = n_tokens * topk
+    device = expt_scal.device
+    hist = torch.empty(n_expts, dtype=torch.int32, device=device)
+    indices = torch.empty((2, n_gates), dtype=torch.uint16, device=device)
+    gather, scatter = indices.unbind(0)
+    weights = torch.empty(n_gates, dtype=expt_scal.dtype, device=device)
+    raw, padded, block_map, blocks1a, block_a, block_m_log2 = (
+        _compute_expt_data_internal(n_expts, n_gates, block_m, device)
+    )
+    _combined_routing_fused[(n_expts,)](
+        gather,
+        scatter,
+        weights,
+        expt_scal,
+        expt_indx,
+        bitmatrix.data,
+        n_tokens,
+        bitmatrix.data.stride(0),
+        bitmatrix.data.stride(1),
+        triton.cdiv(bitmatrix.shape[1], 32),
+        n_gates,
+        block_m,
+        n_tokens % block_m == 0,
+        topk,
+        triton.next_power_of_2(topk),
+        n_expts,
+        hist,
+        raw,
+        padded,
+        blocks1a,
+        block_map,
+        block_map.numel(),
+        block_m_log2,
+        BLOCK_A=block_a,
+        EQUAL_A=(hist.shape[0] == block_a),
+        USE_TDM=False,
+        PER_EXPERT_SORT=True,
+        BLOCK_TOKENS=triton.next_power_of_2(n_tokens),
+        BLOCK_EXPERT_TILES=triton.next_power_of_2(triton.cdiv(n_tokens, block_m)),
+        BLOCK_MAP=triton.next_power_of_2(block_map.numel()),
+        **config,
+    )
+    return hist, gather, scatter, weights, raw, padded, block_map
+
+
 def sort_tokens_fused(
     expt_scal, expt_indx, n_expts_tot, bitmatrix, block_m, HIST_BLOCK_M
 ):
@@ -216,6 +274,7 @@ def sort_tokens_fused(
         BLOCK_A=BLOCK_A,
         EQUAL_A=(hist.shape[0] == BLOCK_A),  # optimization parameters
         USE_TDM=is_tdm_avail(),
+        PER_EXPERT_SORT=False,
         num_warps=1,
     )
 
@@ -334,6 +393,31 @@ def routing(
             apply_softmax=not sm_first,
             HIST_BLOCK_M=HIST_BLOCK_M,
         )
+        decode_config = None
+        if not sm_first and n_expts_tot == 128 and n_expts_act == 4 and block_m == 16:
+            decode_config = get_moe_dispatch(
+                "MOE-ROUTING-DECODE", get_arch(), "triton"
+            ).get("sort")
+        if (
+            decode_config
+            and decode_config["MIN_TOKENS"] <= num_tokens <= decode_config["MAX_TOKENS"]
+        ):
+            hist, gather, scatter, weights, raw, padded, block_map = sort_tokens_decode(
+                expt_scal, expt_indx, bitmatrix, block_m, decode_config
+            )
+            return (
+                RoutingData(
+                    block_m,
+                    weights,
+                    hist,
+                    n_expts_tot,
+                    n_expts_act,
+                    ExptData(hist, raw, padded, block_map),
+                    topk_ids=expt_indx,
+                ),
+                gather,
+                scatter,
+            )
         if num_tokens <= 16:
             HIST_BLOCK_M = triton.next_power_of_2(num_tokens)
             sort_fn = sort_tokens_fused
