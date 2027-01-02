@@ -26,6 +26,9 @@ from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
 
 # The FP8 format each kernel's MFMAs read; int8/uint8 are raw storage of it.
 _FP8_DTYPE = {"gfx950": torch.float8_e4m3fn, "gfx942": torch.float8_e4m3fnuz}
+_PADDED_ROW_SHAPES = frozenset(
+    {(576, 7168), (4096, 4096), (5120, 5120), (25600, 5120), (32768, 1536)}
+)
 
 
 def is_supported(
@@ -159,6 +162,7 @@ def run_gemm_a8w8_blockscale(
     Preshuffled B: shuffle_weight(WQ, (16,16)) and column-major x_scale.
     Both use w_scale[ceil(N/128),K/128] and BF16/FP16 output; IDs 0/1 run on
     gfx950, IDs 2/3 on gfx942.
+    ID 2 reads padded WQ rows of the (N, K) in ``_PADDED_ROW_SHAPES`` in place.
     """
     ker_obj = kernels_by_name.get(kernel_name)
     if ker_obj is None:
@@ -178,7 +182,19 @@ def run_gemm_a8w8_blockscale(
         sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
         out_contiguous = Out.contiguous()
         num_xcds = get_num_xcds(device_index=XQ.device.index)
-        # Every tensor is contiguous and only Out's dtype varies, so the
+        reads_row_stride = (
+            ker_obj.gfx == "gfx942"
+            and not preshuffle_b
+            and (N, K) in _PADDED_ROW_SHAPES
+        )
+        # A tile's B offsets are i32, so its TILE_N rows must span under 2 GiB.
+        if not (
+            reads_row_stride
+            and WQ.stride(1) == 1
+            and K <= WQ.stride(0) < 2**31 // TILE_N
+        ):
+            WQ = WQ.contiguous()
+        # Row strides are run-time values and only Out's dtype varies, so the
         # compile arguments determine the launcher's argument signature. The
         # device keeps one launcher per device on the JIT path; on disk the
         # entry is shared by every device. The workgroup remap is built for the
@@ -189,7 +205,7 @@ def run_gemm_a8w8_blockscale(
         _run_compiled(
             _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, num_xcds),
             XQ.contiguous().view(torch.int8),
-            WQ.contiguous().view(torch.int8),
+            WQ.view(torch.int8),
             out_contiguous,
             sa,
             sb,
