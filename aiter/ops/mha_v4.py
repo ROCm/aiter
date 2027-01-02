@@ -26,7 +26,7 @@ from torch import Tensor
 
 from aiter.jit.core import AITER_ROOT_DIR, compile_ops
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.jit.utils.torch_guard import direct_eager_custom_op, torch_compile_guard
 from aiter.ops.mha_v4_quant import (
     MHA_V4_HD256,
     MHA_V4_LOG2E,
@@ -155,16 +155,7 @@ def _launch_op(name: str):
     def decorator(fn):
         parameters = inspect.signature(fn).parameters
         mutates = tuple(arg for arg in ("out", "lse") if arg in parameters)
-        op = torch.library.custom_op(name, mutates_args=mutates)(fn)
-
-        @functools.wraps(fn)
-        def launch(*args, **kwargs):
-            if torch.compiler.is_compiling():
-                return op(*args, **kwargs)
-            return fn(*args, **kwargs)
-
-        launch.register_fake = op.register_fake
-        return launch
+        return direct_eager_custom_op(name, mutates_args=mutates)(fn)
 
     return decorator
 
@@ -180,7 +171,11 @@ def _mha_v4_sparse_work_table_fake(
     return lut_count.new_empty(batch * nhead * q_tiles, dtype=torch.int32)
 
 
-@compile_ops("module_fmha_v4_fwd", gen_fake=_mha_v4_sparse_work_table_fake)
+@compile_ops(
+    "module_fmha_v4_fwd",
+    gen_fake=_mha_v4_sparse_work_table_fake,
+    direct_eager=True,
+)
 def mha_v4_sparse_work_table(
     lut_count: Tensor,
     batch: int,
@@ -1119,6 +1114,7 @@ def _fmha_v4_fwd_fake(
     "module_fmha_v4_fwd",
     fc_name="fmha_v4_fwd",
     gen_fake=_fmha_v4_fwd_fake,
+    direct_eager=True,
 )
 def _fmha_v4_fwd(
     q: Tensor,
@@ -1250,6 +1246,7 @@ def _fmha_v4_fwd_sparse_fake(
     "module_fmha_v4_fwd",
     fc_name="fmha_v4_fwd_sparse",
     gen_fake=_fmha_v4_fwd_sparse_fake,
+    direct_eager=True,
 )
 def _fmha_v4_fwd_sparse(
     q: Tensor,
@@ -1374,6 +1371,7 @@ def _fmha_v4_fwd_thd_fake(
     "module_fmha_v4_fwd",
     fc_name="fmha_v4_fwd_thd",
     gen_fake=_fmha_v4_fwd_thd_fake,
+    direct_eager=True,
 )
 def _fmha_v4_fwd_thd(
     q: Tensor,
@@ -1495,6 +1493,7 @@ def _fmha_v4_fwd_sol_fake(
     "module_fmha_v4_fwd",
     fc_name="fmha_v4_fwd_sol",
     gen_fake=_fmha_v4_fwd_sol_fake,
+    direct_eager=True,
 )
 def _fmha_v4_fwd_sol(
     q: Tensor,
@@ -1533,7 +1532,7 @@ def _fmha_v4_fwd_sol(
 ) -> None: ...
 
 
-@torch.library.custom_op("aiter::mha_v4_fwd_sol_launch", mutates_args=("out", "lse"))
+@_launch_op("aiter::mha_v4_fwd_sol_launch")
 def _mha_v4_fwd_sol_launch(
     q: Tensor,
     k: Tensor,

@@ -22,6 +22,10 @@ import aiter
 import aiter.ops.mha_v4 as mha_v4_module
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.torch_guard import (
+    calling_eager_bodies_directly,
+    is_direct_call_event,
+)
 from aiter.ops.mha_v4 import (
     _K_SMOOTH_MIN_COMMON,
     _K_SMOOTH_SAMPLE_ROWS,
@@ -1082,6 +1086,130 @@ def test_mha_v4_per_tensor_quantization_handles_zero(quantize):
 
     assert torch.count_nonzero(actual) == 0
     assert torch.equal(scale, torch.ones_like(scale))
+
+
+def test_mha_v4_direct_eager_dispatch_contract():
+    """Direct-eager ops bind cleanly while keeping meta, FakeTensorMode and torch.compile intact."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import aiter.ops.mha_v4_quant as quant_module
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    for mod, names in (
+        (
+            mha_v4_module,
+            (
+                "mha_v4_sparse_work_table",
+                "_fmha_v4_fwd",
+                "_fmha_v4_fwd_sparse",
+                "_fmha_v4_fwd_thd",
+                "_fmha_v4_fwd_sol",
+            ),
+        ),
+        (
+            quant_module,
+            (
+                "_rotate_activation_hd128",
+                "rotate_activation_mxfp8_quant",
+                "rotate_activation_mxfp8_quant_k_hd256",
+                "rotate_activation_mxfp6_quant",
+                "rotate_activation_mxfp6_quant_k",
+                "_quantize_v_mxfp6_fp6_p_hip",
+                "rotate_activation_mxfp4_quant",
+                "rotate_activation_mxfp4_quant_k",
+                "_quantize_v_mxfp4_hip",
+                "_quantize_v_mxfp4_fp6_p_hip",
+                "_k_smooth_mean_hip",
+            ),
+        ),
+    ):
+        for name in names:
+            eager_args = getattr(getattr(mod, name), "_eager_args", None)
+            assert eager_args is not None and eager_args.bind is not None, name
+
+    # Bare meta tensors and FakeTensorMode must still dispatch through the registered fakes.
+    meta = torch.empty((1, 64, 2, 128), device="meta", dtype=torch.bfloat16)
+    mq, mqs = quantize_mxfp8_q(meta, 1.0)
+    assert mq.is_meta and mq.shape == meta.shape and mqs.shape == (1, 64, 2, 4)
+    mk = k_smooth_mean(meta, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON)
+    assert mk.is_meta and mk.shape == (1, 2, 128)
+
+    with FakeTensorMode():
+        fake = torch.empty((1, 64, 2, 128), device="cuda", dtype=torch.bfloat16)
+        fq, fqs = quantize_mxfp8_q(fake, 1.0)
+        assert fq.shape == fake.shape and fqs.shape == (1, 64, 2, 4)
+
+    # So must a keyword call, and a call whose only grad-tracking tensor is not the first.
+    mk = k_smooth_mean(
+        k=meta, sample_rows=_K_SMOOTH_SAMPLE_ROWS, min_common=_K_SMOOTH_MIN_COMMON
+    )
+    assert mk.is_meta and mk.shape == (1, 2, 128)
+    if get_gfx_runtime() == "gfx950":
+        key = torch.randn((1, 64, 2, 128), device="cuda", dtype=torch.bfloat16)
+        mean = torch.zeros((1, 2, 128), device="cuda", requires_grad=True)
+        assert quantize_mxfp8_k(key, mean)[0].requires_grad
+
+    # torch.compile must still trace the registered custom ops, not inline their bodies.
+    if get_gfx_runtime() == "gfx950":
+        seen_ops: list[str] = []
+
+        def capture(gm, example_inputs):
+            seen_ops.extend(
+                str(node.target)
+                for node in gm.graph.nodes
+                if node.op == "call_function"
+            )
+            return gm
+
+        x = torch.randn((1, 64, 2, 128), device="cuda", dtype=torch.bfloat16)
+        compiled = torch.compile(
+            lambda t: quantize_mxfp8_q(t, 1.0), backend=capture, fullgraph=True
+        )
+        cq, cqs = compiled(x)
+        eq, eqs = quantize_mxfp8_q(x, 1.0)
+        assert any("mha_v4_quantize_mxfp8_q" in name for name in seen_ops), seen_ops
+        assert torch.equal(cq.view(torch.uint8), eq.view(torch.uint8))
+        assert torch.equal(cqs, eqs)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 MX formats")
+def test_mha_v4_eager_ops_run_without_dispatch():
+    """Every op of an eager MXFP6 call skips the dispatch, keeps its profiler event, and
+    dispatches when AITER's switch is off."""
+    from torch.profiler import ProfilerActivity, profile
+
+    q, k, v = (
+        torch.randn((1, 64, 2, 128), device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    mxfp6 = AttentionFormat.MXFP6
+
+    def ops(direct):
+        with (
+            calling_eager_bodies_directly(direct),
+            profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof,
+        ):
+            mha_v4(q, k, v, mxfp6, mxfp6, mxfp6)
+        return {
+            e.name: is_direct_call_event(e)
+            for e in prof.events()
+            if e.name.startswith("aiter::mha_v4_")
+        }
+
+    direct = ops(True)
+    assert direct == dict.fromkeys(
+        (
+            "aiter::mha_v4_k_smooth_mean",
+            "aiter::mha_v4_quantize_mxfp6_q",
+            "aiter::mha_v4_quantize_mxfp6_k_raw",
+            "aiter::mha_v4_quantize_v_mxfp6_fp6_p",
+            "aiter::mha_v4_launch_mxfp6_v3",
+            "aiter::mha_v4_fwd_launch",
+        ),
+        True,
+    )
+    dispatched = ops(False)
+    assert dispatched and not any(dispatched.values()), dispatched
 
 
 def test_mha_v4_raw_buffer_sizes_are_stable():

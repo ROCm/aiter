@@ -30,6 +30,7 @@ from aiter import plugin
 from aiter.jit.utils import torch_guard
 from aiter.jit.utils.torch_guard import (
     calling_eager_bodies_directly,
+    direct_eager_custom_op,
     is_direct_call_event,
     torch_compile_guard,
 )
@@ -113,7 +114,25 @@ _args_probe = torch_compile_guard(direct_eager=True)(_recording_body)
 
 PROBES = ("aiter::_direct_probe", "aiter::_direct_off_probe")
 PROBES += ("aiter::_direct_bound_probe", "aiter::_direct_routed_probe")
-PROBES += ("aiter::_direct_args_probe",)
+PROBES += ("aiter::_direct_args_probe", "aiter::_direct_mutable_custom_probe")
+
+
+@direct_eager_custom_op(
+    "aiter::_direct_mutable_custom_probe", mutates_args=("out", "lse")
+)
+def _direct_mutable_custom_probe(
+    x: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor | None,
+) -> None:
+    # Write through .data to mimic a raw C++/HIP kernel that does not itself
+    # bump autograd's version counter. No default on lse (matching _launch_op):
+    # PyTorch 2.11's ADInplaceOrView wrapper indexes mutated_idxs into positional
+    # args after default stripping and raises IndexError when a trailing mutated
+    # arg equals its default.
+    out.data.copy_(x)
+    if lse is not None:
+        lse.data.fill_(1.0)
 
 
 def _dispatches(fn):
@@ -456,6 +475,38 @@ def test_the_bind_follows_the_schema():
     assert _decision(_args_probe, x, None, 1.0, 0, k=5)[:2] == ((x,), {"k": 5})
     # Built only for an op that opts in: it costs time at import.
     assert _direct_off_probe._eager_args is None
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_direct_eager_custom_op_bumps_mutated_arg_versions(direct):
+    x = _x()
+    out = torch.ones(4)
+    lse = torch.ones(4)
+    with calling_eager_bodies_directly(direct):
+        _, calls = _dispatches(lambda: _direct_mutable_custom_probe(x, out, None))
+        assert calls == (0 if direct else 1)
+        assert out._version == 1 and lse._version == 0
+        _direct_mutable_custom_probe(x, out, lse)
+        assert out._version == 2 and lse._version == 1
+
+    # A non-grad tensor saved by autograd must still raise on backward when a
+    # mutable direct-eager custom_op overwrites it (even inside no_grad).
+    for ctx in (torch.enable_grad, torch.no_grad):
+        w = torch.ones(4, requires_grad=True)
+        saved_out = torch.ones(4)
+        loss = (w * saved_out).sum()
+        with calling_eager_bodies_directly(direct), ctx():
+            _direct_mutable_custom_probe(x, saved_out, None)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss.backward()
+
+    # Inference tensors have no version counter and must not fail under
+    # inference_mode.
+    with torch.inference_mode(), calling_eager_bodies_directly(direct):
+        xi = torch.ones(4)
+        oi = torch.zeros(4)
+        _direct_mutable_custom_probe(xi, oi, None)
+        assert torch.equal(oi, xi)
 
 
 @pytest.fixture
