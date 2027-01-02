@@ -25,8 +25,8 @@ from .protocol import (
 
 #: AITER_MEGAKERNEL=1 runs steps whose receive bound is at most SLOTS_RECV
 #: tokens on slots and larger steps below COMPACT_MAX_TOKENS per rank on
-#: compact; larger steps run the staged path except for eligible DSV4.1 Flash
-#: instances (see compact_variants).
+#: compact; eligible DSV4.1 Flash and MiniMax-M3.1 instances extend that
+#: range (see compact_variants). Larger steps run the staged path.
 #: A step's size is its receive
 #: bound per rank (``recv_token_bound``, else ``world * max_tokens_per_rank``),
 #: the same on every rank, so every rank picks the same path. The caps are
@@ -65,6 +65,12 @@ SLOTS_RECV_PLACED = {
     None: 1024,
 }
 COMPACT_MAX_TOKENS = 8192
+M31_PREFILL_TOKENS = 16384
+M31_DECODE_TOKENS = 120
+M31_IOD_DECODE_TOKENS = 128
+# The 48-CTA shared tile uses the same cutoffs on the local token count.
+M31_M32_TOKENS = 92
+M31_IOD_M32_TOKENS = 108
 
 # AITER_EP8_RANK_LOAD / AITER_EP16_RANK_LOAD: set identically before sizing the
 # arena, placing weights or constructing a pipeline; never read device counts
@@ -92,6 +98,60 @@ EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
 EP4_PLACED_SLOTS_TOKENS = 512
 EP4_PREFILL_TOKENS = 8192
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
+
+
+def _m31_recipe(config) -> bool:
+    """M3.1 with the FP4 compact dispatch and fused scatter.
+
+    Use only collective configuration here. In particular, a rank with
+    no local input still serves the same receive bound as its peers.
+    """
+    geo = config.geometry
+    shape = (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
+    if shape != (6144, 3072, 128, 4) or config.combine_quant != "none":
+        return False
+    from aiter import ActivationType
+
+    return (
+        config.recipe.compute.activation == ActivationType.Swiglu
+        and _mega_reason(config, COMPACT_TILES[-1][1]) is None
+    )
+
+
+def _m31_prefill(config) -> bool:
+    return (
+        config.world_size in (2, 4)
+        and COMPACT_MAX_TOKENS
+        <= config.geometry.max_tokens_per_rank
+        <= M31_PREFILL_TOKENS
+        and _m31_recipe(config)
+        and (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") in ("0", "1")
+    )
+
+
+def _m31_decode(config) -> bool:
+    return (
+        config.world_size == 8
+        and _m31_recipe(config)
+        and (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") in ("0", "1")
+    )
+
+
+def _m31_ep16(config) -> bool:
+    """M3.1 decode at EP16 (8 experts a rank) with unplaced weights."""
+    from ..s1f_ctl import iod_placement_reason
+
+    return (
+        config.world_size == 16
+        and iod_placement_reason() is None
+        and _m31_recipe(config)
+    )
+
+
+def _on_arrival(config) -> bool:
+    """Decode that sums a token once its slots hold data (slots_arrival_layout),
+    wherever the weights live."""
+    return _m31_ep16(config) or _m31_decode(config)
 
 
 def _dsv_recipe(config, *worlds) -> bool:
@@ -470,6 +530,22 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             stream_until = 256
     if max_tokens_per_rank <= stream_until:
         tile["weight_th"] = (1, 1)
+    decode_limit = M31_IOD_DECODE_TOKENS if placed else M31_DECODE_TOKENS
+    if max_tokens_per_rank <= decode_limit and _m31_decode(config):
+        # With 16 experts per rank, 24 down tiles per expert keep more
+        # CTAs busy than 12 wide tiles. The 256 x 256 reader consumes
+        # the 512 x 128 placed W2 by pairing adjacent K tiles.
+        tile.update(tile_n2=256, tile_k2=256, num_buffers2=3, m31_decode=True)
+        if tile["tile_m"] < 64 and not placed:
+            # Half the K tiles to hand over. Two 64-row ones do not fit the LDS.
+            tile.update(tile_k=512, num_buffers=2)
+    if tile["tile_m"] < 64 and _m31_ep16(config):
+        # 8 experts per rank make only 96 GEMM2 items of 512 columns. Split
+        # W2 into 24 columns and read W1 in 512-deep K tiles.
+        tile.update(tile_k=512, num_buffers=2)
+        tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
+    if _on_arrival(config):
+        tile["arrival"] = True
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
         tile["ep4"] = "iod"
         if max_tokens_per_rank > 64:
@@ -698,6 +774,40 @@ def slots_variants(config) -> list:
     placed = iod_placement_reason() is not None
     table = SLOTS_TILE_STEPS_PLACED if placed else SLOTS_TILE_STEPS
     steps = by_shape(table, *shape, config.world_size)
+    if _m31_decode(config):
+        # At 48 tokens per rank a hot expert can already fill an M16
+        # tile twice. Switch to M32 above 11 mean rows per expert.
+        # With IOD, M64 covers the full 128-token slots range. A bound
+        # rounded up from 120 to 128 keeps the same W2 reader and queue.
+        limit = M31_IOD_DECODE_TOKENS if placed else M31_DECODE_TOKENS
+        rows = limit * config.topk // config.experts_per_rank
+        # IOD queues keep M32 competitive through 27 mean routed rows per
+        # expert. A local placement miss must not change the collective cut.
+        m32_tokens = M31_IOD_M32_TOKENS if placed else M31_M32_TOKENS
+        m32_rows = m32_tokens * config.topk // config.experts_per_rank
+        # Simulated EP8 (EP4, -e 64, 16 experts a rank), unplaced, routes drawn
+        # from recorded M3.1 expert loads, MoE alone, us a layer, medians of
+        # three: gated reduce, claim before the item, 256-deep K tiles and no
+        # W1 prefetch -> _slots_tile's EP8 tiles, reduced on arrival. Routed
+        # only: 8 tokens per rank 59.4 -> 48.2, 16 60.7 -> 52.6, 24 64.4 ->
+        # 56.7, 32 65.7 -> 59.2, 48 67.7 -> 61.1, 64 70.0 -> 64.3. One FP8
+        # shared expert (gated reduce on both sides, before shared_tile's
+        # present tiles): 16 66.6 -> 62.7, 24 69.8 -> 64.1, 48 74.5 -> 69.4.
+        # Placed weights, one shared expert, gated -> on arrival: 24 66.7 ->
+        # 63.9, 32 68.9 -> 66.4; M32 from 32 tokens instead: 66.8.
+        steps = ((11, 16), (m32_rows, 32), (rows, 64), (None, None if placed else 64))
+    if _m31_ep16(config):
+        # A hot expert fills a 16-row tile twice from about 5 mean rows (10
+        # tokens per rank). Simulated EP16 (EP4, -e 32, 8 experts a rank),
+        # routed only, routes drawn from recorded M3.1 expert loads, MoE
+        # alone, us a layer, two repeats, with _slots_tile's EP16 tiles,
+        # before -> after: 8 tokens per rank 48.1 -> 44.6, 16 51.4 -> 46.3,
+        # 24 57.1 -> 48.2, 32 53.0 -> 51.7, 40 55.3 -> 55.5; uniform 8 47.7
+        # -> 44.8, 16 48.9 -> 45.8, 24 49.7 -> 46.5. Reducing on arrival
+        # (slots_arrival_layout), later runs, medians of three: 8 44.0 ->
+        # 42.2, 16 46.5 -> 44.1, 24 48.2 -> 45.7, 32 51.6 -> 49.7, 40 55.4 ->
+        # 53.6. Not timed on 16 GPUs.
+        steps = ((5, 16), (23, 32), (None, 64))
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
         # variant for the M64 streaming (placed) or width (plain) cut.
@@ -735,6 +845,22 @@ def slots_variants(config) -> list:
 def slots_ctl_region(i: int) -> str:
     """The arena control region of slots' i-th kernel."""
     return "slots_ctl" if i == 0 else f"slots_ctl{i}"
+
+
+def slots_arrival_layout(config) -> list | None:
+    """(cap, first row) of each slots kernel when they reduce on arrival
+    (protocol.reduce_arrival), else None. A rank may then be one launch behind
+    its peers, whose next rows must not land on the ones it still reads: every
+    kernel has rows of its own, twice, by launch parity. ``cap`` covers the
+    kernel's own receive bound only."""
+    if not _on_arrival(config):
+        return None
+    out, first = [], 0
+    for _, hi, t in slots_variants(config):
+        cap = (hi + t["tile_m"] - 1) // t["tile_m"] * t["tile_m"]
+        out.append((cap, first))
+        first += 2 * config.experts_per_rank * cap
+    return out
 
 
 def slots_cap(config) -> int:
@@ -822,8 +948,9 @@ def compact_variants(config) -> list:
     """(recv_lo, recv_hi, tile, CTAs per CU) of each compact kernel: the rows
     of COMPACT_TILES cut to the receive bounds compact serves, from past
     slots' (or 0) to below COMPACT_MAX_TOKENS per rank, or through
-    EP4_MAX_TOKENS for eligible DSV4.1 instances. A step runs the kernel
-    whose (recv_lo, recv_hi] holds its bound."""
+    EP4_MAX_TOKENS for eligible DSV4.1 instances and M31_PREFILL_TOKENS
+    for M3.1 EP2/EP4 and IOD EP8. A step runs the kernel whose (recv_lo, recv_hi]
+    holds its bound."""
     from ..s1f_ctl import iod_placement_reason
 
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
@@ -835,9 +962,21 @@ def compact_variants(config) -> list:
     # instance with ordinary STREAM even without a specialized protocol
     # (EP2 or a smaller expert set), keeping helper selection separate.
     placed = iod_placement_reason() is not None
+    m31 = _m31_prefill(config)
+    # EP8 decode can also arrive with a loose receive bound, including
+    # None (max_recv). The staged down projection cannot read placed W2.
+    # X1 counts a single source's rows per expert (<= 16384), while the
+    # compact plan carries the total from all eight sources in 32 bits.
+    m31_iod = (
+        placed
+        and config.geometry.max_tokens_per_rank <= M31_PREFILL_TOKENS
+        and _m31_decode(config)
+    )
     if (
         ep4
         or ep8
+        or m31
+        or m31_iod
         or (placed and dsv_stream)
         or (placed and config.world_size in (2, 4) and _dsv_stream_compatible(config))
     ):
@@ -868,6 +1007,21 @@ def compact_variants(config) -> list:
                 config.world_size,
             )
         )
+        if m31 or m31_iod:
+            out[-1][2]["m31_prefill"] = True
+            if placed:
+                # W2's 512x128 layout requires the 256x256 reader.
+                out[-1][2].update(tile_k2=256, num_buffers2=3, lds_interleave2=0)
+        if m31:
+            # Split on the collective bound. A full step reuses each
+            # expert's weights across 8 (EP2) or 16 (EP4) M128 tiles.
+            lo, hi, tile, ctas = out[-1]
+            cut = config.world_size * (COMPACT_MAX_TOKENS - 1)
+            if hi > cut:
+                if lo < cut:
+                    out[-1] = (lo, cut, tile, ctas)
+                    out.append((cut, hi, dict(tile), ctas))
+                out[-1][2].update(producers=64, m31_wide=True)
     if ep4 or ep8:
         layout = "iod" if placed else "plain"
         for _, _, tile, ctas in out:
@@ -956,6 +1110,10 @@ def _split_g2_early(config, variants) -> list:
             cuts = []
         for edge in [*cuts, hi]:
             t = dict(tile, g2_early=ke_at(edge), g2_early_after=G2_EARLY_AFTER)
+            if t.get("m31_wide"):
+                # Each early CTA switches queues after its own 18th
+                # gate/up item. Other CTAs keep serving gate/up.
+                t.update(g2_early=4, g2_early_after=18)
             out.append((lo, edge, t, ctas))
             lo = edge
     return out
@@ -1264,11 +1422,21 @@ def slots_regions(config) -> dict:
     """The arena regions the slots megakernel adds ({} when it is off)."""
     if slots_reason(config) is not None:
         return {}
-    epr, cap = config.experts_per_rank, slots_cap(config)
-    regions = {
-        "slots_rows": epr * cap * wire_row(config),
-        "slots_rowmap": epr * cap * 8,
-    }
+    epr = config.experts_per_rank
+    arrival = slots_arrival_layout(config)
+    if arrival is None:
+        rows = epr * slots_cap(config)
+    else:
+        rows = arrival[-1][1] + 2 * epr * arrival[-1][0]
+    regions = {"slots_rows": rows * wire_row(config), "slots_rowmap": rows * 8}
+    if arrival is not None:
+        # What comb_inp holds, but idle at a pattern the reduce waits out. A
+        # rank has at most the tokens of the whole step, slots' receive bound.
+        regions["slots_comb"] = (
+            min(config.geometry.max_tokens_per_rank, slots_recv_cap(config))
+            * config.topk
+            * config.combine_slot_stride_for(0)
+        )
     for i in range(len(slots_variants(config))):
         regions[slots_ctl_region(i)] = ctl_arena_bytes(
             npes=config.world_size, experts_per_rank=epr

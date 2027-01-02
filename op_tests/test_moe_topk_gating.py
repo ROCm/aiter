@@ -10,6 +10,7 @@ Usage:
   python test_moe_topk_gating.py --section softmax --topk 8
   python test_moe_topk_gating.py --section sigmoid,softmax --num-tokens 64,1024
   python test_moe_topk_gating.py --section ties,eplb
+  python test_moe_topk_gating.py --section m31-router --num-tokens 8,16,24,40,48,58,64,89,99,120
   python test_moe_topk_gating.py --section rounded-grouped --num-tokens 1,2048,12288
   python test_moe_topk_gating.py --section biased-sigmoid --num-experts 896 \
       --num-tokens 1,8,32,128 --topk 16 --dtype bf16
@@ -1916,6 +1917,158 @@ def check_grouped_round():
     _check_mixed_grouped_dtypes()
 
 
+def _m31_pair(x, w, bias, weights, ids, scale=1.0, nvr=None):
+    from aiter.tuned_gemm import tgemm
+
+    logits = tgemm.mm(x, w, None, otype=torch.bfloat16)
+    aiter.topk_gating(
+        weights,
+        ids,
+        logits,
+        bias,
+        need_renorm=True,
+        routed_scaling_factor=scale,
+        score_func="sigmoid",
+        num_valid_rows=nvr,
+    )
+    return logits
+
+
+def _check_m31_rounding():
+    """Near ties where scalar conversion of the split sum changed the top four."""
+    from aiter.ops.flydsl.moe_front_gfx1250 import flydsl_moe_router_topk
+
+    torch.manual_seed(701)
+    w = (torch.randn(16, 128, 6144, device="cuda") / math.sqrt(6144)).bfloat16()
+    bias = torch.rand(16, 128, device="cuda") * 0.001
+    for b in bias:
+        b -= (
+            (torch.randperm(128, device="cuda").float() + 1).log()
+            * 0.16
+            / math.log(128)
+        )
+    x = torch.empty(89, 6144, dtype=torch.bfloat16, device="cuda").normal_()
+    rw = torch.empty(89, 4, dtype=torch.float32, device="cuda")
+    ri = torch.empty_like(rw, dtype=torch.int32)
+    bad = torch.zeros((), dtype=torch.int64, device="cuda")
+    for i in range(512):
+        x.normal_()
+        j = i % 16
+        _m31_pair(x, w[j], bias[j], rw, ri)
+        for chains in (1, 2):
+            weights, ids = flydsl_moe_router_topk(x, w[j], bias[j], 4, 8, chains=chains)
+            bad += (ids != ri).sum()
+            bad += (weights.view(torch.int32) != rw.view(torch.int32)).sum()
+    assert bad.item() == 0, "split-K BF16 rounding changed routing"
+
+
+@benchmark()
+def bench_m31_router(rows, scale):
+    from aiter.ops.flydsl.moe_front_gfx1250 import (
+        flydsl_moe_router_topk,
+        router_group_counts_shape,
+    )
+
+    torch.manual_seed(7919 * rows)
+    x = torch.randn(rows, 6144, device="cuda").bfloat16()
+    w = (torch.randn(128, 6144, device="cuda") * 0.02).bfloat16()
+    bias = torch.randn(128, device="cuda", dtype=torch.float32) * 0.05
+    rw = torch.empty(rows, 4, device="cuda", dtype=torch.float32)
+    ri = torch.empty_like(rw, dtype=torch.int32)
+    tw = torch.empty_like(rw)
+    ti = torch.empty_like(ri)
+
+    def run(nvr=None, counts=None):
+        return flydsl_moe_router_topk(
+            x,
+            w,
+            bias,
+            4,
+            8,
+            routed_scaling_factor=scale,
+            topk_weights=tw,
+            topk_ids=ti,
+            num_valid_rows=nvr,
+            group_counts=counts,
+        )
+
+    def pair():
+        return _m31_pair(x, w, bias, rw, ri, scale)
+
+    def check(valid, counts=None):
+        nvr = (
+            None
+            if valid == rows
+            else torch.tensor([valid], dtype=torch.int32, device="cuda")
+        )
+        logits = _m31_pair(x, w, bias, rw, ri, scale, nvr)
+        tw.fill_(float("nan"))
+        ti.fill_(-2)
+        run(nvr, counts)
+        assert torch.equal(ri, ti) and torch.equal(
+            rw.view(torch.int32), tw.view(torch.int32)
+        )
+        assert (ti[valid:] == -1).all() and (tw[valid:] == 0).all()
+        # Independently recompute the unbiased scores of the winning experts.
+        scores = logits[:valid].float().sigmoid().gather(1, ri[:valid].long())
+        ref = scores * (scale / scores.sum(1, keepdim=True).clamp_min(1e-20))
+        err = checkAllclose(ref, tw[:valid], rtol=2e-6, atol=1e-7, msg="M3.1 router")
+        assert err == 0
+        return err
+
+    err = check(rows)
+    _, pair_us = run_perftest(pair, testGraph=True)
+    _, us = run_perftest(run, testGraph=True)
+    check(rows - 2)
+    counts = torch.full(
+        router_group_counts_shape(rows), -1, device="cuda", dtype=torch.int32
+    )
+    check(rows - 2, counts)
+    padded = torch.full((counts.size(0) * 8, 4), 128, dtype=torch.int64, device="cuda")
+    padded[: rows - 2] = ri[: rows - 2]
+    group = padded.view(-1, 32)
+    hist = torch.zeros(counts.size(0), 129, dtype=torch.int32, device="cuda")
+    hist.scatter_add_(1, group, torch.ones_like(group, dtype=torch.int32))
+    assert torch.equal(hist[:, :128], counts)
+    # Equal logits within and across lanes, then many scores saturated at 1.
+    bias.zero_()
+    w[1:].copy_(w[0:1].expand_as(w[1:]))
+    check(rows)
+    w.normal_(std=1.2)
+    check(rows)
+    nbytes = 2 * (x.numel() + w.numel()) + 4 * (bias.numel() + tw.numel() + ti.numel())
+    return {
+        "gfx": get_gfx_runtime(),
+        "pair us": pair_us,
+        "fused us": us,
+        "GEMM TFLOPS": 2 * rows * 128 * 6144 / us / 1e6,
+        "TB/s": nbytes / us / 1e6,
+        "err": err,
+    }
+
+
+def check_m31_router(num_tokens):
+    from aiter.ops.flydsl.moe_front_gfx1250 import router_split_k
+
+    def split(m, n=128, k=6144, dtype=torch.bfloat16):
+        return router_split_k(m, n, k, str(dtype), str(torch.bfloat16))
+
+    assert all(split(m) is None for m in (0, 7, 121, 16384))
+    assert split(64, n=64) is None and split(64, k=4096) is None
+    assert split(64, dtype=torch.float16) is None
+    rows = [m for m in num_tokens if split(m) == 8]
+    if not rows:
+        raise ValueError(
+            "m31-router requires an M3.1 BF16 split-K 8 tuned row in [8, 120]"
+        )
+    if 89 in rows:
+        _check_m31_rounding()
+    results = [bench_m31_router(m, s) for m in rows for s in (1.0, 2.0)]
+    aiter.logger.info(
+        "M3.1 router (markdown)\n%s", pd.DataFrame(results).to_markdown(index=False)
+    )
+
+
 def main():
     arch = get_gfx_runtime()
     if arch not in SUPPORTED_GFX:
@@ -1980,8 +2133,8 @@ def main():
         "sigmoid,biased-sigmoid,rounded-grouped,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
         "unaligned,flydsl-sqrtsoftplus,flydsl-sqrtsoftplus-scale,"
         "flydsl-sqrtsoftplus-device,flydsl-sqrtsoftplus-placement,"
-        "flydsl-sqrtsoftplus-placement-rejects "
-        "(default: all except biased-sigmoid). "
+        "flydsl-sqrtsoftplus-placement-rejects,m31-router "
+        "(default: all except biased-sigmoid and m31-router). "
         "Sigmoid, softplus and softmax are named after score functions; nan, ties, "
         "eplb, pad-rows and unaligned "
         "each sweep all score functions. --score-func is a deprecated alias.",
@@ -2004,6 +2157,12 @@ def main():
         parser.error("--section rounded-grouped requires positive --num-tokens")
 
     failed_sections: list[str] = []
+
+    if "m31-router" in sections:
+        if arch == "gfx1250":
+            check_m31_router(num_tokens_list)
+        else:
+            aiter.logger.warning("m31-router requires gfx1250, skipping")
 
     # -- topk_sigmoid --------------------------------------------------
     if "sigmoid" in sections:

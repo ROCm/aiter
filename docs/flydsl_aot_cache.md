@@ -1233,6 +1233,28 @@ Validated on gfx942 (MI300X, FlyDSL 0.5.5):
   Its two shapes of the table load their entries; the first launch of each
   other shape builds its entry.
 
+### 5.12 gfx1250 M3.1 decode router
+
+`aiter.ops.flydsl.moe_front_gfx1250.flydsl_moe_router_topk` uses
+`_router_launcher.lazy` with the `moe_router_topk_gfx1250` cache. The key
+includes the device, K, split count, top-k, renormalization, routed scale,
+bias presence, prefetch depth, group-count output and chains per wave.
+Pointers, token count, input row pitch, valid-row flag and stream are runtime
+arguments. The device index separates in-memory launchers. The EP call
+without group counts supports call warm-up.
+
+Use `router_split_k` to check the tuned BF16 GEMM before replacing the
+GEMM and sigmoid gating pair. Keep the pair when the check returns
+`None`. The fused call defaults to two chains and a prefetch depth of 12.
+When MegaMoE applies the routed scale during combine, pass unscaled routing
+weights to it.
+
+The router regression and microbenchmark are opt-in on gfx1250.
+
+```bash
+python op_tests/test_moe_topk_gating.py --section m31-router --num-tokens 8,16,24,40,48,58,64,89,99,120
+```
+
 ## 6. Adopting it for another op
 
 Opt in at the launcher factory, not at the call site:

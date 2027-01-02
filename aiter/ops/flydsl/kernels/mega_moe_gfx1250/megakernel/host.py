@@ -18,6 +18,7 @@ from .config import (
     compact_ctl_region,
     compact_row_regions,
     compact_variants,
+    slots_arrival_layout,
     slots_cap,
     slots_ctl_region,
     slots_variants,
@@ -28,11 +29,16 @@ from .config import (
     wire_row,
 )
 from .kernel import make_megakernel
+from .norm import HIDDEN as NORM_HIDDEN
 from .protocol import (
     CTL_ERR,
     CTL_FAIL,
     ctl_words,
 )
+from .router import EXPERTS as ROUTER_EXPERTS
+from .router import MAX_TOKENS as ROUTER_MAX_TOKENS
+from .router import ROUTER_WORDS
+from .router import SENT as ROUTER_SENT
 from .shared import (
     SH_CTAS,
     SH_FALLBACK_TILES,
@@ -42,6 +48,24 @@ from .shared import (
     shared_tile,
 )
 
+#: Most tokens per rank (the step's bound over the world) for which the
+#: megakernel routes itself. M3.1 EP8 (four
+#: GPUs, 16 experts each, shared expert on, us a layer), the caller's router ->
+#: this one: 16 tokens 63.6 -> 61.2, 48 71.9 -> 69.6, 80 79.8 -> 78.6; past it
+#: the caller's wins, 96 85.9 -> 86.7, 120 89.3 -> 91.9.
+ROUTER_SERVE_TOKENS = 80
+
+
+def mxfp8_rows(x):
+    """Unwritten MXFP8 rows of x's shape: E4M3 values, row-major E8M0 per 32."""
+    import torch
+
+    from aiter.utility import dtypes
+
+    values = torch.empty(x.shape, dtype=dtypes.fp8, device=x.device)
+    shape = (x.shape[0], x.shape[1] // 32)
+    return values, torch.empty(shape, dtype=dtypes.fp8_e8m0, device=x.device)
+
 
 class MegaKernel:
     """A single-kernel MegaMoE bound to one MegaMoE's arena and combine:
@@ -49,7 +73,17 @@ class MegaKernel:
     staged compact layout.
     Each has its own control block, so they share no protocol state."""
 
-    def __init__(self, config, res, device, layout="slots", variant=None, ctl=None):
+    def __init__(
+        self,
+        config,
+        res,
+        device,
+        layout="slots",
+        variant=None,
+        ctl=None,
+        *,
+        slots_workspace=None,
+    ):
         """``variant``: compact's (recv_lo, recv_hi, tile, CTAs per CU), one
         of compact_variants(config), or slots' (recv_lo, recv_hi, tile), one
         of slots_variants(config); ``ctl``: its arena control region."""
@@ -65,6 +99,8 @@ class MegaKernel:
         arena = res.arena
         epr = config.experts_per_rank
         self.row = wire_row(config)
+        # Where this kernel's rows start in regions[0] and regions[1].
+        self.first_row = 0
         if compact:
             self.recv_lo, self.recv_hi, t, compact_ctas = variant
             self.tile = t
@@ -82,9 +118,16 @@ class MegaKernel:
                     row=self.row,
                     tile_cap=stream_tile_cap(rows, t["tile_m"]),
                 )
-                self.route = torch.zeros(
-                    lay["bytes"] // 4, dtype=torch.int32, device=device
-                )
+                if t.get("m31_prefill") and epr == 16:
+                    # EP8 IOD decode may only use slots for the lifetime of
+                    # the model. Keep remote flags and other controls eager,
+                    # but defer the large local STREAM buffers until needed.
+                    self.route = None
+                    self._route_words = lay["bytes"] // 4
+                else:
+                    self.route = torch.zeros(
+                        lay["bytes"] // 4, dtype=torch.int32, device=device
+                    )
             else:
                 self.route = torch.empty(
                     geo.max_tokens_per_rank * config.topk,
@@ -92,11 +135,16 @@ class MegaKernel:
                     device=device,
                 )
         else:
-            cap = self.cap = slots_cap(config)
             if variant is None:
                 variant = slots_variants(config)[0]
             self.recv_lo, self.recv_cap, t = variant
             self.tile = t
+            cap = slots_cap(config)
+            arrival = slots_arrival_layout(config)
+            if arrival is not None:
+                kernels = [slots_ctl_region(i) for i in range(len(arrival))]
+                cap, self.first_row = arrival[kernels.index(ctl or "slots_ctl")]
+            self.cap = cap
             rows = epr * cap
             self.mt_cap = epr * (cap // t["tile_m"])
             self.regions = ("slots_rows", "slots_rowmap", ctl or "slots_ctl")
@@ -111,13 +159,34 @@ class MegaKernel:
         # generation flags. Done before construction returns: the peers' first
         # writes may land as soon as every rank is past its construction barrier.
         arena.zero(self.regions[2])
+        if self.tile.get("arrival"):
+            arena.fill("slots_comb", -1)
         torch.cuda.synchronize(device)
-        self.a2 = torch.empty((rows, inter // 2), dtype=torch.uint8, device=device)
-        self.a2_scale = torch.empty(
-            (rows // rep2, inter // 32 * rep2), dtype=torch.uint8, device=device
-        )
+        scale_shape = (rows // rep2, inter // 32 * rep2)
+        if compact and self.route is None:
+            self.a2 = self.a2_scale = None
+            self._scale_shape = scale_shape
+        elif slots_workspace is None:
+            self.a2 = torch.empty((rows, inter // 2), dtype=torch.uint8, device=device)
+            self.a2_scale = torch.empty(scale_shape, dtype=torch.uint8, device=device)
+        else:
+            # The largest kernel's rows: this one takes the first of them. The
+            # scales' WMMA row grouping differs per tile, their bytes do not.
+            a2, scales = slots_workspace
+            self.a2 = a2[:rows]
+            self.a2_scale = scales[: rows * (inter // 32)].view(scale_shape)
         self.ctas_per_cu = compact_ctas if compact else SLOTS_CTAS_PER_CU
         self.workers = int(get_cu_num()) * self.ctas_per_cu
+        self._m31_iod = False
+        if t.get("m31_decode"):
+            from ..s1f_ctl import iod_placement_reason
+
+            self._m31_iod = iod_placement_reason() is not None
+            # The shared projections use the last CTAs of the grid.
+            # At 448 CTAs a concurrent attention/FFN stream could delay
+            # some of them past the shared and reduce waits. Leave two
+            # 64-CTA ticket groups free on the 256-CU part.
+            self.workers = min(self.workers, 384)
         # Per-call switch for in-process A/B against the staged path. All
         # ranks must flip it together (the paths share no protocol state).
         self.enabled = True
@@ -138,6 +207,8 @@ class MegaKernel:
         # model can differ in placement, and a dropped launcher unloads its
         # module, which a graph capture in progress cannot take.
         self._launches = {}
+        # The in-kernel router's scratch, from the first step that routes here.
+        self._router_ws = None
         # Whether the ranks lined up for this kernel's first launch. Once per
         # kernel, not per launcher: the placed-B constants are a rank's own
         # (a weight can stay unplaced on one rank alone), so a barrier taken
@@ -148,6 +219,23 @@ class MegaKernel:
         # LDS (see ``_line_up``).
         self._rung = 0
         self._ladder = None
+
+    def _ensure_stream_workspace(self):
+        """Materialize EP8 IOD scratch at warmup or the first compact call.
+
+        The launch reads no peer's private scratch. Keep these allocations
+        alive across all later launches and graph replays, like eager ones.
+        """
+        if self.a2 is not None:
+            return
+        import torch
+
+        device = self.ctl.device
+        shape = (self.rows, self.config.geometry.inter_dim // 2)
+        a2 = torch.empty(shape, dtype=torch.uint8, device=device)
+        scales = torch.empty(self._scale_shape, dtype=torch.uint8, device=device)
+        route = torch.zeros(self._route_words, dtype=torch.int32, device=device)
+        self.a2, self.a2_scale, self.route = a2, scales, route
 
     def serves(self, recv_token_bound) -> bool:
         """Whether a step with this receive bound runs the megakernel: the
@@ -164,7 +252,7 @@ class MegaKernel:
         a step of ``tokens`` local tokens."""
         n_sh, m_sh, hidden = shared_experts.output.shape
         inter = shared_experts.a2.shape[-1]
-        tn = self._shared_tile(hidden, inter, tokens)[1]
+        tn = self._shared_tile(hidden, inter, tokens, n_sh)[1]
         return (
             1 <= n_sh <= SH_MAX_EXPERTS
             and m_sh == tokens
@@ -174,11 +262,61 @@ class MegaKernel:
             and hidden % tn == 0
         )
 
-    def _shared_tile(self, hidden, inter, tokens) -> tuple:
+    def serves_router(self, tokens, recv_token_bound=None) -> bool:
+        """Whether this kernel routes a step of ``tokens`` local tokens itself:
+        M3.1 decode on slots, at the bounds where that wins. The bound decides,
+        so a warmup compiles the variant its steps run; ranks need not agree
+        (the router is local)."""
+        return bool(
+            self.layout == "slots"
+            and self.tile.get("m31_decode")
+            and self.config.geometry.experts == ROUTER_EXPERTS
+            and self.config.topk == 4
+            and tokens <= ROUTER_MAX_TOKENS
+            and self._bound(recv_token_bound)
+            <= ROUTER_SERVE_TOKENS * self.config.world_size
+        )
+
+    def _on_arrival(self, shared) -> bool:
+        """Whether the reduce takes each token as it lands; ``shared``: this
+        kernel runs the shared experts too."""
+        if shared and not (self.tile.get("m31_decode") and self.tile["tile_m"] < 64):
+            # In-kernel shared experts keep the gated reduce (and comb_inp), but
+            # for EP8 decode's short steps. With its 64-row tile (120 tokens a
+            # rank) reducing on arrival took 86.2 us a layer against 82.8.
+            return False
+        return bool(self.tile.get("arrival"))
+
+    def serves_norm(self, shared, tokens) -> bool:
+        """Whether the reduce can run the next layer's RMSNorm over ``tokens``
+        local tokens: where it takes them as they land, a CTA each. ``shared``:
+        see _on_arrival."""
+        return (
+            self._on_arrival(shared)
+            and self.config.hidden_dim == NORM_HIDDEN
+            and tokens <= self.workers
+        )
+
+    def _router_scratch(self):
+        """Filled once: each launch leaves it as it found it."""
+        if self._router_ws is None:
+            import torch
+
+            self._router_ws = torch.full(
+                (ROUTER_WORDS,), ROUTER_SENT, dtype=torch.int32, device=self.ctl.device
+            )
+        return self._router_ws
+
+    def _shared_tile(self, hidden, inter, tokens, experts) -> tuple:
         """The shared GEMMs' tile for a step of ``tokens`` local tokens."""
         slots_tokens = 0 if self.layout == "compact" else max(1, int(tokens))
         return shared_tile(
-            int(hidden), int(inter), slots_tokens, self.config.experts_per_rank
+            int(hidden),
+            int(inter),
+            slots_tokens,
+            self.config.experts_per_rank,
+            m31_decode=bool(self.tile.get("m31_decode") and experts == 1),
+            m31_iod=self._m31_iod,
         )
 
     def _bound(self, recv_token_bound) -> int:
@@ -223,7 +361,7 @@ class MegaKernel:
             )
         inter = int(se.a2.shape[-1])
         sh_limit, sh_oai = self.config.recipe.compute.shared_gate_up()
-        tile = self._shared_tile(self.config.hidden_dim, inter, tokens)
+        tile = self._shared_tile(self.config.hidden_dim, inter, tokens, n_sh)
         return (
             int(n_sh),
             inter,
@@ -237,12 +375,21 @@ class MegaKernel:
                 0 if self.layout == "compact" else max(1, int(tokens)),
                 int(n_sh),
                 tile,
+                m31_decode=bool(self.tile.get("m31_decode")),
             ),
             bool(getattr(se, "w_scale_1x32", False)),
         )
 
     def _launcher(
-        self, stage1_act, placed, shared, args, routed_scale=1.0, external_add=False
+        self,
+        stage1_act,
+        placed,
+        shared,
+        args,
+        routed_scale=1.0,
+        external_add=False,
+        route=(),
+        norm=(),
     ):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
         tile, swiglu_oai, set CTAs, by place, 1x32 weight scales), or ().
@@ -257,6 +404,8 @@ class MegaKernel:
             self._rung,
             float(routed_scale),
             external_add,
+            route,
+            norm,
         )
         if key not in self._launches:
             from ...tensor_shim import _preload_compiled
@@ -271,7 +420,13 @@ class MegaKernel:
                 )
                 try:
                     launch = self._build(
-                        stage1_act, placed, spec, routed_scale, external_add
+                        stage1_act,
+                        placed,
+                        spec,
+                        routed_scale,
+                        external_add,
+                        route,
+                        norm,
                     )
                     # LDS is checked when FlyDSL traces the launcher, not when
                     # the factory returns it. Never cache or execute a failed tile.
@@ -284,9 +439,19 @@ class MegaKernel:
                 break
         return self._launches[key]
 
-    def _build(self, stage1_act, placed, shared, routed_scale=1.0, external_add=False):
+    def _build(
+        self,
+        stage1_act,
+        placed,
+        shared,
+        routed_scale=1.0,
+        external_add=False,
+        route=(),
+        norm=(),
+    ):
         config, arena = self.config, self.res.arena
         geo = config.geometry
+        on_arrival = self._on_arrival(bool(shared))
         return make_megakernel(
             rank=config.rank,
             npes=config.world_size,
@@ -298,11 +463,11 @@ class MegaKernel:
             max_tok_per_rank=geo.max_tokens_per_rank,
             cap=self.cap,
             row_stride=self.row,
-            off_disp=arena.offset(self.regions[0]),
-            off_rowmap=arena.offset(self.regions[1]),
+            off_disp=arena.offset(self.regions[0]) + self.first_row * self.row,
+            off_rowmap=arena.offset(self.regions[1]) + self.first_row * 8,
             off_ctl=arena.offset(self.regions[2]),
             ctl_capacity=arena.size(self.regions[2]) if self.tile.get("ep4") else 0,
-            off_comb_inp=arena.offset("comb_inp"),
+            off_comb_inp=arena.offset("slots_comb" if on_arrival else "comb_inp"),
             comb_slot_stride=config.combine_slot_stride_for(0),
             arena_handle=arena.handle,
             stage1_act=stage1_act,
@@ -318,9 +483,15 @@ class MegaKernel:
             ep4_predecoded=len(placed) == 5 and placed[4],
             shared_experts=shared,
             external_add=external_add,
+            route=route,
+            next_norm=norm,
             routed_scale=float(routed_scale),
             seg_cols=stream_seg_cols(config) if self.stream else 4,
-            **dict({"producers": STREAM_PRODUCERS}, **self.pipeline_tile()),
+            **{
+                "producers": STREAM_PRODUCERS,
+                **self.pipeline_tile(),
+                "arrival": 2 if on_arrival else int(bool(self.tile.get("arrival"))),
+            },
         )
 
     def _pipeline_ladder(self) -> list:
@@ -381,6 +552,8 @@ class MegaKernel:
         shared=(),
         routed_scale=1.0,
         external_add=False,
+        route=(),
+        norm=(),
     ):
         """Every rank compiles its own kernel (the rank is baked in), seconds
         apart: line the ranks up before the first launch, so its waits do not
@@ -400,14 +573,28 @@ class MegaKernel:
             # A later layer may use another placement or shared tile on
             # this rank alone. Compile it locally, without a second barrier.
             return self._launcher(
-                stage1_act, placed, shared, args, routed_scale, external_add
+                stage1_act,
+                placed,
+                shared,
+                args,
+                routed_scale,
+                external_add,
+                route,
+                norm,
             )
 
         ladder = self._pipeline_ladder()
         while True:
             try:
                 launch = self._launcher(
-                    stage1_act, placed, shared, args, routed_scale, external_add
+                    stage1_act,
+                    placed,
+                    shared,
+                    args,
+                    routed_scale,
+                    external_add,
+                    route,
+                    norm,
                 )
                 break
             except ValueError as err:
@@ -435,6 +622,8 @@ class MegaKernel:
         shared_experts=None,
         shared_add=False,
         routed_scale=1.0,
+        route=(),
+        norm=(),
     ) -> None:
         """Compile the requested layer variant and line the ranks up for
         its first launch, before any graph capture: a forward that reaches
@@ -459,9 +648,21 @@ class MegaKernel:
         shared = self._shared_spec(shared_experts, tokens)
         if shared and shared_add:
             raise ValueError("shared_add and shared_experts are mutually exclusive")
-        key = (stage1_act, placed, shared, self._rung, float(routed_scale), shared_add)
+        key = (
+            stage1_act,
+            placed,
+            shared,
+            self._rung,
+            float(routed_scale),
+            shared_add,
+            route,
+            norm,
+        )
         if key in self._launches:
             return
+        self._ensure_stream_workspace()
+        if route:
+            self._router_scratch()
         buf = self.ctl.data_ptr()
 
         def ptr(addr):
@@ -493,10 +694,20 @@ class MegaKernel:
             1.0,
             1.0,
             *(ptr(buf) for _ in range(9)),
+            *(buf for _ in range(7)),
             fx.Stream(torch.cuda.current_stream()),
         )
         try:
-            self._line_up(stage1_act, args, placed, shared, routed_scale, shared_add)
+            self._line_up(
+                stage1_act,
+                args,
+                placed,
+                shared,
+                routed_scale,
+                shared_add,
+                route,
+                norm,
+            )
         except ValueError as err:
             if self._lined_up or shared or "do not fit one CU" not in str(err):
                 raise
@@ -524,12 +735,20 @@ class MegaKernel:
         shared_experts=None,
         shared_add=None,
         routed_scale=1.0,
+        router=None,
+        next_norm=None,
     ):
         """``shared_experts``: a SharedExperts over this step's hidden_states
         (its prepared FP8 input), which the kernel runs and adds to the
         output with the staged combine's rounding (megakernel.shared).
         ``routed_scale`` multiplies the routed sum in the reduce (a
-        compile-time constant of the kernel)."""
+        compile-time constant of the kernel).
+        ``router``: ``(weight, bias or None, renorm, row count or None)``; the
+        kernel then routes hidden_states itself and writes topk_weights /
+        topk_ids.
+        ``next_norm``: ``(weight, epsilon, gemma, mxfp8, residual, residual_out)``;
+        the reduce then adds the residual and returns the sum's RMSNorm, with
+        mxfp8 as mxfp8_rows."""
         import flydsl.compiler as flyc
         import flydsl.expr as fx
         import torch
@@ -548,8 +767,9 @@ class MegaKernel:
             # and the e8m0 plane one 3584 B payload into the wire row).
             return flyc.from_c_void_p(fx.Uint8, int(addr), assumed_align=16)
 
-        disp = arena.local_ptr(self.regions[0])
+        disp = arena.local_ptr(self.regions[0]) + self.first_row * self.row
         if self.layout == "compact":
+            self._ensure_stream_workspace()
             # The GEMMs see the rows this step's bound can fill; senders and
             # receiver drop anything past it alike.
             rows = min(
@@ -561,6 +781,20 @@ class MegaKernel:
             route = self.route.data_ptr()
         else:
             rows, route = self.rows, 0
+        spec, rt_ptrs = (), [0, 0, 0]
+        if router is not None:
+            weight, bias, renorm, count = router
+            spec = (bool(renorm), bias is not None, count is not None)
+            route = self._router_scratch().data_ptr()
+            rt_ptrs = [0 if t is None else t.data_ptr() for t in (weight, bias, count)]
+        norm, norm_ptrs, normed = (), [0, 0, 0, 0], None
+        if next_norm is not None:
+            weight, eps, gemma, mxfp8, *residuals = next_norm
+            norm = (float(eps), bool(gemma), bool(mxfp8))
+            norm_ptrs = [*(t.data_ptr() for t in (weight, *residuals)), 0]
+            if mxfp8:
+                normed = mxfp8_rows(hidden_states)
+                out, norm_ptrs[3] = normed[0], normed[1].data_ptr()
         w1_u8 = _grouped_weight_uint8(w1)
         w2_u8 = _grouped_weight_uint8(w2)
         (tab1, tab2), placed = self._placement(w1_u8, w1_scale, w2_u8, w2_scale)
@@ -608,7 +842,7 @@ class MegaKernel:
             ptr(self.a2_scale.data_ptr()),
             ptr(w2_u8.data_ptr()),
             ptr(w2_scale.data_ptr()),
-            ptr(arena.local_ptr(self.regions[1])),
+            ptr(arena.local_ptr(self.regions[1]) + self.first_row * 8),
             ptr((self.ctl if tab1 is None else tab1).data_ptr()),
             ptr((self.ctl if tab2 is None else tab2).data_ptr()),
             arena.handle,
@@ -624,13 +858,22 @@ class MegaKernel:
             float(situ[0]),
             float(situ[1]),
             *(ptr(p) for p in sh_ptrs),
+            *rt_ptrs,
+            *norm_ptrs,
             fx.Stream(torch.cuda.current_stream()),
         )
         launch = self._line_up(
-            stage1_act, args, placed, shared, routed_scale, shared_add is not None
+            stage1_act,
+            args,
+            placed,
+            shared,
+            routed_scale,
+            shared_add is not None,
+            spec,
+            norm,
         )
         _run_compiled(launch, *args)
-        return self.res.output(tokens)
+        return self.res.output(tokens) if normed is None else normed
 
     def errors(self) -> int:
         """Routes dropped for a full expert slot since construction."""
@@ -647,8 +890,18 @@ class SlotsMega(MegaKernel):
     ``variant``: a row of slots_variants(config), ``ctl`` its arena control
     region; the instance's first row by default."""
 
-    def __init__(self, config, res, device, variant=None, ctl=None):
-        super().__init__(config, res, device, layout="slots", variant=variant, ctl=ctl)
+    def __init__(
+        self, config, res, device, variant=None, ctl=None, *, slots_workspace=None
+    ):
+        super().__init__(
+            config,
+            res,
+            device,
+            layout="slots",
+            variant=variant,
+            ctl=ctl,
+            slots_workspace=slots_workspace,
+        )
 
 
 class CompactMega(MegaKernel):
@@ -720,10 +973,29 @@ class SlotsMegaSet(CompactMegaSet):
     bounds with its own control region; a step runs the one its bound falls
     in. They share the slots, rowmap and comb_inp, so a rank writes a peer's
     copy only after a message from that peer's current launch, as compact's
-    kernels do."""
+    kernels do. Kernels that reduce on arrival have slots and a rowmap each
+    (slots_arrival_layout)."""
 
     def __init__(self, config, res, device):
-        self.variants = [
-            SlotsMega(config, res, device, v, slots_ctl_region(i))
-            for i, v in enumerate(slots_variants(config))
-        ]
+        import torch
+
+        # M3.1 decode splits the same slots capacity across up to four
+        # kernels. Only one runs per step on this arena. Its local GEMM1
+        # rewrites the active rows before GEMM2 reads them via g1_ready.
+        # Share only this scratch, keeping every control block independent.
+        self.variants = []
+        workspace = None
+        variants = slots_variants(config)
+        if variants[0][2].get("m31_decode"):
+            arrival = slots_arrival_layout(config)
+            cap = max(c for c, _ in arrival) if arrival else slots_cap(config)
+            rows, inter = config.experts_per_rank * cap, config.geometry.inter_dim
+            workspace = tuple(
+                torch.empty(shape, dtype=torch.uint8, device=device)
+                for shape in ((rows, inter // 2), (rows * (inter // 32),))
+            )
+        for i, v in enumerate(variants):
+            mk = SlotsMega(
+                config, res, device, v, slots_ctl_region(i), slots_workspace=workspace
+            )
+            self.variants.append(mk)

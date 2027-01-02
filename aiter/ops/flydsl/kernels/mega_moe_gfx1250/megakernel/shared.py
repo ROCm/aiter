@@ -14,7 +14,10 @@ dispatch, until its plan is out
 (slots: its plan replica or gate; compact: the rows-landed gate; STREAM has
 no such signal and runs them all) or none is left. Whatever is left the CTAs
 claim once their GEMM items closed: their GEMM2 rows feed the peers, the
-shared outputs only this rank's reduce. A down tile of (expert, m-tile)
+shared outputs only this rank's reduce. For a single M3.1 shared expert
+in decode the reserved CTAs can cover every gate/up tile. Each runs the
+down tile at the same coordinates without either claim loop.
+A down tile of (expert, m-tile)
 waits for that m-tile's gate/up tiles, which every group's CTAs claim before
 any down tile of theirs, and a gate/up tile waits on nothing, so no claim
 order deadlocks. The reduce adds each
@@ -42,9 +45,9 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
 from aiter.ops.flydsl.kernels.shared_expert_gfx1250 import build_shared_projection
 
 from ..s1f_stage1 import SCOPE_DEV, _uniform
+from .config import M31_IOD_M32_TOKENS, M31_M32_TOKENS
 from .protocol import (
     GATE_STRIDE,
-    POLL_SLEEP,
     SH_NXCC,
     _load_i32_dev,
     device_fn,
@@ -76,7 +79,7 @@ SH_SLOTS_TILE = {
     (6144, 3072): (16, (64, 256), (64, 128, 128, 3, 1)),  # MiniMax-M3.1
 }
 #: The smallest tile_m shared_tile can return: the counter block is sized for it.
-SH_MIN_TILE_M = 64
+SH_MIN_TILE_M = 32
 #: CTAs (the top block ids, a multiple of NXCC) that run the shared items
 #: first, beside the others' GEMM items; 0: every CTA but 0 runs them while
 #: its plan is pending.
@@ -116,7 +119,13 @@ SU_LINE0 = 1
 
 
 def shared_tile(
-    hidden: int, inter: int, slots_tokens: int = 0, experts_per_rank: int = 0
+    hidden: int,
+    inter: int,
+    slots_tokens: int = 0,
+    experts_per_rank: int = 0,
+    *,
+    m31_decode: bool = False,
+    m31_iod: bool = False,
 ) -> tuple:
     """The shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp); for a
     slots step of ``slots_tokens`` tokens (0: not slots) beside
@@ -129,6 +138,24 @@ def shared_tile(
     Against the old tile, 128 x 256 x 128 x 3 x 2 is 1-3 us a layer faster at
     32..512 tokens a rank (DSV4.1 Flash, Kimi-K3), within run-to-run noise.
     """
+    if m31_decode and (hidden, inter) == (6144, 3072) and 0 < slots_tokens <= 128:
+        # One M tile per local FFN. A short step's gate/up and down tiles run
+        # one after the other on 96 CTAs, which join the routed queue after.
+        # Their time is the K loop's round trips to memory, so narrow tiles
+        # spend the LDS on depth: 1280 or 768 of K in flight instead of 256.
+        # Simulated EP8 (EP4, -e 64, 16 experts a rank), recorded expert
+        # loads, MoE alone, us a layer, medians of three, 64 x 128 x 128 x 3
+        # on 48 CTAs and the gated reduce -> these and reducing on arrival
+        # (host._build): 8 tokens a rank 60.0 -> 54.0, 16 62.1 -> 58.2, 24
+        # 65.4 -> 62.0, 32 67.8 -> 65.7, 48 69.0 -> 66.8, 64 71.8 -> 69.8.
+        # On longer steps give the routed queue 24 CTAs back.
+        if slots_tokens <= 32:
+            return (32, 64, 256, 6, 1)
+        if slots_tokens <= 64:
+            return (64, 64, 256, 4, 1)
+        # The shared FFN uses local tokens even for a padded receive bound.
+        cut = M31_IOD_M32_TOKENS if m31_iod else M31_M32_TOKENS
+        return (128, 128 if slots_tokens <= cut else 256, 128, 3, 2)
     epr, (lo, hi), tile = SH_SLOTS_TILE.get((hidden, inter), (0, (0, 0), None))
     if lo < slots_tokens <= hi and 0 < experts_per_rank <= epr:
         return tile
@@ -143,6 +170,8 @@ def shared_set(
     slots_tokens: int = 0,
     experts: int = 1,
     tile: tuple = (),
+    *,
+    m31_decode: bool = False,
 ) -> tuple:
     """(CTAs of the shared set, whether they take shared items by place) for
     a slots step of ``slots_tokens`` tokens (0: not slots) running
@@ -151,6 +180,8 @@ def shared_set(
     plain set of SH_CTAS."""
     ctas, place = SH_CTAS, False
     hi = SH_SLOTS_SET.get((int(hidden), int(inter), int(world)), 0)
+    if m31_decode and experts == 1 and (hidden, inter) == (6144, 3072):
+        hi = int(slots_tokens)
     if 0 < int(slots_tokens) <= hi and len(tile) >= 2:
         items = int(experts) * (2 * int(inter) // int(tile[1]))
         items *= -(-int(slots_tokens) // int(tile[0]))
@@ -224,6 +255,7 @@ def bind(kc):
     """kc.sh_work (claim and run shared items) and kc.sh_wait_done (after
     bind_protocol)."""
     H, SE, SI = kc.H, kc.SE, kc.SI
+    POLL_SL = kc.POLL_SL
     NTU, NTD, MTS, TMS, SH_BASE = kc.SH_NTU, kc.SH_NTD, kc.SH_MTS, kc.SH_TM, kc.SH_BASE
     SH_WORDS, COMPACT, STREAM = kc.SH_WORDS, kc.COMPACT, kc.STREAM
     PLAN_TAG, PLAN_W, PLAN_SLOT, GATE_P = (
@@ -331,7 +363,7 @@ def bind(kc):
         t_end = spin_end()
         live = fx.Int32(1)
         while (cur != gen) & (live != fx.Int32(0)):
-            fx.rocdl.s_sleep(POLL_SLEEP)
+            fx.rocdl.s_sleep(POLL_SL)
             cur = _uniform(_load_i32_dev(rsrc_sh, rdy_w))
             live = alive(t_end)
         if cur != gen:
@@ -343,6 +375,20 @@ def bind(kc):
             if old == n_sd - fx.Int32(1):
                 buffer_store(gen, rsrc_sh, fx.Int32(SH_READY), cache_modifier=SCOPE_DEV)
                 comm_ops.atomic_add_agent(sh_va, fx.Int32(0) - n_sd)
+
+    def pair():
+        """One gate/up tile and the matching down tile per reserved CTA.
+
+        The row's down tiles still wait for all its gate/up columns. Leave
+        extra CTAs free to join the routed queue on a partial last group
+        or an empty source rank.
+        """
+        item = bid - fx.Int32(kc.G - kc.SH_CTAS)
+        if item < n_sd:
+            m = item // fx.Int32(NTU)
+            n = item - m * fx.Int32(NTU)
+            up_item(fx.Int32(0), m, n)
+            down_item(fx.Int32(0), m, n)
 
     def work(pre):
         """Claim and run shared items until none is left (or, ``pre``, the
@@ -371,4 +417,5 @@ def bind(kc):
             if cur != gen:
                 spin_fail(SH_SITE)
 
+    kc.sh_pair = pair
     kc.sh_work, kc.sh_wait_done = work, wait_done

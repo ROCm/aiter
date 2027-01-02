@@ -71,7 +71,10 @@ L+1 only after its launch L ended, which needed d's close of L, which comes
 after d's last read of them in L. ``comb_inp`` rows on s are written in L+1
 only for tokens s produced in L+1. compact sends to d only once d's X1 row of
 the same launch arrived; the staged path, which shares ``disp_out``,
-``ep_rowmap`` and ``comb_inp``, waits for d's counts likewise.
+``ep_rowmap`` and ``comb_inp``, waits for d's counts likewise. A slots kernel
+that reduces on arrival ends without every peer's close: s may enter L + 1
+while d is in L, no further (its plan needs d's reservations of L + 1). Its
+rows and rowmap alternate by launch, a set per kernel.
 
 Modules: ``config`` (tiles, switches, admission, arena regions), ``protocol``
 (control block, entry ticket, waits and gates, plan, GEMM queue, close,

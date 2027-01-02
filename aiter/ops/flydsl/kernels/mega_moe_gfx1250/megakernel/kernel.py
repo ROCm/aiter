@@ -42,7 +42,7 @@ from ..s1f_stage1 import (
     SCOPE_SYS,
     _uniform,
 )
-from . import dispatch_compact, dispatch_slots, protocol, shared
+from . import dispatch_compact, dispatch_slots, norm, protocol, router, shared
 from .protocol import (
     FLAG_SPAN,
     N_TICKET,
@@ -110,9 +110,15 @@ def make_megakernel(
     seg_cols=4,
     ep4=None,
     ep4_predecoded=False,
+    m31_prefill=False,
+    m31_wide=False,
+    m31_decode=False,
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
+    arrival=0,
+    route=(),
+    next_norm=(),
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -133,7 +139,9 @@ def make_megakernel(
     scratch, config.stream_layout), ``f32_swiglu_limit``, ``f32_situ_beta``,
     ``f32_situ_linear_beta``, then the shared experts' pointers ``sh_x``,
     ``sh_x_scale``, ``sh_w1``, ``sh_w1_scale``, ``sh_w2``, ``sh_w2_scale``,
-    ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), and
+    ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), i64
+    ``router_w``, ``router_bias`` and ``router_rows`` (with ``route``), ``norm_w``,
+    ``residual``, ``residual_out`` and ``norm_scale`` (with ``next_norm``), and
     ``stream``.
 
     ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile[, swiglu_oai]]])``
@@ -141,6 +149,15 @@ def make_megakernel(
     the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
     ``external_add``: read one already-ready BF16 plane from ``sh_out``.
     It participates only in the reduce, never in shared task scheduling.
+    ``arrival`` (slots): the rows are two sets, by launch parity; its value 2
+    also has the reduce take each token chunk as it lands in ``off_comb_inp``
+    instead of waiting for every peer's close.
+    ``route`` (slots): ``(renorm, has bias, has a row count)`` of the
+    in-kernel router (megakernel.router). ``ids`` and ``wts`` are then outputs and ``addr_route``
+    is its scratch, router.ROUTER_WORDS i32.
+    ``next_norm`` (slots, ``arrival`` 2): ``(epsilon, gemma, mxfp8)`` of the next
+    layer's residual add and RMSNorm, run by the reduce (megakernel.norm). ``out``
+    is then the normalized row, as E4M3 with its E8M0 in ``norm_scale`` for mxfp8.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
     reduce, before the shared outputs are added.
     A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
@@ -280,11 +297,17 @@ def make_megakernel(
         from .config import GEMM1_XCC_BY_MTILE, by_shape
 
         XM = int(
-            by_shape(GEMM1_XCC_BY_MTILE, H, I, npes)
+            not m31_wide
+            and by_shape(GEMM1_XCC_BY_MTILE, H, I, npes)
             and NT1 % NXCC == 0
             and not (b_placed1 or b_placed2)
         )
-        XQ = int(NT1 == 2 * NXCC or XM)
+        # On M3.1 full prefill, give a weight column to one XCC and
+        # process up to 16 consecutive M tiles before switching columns.
+        # The EP8 M3.1 shard has 24 columns per projection. The 4 XCCs
+        # on each IOD take 3 local W1 columns each, including with shared
+        # experts. Keep the normal group size and GEMM2 handoff here.
+        XQ = int(NT1 == 2 * NXCC or XM or m31_wide or (m31_prefill and EPR == 16))
         # IOD-placed W1 and W2: n-tiles come in runs of R alternating IOD
         # domains (an odd last run split in halves). Under XQ, each CTA then
         # takes the n-tiles of its own domain (protocol.gemm_queue).
@@ -305,9 +328,9 @@ def make_megakernel(
             LOC=LOC,
             R1=R1 or 1,
             R2=R2 or 1,
-            GMX=32,
+            GMX=16 if m31_wide else 32,
             GM1=32,
-            GM2=32,
+            GM2=16 if m31_wide else 32,
             FM=FM,
             FSH=FM.bit_length() - 1,
             SUB=SUB,
@@ -342,8 +365,25 @@ def make_megakernel(
         if len(shared_experts or ()) > 3
         else shared.shared_tile(H, SI)
     )
+    if arrival and (COMPACT or K != 4):
+        raise ValueError("arrival is for slots at top-4")
+    if route and (
+        COMPACT
+        or H != 6144
+        or E > router.EXPERTS
+        or K != 4
+        or ep4
+        or G < max(router.MAX_TOKENS, router.SPREAD)
+    ):
+        raise ValueError("the in-kernel router is MiniMax-M3.1's, on slots")
+    if next_norm and (int(arrival) != 2 or H != norm.HIDDEN):
+        raise ValueError("next_norm is the arrival reduce's, at 6144 columns")
     if external_add and SE:
         raise ValueError("external_add and shared_experts are mutually exclusive")
+    # A single M3.1 shared expert has the same number of gate/up and
+    # down columns. shared_set reserves a resident CTA per gate/up tile.
+    # Keep its matching down tile on the same CTA and skip both claim loops.
+    SH_PAIRED = bool(m31_decode and SE == 1 and SH_PLACE and SH_NCTA and H == 2 * SI)
     sh_kw = {"SE": SE, "RED_SHARED": SE + int(external_add)}
     if SE:
         SH_TM, SH_TN = SH_TILE[0], SH_TILE[1]
@@ -496,7 +536,7 @@ def make_megakernel(
     # The 24-expert batched plan fits in one wave. Its narrow W1 tile
     # uses peer close with two 512-wide chunks per reducing wave. Select
     # this collectively from the tile, never from local IOD placement.
-    SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24))
+    SLOT_DECODE = not COMPACT and (m31_decode or EP4 or (BATCH_RESERVE and EPR == 24))
     NARROW_24 = BATCH_RESERVE and EPR == 24 and NT1 == 18
     if SLOT_DECODE and MT_CAP >= 1 << 15:
         raise ValueError("slots register decoder needs signed 16-bit m-tile ends")
@@ -515,6 +555,9 @@ def make_megakernel(
     # EP16 retains the ordinary full-height GEMMs, single-chunk LDS decoder
     # and all-peer close. Its helper is the 25th packed endpoint.
     HALF = EP4 and STREAM and not IS_EP16
+    # Pack each 16-row by K32 slab once in GEMM1 so GEMM2 can read it
+    # directly. MiniMax keeps the full-height tasks and the ordinary queues.
+    PREPACK_A2 = HALF or m31_prefill
     EP8_OPT = int(os.environ.get("AITER_EP8_OPT", "2")) if IS_EP8 else 0
     SPLIT = (IS_EP4 or IS_EP16 or (IS_EP8 and EP8_OPT >= 1)) and STREAM and TM == 128
     SPLIT_EPLB = IS_EP4 or IS_EP16 or (IS_EP8 and EP8_OPT >= 2)
@@ -585,7 +628,11 @@ def make_megakernel(
     from .config import SLOTS_PREFETCH_MIN_TOK, by_shape
 
     PREF_MIN_TOK = by_shape(SLOTS_PREFETCH_MIN_TOK, H, I, npes)
-    pref_limit = (96 if NARROW_24 else 256) * 1024
+    pref_limit = (96 if NARROW_24 or m31_decode else 256) * 1024
+    if m31_decode:
+        # HBM is idle for the first 15 us or so, until the rows land. 160 KiB
+        # a CTA gave the same times as 96.
+        PREF_MIN_TOK = 0
     PREF_B = 0 if (COMPACT or b_placed1) else min(pref_limit, int(tile_n) * (H // 2))
     # Every CTA of the grid must be resident: a 4-wave CTA puts one wave on
     # each SIMD, so ctas_per_cu CTAs need that many waves per EU, which caps
@@ -629,6 +676,15 @@ def make_megakernel(
             ("e8o", EP8_OPT, 0),
             ("batch", int(BATCH_RESERVE), 0),
             ("n24", int(NARROW_24), 0),
+            ("m31p", int(m31_prefill), 0),
+            ("m31d", int(m31_decode), 0),
+            ("arr", int(arrival), 0),
+            (
+                "rt",
+                1 + sum(int(v) << i for i, v in enumerate(route)) if route else 0,
+                0,
+            ),
+            ("shpair", int(SH_PAIRED), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
@@ -643,11 +699,20 @@ def make_megakernel(
     )
     if RED_SCALE != 1.0:
         knob_sfx += f"_rs{RED_SCALE:g}".replace(".", "p")
+    if next_norm:
+        knob_sfx += f"_nn{int(next_norm[1])}{'q' * bool(next_norm[2])}e{float(next_norm[0]).hex()}"
+        knob_sfx += "_ipf" * INST_PREFETCH
+        knob_sfx = knob_sfx.replace(".", "p").replace("-", "m").replace("+", "")
 
+    # In M3.1 IOD decode a CTA runs only a few tiles. A long sleep after
+    # the last readiness check is then visible in the critical path.
+    short_poll = m31_decode and SLOC
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
         GROUP_RESERVE=GROUP_RESERVE,
         BATCH_RESERVE=BATCH_RESERVE,
+        M31_DECODE=m31_decode,
+        M31_PREFILL=m31_prefill,
         SLOT_DECODE=SLOT_DECODE,
         PHASE=PHASE,
         HALF=HALF,
@@ -662,6 +727,11 @@ def make_megakernel(
         PLAN_EPR=EPR + int(SPLIT),
         PEER_CLOSE=(2 if SPLIT else 1) if (EP4 and not IS_EP16) or NARROW_24 else 0,
         RED_GROUP=2 if COMPACT else (5 if NARROW_24 else 10),
+        PARITY_ROWS=bool(arrival),
+        ARRIVAL=int(arrival) == 2,
+        ROUTER=tuple(bool(v) for v in route),
+        SH_NCTA=SH_NCTA,
+        NORM=tuple(next_norm),
         CAP=CAP,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,
@@ -698,7 +768,8 @@ def make_megakernel(
         PLAN_SLOT=PLAN_SLOT,
         PLAN_TAG=PLAN_TAG,
         PLAN_W=PLAN_W,
-        POLL_SL=POLL_SLEEP,
+        POLL_SL=4 if short_poll else POLL_SLEEP,
+        GATE_SL=4 if short_poll else protocol.GATE_SLEEP,
         PREF_B=PREF_B,
         PREF_MIN_TOK=PREF_MIN_TOK,
         RED_CH=RED_CH,
@@ -763,6 +834,13 @@ def make_megakernel(
         arg_sh_a2: fx.Pointer,
         arg_sh_a2s: fx.Pointer,
         arg_sh_out: fx.Pointer,
+        addr_router_w: fx.Int64,
+        addr_router_b: fx.Int64,
+        addr_router_n: fx.Int64,
+        addr_norm_w: fx.Int64,
+        addr_res_in: fx.Int64,
+        addr_res_out: fx.Int64,
+        addr_norm_s: fx.Int64,
         stream: fx.Stream,
     ):
         lds_holder = [None]
@@ -824,7 +902,7 @@ def make_megakernel(
                 c_cache_modifier=SCOPE_DEV,
                 **_placed_kw(b_placed1, loc_group1),
                 ep4_phase=2 if PHASE and SPLIT else int(PHASE),
-                out_preshuffled=int(HALF),
+                out_preshuffled=int(PREPACK_A2),
                 **dict(common, tdm_b_th=TH1, mma_m_groups=mv1),
             )
             second = build_gemm_a8w4_tdm_task(
@@ -862,7 +940,7 @@ def make_megakernel(
                     lds_soa_load_interleave=int(lds_interleave2),
                     tdm_b_th=TH2,
                     mma_m_groups=mv2,
-                    a_preshuffled=int(HALF),
+                    a_preshuffled=int(PREPACK_A2),
                 ),
             )
             return first, second
@@ -984,6 +1062,13 @@ def make_megakernel(
             arg_sh_a2: fx.Pointer,
             arg_sh_a2s: fx.Pointer,
             arg_sh_out: fx.Pointer,
+            addr_router_w: fx.Int64,
+            addr_router_b: fx.Int64,
+            addr_router_n: fx.Int64,
+            addr_norm_w: fx.Int64,
+            addr_res_in: fx.Int64,
+            addr_res_out: fx.Int64,
+            addr_norm_s: fx.Int64,
         ):
             tid = fx.Int32(fx.thread_idx.x)
             lane = tid & fx.Int32(WAVE - 1)
@@ -1061,6 +1146,8 @@ def make_megakernel(
                 i32_tok=i32_tok,
                 i32_rows=i32_rows,
                 addr_route=addr_route,
+                addr_router=(addr_router_w, addr_router_b, addr_router_n),
+                addr_norm=(addr_norm_w, addr_res_in, addr_res_out, addr_norm_s),
                 f32_swiglu_limit=f32_swiglu_limit,
                 f32_situ_beta=f32_situ_beta,
                 f32_situ_linear_beta=f32_situ_linear_beta,
@@ -1117,6 +1204,8 @@ def make_megakernel(
             if const_expr(COMPACT):
                 n_mine = dispatch_compact.produce(kc, n_mine, n_routes)
             else:
+                if const_expr(bool(route)):
+                    router.partials(kc)
                 if const_expr(GROUP_RESERVE):
                     dispatch_slots.reserve_grouped(kc, n_routes)
                 elif const_expr(BATCH_RESERVE):
@@ -1133,14 +1222,19 @@ def make_megakernel(
                 dispatch_slots.signal_reserved(kc, n_mine, n_routes)
             if const_expr(not STREAM):
                 protocol.publish_produced(kc, n_mine, n_routes)
+                if const_expr(bool(route)):
+                    router.rearm(kc)
             if const_expr(SE):
-                sh_work = kc.sh_work
+                sh_work, sh_pair = kc.sh_work, kc.sh_pair
                 planned = fx.Int32(0)
                 if const_expr(SH_NCTA):
                     # The shared CTA set runs them first, beside the GEMM
                     # items of the others.
                     if bid >= fx.Int32(G - SH_NCTA):
-                        sh_work(False)
+                        if const_expr(SH_PAIRED):
+                            sh_pair()
+                        else:
+                            sh_work(False)
                         planned = fx.Int32(1)
                 else:
                     # Every CTA but 0 (it lays the plan out) while the plan
@@ -1157,10 +1251,13 @@ def make_megakernel(
                 dispatch_compact.copy_shard(kc)
             n2_done, total_units = protocol.gemm_queue(kc, n_mt)
             protocol.close(kc, n2_done, total_units)
-            if const_expr(SE):
+            if const_expr(SE and not SH_PAIRED):
                 # The shared items left once this CTA's GEMM units closed.
                 sh_work(False)
-            protocol.reduce(kc)
+            if const_expr(bool(next_norm)):
+                norm.reduce_norm(kc)
+            else:
+                protocol.reduce(kc)
 
         kernel(
             arg_a2,
@@ -1195,6 +1292,13 @@ def make_megakernel(
             arg_sh_a2,
             arg_sh_a2s,
             arg_sh_out,
+            addr_router_w,
+            addr_router_b,
+            addr_router_n,
+            addr_norm_w,
+            addr_res_in,
+            addr_res_out,
+            addr_norm_s,
             value_attrs={"rocdl.waves_per_eu": str(WPE)} if WPE else {},
         ).launch(grid=(G, 1, 1), block=(block, 1, 1), stream=stream)
 

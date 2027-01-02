@@ -21,7 +21,8 @@ Covered, on the fp4 and fp8 dispatch wires (a4w4 and a8w4) plus a bf16 wire:
   * the deprecated keyword constructor builds what from_recipe builds, and
     required_vmm_bytes covers exactly what the arena allocates;
   * a caller's a1_scale on a quantizing dispatch wire is refused;
-  * on the compact dispatch, m_tile() is the tile the step actually used.
+  * on the compact dispatch, m_tile() is the tile the step actually used;
+  * M3.1 decode routing inside its launch gives the bits of the two launches.
 """
 
 from __future__ import annotations
@@ -580,6 +581,523 @@ def _check_vmm_bound(ctx):
         check.settle()
 
 
+def _check_m31_variants(ctx):
+    """Check collective receive bounds without allocating full M3.1 weights."""
+    from unittest.mock import patch
+
+    from aiter import ActivationType
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import shared as sh
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import (
+        MegaMoEConfig,
+        MegaMoEGeometry,
+        MegaMoERecipe,
+    )
+
+    check = _Checks("M3.1 receive bounds")
+    recipe = MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+    )
+
+    def config(world, limit, experts=128):
+        geo = MegaMoEGeometry(ctx.rank % world, world, 6144, 3072, experts, 4, limit)
+        return MegaMoEConfig(recipe, geo)
+
+    with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="0"):
+        for world in (2, 4):
+            for limit in (8191, 8192, 16384, 16385):
+                cfg = config(world, limit)
+                variants = mk.compact_variants(cfg)
+                lo = mk.slots_recv_cap(cfg)
+                for start, end, _, _ in variants:
+                    check(start == lo < end, f"discontinuous EP{world} interval {lo}")
+                    lo = end
+                end = world * limit if limit <= 16384 else world * 8192 - 1
+                check(lo == end, f"EP{world} limit {limit}: {lo} != {end}")
+                if limit == 16384:
+                    _, hi, tile, ctas = variants[-1]
+                    check(tile.get("m31_prefill"), f"EP{world} missed large tile")
+                    check(mk.stream_reason(cfg, tile, ctas) is None, "STREAM")
+                    check(tile.get("m31_wide"), f"EP{world} missing XCC schedule")
+                    check(tile["g2_early"] == 4, f"EP{world} early GEMM2")
+                    check(
+                        not variants[0][2].get("m31_wide"),
+                        "small steps keep the original queue",
+                    )
+                    rows = mk.compact_caps(cfg, hi, tile["tile_m"])
+                    check(rows >= 4 * hi, f"EP{world} all routes to one rank")
+            other = config(world, 16384, experts=256)
+            check(mk.compact_variants(other)[-1][1] < world * 8192, "other recipe")
+            check(
+                not any(t.get("m31_decode") for _, _, t in mk.slots_variants(other)),
+                "wrong decode geometry",
+            )
+        variants = mk.slots_variants(config(8, 16384))
+        check(len(variants) == 4, "EP8 decode interval count")
+        for n, m in ((44, 16), (45, 32), (48, 32), (92, 32), (93, 64), (120, 64)):
+            (t,) = [t for lo, hi, t in variants if lo < n * 8 <= hi]
+            check(t["tile_m"] == m and t.get("m31_decode"), f"EP8 at {n}")
+            check((t["tile_n2"], t["tile_k2"]) == (256, 256), "EP8 GEMM2")
+            check(t["tile_k"] == (512 if m < 64 else 256), f"EP8 GEMM1 at {n}")
+            check(t.get("arrival"), f"EP8 reduce on arrival at {n}")
+        check(not variants[-1][2].get("m31_decode"), "EP8 above 120")
+        variants = mk.slots_variants(config(16, 16384))
+        for n, m in ((8, 16), (10, 16), (11, 32), (24, 32), (46, 32), (47, 64)):
+            (t,) = [t for lo, hi, t in variants if lo < n * 16 <= hi]
+            check(t["tile_m"] == m, f"EP16 at {n}")
+            narrow = (t["tile_k"], t["tile_n2"]) == (512, 256)
+            check(narrow == (m < 64), f"EP16 GEMM tiles at {n}")
+            check(t.get("arrival"), f"EP16 reduce on arrival at {n}")
+        # Each kernel's rows, one set per launch parity, follow the last's.
+        for world in (8, 16):
+            cfg = config(world, 16384)
+            end = 0
+            for (cap, first), (_, hi, t) in zip(
+                mk.slots_arrival_layout(cfg), mk.slots_variants(cfg)
+            ):
+                check(cap >= hi and cap % t["tile_m"] == 0, f"EP{world} slots to {hi}")
+                check(first == end, f"EP{world} first row to {hi}")
+                end = first + 2 * (128 // world) * cap
+            regions = mk.slots_regions(cfg)
+            check(regions["slots_rowmap"] == end * 8, f"EP{world} slots region")
+            check(
+                regions["slots_comb"]
+                == mk.slots_recv_cap(cfg) * 4 * cfg.combine_slot_stride_for(0),
+                f"EP{world} combine region",
+            )
+        with patch(
+            "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+            return_value="placed",
+        ):
+            check(
+                mk.slots_arrival_layout(config(8, 16384)) is not None
+                and "slots_comb" in mk.slots_regions(config(8, 16384)),
+                "EP8 with placed weights reduces on arrival",
+            )
+            check(
+                mk.slots_arrival_layout(config(16, 16384)) is None,
+                "EP16 with placed weights keeps the gated reduce",
+            )
+        variants = mk.slots_variants(config(16, 16384, experts=256))
+        check(
+            all(t["tile_k"] == 256 for _, _, t in variants)
+            and variants[0][1] == 13 * 256 // 4,
+            "EP16 tiles need the M3.1 recipe",
+        )
+        # A receive bound of 8 * 120 can be concentrated on one rank.
+        # The direct shared schedule must cover both projections, even
+        # when the local tile changes at 64 or 256 tokens.
+        for tokens in (1, 32, 33, 64, 65, 92, 93, 120, 128, 129, 256, 257, 480, 960):
+            tile = sh.shared_tile(6144, 3072, tokens, 16, m31_decode=True)
+            ctas, direct = sh.shared_set(
+                6144, 3072, 8, tokens, 1, tile, m31_decode=True
+            )
+            items = -(-tokens // tile[0]) * (6144 // tile[1])
+            if tokens <= 128:
+                check(tile[0] >= tokens, "shared weights should be read once")
+                want = 96 if tokens <= 64 else 48 if tokens <= 92 else 24
+                check(ctas == want, "shared CTA count")
+            if direct:
+                check(ctas >= items, f"missing shared tiles at {tokens}")
+                check(ctas % sh.NXCC == 0, "partial shared CTA group")
+            else:
+                check(items > sh.SH_CTAS, f"unnecessary claims at {tokens}")
+        check(
+            not sh.shared_set(6144, 3072, 8, 64, 2, tile, m31_decode=True)[1],
+            "paired schedule needs exactly one shared expert",
+        )
+    with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="1"):
+        check(
+            all(t["tile_k"] == 256 for _, _, t in mk.slots_variants(config(16, 16384))),
+            "placed EP16 weights need their own W1 layout",
+        )
+        for world in (2, 4):
+            cfg = config(world, 16384)
+            variants = mk.compact_variants(cfg)
+            check(mk.compact_reason(cfg) is None, f"EP{world} IOD reader")
+            check(variants[-1][1] == 16384 * world, f"EP{world} IOD receive cap")
+            for _, _, tile, _ in variants:
+                check(mk._reads_placed(tile, cfg), f"EP{world} incompatible tile")
+        cfg = config(8, 16384)
+        variants = mk.slots_variants(cfg)
+        check(len(variants) == 3, "placed EP8 intervals")
+        prev = -1
+        for (lo, hi, t), (stop, m) in zip(variants, ((44, 16), (108, 32), (128, 64))):
+            check((lo, hi) == (prev, stop * 8), f"IOD EP8 interval at {stop}")
+            prev = hi
+            check(t.get("m31_decode") and t["tile_m"] == m, f"IOD EP8 at {stop}")
+            check((t["tile_n2"], t["tile_k2"]) == (256, 256), "IOD W2 reader")
+            check(mk._reads_placed(t, cfg), "IOD M3.1 tile incompatible")
+        check(prev == mk.slots_recv_cap(cfg), "IOD EP8 slots cap")
+        for tokens in (64, 65, 92, 93, 99, 108, 109, 120, 128):
+            tile = sh.shared_tile(6144, 3072, tokens, 16, m31_decode=True, m31_iod=True)
+            ctas, direct = sh.shared_set(
+                6144, 3072, 8, tokens, 1, tile, m31_decode=True
+            )
+            check(direct and tile[0] >= tokens, f"IOD shared coverage at {tokens}")
+            want = 96 if tokens <= 64 else 48 if tokens <= 108 else 24
+            check(ctas == want, f"IOD CTAs at {tokens}")
+            check(ctas * tile[1] == 6144, f"IOD shared columns at {tokens}")
+        check(not mk.compact_variants(config(8, 128)), "decode-only compact allocation")
+        for limit in (129, 256, 8191, 8192, 16384):
+            cfg = config(8, limit)
+            check(mk.compact_reason(cfg) is None, "IOD EP8 compact rejected")
+            ((lo, hi, tile, ctas),) = mk.compact_variants(cfg)
+            check((lo, hi) == (8 * 128, cfg.max_recv), "gap above IOD EP8 slots")
+            check(mk.stream_reason(cfg, tile, ctas) is None, "IOD EP8 STREAM")
+            check(mk._reads_placed(tile, cfg), "incompatible IOD EP8 compact tile")
+            check(tile.get("m31_prefill"), "IOD EP8 scale capacity")
+            check(not tile.get("m31_wide") and not tile["g2_early"], "EP2/4 tuning")
+            rows = mk.compact_caps(cfg, hi, tile["tile_m"])
+            check(rows >= hi * 4, "IOD EP8 all routes to one rank")
+            check(rows * mk.wire_row(cfg) < 1 << 31, "IOD EP8 wire offsets")
+        check(
+            mk.compact_reason(config(8, 16385)) is not None,
+            "unexpected extension past 16K",
+        )
+        for limit in (1, 44, 45, 92, 93, 99, 108, 109, 120, 121, 127, 128):
+            cfg = config(8, limit)
+            steps = mk.slots_variants(cfg)
+            check(steps[-1][1] == limit * 8, f"IOD EP8 cap {limit}")
+            check(steps[-1][2].get("m31_decode"), f"IOD decode at cap {limit}")
+            if limit > 44:
+                expected = 32 if limit <= 108 else 64
+                check(steps[-1][2]["tile_m"] == expected, f"IOD tile at cap {limit}")
+            check(
+                all(mk._reads_placed(t, cfg) for _, _, t in steps),
+                f"IOD EP8 reader at cap {limit}",
+            )
+    for mode in ("2", "3"):
+        with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC=mode):
+            cfg = config(8, 16384)
+            check(not mk._m31_decode(cfg), f"unexpected decode mode {mode}")
+            check(
+                mk.slots_variants(cfg)
+                == [(-1, mk.slots_recv_cap(cfg), mk.slots_tile(cfg))],
+                f"unchanged IOD mode {mode}",
+            )
+    check.settle()
+
+
+def _check_m31_workspace(ctx):
+    """Exercise the slots allocations without a peer arena or model weights."""
+    from unittest.mock import Mock, patch
+
+    from aiter import ActivationType
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import get_wmma_m_rep
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import (
+        CompactMegaSet,
+        SlotsMegaSet,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import (
+        MegaMoEConfig,
+        MegaMoEGeometry,
+        MegaMoERecipe,
+    )
+
+    check = _Checks("M3.1 slots workspace")
+    recipe = MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+    )
+    geo = MegaMoEGeometry(ctx.rank % 8, 8, 6144, 3072, 128, 4, 128)
+    cfg = MegaMoEConfig(recipe, geo)
+    with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="1"):
+        slots = SlotsMegaSet(cfg, Mock(), ctx.device)
+        other = SlotsMegaSet(cfg, Mock(), ctx.device)
+        variants = slots.variants
+        for name in ("a2", "a2_scale"):
+            ptrs = {getattr(v, name).data_ptr() for v in variants}
+            check(len(ptrs) == 1, f"duplicate {name}")
+            check(getattr(other, name).data_ptr() not in ptrs, f"cross-instance {name}")
+        check(len(variants) == 3, "IOD decode workspace variants")
+        check(len({v.ctl.data_ptr() for v in variants}) == 3, "shared local controls")
+        check(len({v.regions[2] for v in variants}) == 3, "shared peer controls")
+        for v in variants:
+            t = v.tile
+            rep = get_wmma_m_rep(t["tile_m"], t["tile_n2"], 1, 4, "gemm2")
+            check(v.a2.shape == (v.rows, 1536), "wrong FP4 capacity")
+            check(v.a2_scale.shape == (v.rows // rep, 96 * rep), "wrong scale view")
+        geo = MegaMoEGeometry(ctx.rank % 8, 8, 6144, 3072, 128, 4, 256)
+        compact = CompactMegaSet(MegaMoEConfig(recipe, geo), Mock(), ctx.device)
+        mk = compact.for_bound(None)
+        check(compact.for_bound(8 * 128) is None, "unexpected compact decode")
+        check(compact.for_bound(8 * 128 + 1) is mk, "compact lower bound")
+        check(mk.a2 is mk.a2_scale is mk.route is None, "eager compact buffers")
+        mk._ensure_stream_workspace()
+        check(mk.a2.shape == (mk.rows, 1536), "compact FP4 capacity")
+        check(mk.a2_scale.numel() == mk.rows * 96, "compact scale capacity")
+        check(mk.route.numel() == mk._route_words, "compact route capacity")
+        scratch = mk.a2, mk.a2_scale, mk.route
+        mk._ensure_stream_workspace()
+        check(
+            all(a is b for a, b in zip(scratch, (mk.a2, mk.a2_scale, mk.route))),
+            "changed compact buffers",
+        )
+    check.settle()
+
+
+def _check_m31_router(ctx):
+    """M3.1 decode that routes inside its launch against the same step behind
+    flydsl_moe_router_topk: the output, the weights and the ids, bit for bit."""
+    from unittest.mock import patch
+
+    from aiter import ActivationType
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+        MegaMoEGeometry,
+        MegaMoEGfx1250,
+        MegaMoERecipe,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+    from aiter.ops.flydsl.moe_front_gfx1250 import (
+        flydsl_moe_router_topk,
+        router_split_k,
+    )
+
+    if ctx.world not in (4, 8):
+        return
+    # EP8's 16 experts a rank, on four ranks too: the router's outputs past
+    # the simulated experts never win.
+    hidden, inter, per, topk = 6144, 3072, 16, 4
+    experts = per * ctx.world
+    check = _Checks("M3.1 in-kernel router")
+    recipe = MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+    )
+    geo = MegaMoEGeometry(ctx.rank, ctx.world, hidden, inter, experts, topk, 128)
+    gen = torch.Generator(device=ctx.device).manual_seed(900 + ctx.rank)
+
+    def bf16(shape, scale, g=gen):
+        x = torch.randn(shape, generator=g, device=ctx.device)
+        return (x * scale).to(torch.bfloat16)
+
+    q1, s1, q2, s2 = ctx.B.raw_quant_weights(
+        bf16((per, 2 * inter, hidden), 0.05), bf16((per, hidden, inter), 0.05)
+    )
+    spec = ctx.B.resolve_spec("a4w4_mxfp4", "swiglu", 4.0, 25.0)
+    w1, w2, w1s, w2s = ctx.B.shuffle_group(
+        q1, s1, q2, s2, spec, per, allow_relayout=False
+    )
+    shared = torch.Generator(device=ctx.device).manual_seed(7)
+    weight = bf16((128, hidden), hidden**-0.5, shared)
+    bias = torch.randn(128, generator=shared, device=ctx.device) * 0.1
+    bias[experts:] = float("-inf")
+    decode = {
+        (hidden, inter, ctx.world): mk.by_shape(mk.SLOTS_TILE_STEPS, hidden, inter, 8)
+    }
+    with (
+        patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="0"),
+        patch.dict(mk.SLOTS_TILE_STEPS, decode),
+        patch.object(mk, "_m31_decode", lambda config: True),
+        patch.object(host, "ROUTER_EXPERTS", experts),
+    ):
+        mega = MegaMoEGfx1250.from_recipe(recipe, geo, communicator=ctx.comm)
+        try:
+            # A partial tile after a full one, and a rank without tokens: the
+            # sums a launch leaves behind must not reach the next one.
+            for step, tokens in enumerate((16, 24, 40, 9, 80, 96, 33, 16)):
+                bound = tokens * ctx.world
+                kernel = mega._ep.megakernel_for(bound)
+                # Past 80 tokens per rank the caller's router runs first.
+                check(
+                    kernel.serves_router(tokens, bound) == (tokens <= 80),
+                    f"{tokens} tokens: wrong router",
+                )
+                n = tokens
+                if step == ctx.rank + 1:
+                    n = step % 2  # an idle rank: no rows, or one
+                # The last rows are padding in every other step.
+                count = None
+                if step % 2:
+                    count = torch.tensor(
+                        [n - 3 if n > 3 else n], dtype=torch.int32, device=ctx.device
+                    )
+                for turn in range(3):
+                    x = bf16((n, hidden), 1.0)
+                    if n and turn == 2:
+                        x[n - 1, 5] = float("nan")
+                    want_w = torch.zeros((n, topk), device=ctx.device)
+                    want_i = torch.zeros(
+                        (n, topk), dtype=torch.int32, device=ctx.device
+                    )
+                    if n:
+                        flydsl_moe_router_topk(
+                            x,
+                            weight,
+                            bias,
+                            topk,
+                            router_split_k(max(n, 8), 128, hidden, x.dtype, x.dtype),
+                            num_valid_rows=count,
+                            topk_weights=want_w,
+                            topk_ids=want_i,
+                        )
+                    kw = {
+                        "w1": w1,
+                        "w2": w2,
+                        "w1_scale": w1s,
+                        "w2_scale": w2s,
+                        "recv_token_bound": bound,
+                        "routed_scale": 2.0,
+                    }
+                    want = mega(x, want_w, want_i, **kw).clone()
+                    got_w, got_i = torch.empty_like(want_w), torch.empty_like(want_i)
+                    got = mega(
+                        x, got_w, got_i, router=(weight, bias, True, count), **kw
+                    )
+                    for name, a, b in (
+                        ("ids", got_i, want_i),
+                        ("weights", got_w.view(torch.int32), want_w.view(torch.int32)),
+                        ("output", got.view(torch.int16), want.view(torch.int16)),
+                    ):
+                        check(torch.equal(a, b), f"{name} at {tokens}, turn {turn}")
+            check.settle()
+        finally:
+            torch.cuda.synchronize()
+            ctx.comm.barrier()
+            mega.close()
+            ctx.comm.barrier()
+
+
+def _check_m31_next_norm(ctx):
+    """M3.1 decode with the next layer's RMSNorm in its reduce against the same
+    step before rmsnorm2d_fwd_with_add (and the MXFP8 quantization): the rows and
+    the residual, bit for bit."""
+    from unittest.mock import patch
+
+    from aiter import ActivationType
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+        MegaMoEGeometry,
+        MegaMoEGfx1250,
+        MegaMoERecipe,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+    from aiter.ops.quant import dynamic_per_group_scaled_quant
+    from aiter.ops.rmsnorm import rmsnorm2d_fwd_with_add
+
+    if ctx.world not in (4, 8):
+        return
+    hidden, inter, per, topk = 6144, 3072, 16, 4
+    experts = per * ctx.world
+    check = _Checks("M3.1 in-kernel norm")
+    recipe = MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+    )
+    geo = MegaMoEGeometry(ctx.rank, ctx.world, hidden, inter, experts, topk, 128)
+    gen = torch.Generator(device=ctx.device).manual_seed(900 + ctx.rank)
+
+    def bf16(shape, scale, g=gen):
+        x = torch.randn(shape, generator=g, device=ctx.device)
+        return (x * scale).to(torch.bfloat16)
+
+    q1, s1, q2, s2 = ctx.B.raw_quant_weights(
+        bf16((per, 2 * inter, hidden), 0.05), bf16((per, hidden, inter), 0.05)
+    )
+    spec = ctx.B.resolve_spec("a4w4_mxfp4", "swiglu", 4.0, 25.0)
+    w1, w2, w1s, w2s = ctx.B.shuffle_group(
+        q1, s1, q2, s2, spec, per, allow_relayout=False
+    )
+    norm_w = bf16((hidden,), 0.3)
+    decode = {
+        (hidden, inter, ctx.world): mk.by_shape(mk.SLOTS_TILE_STEPS, hidden, inter, 8)
+    }
+    with (
+        patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="0"),
+        patch.dict(mk.SLOTS_TILE_STEPS, decode),
+        patch.object(mk, "_m31_decode", lambda config: True),
+    ):
+        mega = MegaMoEGfx1250.from_recipe(recipe, geo, communicator=ctx.comm)
+        try:
+            # A partial tile after a full one, and a rank without tokens: the
+            # sums a launch leaves behind must not reach the next one.
+            for step, tokens in enumerate((16, 24, 40, 9, 80, 96, 33, 16)):
+                bound = tokens * ctx.world
+                kernel = mega._ep.megakernel_for(bound)
+                check(kernel.serves_norm(False, tokens), f"{tokens} tokens: not served")
+                n = 0 if step == ctx.rank + 1 else tokens
+                for turn in range(3):
+                    x, res = bf16((n, hidden), 1.0), bf16((n, hidden), 2.0)
+                    if n:
+                        res[n // 2] = float("inf")  # a row that norms to zero and NaN
+                    res0 = res.clone()
+                    ids = torch.rand((n, experts), generator=gen, device=ctx.device)
+                    ids = ids.argsort(-1)[:, :topk].int()
+                    weights = torch.rand((n, topk), generator=gen, device=ctx.device)
+                    kw = {
+                        "w1": w1,
+                        "w2": w2,
+                        "w1_scale": w1s,
+                        "w2_scale": w2s,
+                        "recv_token_bound": bound,
+                        "routed_scale": 2.0,
+                    }
+                    out = mega(x, weights, ids, **kw).clone()
+                    gemma = turn != 2
+                    want, want_r = torch.empty_like(out), torch.empty_like(res)
+                    if n:
+                        rmsnorm2d_fwd_with_add(
+                            want, out, res, want_r, norm_w, 1e-6, gemma_norm=gemma
+                        )
+                    got = mega(
+                        x,
+                        weights,
+                        ids,
+                        next_norm=(norm_w, 1e-6, gemma),
+                        residual=res,
+                        **kw,
+                    )
+                    res_out = torch.empty_like(res0)
+                    values, scales = mega(
+                        x,
+                        weights,
+                        ids,
+                        next_norm=(norm_w, 1e-6, gemma, True),
+                        residual=(res0, res_out),
+                        **kw,
+                    )
+                    want_v, want_s = torch.empty_like(values), torch.empty_like(scales)
+                    if n:
+                        dynamic_per_group_scaled_quant(
+                            want_v, want, want_s, 32, shuffle_scale=False
+                        )
+                    for name, a, b in (
+                        ("rows", got, want),
+                        ("residual", res, want_r),
+                        ("MXFP8 values", values, want_v),
+                        ("MXFP8 scales", scales, want_s),
+                        ("MXFP8 residual", res_out, want_r),
+                    ):
+                        check(
+                            torch.equal(a.view(torch.uint8), b.view(torch.uint8)),
+                            f"{name} at {tokens}, turn {turn}",
+                        )
+            check.settle()
+        finally:
+            torch.cuda.synchronize()
+            ctx.comm.barrier()
+            mega.close()
+            ctx.comm.barrier()
+
+
 CHECKS = (
     _check_pairings,
     _check_rejected_before_alloc,
@@ -591,6 +1109,10 @@ CHECKS = (
     _check_a1_scale_refused,
     _check_m_tile,
     _check_vmm_bound,
+    _check_m31_variants,
+    _check_m31_workspace,
+    _check_m31_router,
+    _check_m31_next_norm,
 )
 
 

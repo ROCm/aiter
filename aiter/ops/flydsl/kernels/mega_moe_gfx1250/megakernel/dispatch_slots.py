@@ -37,6 +37,7 @@ from ..s1f_stage1 import (
     _rawbar,
     _uniform,
 )
+from . import router
 from .protocol import (
     AMAX_FLOOR,
     CTL_ERR,
@@ -331,30 +332,7 @@ def produce(kc, n_mine):
                 )
         return raws
 
-    for r in range(wave_gid, n_routes, G * 4):
-        n_mine = n_mine + fx.Int32(1)
-        t = r // fx.Int32(K)
-        if const_expr(kc.PEER_CLOSE):
-            raws = load_token(t)
-        gid = fx.Int32(
-            buffer_load(rsrc_ids, r, vec_width=1, dtype=T.i32, is_scalar=True)
-        )
-        w_bits = route_weight_bits(
-            buffer_load(rsrc_wts, r, vec_width=1, dtype=T.i32, is_scalar=True)
-        )
-        valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
-        gid_s = fx.Int32(valid.select(gid, fx.Int32(0)))
-        dst = gid_s // fx.Int32(EPR)
-        le = gid_s - dst * fx.Int32(EPR)
-        live0 = valid & (lane == fx.Int32(0))
-        if const_expr(not kc.PEER_CLOSE):
-            raws = load_token(t)
-        if const_expr(kc.BATCH_RESERVE):
-            off_l = fx.Int32(0)
-            if n_routes > fx.Int32(G * GATE_STRIDE):
-                off_l = _reserve_one(kc, dst, le, live0)
-        elif const_expr(not kc.GROUP_RESERVE):
-            off_l = _reserve_one(kc, dst, le, live0)
+    def quant(raws):
         # Lane l owns 32-column groups l + 32 * jj: 64 B of bf16 in,
         # 16 B of fp4 and one e8m0 byte out (compact_plan._wire_quant).
         packed = []
@@ -395,6 +373,41 @@ def produce(kc, n_mine):
                     fx.Int32(ds_bpermute(T.i32, src, scales[jj])) << fx.Int32(8 * b)
                 )
             sc_dw.append(w_)
+        return packed_v, sc_dw
+
+    for r in range(wave_gid, n_routes, G * 4):
+        n_mine = n_mine + fx.Int32(1)
+        t = r // fx.Int32(K)
+        if const_expr(kc.ROUTER):
+            raws = load_token(t)
+            packed_v, sc_dw = quant(raws)
+        if const_expr(kc.PEER_CLOSE):
+            raws = load_token(t)
+        if const_expr(kc.ROUTER):
+            gid, routed_w = router.select(kc)
+            w_bits = route_weight_bits(routed_w.bitcast(fx.Int32))
+        else:
+            gid = fx.Int32(
+                buffer_load(rsrc_ids, r, vec_width=1, dtype=T.i32, is_scalar=True)
+            )
+            w_bits = route_weight_bits(
+                buffer_load(rsrc_wts, r, vec_width=1, dtype=T.i32, is_scalar=True)
+            )
+        valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
+        gid_s = fx.Int32(valid.select(gid, fx.Int32(0)))
+        dst = gid_s // fx.Int32(EPR)
+        le = gid_s - dst * fx.Int32(EPR)
+        live0 = valid & (lane == fx.Int32(0))
+        if const_expr(not kc.PEER_CLOSE and not kc.ROUTER):
+            raws = load_token(t)
+        if const_expr(kc.BATCH_RESERVE):
+            off_l = fx.Int32(0)
+            if n_routes > fx.Int32(G * GATE_STRIDE):
+                off_l = _reserve_one(kc, dst, le, live0)
+        elif const_expr(not kc.GROUP_RESERVE):
+            off_l = _reserve_one(kc, dst, le, live0)
+        if const_expr(not kc.ROUTER):
+            packed_v, sc_dw = quant(raws)
         if const_expr(kc.GROUP_RESERVE):
             wait_gate = kc.wait_gate
             wait_gate(kc.GATE_S, GATE_STRIDE, 1)
@@ -405,8 +418,14 @@ def produce(kc, n_mine):
         if const_expr(kc.BATCH_RESERVE):  # noqa: SIM102 - preserve DSL staging
             if n_routes <= fx.Int32(G * GATE_STRIDE):
                 off = batch_offset(kc, r)
+        if const_expr(kc.ROUTER):
+            # The ids retire before any row leaves, hence before a reduce that
+            # follows the plan reads them. The slot atomic's round trip covers it.
+            rocdl.s_wait_storecnt(0)
         if valid & (off < fx.Int32(CAP)):
             row = le * fx.Int32(CAP) + off
+            if const_expr(kc.PARITY_ROWS):
+                row = row + kc.par * fx.Int32(EPR * CAP)
             # Sized resources: a masked buffer store sends its idle
             # lanes to offset 0x7FFFFFFF, which must be OOB.
             rsrc_row = create_buffer_resource_from_addr(

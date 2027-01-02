@@ -181,6 +181,8 @@ from aiter.ops.flydsl import mega_iod_locality
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import read_megakernel
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
+    moe_shuffle_scale,
+    moe_shuffle_weight,
     moe_shuffle_weight_iod,
     moe_shuffle_weight_scale,
     shuffle_weight,
@@ -455,21 +457,41 @@ def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts, allow_relayout=True
     """
     # The megakernels do not read the grouped IOD placement; AITER_MOE_LOC
     # places the weights in their layout below.
-    relayout = allow_relayout and not (read_megakernel() or mega_iod_locality.mode())
-    w1_a, w1_ss = moe_shuffle_weight_scale(
-        w1_qt.view(torch.uint8),
-        w1_s.contiguous(),
-        n_experts,
-        is_guinterleave=True,
-        gate_up=True,
-        allow_relayout=relayout,
+    mega = read_megakernel()
+    loc = mega_iod_locality.mode() if allow_relayout else 0
+    relayout = allow_relayout and not (mega or loc)
+    # With independent M3.1 weights the allocator can return an unaligned
+    # W2 scale for just a few layers. The in-place IOD probe then skips
+    # those layers. Allocate both shuffled planes in probeable storage.
+    aligned = (
+        mega
+        and loc == 1
+        and spec["key"] == "a4w4_mxfp4"
+        and spec["activation"] == ActivationType.Swiglu
+        and n_experts in (16, 32, 64)
+        and w1_qt.shape == (n_experts, 6144, 3072)
+        and w2_qt.shape == (n_experts, 6144, 1536)
     )
-    w2_a, w2_ss = moe_shuffle_weight_scale(
-        w2_qt.view(torch.uint8),
-        w2_s.contiguous(),
-        n_experts,
-        allow_relayout=relayout,
-    )
+
+    def pack(weight, scale, gate_up):
+        weight = weight.view(torch.uint8)
+        scale = scale.contiguous()
+        args = {
+            "experts_cnt": n_experts,
+            "is_guinterleave": gate_up,
+            "gate_up": gate_up,
+        }
+        if aligned:
+            from aiter.ops.flydsl.iod_loc1 import aligned_empty
+
+            return (
+                moe_shuffle_weight(weight, alloc=aligned_empty, **args),
+                moe_shuffle_scale(scale, alloc=aligned_empty, **args),
+            )
+        return moe_shuffle_weight_scale(weight, scale, allow_relayout=relayout, **args)
+
+    w1_a, w1_ss = pack(w1_qt, w1_s, True)
+    w2_a, w2_ss = pack(w2_qt, w2_s, False)
     if allow_relayout:
         moe_shuffle_weight_iod(w1_a, w1_ss, n_experts, gate_up=True)
         moe_shuffle_weight_iod(w2_a, w2_ss, n_experts)

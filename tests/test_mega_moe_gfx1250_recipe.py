@@ -1576,3 +1576,122 @@ def test_s1f_uses_bound_ep_group_only(monkeypatch):
     cfg.geometry.world_size = 1
     assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
     assert calls == [(1, group)]
+
+
+def test_router_arguments(monkeypatch):
+    from aiter.ops.flydsl import moe_front_gfx1250 as front
+
+    monkeypatch.setattr(
+        front, "router_split_k", lambda m, *_: 8 if 8 <= m <= 128 else None
+    )
+    check = MM.MegaMoEGfx1250._check_router
+    mega = types.SimpleNamespace(topk=4, _router_split=MM.MegaMoEGfx1250._router_split)
+    x = torch.zeros(24, 6144, dtype=torch.bfloat16)
+    weight = torch.zeros(128, 6144, dtype=torch.bfloat16)
+    bias = torch.zeros(128)
+
+    router, weights, ids = check(mega, x, (weight, bias), None, None)
+    assert router[0] is weight and router[1] is bias and router[2:] == (True, None)
+    assert (weights.shape, weights.dtype) == ((24, 4), torch.float32)
+    assert (ids.shape, ids.dtype) == ((24, 4), torch.int32)
+    router, got_w, got_i = check(mega, x, (weight, None, False), weights, ids)
+    assert router[0] is weight and router[1:] == (None, False, None)
+    assert got_w is weights and got_i is ids
+    count = torch.zeros(1, dtype=torch.int32)
+    assert check(mega, x, (weight, None, True, count), None, None)[0][3] is count
+
+    # An idle rank's one placeholder row routes like the others.
+    assert check(mega, x[:1], (weight, bias), None, None)[1].shape == (1, 4)
+
+    with pytest.raises(ValueError, match="router weight must be"):
+        check(mega, x, (weight.float(), bias), None, None)
+    with pytest.raises(ValueError, match="router weight must be"):
+        check(mega, x[:, :3072], (weight, bias), None, None)
+    with pytest.raises(ValueError, match="router bias must be"):
+        check(mega, x, (weight, bias[:64]), None, None)
+    with pytest.raises(ValueError, match="router bias must be"):
+        check(mega, x, (weight, torch.zeros(256)[::2]), None, None)
+    for bad in (count.long(), torch.zeros(2, dtype=torch.int32)):
+        with pytest.raises(ValueError, match="router num_valid_rows must be"):
+            check(mega, x, (weight, bias, True, bad), None, None)
+    with pytest.raises(ValueError, match="no single-launch router"):
+        check(mega, x.repeat(6, 1), (weight, bias), None, None)
+
+
+@pytest.mark.parametrize(
+    "change, tokens, bound, served",
+    [
+        ({}, 80, 640, True),
+        ({}, 81, 648, False),
+        ({}, 128, 640, True),  # an uneven step: the bound decides
+        ({}, 129, 640, False),
+        ({}, 0, None, False),  # no bound: the largest step
+        ({"layout": "compact"}, 16, 128, False),
+        ({"tile": {}}, 16, 128, False),
+        ({"experts": 256}, 16, 128, False),
+        ({"topk": 8}, 16, 128, False),
+    ],
+)
+def test_serves_router(change, tokens, bound, served):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+
+    kw = {"layout": "slots", "tile": {"m31_decode": True}, "experts": 128, "topk": 4}
+    kw.update(change)
+    kernel = types.SimpleNamespace(
+        layout=kw["layout"],
+        tile=kw["tile"],
+        config=types.SimpleNamespace(
+            geometry=types.SimpleNamespace(experts=kw["experts"]),
+            topk=kw["topk"],
+            world_size=8,
+            max_recv=1024,
+        ),
+    )
+    kernel._bound = types.MethodType(host.MegaKernel._bound, kernel)
+    assert host.MegaKernel.serves_router(kernel, tokens, bound) is served
+
+
+def test_next_norm_arguments():
+    check = MM.MegaMoEGfx1250._check_next_norm
+    x = torch.zeros(24, 6144, dtype=torch.bfloat16)
+    weight, residual = torch.zeros(6144, dtype=x.dtype), torch.zeros_like(x)
+
+    got = check(None, x, (weight, 1e-6), residual)
+    assert got[0] is weight and got[1:4] == (1e-6, True, False)
+    assert got[4] is residual and got[5] is residual
+    out = torch.zeros_like(x)
+    got = check(None, x, (weight, 1e-5, False, True), (residual, out))
+    assert got[1:4] == (1e-5, False, True)
+    assert got[4] is residual and got[5] is out
+
+    for bad in (weight.float(), weight[:3072], torch.zeros(12288, dtype=x.dtype)[::2]):
+        with pytest.raises(ValueError, match="next_norm weight must be"):
+            check(None, x, (bad, 1e-6), residual)
+    for bad in (None, residual.float(), residual[:8], (residual, None)):
+        with pytest.raises(ValueError, match="next_norm residual must be"):
+            check(None, x, (weight, 1e-6), bad)
+
+
+@pytest.mark.parametrize(
+    "tile, hidden, shared, tokens, served",
+    [
+        ({}, 6144, True, 24, True),
+        ({}, 6144, False, 24, True),
+        ({}, 6144, True, 384, True),
+        ({}, 6144, True, 385, False),  # a CTA per token
+        ({}, 4096, True, 24, False),
+        ({"arrival": 0}, 6144, False, 24, False),
+        ({"tile_m": 64}, 6144, True, 24, False),  # the gated reduce
+        ({"tile_m": 64}, 6144, False, 24, True),
+    ],
+)
+def test_serves_norm(tile, hidden, shared, tokens, served):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+
+    kernel = types.SimpleNamespace(
+        tile={"m31_decode": True, "arrival": 2, "tile_m": 16, **tile},
+        config=types.SimpleNamespace(hidden_dim=hidden),
+        workers=384,
+    )
+    kernel._on_arrival = types.MethodType(host.MegaKernel._on_arrival, kernel)
+    assert host.MegaKernel.serves_norm(kernel, shared, tokens) is served
