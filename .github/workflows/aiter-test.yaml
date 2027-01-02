@@ -1040,7 +1040,11 @@ jobs:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
     runs-on: ubuntu-latest
     needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels]
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      flydsl_run: ${{ steps.flydsl.outputs.run }}
       shard_count: 8
       standard_matrix: ${{ steps.standard_matrix.outputs.matrix }}
       expected_standard_runners: ${{ steps.standard_matrix.outputs.expected_runners }}
@@ -1050,6 +1054,15 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Find FlyDSL snapshot
+        id: flydsl
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/aiter_flydsl_cache.sh find-run
 
       - name: Split Aiter Tests (8 shards)
         run: ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
@@ -1214,7 +1227,12 @@ jobs:
       (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x' || github.event.label.name == 'run-ci')
     name: Standard Tests (1 GPU)
     needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
+    permissions:
+      contents: read
+      actions: read
     env:
+      FLYDSL_SNAPSHOT: flydsl-v1-${{ matrix.label }}-${{ matrix.shard_total }}-${{ matrix.shard_idx }}
+      FLYDSL_RUN: ${{ needs.split_aiter_tests.outputs.flydsl_run }}
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
     strategy:
@@ -1594,6 +1612,28 @@ jobs:
           aiter_test \
           bash -c "pip show amd-aiter || true"
 
+      # Stage outside the checkout. Never expose a partially downloaded snapshot.
+      - name: Download FlyDSL snapshot
+        id: flydsl_download
+        if: github.event_name == 'pull_request' && env.FLYDSL_RUN != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.FLYDSL_RUN }}
+          pattern: flydsl-v1-${{ matrix.label }}-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/flydsl-input
+
+      - name: Restore FlyDSL snapshot
+        if: steps.flydsl_download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          docker cp "$RUNNER_TEMP/flydsl-input" aiter_test:/tmp/flydsl-input
+          docker exec -w /workspace -e FLYDSL_SNAPSHOT aiter_test ./.github/scripts/aiter_flydsl_cache.sh restore
+
       - name: Tests
         timeout-minutes: 120
         env:
@@ -1611,11 +1651,40 @@ jobs:
           fi
           docker exec \
           -w /workspace \
+          -e FLYDSL_RUNTIME_CACHE_DIR=/tmp/ci-flydsl \
+          -e AITER_FLYDSL_AOT_CACHE_DIR=/tmp/ci-flydsl/aot \
+          -e AITER_FLYDSL_AOT_CACHE=verify \
           "${iteration_env[@]}" \
           -e AITER_GEMM_A8W8_SAMPLE_FP8 \
           -e AITER_MOE_2STAGE_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"
+
+      # Publish cold snapshots only. Exclude failed replays, locks and logs.
+      - name: Pack FlyDSL snapshot
+        id: flydsl_pack
+        if: >-
+          github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          docker exec -w /workspace aiter_test ./.github/scripts/aiter_flydsl_cache.sh pack \
+            > "$RUNNER_TEMP/cache.tar"
+          du -h "$RUNNER_TEMP/cache.tar"
+
+      - name: Publish FlyDSL snapshot
+        if: >-
+          github.event_name == 'schedule' && github.ref == 'refs/heads/main' &&
+          steps.flydsl_pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.FLYDSL_SNAPSHOT }}
+          path: ${{ runner.temp }}/cache.tar
+          compression-level: 1
+          retention-days: 3
+          overwrite: true
 
       - name: Collect test logs
         if: always()
