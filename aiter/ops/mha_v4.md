@@ -192,6 +192,9 @@ and neither `seqlens_k` nor `block_mask`; `"auto"` stays whole where it does not
 that is not whole KV tiles then ends on a tile of the approximate softmax, where the unsplit call
 runs the exact one.
 
+`mha_v4_packed` takes `kv_splits` for the per-tensor recipes too and splits them as `mha_v4` does,
+so a caller that quantizes its own operands also gets `"auto"`'s separate launch for a lone tail tile.
+
 ## Packed Layouts
 
 MX producers return contiguous raw buffers when the ASM layout is not representable as an ordinary

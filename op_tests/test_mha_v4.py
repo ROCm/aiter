@@ -1866,6 +1866,78 @@ def test_mha_v4_kv_splits_auto_lone_tail_matches_the_unsplit_call(formats):
     assert error(eager) < error(unsplit) * 1.1 + 1e-3, (error(eager), error(unsplit))
 
 
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 LSE")
+@parametrize("formats", _KV_SPLIT_FORMATS)
+@parametrize("batch", [1, 2])
+def test_mha_v4_packed_splits_per_tensor_keys_as_mha_v4(batch, formats):
+    """Handed the operands mha_v4 quantizes, mha_v4_packed splits them as mha_v4 does: "auto" (on
+    4 patched CUs; at batch 1 a lone tail run apart) with and without the LSE, and a count, eager,
+    compiled and into the caller's buffers. "auto" stays whole under seqlens_k or a block LUT.
+    """
+    torch.manual_seed(49)
+    q = torch.randn((batch, 1056, 1, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((batch, 4096, 1, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    qk_quantizer = {
+        AttentionFormat.BF16: lambda t: (t, t),
+        AttentionFormat.INT8: quantize_int8,
+    }.get(formats[0], quantize_fp8_rotated)
+    v_quantizer = quantize_fp8 if formats[2] != AttentionFormat.BF16 else qk_quantizer
+    (q_quant, q_descale), (k_quant, k_descale) = qk_quantizer(q), qk_quantizer(k)
+    v_quant, v_descale = v_quantizer(v)
+    scale_modes = scale_modes_for_formats(*formats)
+
+    def packed(**kwargs):
+        descales = (q_descale, k_descale, v_descale)
+        return mha_v4_packed(
+            q_quant, k_quant, v_quant, *descales, *formats, *scale_modes, **kwargs
+        )
+
+    torch._dynamo.reset()
+    compiled = torch.compile(packed, fullgraph=True)
+    with _patched_cu_count(4):
+        expected = mha_v4(q, k, v, *formats, kv_splits="auto")
+        assert not torch.equal(expected, packed())
+        assert torch.equal(packed(kv_splits="auto"), expected)
+        assert torch.equal(compiled(kv_splits="auto"), expected)
+        expected = mha_v4(q, k, v, *formats, kv_splits="auto", return_lse=True)
+        for call in (packed, compiled):
+            out, lse = call(kv_splits="auto", return_lse=True)
+            assert torch.equal(out, expected[0])
+            assert torch.equal(lse, expected[1])
+
+    expected = mha_v4(q, k, v, *formats, kv_splits=4, return_lse=True)
+    for call in (packed, compiled):
+        out = torch.full_like(q, float("nan"))
+        lse = torch.full((batch, 1, 1056), float("nan"), device="cuda")
+        result = call(kv_splits=4, return_lse=True, out=out, lse=lse)
+        assert result[0].data_ptr() == out.data_ptr()
+        assert result[1].data_ptr() == lse.data_ptr()
+        assert torch.equal(out, expected[0])
+        assert torch.equal(lse, expected[1])
+
+    lengths = torch.full((batch,), 4000, device="cuda", dtype=torch.int32)
+    assert torch.equal(
+        packed(kv_splits="auto", seqlens_k=lengths), packed(seqlens_k=lengths)
+    )
+    with expect_raises(NotImplementedError, match="seqlens_k"):
+        packed(kv_splits=4, seqlens_k=lengths)
+
+    # Every Q tile of every batch keeps the first half of the key blocks.
+    operands = mha_v4_operands(*formats, *scale_modes)
+    block_tile = mha_v4_module.mha_v4_block_tile(operands)
+    rows, blocks = batch * 5, 4096 // block_tile[1] // 2
+    int32 = {"device": "cuda", "dtype": torch.int32}
+    lut = {
+        "kv_block_indices": torch.arange(blocks, **int32).repeat(rows),
+        "lut_start": torch.arange(rows, **int32) * blocks,
+        "lut_count": torch.full((rows,), blocks, **int32),
+        "block_tile": block_tile,
+    }
+    with _patched_cu_count(4):
+        assert torch.equal(packed(kv_splits="auto", **lut), packed(**lut))
+
+
 @parametrize(
     "batch,key_length,splits",
     [(1, 1024, 4), (1, 1001, 3), (2, 1024, 4), (2, 1001, 3)],
@@ -4771,16 +4843,18 @@ def test_mha_v4_mx_hd256_kv_splits_rejects_what_it_cannot_slice(kwargs, error, m
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 validation")
 def test_mha_v4_packed_kv_splits_without_a_slicing_row():
-    """A dense FP8 hd128 launch does not slice its keys: a count raises and "auto", or the 0 a
-    launch op passes on, runs the plain call."""
+    """A dense MXFP8 hd128 launch neither slices its keys nor folds them: a count raises and
+    "auto", or the 0 a launch op passes on, runs the plain call."""
     torch.manual_seed(79)
     q, k, v = (
-        torch.randn((1, 512, 2, 128), device="cuda").to(dtypes.fp8) for _ in range(3)
+        torch.randn((1, 512, 2, 128), device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
     )
-    descale = torch.tensor([0.03], device="cuda")
-    fp8 = native_fp8_format()
-    args = (q, k, v, descale, descale, descale, fp8, fp8, fp8)
-    args += tuple(scale_modes_for_formats(fp8, fp8, fp8))
+    q, q_descale = quantize_mxfp8_q(q, mha_v4_q_multiplier(128**-0.5))
+    k, k_descale = quantize_mxfp8_k(k)
+    v, v_descale = quantize_fp8(v)
+    args = (q, k, v, q_descale, k_descale, v_descale, *(native_fp8_format(),) * 3)
+    args += mha_v4_module._MXFP8_SCALE_MODES
 
     plain = mha_v4_packed(*args)
     for kv_splits in ("auto", 0):
