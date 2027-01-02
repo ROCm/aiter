@@ -515,9 +515,7 @@ _A16WI4 = (
     *((300, 2048, 768, 128, 8, "Silu", False, "bf16", False, "wi4", _MX_IGNORED[v])
       for v in _MX_IGNORED),
     *((m, 2048, 768, 128, 8, "Situv2", False, "bf16", False, "wi4") for m in (64,)),
-    # Fails on purpose: legacy's FlyDSL wint4 stages give a different output on every
-    # run of this case (gfx950: up to 1.6 at a peak of 1.9), so v2 cannot be validated
-    # on it ("legacy output not repeatable", todo 5.128). Kept to show the legacy bug.
+    # fp16 output: the FlyDSL stage 2 writes bf16, converted for the caller.
     *((m, 2048, 768, 128, 8, "Silu", False, "fp16", False, "wi4") for m in (40,)),
     *((m, 2048, 768, 128, 8, "Silu", False, "bf16", True, "wi4") for m in (64,)),
     *((m, 2048, 768, 128, 8, "Silu", False, "bf16", False, "wi4", _BIAS) for m in (64,)),

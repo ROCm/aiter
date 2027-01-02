@@ -2686,6 +2686,8 @@ def _flydsl_moe_stage2_impl(
         model_dim = w2.shape[1]
         inter_dim = inter_states.shape[1]
         assert out is not None, "a16w4 stage2 requires a caller-provided output buffer"
+        # The kernels write bf16 only: for an fp16 caller, convert their result.
+        caller_out, out = out, out.to(torch.bfloat16)
         M_logical = int(out.shape[0])
         max_sorted = int(inter_states.shape[0])
 
@@ -2769,7 +2771,7 @@ def _flydsl_moe_stage2_impl(
                 # the reduction summed unwritten rows for them.
                 rows = torch.arange(M_logical, device=out.device)
                 out[:M_logical].masked_fill_((rows >= num_valid_ids[1])[:, None], 0)
-        return out
+        return out if out is caller_out else caller_out.copy_(out)
 
     if inter_states.ndim != 3:
         raise ValueError(
