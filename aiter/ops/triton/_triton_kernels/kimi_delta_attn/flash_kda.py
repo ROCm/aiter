@@ -484,6 +484,7 @@ def _flash_kda_segment_kernel(
     cache_stride=0,
     PAGED_CACHE: tl.constexpr = False,
     PAGED_H_IN: tl.constexpr = False,
+    A_diag=None,
 ):
     """Delta-rule recurrence over one segment of chunks.
 
@@ -494,7 +495,9 @@ def _flash_kda_segment_kernel(
       * ``h=0``, real ``v``            -> ``b_seg``   (the affine part)
       * ``h=I``, ``v=0`` (``W = K``)   -> ``A_seg``   (the linear part, one
         column block per program, so the operator is obtained by propagating a
-        basis rather than by multiplying out per-chunk operators)
+        basis rather than by multiplying out per-chunk operators). Its diagonal
+        goes to ``A_diag`` in fp32 and is zero in ``A_seg``: bf16 would round
+        both a slow decay near 1 and, as ``A_seg - I``, a fast one near 0
       * ``h=h_in`` from the scan, real ``v``, ``COMPUTE_OUTPUT`` -> the output
 
     With one segment per sequence this degenerates to a plain sequential scan
@@ -615,6 +618,16 @@ def _flash_kda_segment_kernel(
         b_h2 = b_h2 * b_gt2[:, None] + tl.dot(b_kr2_t, b_U_bf).to(tl.float32)
 
     if STORE_H_OUT:
+        if INIT_IDENTITY:
+            # The diagonal carries each channel's own decay; see A_diag above.
+            m_d1 = o_k1[:, None] == o_w[None, :]
+            m_d2 = o_k2[:, None] == o_w[None, :]
+            b_diag = tl.sum(tl.where(m_d1, b_h1, 0.0), axis=0) + tl.sum(
+                tl.where(m_d2, b_h2, 0.0), axis=0
+            )
+            tl.store(A_diag + (i_seg * H + i_h) * K + o_w, b_diag, mask=m_w)
+            b_h1 = tl.where(m_d1, 0.0, b_h1)
+            b_h2 = tl.where(m_d2, 0.0, b_h2)
         s_off = (i_seg * H + i_h) * K * W + o_w[None, :]
         e_ty = h_out.dtype.element_ty
         tl.store(h_out + s_off + o_k1[:, None] * W, b_h1.to(e_ty), mask=m_w[None, :])
@@ -690,8 +703,12 @@ def _flash_kda_seg_scan_kernel(
     has_initial_state=None,
     cache_stride=0,
     PAGED_CACHE: tl.constexpr = False,
+    A_diag=None,
+    SPLIT_DIAG: tl.constexpr = False,
 ):
-    """Serial scan across a sequence's segments: ``h <- A_seg h + b_seg``.
+    """Serial scan across a sequence's segments: ``h <- A_seg h + b_seg``
+    (or ``h <- A_diag * h + A_seg h + b_seg`` with ``SPLIT_DIAG``, where
+    ``A_seg`` has a zero diagonal and ``A_diag`` holds it in fp32).
 
     Only runs once per segment rather than once per chunk, so its serial depth
     is the segment count (single digits) instead of the chunk count.
@@ -748,8 +765,15 @@ def _flash_kda_seg_scan_kernel(
 
         b_h1_bf = b_h1.to(tl.bfloat16)
         b_h2_bf = b_h2.to(tl.bfloat16)
-        b_n1 = tl.dot(b_A11, b_h1_bf) + tl.dot(b_A12, b_h2_bf)
-        b_n2 = tl.dot(b_A21, b_h1_bf) + tl.dot(b_A22, b_h2_bf)
+        if SPLIT_DIAG:
+            db = (s * H + i_h) * K
+            b_d1 = b_h1 * tl.load(A_diag + db + o_k1)[:, None]
+            b_d2 = b_h2 * tl.load(A_diag + db + o_k2)[:, None]
+            b_n1 = tl.dot(b_A11, b_h1_bf, acc=b_d1) + tl.dot(b_A12, b_h2_bf)
+            b_n2 = tl.dot(b_A21, b_h1_bf, acc=b_d2) + tl.dot(b_A22, b_h2_bf)
+        else:
+            b_n1 = tl.dot(b_A11, b_h1_bf) + tl.dot(b_A12, b_h2_bf)
+            b_n2 = tl.dot(b_A21, b_h1_bf) + tl.dot(b_A22, b_h2_bf)
 
         b_h1 = b_n1 + tl.load(
             b_seg + hb + o_k1[:, None] * V, mask=m_v[None, :], other=0.0
@@ -797,6 +821,8 @@ def _flash_kda_seg_scan_prefetch_kernel(
     has_initial_state=None,
     cache_stride=0,
     PAGED_CACHE: tl.constexpr = False,
+    A_diag=None,
+    SPLIT_DIAG: tl.constexpr = False,
 ):
     """``_flash_kda_seg_scan_kernel`` with each load issued ahead of the update
     that needs it.
@@ -856,10 +882,19 @@ def _flash_kda_seg_scan_prefetch_kernel(
         b_A0 = tl.load(A_seg + s * H * K * K + ab)
         b_A1 = tl.load(A_seg + s_b * H * K * K + ab)
 
-        b_h = tl.dot(b_A0, b_h.to(tl.bfloat16)) + b_c0
+        if SPLIT_DIAG:
+            b_e0 = tl.load(A_diag + (s * H + i_h) * K + o_k)[:, None]
+            b_h = tl.dot(b_A0, b_h.to(tl.bfloat16), acc=b_h * b_e0) + b_c0
+        else:
+            b_h = tl.dot(b_A0, b_h.to(tl.bfloat16)) + b_c0
         tl.store(h_in + (s + 1) * H * K * V + hb, b_h, mask=m_v[None, :])
         has2 = s + 1 < s_end
-        b_h = tl.where(has2, tl.dot(b_A1, b_h.to(tl.bfloat16)) + b_c1, b_h)
+        if SPLIT_DIAG:
+            b_e1 = tl.load(A_diag + (s_b * H + i_h) * K + o_k)[:, None]
+            b_d1 = tl.dot(b_A1, b_h.to(tl.bfloat16), acc=b_h * b_e1) + b_c1
+        else:
+            b_d1 = tl.dot(b_A1, b_h.to(tl.bfloat16)) + b_c1
+        b_h = tl.where(has2, b_d1, b_h)
         tl.store(h_in + (s + 2) * H * K * V + hb, b_h, mask=m_v[None, :] & has2)
 
 
@@ -2004,10 +2039,16 @@ def flash_kda_fwd(
         # Pass A: b_seg (affine part) and A_seg (linear part), both fully
         # parallel across segments. Neither writes outputs.
         # The gfx950 Gluon pass A stores A_seg - I, and its scan adds the I back
-        # in fp32: on heads that barely decay A_seg stays near I.
+        # in fp32: on heads that barely decay A_seg stays near I. The Triton pass
+        # A splits the diagonal off instead. (gfx1250 Gluon stores raw A_seg.)
         b_ty = torch.bfloat16 if gluon_pipeline else torch.float32
         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
         A_seg = scratch("A_seg", (num_segs, H, K, K), torch.bfloat16)
+        A_diag = (
+            None
+            if use_gluon_k2a
+            else scratch("A_diag", (num_segs, H, K), torch.float32)
+        )
         if use_gluon_k2a and _IS_GFX1250_FAMILY:
             seg_ids = _scanned_segs(seg_lens, dev, scope)
             sched = _k2_gluon_schedule(V, seg_ids.numel(), H)
@@ -2068,6 +2109,7 @@ def flash_kda_fwd(
                     out=None,
                     h_in=None,
                     h_out=buf,
+                    A_diag=A_diag if identity else None,
                     final_state=None,
                     W=width,
                     INIT_IDENTITY=identity,
@@ -2094,6 +2136,8 @@ def flash_kda_fwd(
             V=V,
             BV=BV_SCAN,
             **paged_args,
+            A_diag=A_diag,
+            SPLIT_DIAG=not use_gluon_k2a,
             num_warps=SCAN_WARPS,
         )
     elif max_segs <= 1:

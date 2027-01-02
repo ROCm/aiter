@@ -610,23 +610,46 @@ def _slow_decay_inputs(T, H, seed=0, dev=device):
 # Gaussian keys reach every channel, so the delta rule damps the whole state and
 # hides how the scan rounds A_seg. Here A_seg stays within 2^-9 of I on the slow
 # channels, where bf16 and fp8 both round it to I.
+@pytest.mark.parametrize("route", ["triton", "triton_prefetch", "gluon"])
 @pytest.mark.parametrize(
     "calls,chunks_per_seg", [(1, 12), (8, 2)], ids=["one_call", "chunked_prefill"]
 )
-def test_slow_decay_matches_fp32_recurrence(calls, chunks_per_seg):
+def test_slow_decay_matches_fp32_recurrence(monkeypatch, route, calls, chunks_per_seg):
     """One sequence in ``calls`` segmented calls threaded through
     ``initial_state``, as a chunked prefill runs, against the fp32 token
     recurrence."""
-    if _flash_kda.DEVICE_ARCH != "gfx950":
+    if route == "gluon" and _flash_kda.DEVICE_ARCH != "gfx950":
         pytest.skip("only the gfx950 Gluon scan factors the identity out of A_seg")
+    if route == "triton_prefetch" and _flash_kda.DEVICE_ARCH not in (
+        "gfx950",
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        pytest.skip(
+            "_flash_kda_seg_scan_prefetch_kernel requires >64 KiB LDS "
+            "(targets gfx950/gfx1250; gfx942 uses _flash_kda_seg_scan_kernel)"
+        )
     T, H = 4096, 2
     args, h = _slow_decay_inputs(T, H)
     kw = {"output_final_state": True}
     o_gold, ht_gold = fp32_gold(*args, **kw, initial_state=h)
     outs, step = [], T // calls
+    if route == "gluon":
+        route_ctx = _route(k1=True, k2=True)
+        count_mod = _gluon_k2_module()
+        count_name = "k2_ab_fused_fast"
+    else:
+        monkeypatch.setattr(_flash_kda, "_SCAN_PREFETCH", route == "triton_prefetch")
+        route_ctx = _route(k1=False, k2=False)
+        count_mod = _flash_kda
+        count_name = (
+            "_seg_scan_prefetch_fast"
+            if route == "triton_prefetch"
+            else "_seg_scan_fast"
+        )
     with (
-        _route(k1=True, k2=True),
-        _count_launches(_gluon_k2_module(), ["k2_ab_fused_fast"]) as launches,
+        route_ctx,
+        _count_launches(count_mod, [count_name]) as launches,
     ):
         for lo in range(0, T, step):
             part = [x[:, lo : lo + step] for x in args[:5]]
@@ -634,10 +657,46 @@ def test_slow_decay_matches_fp32_recurrence(calls, chunks_per_seg):
                 *part, *args[5:], **kw, initial_state=h, chunks_per_seg=chunks_per_seg
             )
             outs.append(o)
-    assert launches["k2_ab_fused_fast"] == calls
+    assert launches[count_name] == calls
     e_ht, e_o = rel_err(h, ht_gold), rel_err(torch.cat(outs, dim=1), o_gold)
     assert e_ht < 1e-3, f"final state {e_ht:.2e} against the fp32 recurrence"
     assert e_o < 1e-2, f"output {e_o:.2e} against the fp32 recurrence"
+
+
+# A channel that loses most of its state within a segment: an error in the state
+# the scan hands to the next segment shows in that segment's first tokens only,
+# so the output is compared one chunk at a time.
+@pytest.mark.parametrize("route", ["triton", "triton_prefetch"])
+@pytest.mark.parametrize("seg_decay", [0.1, 1e-3])
+def test_fast_decay_of_a_large_state(monkeypatch, route, seg_decay):
+    if route == "triton_prefetch" and _flash_kda.DEVICE_ARCH not in (
+        "gfx950",
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        pytest.skip("the prefetching scan needs more than 64 KiB of LDS")
+    C, T, H = FLASH_KDA_CHUNK, 768, 2
+    args, h0 = _slow_decay_inputs(T, H)
+    rate = math.log(seg_decay) / (LOWER_BOUND * 12 * C)
+    dt_bias = args[6]
+    args = (
+        *args[:6],
+        torch.where(dt_bias < -13.0, math.log(rate / (1.0 - rate)), dt_bias),
+        args[7],
+    )
+    kw = {"initial_state": 10.0 * h0}
+    o_gold, _ = fp32_gold(*args, **kw)
+    prefetch = route == "triton_prefetch"
+    monkeypatch.setattr(_flash_kda, "_SCAN_PREFETCH", prefetch)
+    scan = "_seg_scan_prefetch_fast" if prefetch else "_seg_scan_fast"
+    with (
+        _route(k1=False, k2=False),
+        _count_launches(_flash_kda, [scan]) as launches,
+    ):
+        o, _ = run_flash(*args, **kw, chunks_per_seg=12)
+    assert launches[scan] == 1
+    err = max(rel_err(o[:, i : i + C], o_gold[:, i : i + C]) for i in range(0, T, C))
+    assert err < 5e-3, f"worst chunk {err:.2e} against the fp32 recurrence"
 
 
 def _patch_gluon_schedule(monkeypatch, replace):
