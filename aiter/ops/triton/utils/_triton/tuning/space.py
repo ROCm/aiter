@@ -28,7 +28,7 @@ SEARCH_SPACE = {
     "matrix_instr_nonkdim": [16],
     "cache_modifier": [".cg", None],
     "NUM_KSPLIT": [1, 3, 4, 7, 8, 14, 16, 28],
-    "NUM_BUFFERS": [2, 3, 4, 5, 6, 7, 8],
+    "NUM_BUFFERS": [2, 3, 4, 5, 6, 7, 8, 9],
     "kernel_type": ["bandwidth_bound", "compute_bound"],
     # gfx1250 gluon gemm_a16w16 compute_bound epilogue: 0 LDS + TDM store, 1 register store, 2 coalesced register store
     "REGISTER_STORE": [0, 1, 2],
