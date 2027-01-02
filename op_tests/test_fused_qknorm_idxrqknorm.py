@@ -2290,7 +2290,6 @@ def check_mxfp4_reject():
         case(block_size=128), mode="mxfp4_kv", kv_dtype="mxfp4", index_dtype="mxfp4"
     )[0][-1]
     q8 = run(case(block_size=128), mode="q_fp8_out", q_dtype=dtypes.fp8)[0][-1]
-    kv_only = run(case(block_size=128), mode="mxfp4_kv", kv_dtype="mxfp4")[0][-1]
     # name -> (call, {positional index: replacement}, kwargs, expected message); 14 is V, 15
     # the index cache
     whole_pages = "requires a uint8 index_cache of whole 8704 B pages"
@@ -2335,20 +2334,15 @@ def check_mxfp4_reject():
             else:
                 assert r.returncode != 0, name
                 assert msg in r.stderr, f"{name}: {r.stderr[-500:]}"
-    # Where opus converts to fp4/fp8 as zeros the wrapper raises: fake the arch
-    for call, gfx, msg in (
-        (page16, "gfx942", "gfx950"),
-        (kv, "gfx942", "gfx950"),
-        (kv_only, "gfx942", "gfx950"),  # an mxfp4 main K/V alone is refused too
-        (q8, "gfx1100", "fp8 q_out"),
-    ):
-        with mock.patch.object(op, "get_gfx_runtime", return_value=gfx):
-            try:
-                call()
-            except RuntimeError as e:
-                assert msg in str(e), e
-            else:
-                raise AssertionError(f"accepted on {gfx}: {call.keywords}")
+    # Where opus converts to fp8 as zeros the wrapper raises: fake the arch (the fp4 caches'
+    # arch rule is a C++ check, run off gfx950 by op_tests/test_fused_qknorm_nvfp4.py)
+    with mock.patch.object(op, "get_gfx_runtime", return_value="gfx1100"):
+        try:
+            q8()
+        except RuntimeError as e:
+            assert "fp8 q_out" in str(e), e
+        else:
+            raise AssertionError(f"accepted on gfx1100: {q8.keywords}")
     return 0
 
 
