@@ -672,3 +672,58 @@ def test_mha_sliding_window_no_sink(
         rtol=bwd_rtol,
         msg=lambda msg: f"bwd dv mismatch\n\n{msg}\n",
     )
+
+
+@pytest.mark.parametrize(
+    "VARLEN, CAUSAL",
+    [
+        (False, False),
+        (False, True),
+        pytest.param(
+            True,
+            False,
+            marks=pytest.mark.xfail(
+                reason="the varlen non-causal backward's dq already differs between runs "
+                "(independent of the sink reduction), and dsink inherits it",
+                strict=False,
+            ),
+        ),
+        (True, True),
+    ],
+)
+def test_mha_sink_backward_deterministic(VARLEN: bool, CAUSAL: bool):
+    """dsink is reduced in a fixed order, not with atomics: repeated backwards give the same
+    dsink bits. Shapes with many dq programs per head, so an atomic sum would see varying
+    orders."""
+    BATCH, SEQLEN, NUM_Q_HEADS, NUM_K_HEADS, HEAD_SZ = 4, 1024, 64, 8, 64
+    device = "cuda"
+    torch.manual_seed(0)
+    q = torch.randn(
+        (BATCH, SEQLEN, NUM_Q_HEADS, HEAD_SZ), device=device, dtype=torch.bfloat16
+    )
+    k = torch.randn(
+        (BATCH, SEQLEN, NUM_K_HEADS, HEAD_SZ), device=device, dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    sink = torch.randn((NUM_Q_HEADS,), device=device, dtype=torch.float32)
+    do = torch.randn_like(q)
+    if VARLEN:
+        cu = torch.arange(
+            0, (BATCH + 1) * SEQLEN, SEQLEN, dtype=torch.int32, device=device
+        )
+        q, k, v, do = (t.reshape(-1, *t.shape[2:]) for t in (q, k, v, do))
+
+    def grads():
+        leaves = [t.clone().requires_grad_() for t in (q, k, v, sink)]
+        if VARLEN:
+            out = flash_attn_varlen_func(
+                *leaves[:3], cu, cu, SEQLEN, SEQLEN, causal=CAUSAL, sink=leaves[3]
+            )
+        else:
+            out = flash_attn_func(*leaves[:3], causal=CAUSAL, sink=leaves[3])
+        return torch.autograd.grad(out, leaves, do)
+
+    mha_set_use_fused_bwd_kernel(False)
+    first = grads()[3]
+    for _ in range(3):
+        assert torch.equal(grads()[3], first), "dsink differs between runs"
