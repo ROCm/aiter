@@ -1,18 +1,18 @@
 {
     "DEFAULT_FALLBACK": true,
     "M_LEQ_1": {
-        "BLOCK_SIZE_M": 32,
+        "BLOCK_SIZE_M": 8,
         "BLOCK_SIZE_N": 32,
-        "BLOCK_SIZE_K": 128,
-        "num_warps": 2,
+        "BLOCK_SIZE_K": 256,
         "GROUP_SIZE_M": 1,
+        "num_warps": 2,
         "num_stages": 2,
-        "waves_per_eu": 1,
+        "waves_per_eu": 2,
         "matrix_instr_nonkdim": 16,
-        "cache_modifier": null,
+        "cache_modifier": ".cg",
         "NUM_KSPLIT": 1,
-        "TILE_MAJOR": true,
-        "TILE_MAJOR_INTERLEAVED": true
+        "TILE_MAJOR": false,
+        "TILE_MAJOR_INTERLEAVED": false
     },
     "M_LEQ_16": {
         "BLOCK_SIZE_M": 16,
