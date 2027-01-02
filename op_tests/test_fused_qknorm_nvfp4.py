@@ -21,8 +21,6 @@ fp32 global scale given as k_scale / v_scale, 1.0 for the index key):
 
 import argparse
 import itertools
-import subprocess
-import sys
 
 import pandas as pd
 import torch
@@ -399,7 +397,8 @@ def test_write_modes(num_tokens):
     return ret
 
 
-REJECT = {  # name -> (kwargs of the op call, message of the refusal); a failed check ends the process
+# name -> (kwargs of the op call, message of the RuntimeError it raises; None: accepted)
+REJECT = {
     "good": ({}, None),
     "no index nvfp4": (
         {"index_cache_dtype": "auto"},
@@ -470,19 +469,15 @@ def run_reject(name):
 
 
 def test_reject():
-    """Each contract violation is refused with its own message; the failed check ends the
-    process, so every case runs in a child."""
+    """Each contract violation raises RuntimeError with its own message before anything
+    launches, so the cases run in this process."""
     for name, (_, msg) in REJECT.items():
-        r = subprocess.run(
-            [sys.executable, __file__, "--reject", name],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if msg is None:
-            assert r.returncode == 0, r.stderr[-500:]
+        try:
+            run_reject(name)
+        except RuntimeError as e:
+            assert msg is not None and msg in str(e), f"{name}: {e}"
         else:
-            assert r.returncode != 0 and msg in r.stderr, f"{name}: {r.stderr[-500:]}"
+            assert msg is None, f"{name}: accepted"
     return "ok"
 
 
@@ -490,11 +485,12 @@ def test_compile_fullgraph():
     """The raw front's gate (`not torch.compiler.is_compiling() and _nvfp4_raw_front(...)`) must
     not graph break under torch.compile(fullgraph=True): _nvfp4_raw_front itself calls
     Tensor.data_ptr() / get_device(), which Dynamo cannot trace, so the `and` must short-circuit on
-    `is_compiling()` before reaching them. Isolates exactly the gate fused_qknorm_idxrqknorm.py:302
-    adds (the full op is not fullgraph-traceable regardless: fused_qknorm_idxrqknorm itself calls
-    get_gfx_runtime() a few lines below, a separate functools.lru_cache-wrapped, subprocess-backed
-    probe Dynamo always re-traces instead of honoring the cache -- out of scope here, not caused or
-    fixed by this change)."""
+    `is_compiling()` before reaching them. Isolates exactly that gate of
+    fused_qknorm_idxrqknorm.py.
+
+    The raw front launches and reads qkv as it is, so it must also stay out of a check_only call
+    (fused_qknorm_idxrqknorm_supports) and of a call with qkv_partials: both are checked here on
+    the shape that takes it."""
     from aiter.ops.fused_qknorm_idxrqknorm import _nvfp4_raw_front
 
     n, nkv, niq = 4, 1, 1
@@ -514,20 +510,49 @@ def test_compile_fullgraph():
         qkv, qn, kn, cos_sin, pos, 1e-6, iqn, ikn, slots, kv, kv, idx, q_out, iq_out, slots, ks, vs,
     )  # fmt: skip
 
-    # Under AITER_REBUILD=1, _nvfp4_raw_front declines (fused_qknorm_idxrqknorm.py:198-200) until
-    # the marshalled wrapper has rebuilt the module in *this* process; test_reject()'s rebuild runs
-    # in child processes and does not count here. Warm up one real call through the public op first
-    # -- the same way a real caller would reach the raw front -- so that precondition holds under
-    # any AITER_REBUILD setting before we probe the raw front directly below.
-    aiter.fused_qknorm_idxrqknorm(
-        qkv, qn, kn, cos_sin, pos, 16, nkv, 64, 1e-6, iqn, ikn, niq,
-        slots, kv, kv, idx, 128, q_out, iq_out, slots,
-        kv_cache_dtype="nvfp4", index_cache_dtype="nvfp4", k_scale=ks, v_scale=vs,
-    )  # fmt: skip
-    torch.cuda.synchronize()
+    # Under AITER_REBUILD=1, _nvfp4_raw_front declines until the marshalled wrapper has rebuilt
+    # the module in *this* process, which nothing has done yet when this test runs alone. Warm up
+    # one real call through the public op first -- the same way a real caller would reach the raw
+    # front -- so that precondition holds under any AITER_REBUILD setting before we probe the raw
+    # front directly below.
+    kw = {
+        "kv_cache_dtype": "nvfp4",
+        "index_cache_dtype": "nvfp4",
+        "k_scale": ks,
+        "v_scale": vs,
+    }
+
+    def run(q, kv, idx, q_out, iq_out, fn=aiter.fused_qknorm_idxrqknorm, **extra):
+        ret = fn(
+            q, qn, kn, cos_sin, pos, 16, nkv, 64, 1e-6, iqn, ikn, niq,
+            slots, kv, kv, idx, 128, q_out, iq_out, slots, **kw, **extra,
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        return ret
+
+    outs = (kv, idx, q_out, iq_out)
+    run(qkv, *outs)
 
     # eager: this exact shape really does take the raw front (a meaningless test otherwise)
     assert _nvfp4_raw_front(*args) is True
+    torch.cuda.synchronize()
+
+    # check_only: True, and nothing written (a launch would overwrite the sentinel)
+    for t in outs:
+        t.view(torch.uint8).fill_(0x5A)
+    assert run(qkv, *outs, fn=aiter.fused_qknorm_idxrqknorm_supports) is True
+    assert all(bool((t.view(torch.uint8) == 0x5A).all()) for t in outs)
+
+    # qkv_partials: the same bytes as on the reduced qkv, qkv included. qkv starts as NaN, which
+    # is what a launch that skipped the reduce would read.
+    def result(q, **extra):
+        res = [q, *(torch.zeros_like(t) for t in outs)]
+        run(*res, **extra)
+        return [t.view(torch.uint8) for t in res]
+
+    halves = torch.stack([qkv.float() * 0.5] * 2)  # their fp32 sum is qkv exactly
+    got = result(torch.full_like(qkv, float("nan")), qkv_partials=halves)
+    assert all(torch.equal(a, b) for a, b in zip(result(qkv.clone()), got))
 
     def gate(*a):
         return bool(not torch.compiler.is_compiling() and _nvfp4_raw_front(*a))
@@ -568,16 +593,10 @@ parser.add_argument(
     default=[1, 64, 8192, 32768],
     help="token counts of the nvfp4 vs mxfp4 / fp8 write timing table",
 )
-parser.add_argument(
-    "--reject", type=str, default=None, help="(child) run one refusal case"
-)
 
 
 def main():
     args = parser.parse_args()
-    if args.reject:
-        run_reject(args.reject)
-        return
     # the live GPU, not GPU_ARCHS; the mxfp4 / fp8 timing arms and the e4m3 index q need gfx950
     if get_gfx_runtime() != "gfx950":
         aiter.logger.warning(
