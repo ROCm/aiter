@@ -221,6 +221,12 @@ def _fused_add_layernorm_kernel(
     )  # Stores residual_out
     _mean += _x_block.to(tl.float32)
     mean = tl.sum(_mean, axis=0) / n_cols
+    _x_block = _x_block.to(res_out_ptr.dtype.element_ty)  # as the store rounds it
+
+    if loop_num > 0:
+        # The loops below load the earlier blocks of residual_out back, and may split
+        # a row over the warps in another way than these stores: order them first.
+        tl.debug_barrier()
 
     # Calculate variance
     _var = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
@@ -233,11 +239,9 @@ def _fused_add_layernorm_kernel(
         x_block = x_block - mean
         _var += x_block * x_block
 
-    # For last iteration, do masked load
+    # For last iteration, use the sum still held: a load could overtake its store
     col_offsets = loop_num_l * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    x_block = tl.load(
-        res_out_ptr_start + col_offsets, mask=col_offsets < n_cols, other=0.0
-    ).to(tl.float32)
+    x_block = _x_block.to(tl.float32)
     x_block = tl.where(col_offsets < n_cols, x_block - mean, 0.0)
     _var += x_block * x_block
 
@@ -264,9 +268,7 @@ def _fused_add_layernorm_kernel(
     mask = col_offsets < n_cols
     w_block = tl.load(w_ptr + col_offsets, mask=mask, other=0.0)
     b_block = tl.load(b_ptr + col_offsets, mask=mask, other=0.0)
-    x_block = tl.load(res_out_ptr_start + col_offsets, mask=mask, other=0.0).to(
-        tl.float32
-    )
+    x_block = _x_block.to(tl.float32)
     y_block = (x_block - mean) * rstd
     y_block = y_block * w_block + b_block
     tl.store(y_ptr_start + col_offsets, y_block, mask=mask)
