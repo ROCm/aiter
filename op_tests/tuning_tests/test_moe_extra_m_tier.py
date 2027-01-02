@@ -104,12 +104,13 @@ class ExtraMTierTest(unittest.TestCase):
                 self.assertEqual(tuned.tuned_token(3000, *SILU), 4096)
 
     def test_another_shapes_off_bucket_row_does_not_move_kimi(self):
-        """tuned_M(2500, (3000, 3584)) was 3000 when the tiers were one global list."""
+        """tuned_token(2500, *A4W4) was 3000 when the tiers were one global list."""
         with _table([(384, 3584), (384, 4096), (768, 3000), (768, 4096)]):
             self.assertEqual(tuned.tuned_token(2500, *A4W4), 3584)
             self.assertEqual(tuned.tuned_token(3200, *A4W4), 3584)
             self.assertEqual(tuned.tuned_token(2500, *OTHER), 3000)
             self.assertEqual(tuned.tuned_token(3200, *OTHER), 4096)
+            # the shape-free token (the call cache's row key) takes every shape's tiers
             self.assertEqual(tuned.tuned_token(2500), 3000)
             self.assertEqual(tuned.tuned_token(3200), 3584)
 
