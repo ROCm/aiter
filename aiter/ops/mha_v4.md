@@ -16,7 +16,9 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 - Dense, sorted block-sparse, and Sol-Attn inference.
 - Each sparse and Sol-Attn row declares the KV tiles per sequence it can traverse (`lut_max`);
   the launcher refuses longer sequences instead of overrunning a staged LUT.
-- Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
+- Grouped-query ratios: any `Hq % Hkv == 0` on the GFX950 dense rows marked `any_gqa` in the
+  manifest (BF16, BF16/FP8, FP8, INT8/FP8 and MXFP4/6/8 at head dimension 128, BF16 and
+  MXFP4/6/8 at 256, dense and causal) and on THD; `1, 2, 4, 8, 16` on every other row.
 - Per-batch key lengths via `seqlens_k`, on every dense GFX950 row and the dense `BF16 Q/K` rows
   of GFX942. Entries clamp to the padded key extent, and a null pointer lets one object serve calls
   with and without them. Every other GFX942 recipe and the sorted-sparse path reject it.
@@ -30,8 +32,8 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   256 on GFX950: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
   `cu_seqlens` for Q and K. Token offsets are 64-bit, so a pack may exceed 4 GiB.
 - BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, on GFX950 with
-  `seqlens_k` and `return_lse`: MXFP4, MXFP6 and MXFP8 operands at head dimension 256, and MXFP4,
-  MXFP6, MXFP8, FP8 and INT8/FP8 operands at head dimension 128.
+  `seqlens_k` and `return_lse`: MXFP4, MXFP6 and MXFP8 operands at head dimension 256, and BF16,
+  BF16/FP8, MXFP4, MXFP6, MXFP8, FP8 and INT8/FP8 operands at head dimension 128.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
