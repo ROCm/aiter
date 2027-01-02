@@ -607,6 +607,13 @@ MlaAsmDecodeCfg mla_asm_decode_config(const std::string& arch_id,
             c.reason = ": unsupport Q dtype";
             return c;
         }
+        // The packed byte KV kernel has the offsets and the page step of 64-token pages built in.
+        if(arch_id == "gfx942" && kv_type == "byte" && page_size != 64)
+        {
+            c.status = MlaAsmStatus::RemapReject;
+            c.reason = ": gfx942 asm MLA supports packed byte KV only at page_size 64";
+            return c;
+        }
         c = mla_asm_decode_remap(arch_id,
                                  q_type,
                                  kv_type,
@@ -1520,7 +1527,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                               persistent,
                               causal != 0,
                               lse != nullptr,
-                              g_kv_indptr != nullptr && g_kv_indptr->data_ptr() != nullptr);
+                              g_kv_indptr != nullptr && g_kv_indptr->data_ptr() != nullptr,
+                              false,
+                              page_size);
     AITER_CHECK(dcfg.status != MlaAsmStatus::RemapReject, __func__, dcfg.reason);
     AITER_CHECK(
         dcfg.max_q_x_kv_split == 0 || kv_split == 1 ||

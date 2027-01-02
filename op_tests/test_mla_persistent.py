@@ -9,11 +9,12 @@ import random
 from pathlib import Path
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -1875,6 +1876,35 @@ def test_mla(
     return ret
 
 
+def check_gfx942_byte_kv_page_size():
+    """gfx942's packed byte KV kernel is laid out for 64-token pages, so the
+    launcher refuses any other page size."""
+    ctx_len, page_size = 64, 1
+    qo_indptr = torch.tensor([0, 1], dtype=torch.int)
+    kv_indptr = torch.tensor([0, ctx_len], dtype=torch.int)
+    kv_last_page_lens = torch.ones(1, dtype=torch.int)
+    metadata = _make_mla_metadata(
+        *(qo_indptr, kv_indptr, kv_last_page_lens, 16, 1),
+        *(torch.bfloat16, dtypes.fp8, page_size, 1, 1, 1),
+    )
+    # 20 MiB: a launcher without the check reads past these 64 pages, not past the buffer.
+    kv_buffer = torch.zeros(((20 << 20) // 656, 656), dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="byte KV only at page_size 64"):
+        aiter.mla.mla_decode_fwd(
+            torch.randn((1, 16, 576), dtype=torch.bfloat16),
+            kv_buffer,
+            torch.empty((1, 16, 512), dtype=torch.bfloat16),
+            qo_indptr,
+            kv_indptr,
+            torch.arange(ctx_len, dtype=torch.int),
+            kv_last_page_lens,
+            1,
+            page_size=page_size,
+            num_kv_splits=1,
+            **metadata,
+        )
+
+
 def test_mla_v1_0_kv_tail():
     # v1_0 folds a 1-4 key tail into the previous split. gfx942 plans 16 splits per
     # row, so 17-20 keys end in one split at granularity 16; gfx950 plans
@@ -2499,7 +2529,8 @@ parser.add_argument(
     help="""kv paged layout for persistent mode.
         LEGACY: kv buffer is common buffer with nope and rope parts.
         3BUFFER: kv buffer is 3-buffer with nope, kv_scale and rope parts.
-        e.g.: -pl 3BUFFER""",
+        It needs 64-token pages and 4 scales per token.
+        e.g.: -pl 3BUFFER -d bf16 -kvd fp8 -n 16,1 -blk 64 -sd 4""",
 )
 parser.add_argument(
     "-sd",
@@ -2580,6 +2611,12 @@ def main():
         return
     if args.cp_world_size != 1:
         parser.error("--cp-world-size is only supported with --softmax-underflow")
+    if (
+        args.paged_layout == "3BUFFER"
+        and not args.non_persistent_mode
+        and args.block_size != 64
+    ):
+        parser.error("-pl 3BUFFER needs -blk 64 in persistent mode")
     for nhead, decode_qlen in args.nhead:
         df = []
         for (
@@ -2627,6 +2664,10 @@ def main():
         aiter.logger.info("mla_persistent summary (markdown):\n%s", df_md)
     check_fold_seqlen_indptr_cuda_graph_capture()
     aiter.logger.info("_fold_seqlen_indptr cuda-graph capture: passed")
+    # The launcher picks the kernel for the live device, whatever GPU_ARCHS says.
+    if get_gfx_runtime() == "gfx942":
+        check_gfx942_byte_kv_page_size()
+        aiter.logger.info("gfx942 packed byte KV page size check: passed")
     test_mla_v1_0_kv_tail()
     aiter.logger.info("v1_0 KV tail end-to-end: passed")
     if get_gfx() == "gfx950":
