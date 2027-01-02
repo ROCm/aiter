@@ -18,6 +18,7 @@ from aiter.utility import graph_alloc
 from ..kernels.kernels_common import get_warp_size
 from ..kernels.tensor_shim import _run_compiled
 from ..kernels.topk import topk_per_row_decode_adaptive as _adaptive
+from ..kernels.topk import topk_per_row_wave_stream as _wave_stream
 from ..kernels.topk.radix_topk_one_block import (
     _COMPACT_CAPACITY,
     _MAX_ROW_ELEMENTS,
@@ -44,6 +45,8 @@ _ONE_WORKGROUP_MAX_ROW_WIDTH = 20_000
 _SHORT_ROWS_1024_THREAD_MAX_ROWS = 256
 # Long rows past this many take 512-thread blocks, two resident per CU.
 _LONG_ROWS_512_THREAD_ARCHES = ("gfx1250",)
+# Decode calls with many rows take one wave a row instead of a block a row.
+_WAVE_STREAM_ARCHES = ("gfx1250",)
 
 
 # Adaptive control buffers. Every launch leaves its buffer zero, so only the first
@@ -777,6 +780,9 @@ def flydsl_radix_topk_one_block(
     the input's first row, while output indices remain relative to that start.
     ``plane_width`` defaults to the logits width; it bounds every row and
     selects the same kernel variant that an unpacked plane of that width uses.
+
+    Stable decode calls of many rows without values run the one-wave-per-row
+    kernel where ``topk_per_row_wave_stream.serves`` them; the result is the same.
     """
     if packed_rows and (not is_decode or row_starts is None):
         raise ValueError("packed rows require decode mode and row_starts")
@@ -805,6 +811,31 @@ def flydsl_radix_topk_one_block(
     width = logits.shape[1] if plane_width is None else plane_width
     wave_size = get_warp_size(arch)
     stream = torch.cuda.current_stream(logits.device)
+    if (
+        arch in _WAVE_STREAM_ARCHES
+        and is_decode
+        and stable
+        and values is None
+        and _wave_stream.serves(
+            num_rows, width, k, get_cu_num_device(logits.device.index)
+        )
+    ):
+        # Same indices in the same order. row_ends keeps the call's signature
+        # where the rows are not packed: those builds do not read row_starts.
+        run_topk_launcher(
+            _wave_stream.build_topk_per_row_wave_stream_module(k, packed_rows),
+            logits.data_ptr(),
+            stride0,
+            row_starts.data_ptr(),
+            row_ends.data_ptr(),
+            width,
+            next_n,
+            indices.data_ptr(),
+            indices.stride(0),
+            num_rows,
+            stream.cuda_stream,
+        )
+        return
     short_rows = width <= _COMPACT_CAPACITY
     sampled_bound = True
     decode_prefers_512_threads = (
