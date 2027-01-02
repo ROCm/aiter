@@ -29,12 +29,11 @@ def _warm_dsv_mhc(config, communicator):
     rank-local cache miss or a rank-local token count.
     """
     geo = config.geometry
-    if (config.hidden_dim, geo.inter_dim, geo.experts, config.topk) != (
+    if (config.hidden_dim, geo.inter_dim, config.topk) != (
         5120,
         2304,
-        384,
         6,
-    ):
+    ) or geo.experts < 384:
         return
     from aiter.ops.mega_mhc import _ASM_PS_HIP_RANGE, _precompile_stream_h5120
 
