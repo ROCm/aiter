@@ -217,6 +217,11 @@ _SMALL_M_ROUTE_WINDOWS = {
     (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): range(257, 305),
     ((8, 49, 5120, 2304), 1024, "a4w4", 6): range(257, 385),
 }
+# The same cutoff with combine_wire="bf16", without a window: measured with BF16 rows on both routes, 48 and 49 experts
+# a rank.
+_BF16_SMALL_M_ROUTE_MAX_TOKENS = {
+    (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): 384,
+}
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
 # EP4 / EP2 DSpark draft MoE (16 / 32 / 64 experts a rank, topk 3): its 1024-token small-input runtime takes the
 # 513..1024-row calls (a DEP8 decode step of ~86..170 rows x 6 MTP tokens), and a capacity it reaches builds no
@@ -786,6 +791,8 @@ class Gemm2Knobs:
     # early_p/16 of the GEMM1 work. Small-input kernel: the same, per XCD slice of the GEMM1 work.
     early_k: int = 0
     early_p: int = 8
+    # The early_p of a rank whose plan kept the base schedule (0: early_p). BF16 decode kernel: only of such a rank with
+    # few tokens and about one m-tile an expert.
     early_p_base: int = 0
     # Large-input fused kernel (with early_k and a GEMM1 mid_tail_rows): when the rank's tokens give its experts at
     # most mid_tail_rows rows on average, the early CTAs leave after early_p_mid/16 instead (0: off).
@@ -844,13 +851,14 @@ class Gemm2Knobs:
     # With unit128 1: a unit runs only the 16-row groups up to its m-tile's last real row, rounded up to one of these
     # counts (ascending, even) or to all 8.
     unit128_trim: tuple = ()
-    # Large-input fused kernel (scale_stage, epi_lean, route_i8, comb_tok_wait; top-k <= 6): the first ret_merge
-    # routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's GEMM2 rows
-    # are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
-    # the sum and stores it to the lowest of the routes' slots, and the last of their m-blocks to close sends the
-    # row's scales and the routes' arrival. The sources mark such routes in the route ids and the combine reads one
-    # row for them. The rank-local arena holds ret_merge BF16 rows a (remote rank, token). Changes what the ranks
-    # exchange: every rank of a launch must agree. Outputs differ from the per-route return in rounding only.
+    # Large-input fused kernel (scale_stage, epi_lean and route_i8, or the BF16 decode kernel; comb_tok_wait;
+    # top-k <= 6): the first ret_merge routes (in slot order) of a token to one remote rank return as one row (0: off).
+    # Each such route's GEMM2 rows are staged rank-locally as BF16; per n-block, the route whose unit lands last sums
+    # the staged rows, quantizes the sum and stores it to the lowest of the routes' slots, and the last of their
+    # m-blocks to close sends the row's scales and the routes' arrival (BF16 combine rows: the sum is not quantized,
+    # and the arrival goes alone). The sources mark such routes in the route ids and the combine reads one row for
+    # them. The rank-local arena holds ret_merge BF16 rows a (remote rank, token). Changes what the ranks exchange:
+    # every rank of a launch must agree. Outputs differ from the per-route return in rounding only.
     ret_merge: int = 0
     # Large-input fused kernel: this many waves (1, 2 or 4) share a Combine token, each reducing its own part of the
     # row, and a Combine block is 8 / comb_split tokens: the tokens whose rows arrive last are reduced that much
@@ -1120,10 +1128,18 @@ def small_m_cu_supported(num_cu: int) -> bool:
 
 
 def small_m_route_max_tokens(
-    mtpr: int, layout: tuple, quant: str, *, topk: int | None = None
+    mtpr: int,
+    layout: tuple,
+    quant: str,
+    *,
+    topk: int | None = None,
+    combine_wire: str = "auto",
 ) -> int:
-    """First cutoff: prefer a top-k-specific one, then the layout's, then the largest small-input capacity."""
+    """First cutoff: prefer a top-k-specific one (combine_wire "bf16"'s own first), then the layout's, then the
+    largest small-input capacity."""
     key = (fused_base_layout(*layout), mtpr, quant)
+    if combine_wire == "bf16" and (*key, topk) in _BF16_SMALL_M_ROUTE_MAX_TOKENS:
+        return _BF16_SMALL_M_ROUTE_MAX_TOKENS[(*key, topk)]
     default = SMALL_M_ROUTE_MAX_TOKENS.get(key, small_m_max_mtpr(*layout))
     return SMALL_M_ROUTE_MAX_TOKENS.get((*key, topk), default)
 
@@ -1172,12 +1188,14 @@ def instance_bundle_plan(
     swiglu_limit: float,
     act: str = "silu",
     small_m_mtprs: tuple[int, ...] | None = None,
+    combine_wire: str = "auto",
 ) -> MegaMoEBundlePlan:
     """The fused routes of a MegaMoEV2 instance on ``arch`` with ``num_cu`` CUs, as its constructor builds them, for
     any layout within the fused kernels' limits (a layout past one raises, naming it: fused_limit_violation).
     ``small_m_mtprs`` pins the small-input capacities (default: default_small_m_mtprs whose payload fits); a part
     without the small-input kernel's CUs (small_m_cu_supported) builds none. The large-input kernel takes every
-    max_tokens up to ``mtpr`` past them (large_m_capacity).
+    max_tokens up to ``mtpr`` past them (large_m_capacity). ``combine_wire``: the instance's, which can move the
+    cutoff between the two routes.
     """
     violation = fused_limit_violation(
         arch=arch,
@@ -1219,6 +1237,8 @@ def instance_bundle_plan(
     if not small_m_cu_supported(num_cu):
         small = ()
     window = _SMALL_M_ROUTE_WINDOWS.get((layout, mtpr, quant, topk), range(0))
+    if combine_wire == "bf16":
+        window = range(0)
     return MegaMoEBundlePlan(
         mtpr=mtpr,
         small_m_mtprs=small,
@@ -1230,7 +1250,9 @@ def instance_bundle_plan(
             model_dim=model_dim,
             inter_dim=inter_dim,
         ),
-        small_m_max_tokens=small_m_route_max_tokens(mtpr, layout, quant, topk=topk),
+        small_m_max_tokens=small_m_route_max_tokens(
+            mtpr, layout, quant, topk=topk, combine_wire=combine_wire
+        ),
         small_m_window=window if 512 in small else range(0),
     )
 
@@ -3143,27 +3165,58 @@ def _layout_fused_config(
     return config
 
 
-def large_m_bf16_wire(config: MegaMoEConfig) -> MegaMoEConfig:
+@cache
+def large_m_bf16_wire(config: MegaMoEConfig, experts_per_rank: int) -> MegaMoEConfig:
     """Large-input ``config`` sending BF16 combine rows (p2p_quant "none"), without the knobs of the FP8 rows: the
-    GEMM2 row-scale staging and what builds on it (folded tails, 128-row units, the single non-temporal pass), the
-    lean FP8 epilogue, int8 routes, the return merge and the row alignment."""
-    return replace(
-        config,
-        p2p_quant=P2P_QUANT_NONE,
-        gemm2_knobs=replace(
-            config.gemm2_knobs,
-            scale_stage=False,
+    GEMM2 row-scale staging, the lean FP8 epilogue, int8 routes and the row alignment.
+
+    The EP8 V4.1-Flash decode kernel scatters both halves of a 128-row unit in BF16: it keeps its folded tails, gated
+    128-row units and shared expert schedule, and merges the return rows. The other kernels also drop what builds on
+    the staged scales: the folded tails, the 128-row units, the single non-temporal pass and the return merge.
+    """
+    g1, k1, k2 = config.gemm1, config.gemm1_knobs, config.gemm2_knobs
+    k2 = replace(
+        k2,
+        scale_stage=False,
+        m_group_base=0,
+        unit128_w_groups=0,
+        epi_lean=False,
+        epi_vec=False,
+        route_i8=False,
+        row_align=0,
+    )
+    if not k1.decode:
+        k2 = replace(
+            k2,
             fold_tail=0,
             unit128=0,
             unit128_a_look=0,
-            unit128_w_groups=0,
             unit128_gate=False,
             nt_single=False,
-            epi_lean=False,
-            epi_vec=False,
-            route_i8=False,
             ret_merge=0,
-            row_align=0,
+        )
+        return replace(config, p2p_quant=P2P_QUANT_NONE, gemm2_knobs=k2)
+    # One header wave per local expert and destination; the CUs left over start quantizing sooner.
+    producers = 8 * -(-experts_per_rank // g1.num_waves)
+    # The consumers that take the shared GEMM1 first, and the m-blocks of a claim chunk. 48 producers leave 143
+    # consumers ahead of the 64 senders, and chunks of 8 keep four two-block experts together.
+    front, chunk = (143, 8) if producers == 48 else (127, 6)
+    return replace(
+        config,
+        gemm1=replace(g1, num_dispatch_cu=producers),
+        gemm1_knobs=replace(
+            k1, decode_shared=(128, 128, 256, front, 1, 0, 0, 0, 0, 0, 2, 1, 0)
+        ),
+        p2p_quant=P2P_QUANT_NONE,
+        gemm2_knobs=replace(
+            k2,
+            # Spread the larger BF16 stores across XCDs. The early CTAs switch to GEMM2 sooner, to overlap the peer
+            # writes with the remaining GEMM1 tiles, but stay on GEMM1 on a lightly loaded rank.
+            xcd_chunk=chunk,
+            m_group=4 * chunk,
+            early_p=2,
+            early_p_base=16,
+            ret_merge=3,
         ),
     )
 
@@ -3335,5 +3388,5 @@ def select_fused_config(
         and mtpr > small_m_max_mtpr(*layout)
         and not fp8_opt_in
     ):
-        return large_m_bf16_wire(config)
+        return large_m_bf16_wire(config, experts_per_rank)
     return config

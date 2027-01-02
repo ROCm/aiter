@@ -1685,6 +1685,64 @@ def _routes_edges(ctx, args):
             ctx.failures.append(f"skewed {name} {n}")
 
 
+def _check_flash_bf16_tails(ctx, args):
+    """Force both sides of each decode tile boundary on all eight destinations."""
+    moe, rank, world, device = ctx.moe, ctx.rank, ctx.world, ctx.device
+    if (
+        args.network != "v41_flash"
+        or moe.combine_wire != "bf16"
+        or world != 8
+        or not ctx.large_m
+        or moe._large_m.mtpr != 1024
+        or moe.mtpr < 720
+    ):
+        return
+    n = 720
+    x, w, ids = _make_inputs(
+        n,
+        moe.model_dim,
+        moe.experts,
+        6,
+        rank,
+        args.seed + 317,
+        device,
+        force_fanout_boundary=False,
+        inject_invalid_route=False,
+        force_padding_boundary=False,
+    )
+    # Slot zero visits one reserved expert per count. The other slots use
+    # disjoint experts. Interleave source ranks to exercise peer row offsets.
+    counts = [
+        limit + d
+        for limit in (16, 32, 64, 80, 96, 112, 128, 144, 160, 192, 208, 224, 256)
+        for d in (-1, 0, 1)
+    ]
+    epr = moe.experts // world
+    reserved = [j % world * epr + j // world for j in range(len(counts))]
+    routes = [e for e, count in zip(reserved, counts) for _ in range(count)]
+    routes.extend([5] * (world * n - len(routes)))
+    row = torch.arange(n, device=device) * world + rank
+    other = (row[:, None] * 5 + torch.arange(5, device=device)) % ((epr - 6) * world)
+    ids[:, 0] = torch.tensor(routes, device=device, dtype=ids.dtype)[rank::world]
+    ids[:, 1:] = (other % world) * epr + 6 + other // world
+    ctx.bind(0, 0)
+    out = _routed(moe, x, w, ids, n, ROUTE_LARGE_M).clone()
+    _barrier()
+    ref = _moe_reference(moe, x, w, ids, ctx.refw[0])
+    rel = _rel_l2(out, ref)
+    bad = _mismatched_rows(out, ref)
+    finite = _all_ranks(torch.isfinite(out).all(), device)
+    ok = rel < args.rtol and not bad and finite
+    if rank == 0:
+        print(
+            f"[TAILS] experts={moe.experts} relL2_vs_ref={rel:.6f} mismatched_rows={bad} "
+            f"finite={finite} {'PASS' if ok else 'FAIL'}",
+            flush=True,
+        )
+    if not ok:
+        ctx.failures.append("Flash BF16 decode tails")
+
+
 def _routes_alternation(ctx, args, outputs):
     """Layer rebinding over the state slots, large-input calls (where built) between small-input calls (eager).
 
@@ -2332,6 +2390,7 @@ def _run_routes(args, rank, world, device):
     if not args.time_only:
         outputs = _routes_accuracy(ctx, args)
         _routes_edges(ctx, args)
+        _check_flash_bf16_tails(ctx, args)
         keys = _routes_alternation(ctx, args, outputs)
         _routes_above_small_m(ctx, args)
         _routes_graph(ctx, args)

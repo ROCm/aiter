@@ -169,6 +169,7 @@ class MegaMoEV2:
             swiglu_limit=self.swiglu_limit,
             act=self.act,
             small_m_mtprs=small_m_mtprs,
+            combine_wire=combine_wire,
         )
         plan_small = self._bundle_plan.small_m_mtprs
         if self._m31_full_a4w4 and not (num_cu == 256 and plan_small and set(plan_small) <= {256, 512}):
