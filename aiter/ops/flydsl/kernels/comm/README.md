@@ -515,6 +515,9 @@ arch does not tell them apart.
 * If it is not set, the code reads the link types from
   `/sys/class/kfd/kfd/topology/nodes`. One xGMI link anywhere on the host makes
   the host xGMI.
+* The code skips each file it cannot read. In a container given some of a
+  node's GPUs, amdkfd refuses reads of some files tied to the other GPUs. If
+  the code skipped files and found no xGMI link, it needs the variable.
 
 ### Change the payload-size windows
 
