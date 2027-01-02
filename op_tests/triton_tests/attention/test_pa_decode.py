@@ -1113,3 +1113,64 @@ def test_paged_attn_page128_busy_v1_output(
     assert launches == [(f"{expect}_w_dot", 128)]
     atol = 3e-2 if dtype == torch.bfloat16 else 4e-3
     torch.testing.assert_close(output.float(), expected, rtol=0, atol=atol)
+
+
+@pytest.mark.parametrize("SEQ_LEN", [256, 8192])
+@pytest.mark.parametrize("H_Q", [4, 8])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_paged_attn_int64_kv_offsets(SEQ_LEN, H_Q, per_token):
+    # Exercise both decode versions, with and without grouped queries and
+    # per-token scales. Keep the reference small and move one sequence high.
+    B, H_KV, D, KV_BLK_SZ = 2, 4, 128, 16
+    dtype = torch.bfloat16
+    pages = 4
+    elems_per_page = H_KV * KV_BLK_SZ * D
+    first_high_page = (2**31) // elems_per_page
+    num_blocks = first_high_page + pages
+    torch.cuda.empty_cache()
+    cache_bytes = 2 * num_blocks * elems_per_page * dtype.itemsize
+    # Reserve space for scales, reference tensors and decode workspace.
+    if torch.cuda.mem_get_info()[0] < cache_bytes + 2 * 1024**3:
+        pytest.skip("Insufficient free memory for large KV page offsets")
+    (
+        query,
+        triton_output,
+        key_cache,
+        value_cache,
+        key_cache_tri,
+        value_cache_tri,
+        context_lens,
+        block_tables,
+        max_context_len,
+    ) = input_helper(B, H_Q, H_KV, D, KV_BLK_SZ, SEQ_LEN, dtype, dtype, dtype, pages)
+    torch_output = torch.empty_like(triton_output)
+    paged_attention_decode_ref(
+        torch_output, query, key_cache, value_cache, block_tables, context_lens
+    )
+
+    def place_pages(cache):
+        large = cache.new_empty((num_blocks, *cache.shape[1:]))
+        large[:pages].copy_(cache)
+        large[first_high_page:].copy_(cache)
+        return large
+
+    block_tables[1] += first_high_page
+    assert first_high_page * elems_per_page >= 2**31
+    scale_shape = (num_blocks, H_KV, KV_BLK_SZ) if per_token else (1,)
+    scale = torch.ones(scale_shape, dtype=torch.float32, device="cuda")
+    paged_attention_decode(
+        triton_output,
+        query,
+        place_pages(key_cache_tri),
+        place_pages(value_cache_tri),
+        context_lens,
+        block_tables,
+        1.0 / (D**0.5),
+        max_context_len,
+        tl.bfloat16,
+        k_scale=scale,
+        v_scale=scale,
+        num_seq_partitions=0,
+        alibi_slopes=None,
+    )
+    torch.testing.assert_close(triton_output, torch_output, rtol=1e-2, atol=1e-2)
