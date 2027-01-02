@@ -520,6 +520,10 @@ def _pa_decode_sparse_reduce(
     BLOCK_K: gl.constexpr,
     HAS_EXTRA: gl.constexpr,
     num_warps: gl.constexpr,
+    lse_ptr=None,
+    HAS_LSE: gl.constexpr = False,
+    ALL_SPLITS: gl.constexpr = False,
+    live_splits=0,
 ):
     """Gluon reduce for pa_decode_sparse: combine KV_SPLITS partials, fold in
     attn_sink, write final output.
@@ -530,6 +534,7 @@ def _pa_decode_sparse_reduce(
     """
     t = gl.program_id(0)
     pid_h = gl.program_id(1)
+    d0 = gl.program_id(2) * BLOCK_D  # a third grid axis splits D (BLOCK_D < D)
 
     # Derive active segment count from kv_len (mirrors the main kernel).
     kv_start = gl.load(kv_indptr_ptr + t)
@@ -594,7 +599,9 @@ def _pa_decode_sparse_reduce(
     # --- TDM bulk-load partials into shared memory ---
     # acc_partial is [N, KV_SPLITS, H_padded, D]; we view the per-token slab
     # starting at head h_off_base as [KV_SPLITS, BLOCK_H, BLOCK_D].
-    acc_base = acc_partial_ptr + t * ap_stride_t + h_off_base * ap_stride_h
+    acc_base = (
+        acc_partial_ptr + t * ap_stride_t + h_off_base * ap_stride_h + d0 * ap_stride_d
+    )
     acc_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
         acc_base,
         [KV_SPLITS, BLOCK_H, BLOCK_D],
@@ -624,6 +631,8 @@ def _pa_decode_sparse_reduce(
     # free to hand us: every segment is then inactive and the output is zero.
     act_num_segments = gl.cdiv(num_tiles, gl.maximum(tiles_per_segment, 1))
     seg_active = offs_k[:, None] < act_num_segments
+    if ALL_SPLITS:  # the caller launched exactly live_splits splits, all used
+        seg_active = offs_k[:, None] < live_splits
     neg_inf = gl.full([KV_SPLITS, BLOCK_H], float("-inf"), gl.float32, layout=L_KH)
     zero_kh = gl.full([KV_SPLITS, BLOCK_H], 0.0, gl.float32, layout=L_KH)
     zero_khd = gl.full([KV_SPLITS, BLOCK_H, BLOCK_D], 0.0, gl.float32, layout=BLK3)
@@ -666,6 +675,17 @@ def _pa_decode_sparse_reduce(
     l_final = l_combined_hd * alpha_kv + alpha_sink
     acc_final = acc_combined * alpha_kv[:, None]
 
+    if HAS_LSE:
+        LN2: gl.constexpr = 0.6931471805599453
+        log_l = gl.log2(l_combined_hd) * LN2
+        m_nat = m_max_hd * LN2
+        gl.amd.cdna4.buffer_store(
+            gl.where(l_combined_hd > 0.0, m_nat + log_l, float("-inf")),
+            ptr=lse_ptr + t * H,
+            offsets=h_offs_out_eff.to(gl.int32),
+            mask=h_offs_out_eff < H,
+        )
+
     safe_denom = gl.maximum(l_final, 1.0e-30)
     out_val = gl.where(l_final[:, None] > 0.0, acc_final / safe_denom[:, None], 0.0)
 
@@ -673,7 +693,7 @@ def _pa_decode_sparse_reduce(
     d_offs_out = gl.arange(0, BLOCK_D, layout=gl.SliceLayout(0, L_HD))
     gl.amd.cdna4.buffer_store(
         out_val.to(out_ptr.dtype.element_ty),
-        ptr=out_ptr + t * out_stride_t,
+        ptr=out_ptr + t * out_stride_t + d0 * out_stride_d,
         offsets=(
             h_offs_out_eff[:, None] * out_stride_h + d_offs_out[None, :] * out_stride_d
         ).to(gl.int32),
