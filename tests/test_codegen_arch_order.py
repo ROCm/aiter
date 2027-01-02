@@ -3,6 +3,7 @@
 """CPU-only tests: generated kernels do not depend on the GPU_ARCHS order."""
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -56,8 +57,15 @@ def test_kernels_do_not_depend_on_arch_order(tmp_path, generator):
     expected = _generate(tmp_path, command, "gfx942;gfx950")
 
     assert expected
-    for archs in ("gfx950;gfx942", "gfx942;gfx950;gfx1250", "gfx1250;gfx950;gfx942"):
-        assert _generate(tmp_path, command, archs) == expected, archs
+    assert _generate(tmp_path, command, "gfx950;gfx942") == expected
+    with_gfx1250 = _generate(tmp_path, command, "gfx942;gfx950;gfx1250")
+    assert _generate(tmp_path, command, "gfx1250;gfx950;gfx942") == with_gfx1250
+    if generator.startswith("moe_ck_"):
+        # gfx1250 shares gfx942's table, so ck2stages only adds its name to
+        # that table's dispatch branch, instance guards and lookup arch lists.
+        name = r' \|\| defined\(__gfx1250__\)|gfx == "gfx1250" \|\| |"gfx1250", '
+        with_gfx1250 = {k: re.sub(name, "", v) for k, v in with_gfx1250.items()}
+    assert with_gfx1250 == expected
 
 
 @pytest.mark.parametrize("generator", _GENERATORS)

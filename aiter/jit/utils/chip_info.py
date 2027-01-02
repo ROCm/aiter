@@ -13,6 +13,7 @@ if __package__:
         GFX_MAP,
         _parse_gpu_archs_env,
         aot_replay_arch,
+        base_gfx_arch,
         filter_tune_df,
         get_build_targets_env,
         torch_processor_count_to_cu,
@@ -29,6 +30,7 @@ else:  # Standalone build scripts load these modules directly.
         GFX_MAP,
         _parse_gpu_archs_env,
         aot_replay_arch,
+        base_gfx_arch,
         filter_tune_df,
         get_build_targets_env,
         torch_processor_count_to_cu,
@@ -204,6 +206,33 @@ def get_gfx_runtime() -> str:
             f"Supported architectures: {sorted(supported)}"
         )
     return gfx_arch
+
+
+def add_runtime_arch_variant(archs: list[str]) -> list[str]:
+    """archs, plus the live GPU's arch when it is a variant of a listed base arch.
+
+    If GPU_ARCHS has gfx1250 but the GPU is gfx1250-strict, build_module() also
+    builds for gfx1250-strict, so codegen that emits per-arch code must too.
+    """
+    # Only a listed arch with a variant needs the GPU read, which opens
+    # /dev/kfd or runs rocminfo in a codegen process.
+    if "native" in archs or not any(
+        base_gfx_arch(arch) != arch and base_gfx_arch(arch) in archs
+        for arch in GFX_MAP.values()
+    ):
+        return archs
+    try:
+        runtime_arch = get_gfx_runtime()
+    except Exception:  # noqa: BLE001 -- no GPU visible: keep GPU_ARCHS
+        return archs
+    if (
+        runtime_arch
+        and runtime_arch not in archs
+        and base_gfx_arch(runtime_arch) != runtime_arch
+        and base_gfx_arch(runtime_arch) in archs
+    ):
+        return archs + [runtime_arch]
+    return archs
 
 
 def get_gfx_runtime_for_device(device=None) -> str:
