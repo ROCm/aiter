@@ -159,6 +159,11 @@ In MOE dispatch tables, flag:
 - Triton keys (`BLOCK_SIZE_N`, `num_stages`) in a Gluon file, or Gluon keys
   (`block_n`, `num_buffers`, `persistent_iters`) in a Triton file.
 
+For PA decode, check that `mha_dispatch` and `gqa_dispatch` override
+only the matching KV dtype. Check the shared `dispatch` rule for other
+calls. Require an explicit shape match for MHA splits and check that
+both the compute and reduce kernels use the selected partition size.
+
 In unified attention configs, flag:
 
 - A table without an `"any"` entry.
