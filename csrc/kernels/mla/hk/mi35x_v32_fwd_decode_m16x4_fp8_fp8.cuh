@@ -1045,7 +1045,7 @@ __global__ __launch_bounds__(T::kNumThreads, T::kOccupancy)
         else if(kv_len_eff < T::kBlockN)
         {
             // Warp has exactly 1 partial real tile.
-            if(kv_len < T::kBlockN)
+            if(kv_len <= T::kBlockN)
             {
                 // num_iters == 1: single real iter, also the epilogue iter.
                 if(partial_qo_loc < 0)
@@ -1215,6 +1215,8 @@ __global__ __launch_bounds__(T::kNumThreads, T::kOccupancy)
                 }
             }
         }
+        if(work_idx + 1 < work_end_idx)
+            __builtin_amdgcn_s_barrier();
     }
 }
 #else // !__gfx950__ -> stub so symbol exists in host pass / other-arch device pass
