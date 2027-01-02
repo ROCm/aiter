@@ -193,7 +193,11 @@ __global__ void hadamard_rotate_activation_hd128_kernel(DTYPE_I* __restrict__ ou
     floatxvec_t af;
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
+#if __clang_major__ < 20
+        af[i] = opus::scalar_to_fp32(a[i]);
+#else
         af[i] = static_cast<float>(a[i]);
+#endif
 
     // K-smoothing: remove the per-(batch, head, channel) token mean before rotating.
     subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, seq_heads, m);
@@ -228,7 +232,11 @@ __global__ void hadamard_rotate_activation_hd128_kernel(DTYPE_I* __restrict__ ou
         outxvec_t rotated;
 #pragma unroll
         for(int i = 0; i < vec_size; i++)
+#if __clang_major__ < 20
+            rotated[i] = opus::scalar_from_fp32<DTYPE_I>(af[i] * dim_rsqrt);
+#else
             rotated[i] = static_cast<DTYPE_I>(af[i] * dim_rsqrt);
+#endif
         *reinterpret_cast<outxvec_t*>(out + static_cast<int64_t>(row) * out_stride +
                                       lane * vec_size) = rotated;
     }
@@ -242,8 +250,14 @@ __global__ void hadamard_rotate_activation_hd128_kernel(DTYPE_I* __restrict__ ou
         {
 #pragma unroll
             for(int i = 0; i < vec_size; i++)
+#if __clang_major__ < 20
+                local = fmaxf(local,
+                              fabsf(opus::scalar_to_fp32(
+                                  opus::scalar_from_fp32<DTYPE_I>(af[i] * dim_rsqrt))));
+#else
                 local = fmaxf(local, fabsf(static_cast<float>(
                                   static_cast<DTYPE_I>(af[i] * dim_rsqrt))));
+#endif
         }
         auto max_op  = [](float a, float b) { return fmaxf(a, b); };
         local        = multithread_reduce(local, max_op, opus::get_warp_size());
@@ -287,7 +301,11 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
     floatxvec_t af;
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
+#if __clang_major__ < 20
+        af[i] = opus::scalar_to_fp32(a[i]);
+#else
         af[i] = static_cast<float>(a[i]);
+#endif
 
     subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, seq_heads, m);
 
@@ -320,8 +338,14 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
     {
+#if __clang_major__ < 20
+        const DTYPE_I rotated = opus::scalar_from_fp32<DTYPE_I>(af[i] * dim_rsqrt);
+        af[i]                 = opus::scalar_to_fp32(
+            opus::scalar_from_fp32<DTYPE_I>(opus::scalar_to_fp32(rotated) * multiplier));
+#else
         const DTYPE_I rotated = static_cast<DTYPE_I>(af[i] * dim_rsqrt);
         af[i] = static_cast<float>(static_cast<DTYPE_I>(static_cast<float>(rotated) * multiplier));
+#endif
         abs_max = fmaxf(abs_max, fabsf(af[i]));
     }
     auto max_op = [](float a, float b) { return fmaxf(a, b); };
@@ -414,7 +438,11 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
     floatxvec_t af;
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
+#if __clang_major__ < 20
+        af[i] = opus::scalar_to_fp32(a[i]);
+#else
         af[i] = static_cast<float>(a[i]);
+#endif
 
     subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, sequence * heads, m);
 
@@ -447,7 +475,12 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
     {
+#if __clang_major__ < 20
+        af[i] =
+            opus::scalar_to_fp32(opus::scalar_from_fp32<DTYPE_I>(af[i] * dim_rsqrt * multiplier));
+#else
         af[i] = static_cast<float>(static_cast<DTYPE_I>(af[i] * dim_rsqrt * multiplier));
+#endif
         abs_max = fmaxf(abs_max, fabsf(af[i]));
     }
     auto max_op = [](float a, float b) { return fmaxf(a, b); };
@@ -577,7 +610,11 @@ __global__ void hadamard_rotate_activation_mxfp4_quant_kernel(
     floatxvec_t af;
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
+#if __clang_major__ < 20
+        af[i] = opus::scalar_to_fp32(a[i]);
+#else
         af[i] = static_cast<float>(a[i]);
+#endif
 
     subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, sequence * heads, m);
 
@@ -610,7 +647,12 @@ __global__ void hadamard_rotate_activation_mxfp4_quant_kernel(
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
     {
+#if __clang_major__ < 20
+        af[i] =
+            opus::scalar_to_fp32(opus::scalar_from_fp32<DTYPE_I>(af[i] * dim_rsqrt * multiplier));
+#else
         af[i] = static_cast<float>(static_cast<DTYPE_I>(af[i] * dim_rsqrt * multiplier));
+#endif
         abs_max = fmaxf(abs_max, fabsf(af[i]));
     }
     auto max_op = [](float a, float b) { return fmaxf(a, b); };
@@ -727,8 +769,13 @@ __global__ __launch_bounds__(64) void quantize_v_mxfp4_kernel(
         token = valid ? token : sequence - 1;
         const int64_t input_base =
             ((static_cast<int64_t>(batch) * sequence + token) * heads + head) * kHeadDim;
+#if __clang_major__ < 20
+        const float value_lo = valid ? opus::scalar_to_fp32(input[input_base + channel_lo]) : 0.0f;
+        const float value_hi = valid ? opus::scalar_to_fp32(input[input_base + channel_hi]) : 0.0f;
+#else
         const float value_lo = valid ? static_cast<float>(input[input_base + channel_lo]) : 0.0f;
         const float value_hi = valid ? static_cast<float>(input[input_base + channel_hi]) : 0.0f;
+#endif
         values_lo[i] = value_lo;
         values_hi[i] = value_hi;
         abs_max_lo = fmaxf(abs_max_lo, fabsf(value_lo));
@@ -844,8 +891,13 @@ __global__ __launch_bounds__(256) void quantize_v_mxfp6_fp6_p_kernel(
             ((static_cast<int64_t>(batch) * sequence + odd_token) * heads + head) *
                 kHeadDim +
             physical_d;
+#if __clang_major__ < 20
+        even[i] = opus::scalar_to_fp32(input[even_offset]);
+        odd[i]  = opus::scalar_to_fp32(input[odd_offset]);
+#else
         even[i] = static_cast<float>(input[even_offset]);
         odd[i]  = static_cast<float>(input[odd_offset]);
+#endif
         abs_max = fmaxf(abs_max, fmaxf(fabsf(even[i]), fabsf(odd[i])));
     }
 
@@ -915,7 +967,11 @@ __global__
 #pragma unroll
         for(int i = 0; i < kVec; i++)
         {
+#if __clang_major__ < 20
+            const float x = opus::scalar_to_fp32(v[i]);
+#else
             const float x = static_cast<float>(v[i]);
+#endif
             sum[i] += x;
             sq += x * x;
         }
