@@ -212,6 +212,19 @@ def _bf16_fma(values, coefficient, accumulator):
     )
 
 
+
+def _bf16_weight_product8(products, weights):
+    # Preserve the first FP32 product and the original second-product
+    # operand order. Consume each BF16 weight at its scalar FMA.
+    return fx.Vector.from_elements(
+        [
+            fx.fma(products[e], weights[e].to(fx.Float32), fx.Float32(-0.0))
+            for e in range_constexpr(8)
+        ],
+        fx.Float32,
+    )
+
+
 def _stripe_square(values, initial=None):
     # Full-precision post values use four independent vector accumulators.
     if initial is None:
@@ -292,6 +305,16 @@ def _mma(atom, accumulator, activation, packed):
     # Keep that orientation in the atom and in the published M/N fragment.
     fx.gemm(atom, c, a, b, c)
     return c.load()
+
+
+def _peak8_seeded_ternary(values, seed):
+    # CDNA5 ISA 15.14 defines max3_num as nested IEEE maximumNumber.
+    # Feed nine inputs (eight magnitudes and the existing seed) to four
+    # ternary groups without changing the peak, BF16 RNE, or FP8 rules.
+    a = fx.maxnumf(fx.maxnumf(fx.absf(values[0]), fx.absf(values[1])), fx.absf(values[2]))
+    b = fx.maxnumf(fx.maxnumf(fx.absf(values[3]), fx.absf(values[4])), fx.absf(values[5]))
+    c = fx.maxnumf(fx.maxnumf(fx.absf(values[6]), fx.absf(values[7])), seed)
+    return fx.maxnumf(fx.maxnumf(a, b), c)
 
 
 def _packed_mxfp8(values, exponent):
@@ -1218,12 +1241,17 @@ def build_ns32_api(device, quantize=False, has_post=True):
                             8,
                             fx.BFloat16,
                         ).to(fx.Float32)
-                    weights = prefetched_norm_weights[segment][fragment].to(fx.Float32)
-                    normalized = folded * inverse
-                    normalized = normalized * weights
                     if const_expr(quantize and has_post):
-                        for e in range_constexpr(8):
-                            peak = fx.maxnumf(peak, fx.absf(normalized[e]))
+                        normalized = folded * inverse
+                        normalized = _bf16_weight_product8(
+                            normalized, prefetched_norm_weights[segment][fragment]
+                        )
+                    else:
+                        weights = prefetched_norm_weights[segment][fragment].to(fx.Float32)
+                        normalized = folded * inverse
+                        normalized = normalized * weights
+                    if const_expr(quantize and has_post):
+                        peak = _peak8_seeded_ternary(normalized, peak)
                     rounded = _round_bf16(normalized)
                     rounded_groups.append(rounded)
                     offset = row * HIDDEN + split * SPLIT_K + column
