@@ -589,6 +589,7 @@ def _gluon_sparse_paged_gqa(
     scale,
     k_scale,
     v_scale,
+    paired_tiles,
 ):
     """`qsa_sparse_paged_gqa` with the gfx950 Gluon kernel."""
     from aiter.ops.triton._triton_kernels.attention.mla import (
@@ -629,6 +630,15 @@ def _gluon_sparse_paged_gqa(
         0 if width == width_head else triton.next_power_of_2(width - width_head)
     )
     has_scales = k_scale is not None
+    # Two BF16 tiles at two waves per SIMD were 1.7x slower, so BF16 caches and
+    # split calls keep the single-tile schedule.
+    paired = (
+        paired_tiles
+        and has_scales
+        and not split
+        and block_table.shape[0] > 0
+        and block_table.shape[1] > 0
+    )
     _gluon_qsa._qsa_sparse_paged_gqa_gluon_kernel[(programs * num_splits,)](
         q,
         k_cache,
@@ -672,7 +682,9 @@ def _gluon_sparse_paged_gqa(
         BLOCK_N=block_n,
         SPLIT=split,
         HAS_SCALES=has_scales,
+        PAIRED_TILES=paired,
         num_warps=1,
+        **({"waves_per_eu": gqa["paired_waves_per_eu"]} if paired else {}),
     )
     if split:
         # Split s holds tiles [s * t, (s + 1) * t) of the row's valid slots,
@@ -715,6 +727,7 @@ def qsa_sparse_paged_gqa(
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
     backend: str | None = None,
+    paired_tiles: bool = False,
 ) -> torch.Tensor:
     """Grouped-query attention restricted to `logical_indices` (-1 = padding).
 
@@ -731,6 +744,11 @@ def qsa_sparse_paged_gqa(
       caller selects it: it is faster for prefill and for batches with many
       tokens x KV heads, and slower for small decode batches. Use
       `qsa_sparse_paged_gqa_gluon_supports` to check a call first.
+
+    `paired_tiles` lets the Gluon kernel process two tiles in each loop trip.
+    It applies only with `backend="gluon"`, to FP8 K/V, when the kernel does
+    not split the selection (usual for prefill). Set it for prefill calls. The
+    output is the same bit for bit. The Triton kernel ignores it.
 
     Raises ValueError for an unknown `backend`, and RuntimeError when
     `backend="gluon"` cannot run the call.
@@ -788,6 +806,7 @@ def qsa_sparse_paged_gqa(
             scale,
             k_scale,
             v_scale,
+            paired_tiles,
         )
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     if q.shape[0] == 0:

@@ -18,9 +18,13 @@ def _gluon_runtime_ok():
 
 
 pytestmark = pytest.mark.skipif(
-    arch_info.get_arch() != "gfx950" or not _gluon_runtime_ok(),
-    reason="the Gluon QSA kernels need gfx950 and the Gluon CDNA4 API",
+    arch_info.get_arch() != "gfx950", reason="the Gluon QSA kernels need gfx950"
 )
+
+
+def test_gluon_api_is_present():
+    """CI on gfx950 has the Gluon CDNA4 API, so the other tests run there."""
+    assert _gluon_runtime_ok()
 
 
 def _attn_case(tokens, requests, context, width, invalid, heads, seed, page=16):
@@ -161,3 +165,95 @@ def test_gluon_gqa_takes_no_tokens():
         q[:0], k, v, idx[:0], table, t2r[:0], backend="gluon"
     )
     assert out.shape == (0, 12, 256)
+
+
+# -- paired tiles ------------------------------------------------------------
+
+# Calls without a split (paired tiles apply to them only): the two prefill
+# chunks of _ATTN_CASES, several requests, a group of 6 query heads, a short
+# tail width.
+_NO_SPLIT_CASES = [
+    (2100, 1, 4096, 2051, 0.0, (12, 1)),
+    (2100, 1, 4096, 2051, 0.0, (3, 1)),
+    (2048, 8, 4096, 2051, 0.02, (12, 1)),
+    (1100, 4, 8192, 2051, 0.02, (6, 1)),
+    (2100, 3, 1000, 257, 0.1, (12, 1)),
+]
+
+
+def _paired_against_reference(q, k, v, idx, table, t2r):
+    k, k_scale = _fp8_rows(k)
+    v, v_scale = _fp8_rows(v)
+    scale = 256**-0.5
+    out = qsa.qsa_sparse_paged_gqa(
+        q,
+        k,
+        v,
+        idx,
+        table,
+        t2r,
+        scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        backend="gluon",
+        paired_tiles=True,
+    )
+    ref = _reference(q, k, v, idx, table, t2r, scale, k_scale, v_scale)
+    torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=2e-3)
+    return out
+
+
+@pytest.mark.parametrize("page", [16, 64])
+@pytest.mark.parametrize("case", _NO_SPLIT_CASES)
+def test_paired_tiles_match_reference(case, page):
+    """Paired tiles, also for an odd tile count and a padding row."""
+    *shape, heads = case
+    q, k, v, idx, table, t2r = _attn_case(
+        *shape, heads, seed=shape[0] + shape[3] + 1, page=page
+    )
+    pad = min(1, q.shape[0] - 1)
+    t2r[pad] = -1
+    out = _paired_against_reference(q, k, v, idx, table, t2r)
+    assert not out[pad].any()
+
+
+def test_paired_tiles_drop_selections_outside_the_table():
+    q, k, v, idx, table, t2r = _attn_case(2100, 1, 4096, 2051, 0.0, (12, 1), seed=9)
+    # Positions after the 4096 / 16 pages of the table, and negative ones.
+    idx[:, :64] = 4096 + torch.arange(64, device="cuda", dtype=torch.int32) * 16
+    idx[:, 64:96] = -5
+    _paired_against_reference(q, k, v, idx, table, t2r)
+
+
+@pytest.mark.parametrize("page", [16, 64])
+def test_paired_tiles_read_only_the_real_table_width(page):
+    """A table of 63 columns: selections on page 63 are after the real
+    columns, but in the power-of-two bucket of the width."""
+    q, k, v, idx, table, t2r = _attn_case(
+        2100, 3, 63 * page, 257, 0.02, (12, 1), seed=11, page=page
+    )
+    assert table.shape[1] == 63
+    idx[:, :page] = 63 * page + torch.arange(page, device="cuda", dtype=torch.int32)
+    _paired_against_reference(q, k, v, idx, table, t2r)
+
+
+@pytest.mark.parametrize("table_shape", [(0, 256), (1, 0)])
+def test_paired_tiles_with_an_empty_table(table_shape):
+    """A table without rows or columns has no valid page, so each row is 0."""
+    q, k, v, idx, _, t2r = _attn_case(2100, 1, 4096, 2051, 0.0, (12, 1), seed=12)
+    k, k_scale = _fp8_rows(k)
+    v, v_scale = _fp8_rows(v)
+    table = torch.empty(table_shape, dtype=torch.int32, device="cuda")
+    out = qsa.qsa_sparse_paged_gqa(
+        q,
+        k,
+        v,
+        idx,
+        table,
+        torch.zeros_like(t2r),
+        k_scale=k_scale,
+        v_scale=v_scale,
+        backend="gluon",
+        paired_tiles=True,
+    )
+    assert not out.any()

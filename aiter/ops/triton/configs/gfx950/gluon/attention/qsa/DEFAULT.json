@@ -1,6 +1,7 @@
 {
     "sparse_paged_gqa": {
         "max_splits": 32,
-        "workgroups_per_cu": 4
+        "workgroups_per_cu": 4,
+        "paired_waves_per_eu": 2
     }
 }
