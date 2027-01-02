@@ -352,6 +352,16 @@ GEMM entries beneath their routed custom ops.
   (`call_replay._config_reads`), each with its path and hash. It is reused only while all of them are unchanged. Stamps that no longer
   hold are not removed (another install sharing the cache directory may
   hold under them); a signature keeps its eight most recently used ones.
+- **Direct tuning files.** For an op that reads a table directly, declare
+  `config_files="package.module:fn"` on its replay decorator. The replay
+  process calls `fn(signature, arch, cu_num)` to get an absolute path or an
+  iterable of paths. Return only the files that affect that call. Include an optional
+  file even when absent if creating it would change dispatch. A new process
+  checks package files under its own AITER installation. External files and
+  caller-supplied paths keep their absolute locations. If a declared file
+  changes between the pre-replay check and publication, a successful build
+  leaves no stamp and the next process can replay immediately. An already
+  running process keeps its settled signatures.
 - **Strict mode.** `AITER_FLYDSL_AOT_STRICT=1` raises `StrictCompileError`
   on any build, trace or compile at a launch inside a warmed-up call (or one
   whose replay failed). Without it a WARNING names such a kernel once.
