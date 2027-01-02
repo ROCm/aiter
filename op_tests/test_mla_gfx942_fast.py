@@ -275,7 +275,7 @@ def check_batch_kernels(decode):
         plan = make_plan(kv_lens, 1)
         tab = mla_fast._live[plan["work_info_set"].data_ptr()]
         rows = [row[1 : 1 + row[0]] for row in tab.merge.tolist()]
-        places = sum(rows, [])
+        places = [place for row in rows for place in row]
         assert len(set(places)) == len(places), "two partials in one place"
         assert max(places) < tab.num_partials, "partial out of the buffer"
         for b, row in enumerate(rows):
