@@ -423,11 +423,14 @@ _segment_repr = make_kernel_repr(
     "_flash_kda_segment_kernel",
     [
         "BW",
+        "HAS_H_IN",
         "HAS_V",
         "COMPUTE_OUTPUT",
         "STORE_H_OUT",
         "STORE_FINAL",
+        "STATE_V_FIRST",
         "PAGED_CACHE",
+        "PAGED_H_IN",
         "ATTEMPT",
     ],
 )
