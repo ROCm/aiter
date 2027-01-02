@@ -190,6 +190,7 @@ def launch_gemm_a8w8_256x256(
     fuse_act_mul: Constexpr[bool] = False,
     act_limit: Constexpr[float] = 0.0,
     l2_prefetch: Constexpr[bool] = False,
+    ptpc: Constexpr[bool] = False,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -209,6 +210,13 @@ def launch_gemm_a8w8_256x256(
     epilogue. ``arg_c`` is then the e4m3 C (same layout and ``ldc``) and
     ``arg_out`` the row-major ``[M, ldc // 32]`` e8m0 scale, bit-matching ATOM
     ``quantize_fp8`` of the bf16 output.
+    ``ptpc``: per-token / per-channel FP8, as ``gemm_a8w8_gfx1250``'s ptpc
+    epilogue computes it. The block-128 K loop runs on unit e8m0 scales (127):
+    ``arg_scale_a`` points at them for both operands, sized for
+    ``max(stride_ascale_k * K/128, N/128 * K/128)`` bytes, ``stride_ascale_k`` >= M.
+    ``arg_scale_b`` is then the fp32 ``[N]`` weight scale and ``arg_out`` the
+    fp32 ``[M]`` activation scale; the accumulators are multiplied by the
+    weight scale, then the activation scale, before the store.
     ``m_run_cap``: the most M tiles one grid.x run spans before the rest of M
     moves to grid.z (a power of two; the M-tile count must split into runs).
     ``c_vmem_store`` (persistent nb2 C relocation only): C leaves LDS through
@@ -305,6 +313,16 @@ def launch_gemm_a8w8_256x256(
     assert not fuse_act_mul or (
         fuse_quant_out and b_scale_32x32 and not batched
     ), "fuse_act_mul needs fuse_quant_out, 32x32 B scale and non-batched"
+    # arg_out carries the activation scale, so no epilogue that writes it; the
+    # scales apply to the finished sum, so no K split.
+    assert not ptpc or (
+        block_size == 128
+        and split_k == 1
+        and not fused_splitk
+        and not a_preshuffle
+        and not batched
+        and not fuse_quant_out
+    ), "ptpc needs block-128 unit scales, split_k=1 and row-major A"
     SA_SUPERS = tile_m // 32
     SB_SUPERS = tile_n // 32
     K_WS = tile_k // WMMA_K
@@ -518,6 +536,7 @@ def launch_gemm_a8w8_256x256(
         + ("_rn" if rotate_n else "")
         + ("_nm" if n_major else "")
         + ("_l2pf" if l2_prefetch else "")
+        + ("_ptpc" if ptpc else "")
     )
 
     def _run_tile(
@@ -769,7 +788,12 @@ def launch_gemm_a8w8_256x256(
             sa_bound = (mn_oob > 0).select(fx.Int32(SC_K), fx.Int32(0))
             sa_step, sb_step = i32_stride_ascale_k * SC_K, SC_K
         gSA = _gv(arg_scale_a, sa_off0, SA_SHAPE, (SA_SHAPE[1], 1))
-        gSB = _gv(arg_scale_b, sb_off0, SB_SHAPE, (SB_SHAPE[1], 1))
+        gSB = _gv(
+            arg_scale_a if const_expr(ptpc) else arg_scale_b,
+            sb_off0,
+            SB_SHAPE,
+            (SB_SHAPE[1], 1),
+        )
 
         def _owned_tdm_desc(owner):
             """TDM descriptor of the operand wave ``owner`` loads (A, B, A scale, B scale),
@@ -2178,6 +2202,44 @@ def launch_gemm_a8w8_256x256(
         else:
             _run_steady(1)
 
+        if const_expr(ptpc):
+            # Issued here so the loads land during the drain. A lane holds row
+            # wmb + wm*16 + lane16 and columns wnb + wn*16 + kgrp*8 .. +8 of each
+            # 16x16 tile. Rows past M read 0 from the buffer bound and are not
+            # stored.
+            def _f32_buffer(ptr, n):
+                base = fx.recast_iter(
+                    fx.PointerType.get(fx.Float32.ir_type, ptr.address_space), ptr
+                )
+                view = fx.Tensor(fx.make_view(base, fx.make_layout(n, 1)))
+                return fx.rocdl.make_buffer_tensor(
+                    view, max_size=False, num_records_bytes=n * 4
+                )
+
+            sa_lay, sb_lay = fx.make_layout(1, 1), fx.make_layout(4, 1)
+            sa_tiles = fx.logical_divide(_f32_buffer(arg_out, i32_m), sa_lay)
+            sb_tiles = fx.logical_divide(_f32_buffer(arg_scale_b, i32_n), sb_lay)
+            sa_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
+            sb_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+
+            def _load_scale(atom, tiles, lay, idx):
+                r = fx.make_rmem_tensor(lay, fx.Float32)
+                fx.copy_atom_call(atom, fx.slice(tiles, (None, idx)), r)
+                return r
+
+            ptpc_sa_r = [
+                _load_scale(sa_atom, sa_tiles, sa_lay, blk_m + wmb + wm * 16 + lane16)
+                for wm in range_constexpr(wmma_m_rep)
+            ]
+            col4 = bid_y * (tile_n // 4) + wave_n * (warp_tile_n // 4) + kgrp * 2
+            ptpc_sb_r = [
+                (
+                    _load_scale(sb_atom, sb_tiles, sb_lay, col4 + wn * 4),
+                    _load_scale(sb_atom, sb_tiles, sb_lay, col4 + wn * 4 + 1),
+                )
+                for wn in range_constexpr(wmma_n_rep)
+            ]
+
         # Retire the last steady producer before the shared drain.
         rocdl.s_wait_dscnt(0)
         rocdl.sched_barrier(0)
@@ -2261,6 +2323,19 @@ def launch_gemm_a8w8_256x256(
                     else:
                         _drain_step(g, g < UNROLL - 1)
         accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
+        if const_expr(ptpc):
+            ptpc_sa = [
+                Vec.from_elements([ptpc_sa_r[wm].load()[0]] * 8)
+                for wm in range_constexpr(wmma_m_rep)
+            ]
+            ptpc_sb = [
+                ptpc_sb_r[wn][0].load().shuffle(ptpc_sb_r[wn][1].load(), list(range(8)))
+                for wn in range_constexpr(wmma_n_rep)
+            ]
+            for wm in range_constexpr(wmma_m_rep):
+                for wn in range_constexpr(wmma_n_rep):
+                    idx = wm * wmma_n_rep + wn
+                    accs[idx] = accs[idx] * ptpc_sb[wn] * ptpc_sa[wm]
 
         if const_expr(c_relocate):
             n_out = has_next_tile.select(n_pref, fx.Int32(0))

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import bisect
 import dataclasses
 import functools
 import math
@@ -1405,12 +1406,76 @@ def gemm_a8w8_bpreshuffle(
     return _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, Y, bias)
 
 
+# Qwen3.8-Flash-Next FP8 projections above 256 rows on gfx1250: the compute-bound
+# kernel in its ptpc mode, with cluster multicast, where it beats the tuned row, or a
+# ptpc kernel for the batches the tuned table's padded lookup skips. Keyed like the tuned
+# table; a row serves every M above the previous row of its shape up to its own, and an
+# empty kernelName keeps the tuned row. The file name stays out of the
+# model_configs/ tuned-file glob. The match is by shape, so MiniMax-M3's 2560x6144
+# takes these rows too (same bits, faster than its tuned rows), and they come before
+# a tuned file set through AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE for these shapes.
+_GFX1250_LARGEM_CSV = (
+    Path(__file__).resolve().parent.parent
+    / "configs"
+    / "model_configs"
+    / "qwen38_flash_next_gfx1250_a8w8_bpreshuffle_largem.csv"
+)
+# The tuned rows serve decode and small batches.
+_GFX1250_LARGEM_MIN_M = 257
+
+
+@functools.cache
+def _gfx1250_largem_rows() -> dict:
+    """{(gfx, cu_num, N, K, q_dtype_w): ((M, ...) ascending, (kernelName, ...))}."""
+    if not _GFX1250_LARGEM_CSV.is_file():
+        return {}
+    df = pd.read_csv(_GFX1250_LARGEM_CSV, dtype={"kernelName": str}).fillna("")
+    rows = {}
+    for r in df.sort_values("M").itertuples(index=False):
+        key = (r.gfx, int(r.cu_num), int(r.N), int(r.K), r.q_dtype_w)
+        ms, names = rows.setdefault(key, ([], []))
+        ms.append(int(r.M))
+        names.append(r.kernelName.strip())
+    return {key: (tuple(ms), tuple(names)) for key, (ms, names) in rows.items()}
+
+
+@functools.lru_cache(maxsize=1024)
+def _gfx1250_largem_config(m: int, n: int, k: int, q_dtype_w: str) -> dict | None:
+    key = (base_gfx_arch(get_gfx()), get_cu_num(), n, k, q_dtype_w)
+    entry = _gfx1250_largem_rows().get(key)
+    if entry is None:
+        return None
+    ms, names = entry
+    i = bisect.bisect_left(ms, m)
+    if i == len(ms) or not names[i]:
+        return None
+    return {"libtype": "flydsl", "splitK": 0, "kernelName": names[i]}
+
+
 def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
     """The tuned row _gemm_a8w8_bpreshuffle_into dispatches on without a bias,
     or None."""
     m, n, k, w_k = XQ.shape[0], WQ.shape[0], XQ.shape[-1], WQ.shape[-1]
     is_int8 = XQ.dtype == dtypes.i8
     q_dtype = dtypes.i8 if is_int8 else dtypes.fp8
+    # The compute-bound kernel loads whole 16-byte rows of a row-major A.
+    if (
+        m >= _GFX1250_LARGEM_MIN_M
+        and not is_int8
+        and w_k == k
+        and XQ.dim() == 2
+        and XQ.dtype == WQ.dtype == dtypes.fp8
+        and XQ.stride(1) == 1
+        and XQ.stride(0) % 16 == 0
+        and XQ.data_ptr() % 16 == 0
+        and WQ.dim() == 2
+        and WQ.is_contiguous()
+        and WQ.data_ptr() % 16 == 0
+        and get_gfx() == "gfx1250"
+    ):
+        config = _gfx1250_largem_config(m, n, k, str(q_dtype))
+        if config is not None:
+            return config
     # INT8 kernel names encode the physical K specialization, so padded
     # weights must resolve against the effective launch K. Preserve the
     # historical logical-first lookup for FP8.
