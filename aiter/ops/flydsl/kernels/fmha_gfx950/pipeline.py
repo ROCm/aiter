@@ -315,6 +315,17 @@ def _make_page_view(base_iter, page_id, page_byte_stride, page_nrec_bytes, page_
     return fx.logical_divide(fx.make_view(buf_ptr, page_layout), fx.make_layout(1, 1))
 
 
+# Split-K workspace row for (token, split, q head): HEAD_DIM_V // 2 dwords of 16-bit O pairs, then m, l and two
+# pad dwords that keep every row 16-byte aligned for the 128-bit stores. Rows run token-major ([total_q][splits][Hq]),
+# so a row's address needs the token (cu_seqlens_q[b] + r), never max_seqlen_q or total_q: the shape of a captured
+# graph's workspace is fixed by total_q alone.
+SPLITK_WS_ML_PAD = 4
+
+
+def _splitk_ws_row_dwords(head_dim_v):
+    return head_dim_v // 2 + SPLITK_WS_ML_PAD
+
+
 def _make_ws_rsrc(ws_base_i64, byte_offset, nrec_bytes):
     addr_i64 = as_mlir_value(ws_base_i64 + fx.Int64(byte_offset))
     return buffer_ops.create_buffer_resource_from_addr(
@@ -478,6 +489,7 @@ class DualwaveSwpFp8Traits:
     K_BAND_CHUNK: tuple[int, ...]
     K_BAND_BASE: tuple[int, ...]
     K_BAND_LINE_STRIDE: tuple[int, ...]
+    K_STRIPES: int
     K_BAND_GLOBAL_D: tuple[int, ...]
     K_WS_BAND: tuple[int, ...]
     K_WS_OFF: tuple[int, ...]
@@ -565,9 +577,12 @@ def _make_dualwave_swp_fp8_traits(
     if body_variant not in ("default", "conventional_bn64"):
         raise RuntimeError(f"unsupported body_variant={body_variant!r}")
     if body_variant == "conventional_bn64":
-        if not paged or num_kv_splits != 1:
+        if not paged:
+            raise RuntimeError("conventional_bn64 requires paged=True")
+        if num_kv_splits != 1 and (not gqa_pack_m or out_dtype != "bf16"):
+            # The split partials and op_combine use the packed row map and bf16 output.
             raise RuntimeError(
-                "conventional_bn64 requires paged=True and num_kv_splits=1"
+                "conventional_bn64 split-KV needs gqa_pack_m and bf16 output"
             )
         block_m = BN64_BLOCK_M
         dualwave_swp_enable_stagger = False
@@ -599,23 +614,26 @@ def _make_dualwave_swp_fp8_traits(
         if (
             body_variant != "conventional_bn64"
             or not paged
-            or num_kv_splits != 1
-            or head_dim != 128
-            or head_dim_v != 128
+            or head_dim not in (128, 256)
+            or head_dim_v != head_dim
+            or (head_dim == 256 and kv_cache_layout != "linear")
         ):
             raise RuntimeError(
-                "gqa_pack_m requires paged single-pass D128 conventional_bn64"
+                "gqa_pack_m requires paged conventional_bn64 at D128, or D256 on the linear cache"
             )
         group = num_heads // num_kv_heads
-        if group not in (1, 4, 8, 16):
-            raise RuntimeError("gqa_pack_m supports GQA groups 1, 4, 8, and 16")
+        # 3 and 6 do not divide the 128-row tile: they take floor(128 / group) tokens and mask the tail rows.
+        if group not in (1, 3, 4, 6, 8, 16):
+            raise RuntimeError("gqa_pack_m supports GQA groups 1, 3, 4, 6, 8, and 16")
     if head_dim % 64:
         raise RuntimeError(
             f"fp8 flash attention needs head_dim % 64 == 0, got head_dim={head_dim}"
         )
     # D_CHUNKS == head_dim_v // 32 must land in [2, 6]: below 2 `_anchor_v_o`
-    # aborts LLVM, above 6 the high D_CHUNKs come back wrong.
-    if head_dim_v % 32 or not 64 <= head_dim_v <= 192:
+    # aborts LLVM, above 6 the high D_CHUNKs come back wrong. Packed BN64 D256 is the exception.
+    if head_dim_v % 32 or not (
+        64 <= head_dim_v <= 192 or (gqa_pack_m and head_dim_v == 256)
+    ):
         raise RuntimeError(
             "fp8 flash attention needs 64 <= head_dim_v <= 192 and head_dim_v % 32 == 0, "
             f"got head_dim_v={head_dim_v} (head_dim={head_dim})"
@@ -631,7 +649,9 @@ def _make_dualwave_swp_fp8_traits(
     if paged:
         if not varlen:
             raise RuntimeError("paged fp8 flash attention requires varlen=True")
-        if head_dim != 128 or head_dim_v != 128:
+        if (head_dim, head_dim_v) != (128, 128) and not (
+            gqa_pack_m and head_dim == head_dim_v == 256
+        ):
             raise RuntimeError(
                 "paged fp8 flash attention requires head_dim == head_dim_v == 128, "
                 f"got head_dim={head_dim}, head_dim_v={head_dim_v}"
@@ -703,12 +723,14 @@ def _make_dualwave_swp_fp8_traits(
     smem_k_pad = 16 // elem_bytes
 
     # Eight padded stripes avoid the BN64 wide K reader's two-way bank conflicts.
-    k_stripes = 8 if body_variant == "conventional_bn64" else num_waves
+    # BN64 keeps one band over the whole head dim: one stripe per 16-byte head-dim chunk (k_stripe_layout).
+    k_stripes = head_dim // 16 if body_variant == "conventional_bn64" else num_waves
+    k_band_width = head_dim if body_variant == "conventional_bn64" else 128
     rows_per_wave_dma = -(-block_n // k_stripes)
     k_band_chunk, k_band_base, k_band_line_stride, k_band_global_d = [], [], [], []
     _off, _cursor = 0, 0
     while _off < head_dim:
-        chunk = min(128, head_dim - _off)
+        chunk = min(k_band_width, head_dim - _off)
         line_stride = rows_per_wave_dma * chunk + smem_k_pad
         k_band_chunk.append(chunk)
         k_band_base.append(_cursor)
@@ -793,6 +815,7 @@ def _make_dualwave_swp_fp8_traits(
         K_BAND_CHUNK=tuple(k_band_chunk),
         K_BAND_BASE=tuple(k_band_base),
         K_BAND_LINE_STRIDE=tuple(k_band_line_stride),
+        K_STRIPES=k_stripes,
         K_BAND_GLOBAL_D=tuple(k_band_global_d),
         K_WS_BAND=tuple(k_ws_band),
         K_WS_OFF=tuple(k_ws_off),
@@ -864,6 +887,12 @@ def bn64_num_workgroups(num_kv_heads, gqa_group, total_q, batch_size):
     return num_kv_heads * (total_q // (BN64_BLOCK_M // gqa_group) + batch_size)
 
 
+def bn64_logical_block(traits):
+    """Compact-grid (bx, by); by is the KV split. Pure SGPR math on block ids, so the kernel entry can decide
+    a dead split before any other setup."""
+    return fx.Int32(fx.block_idx.x), fx.Int32(fx.block_idx.y)
+
+
 def _init_dualwave_thread_mapping(ctx):
     """Set block/wave/lane/head indices on a dualwave-style context.
 
@@ -873,8 +902,9 @@ def _init_dualwave_thread_mapping(ctx):
     compact = _bn64_compact_grid(traits)
     if const_expr(compact):
         # Grid x = Hkv * slot + KV head; init_sequence_lengths maps the slot to (sequence, q-block).
+        bx, ctx.split_by = bn64_logical_block(traits)
         head_slot = fx.idx2crd(
-            fx.Int32(fx.block_idx.x),
+            bx,
             fx.make_layout((traits.NUM_HEADS_KV, _UNBOUNDED), (1, traits.NUM_HEADS_KV)),
         )
         ctx.h_idx = fx.Int64(fx.Int32(head_slot[0].unpack()))
@@ -896,7 +926,10 @@ def _init_dualwave_thread_mapping(ctx):
     else:
         ctx.h_idx = fx.Int64(fx.block_idx.x)
         ctx.q_block_idx = fx.Int64(fx.block_idx.y)
-    if const_expr(traits.SPLITK):
+    if const_expr(traits.SPLITK and compact):
+        # The compact grid's y axis is the KV split.
+        ctx.split_idx = ctx.split_by
+    elif const_expr(traits.SPLITK):
         ctx.bz_idx = fx.Int64(fx.block_idx.z)
         ctx.batch_idx = ctx.bz_idx // traits.NUM_KV_SPLITS
         ctx.split_idx = ctx.bz_idx % traits.NUM_KV_SPLITS
@@ -950,13 +983,32 @@ def _init_dualwave_q_row(ctx):
             (traits.BLOCK_M // traits.GQA_GROUP_SIZE, traits.GQA_GROUP_SIZE),
             (traits.GQA_GROUP_SIZE, 1),
         )
-        coord = fx.idx2crd(fx.Int64(ctx.q_row_in_block), packed_rows)
-        ctx.q_row = ctx.q_start + fx.Int64(coord[0].unpack())
-        ctx.q_head_row = ctx.q_head_idx + fx.Int64(coord[1].unpack())
-        ctx.q_start_pos_i32 = fx.Int32(
-            ctx.q_start
-            + ctx.wave_id_uni * traits.ROWS_PER_WAVE // traits.GQA_GROUP_SIZE
-        )
+        G = traits.GQA_GROUP_SIZE
+        if const_expr(traits.BLOCK_M % G == 0):
+            coord = fx.idx2crd(fx.Int64(ctx.q_row_in_block), packed_rows)
+            ctx.q_row = ctx.q_start + fx.Int64(coord[0].unpack())
+            ctx.q_head_row = ctx.q_head_idx + fx.Int64(coord[1].unpack())
+            ctx.q_start_pos_i32 = fx.Int32(
+                ctx.q_start + ctx.wave_id_uni * traits.ROWS_PER_WAVE // G
+            )
+        else:
+            # Flattened rows r -> (token r // G, head r % G) over floor(BLOCK_M / G) tokens. The tail rows
+            # (BLOCK_M % G) alias the last valid row: they compute and store the same bytes, so they need no
+            # predicate and never touch the next q-block's tokens. Unbounded outer mode: no wrap to fold away.
+            last = (traits.BLOCK_M // G) * G - 1
+            r = fx.Int32(ctx.q_row_in_block)
+            r = (r < fx.Int32(last)).select(r, fx.Int32(last))
+            flat_rows = fx.make_layout((_UNBOUNDED, G), (G, 1))
+            coord = fx.idx2crd(r, flat_rows)
+            ctx.q_row = ctx.q_start + fx.Int64(fx.Int32(coord[0].unpack()))
+            ctx.q_head_row = ctx.q_head_idx + fx.Int64(fx.Int32(coord[1].unpack()))
+            # Wave-uniform first and last token of the wave's rows, for the causal skip tests.
+            w_row0 = fx.Int32(ctx.wave_id_uni) * fx.Int32(traits.ROWS_PER_WAVE)
+            w_last = w_row0 + fx.Int32(traits.ROWS_PER_WAVE - 1)
+            w_last = (w_last < fx.Int32(last)).select(w_last, fx.Int32(last))
+            q_start_i32 = fx.Int32(ctx.q_start)
+            ctx.q_start_pos_i32 = q_start_i32 + w_row0 // fx.Int32(G)
+            ctx.q_last_pos_i32 = q_start_i32 + w_last // fx.Int32(G)
     ctx.q_row_i32 = fx.Int32(ctx.q_row)
 
 
@@ -989,6 +1041,7 @@ class DualwaveFp8KernelContext:
         BlockTable=None,
         block_table_stride=None,
         batch_size=None,
+        kv_splits_rt=None,
     ):
         if isinstance(traits_or_ctx, DualwaveFp8KernelContext):
             self.__dict__.update(traits_or_ctx.__dict__)
@@ -1016,6 +1069,7 @@ class DualwaveFp8KernelContext:
         self.BlockTable = BlockTable
         self.block_table_stride = block_table_stride
         self.batch_size = batch_size
+        self.kv_splits_rt = kv_splits_rt
 
     def init_types_and_constants(self):
         traits = self.traits
@@ -1106,7 +1160,18 @@ class DualwaveFp8KernelContext:
         """
         traits = self.traits
         block_q = traits.BLOCK_M // traits.GQA_GROUP_SIZE
-        q_shift = fx.Int32(block_q.bit_length() - 1)
+
+        def _q_blocks(n):
+            # ceil(n / block_q): a shift for power-of-two block_q, else a constant divide (magic multiply).
+            # Logical shift (shrui) so the result is a plain divide for any sign, not an arithmetic shift.
+            if const_expr(block_q & (block_q - 1) == 0):
+                return fx.Int32(
+                    fx.arith.shrui(
+                        n + fx.Int32(block_q - 1), fx.Int32(block_q.bit_length() - 1)
+                    )
+                )
+            return (n + fx.Int32(block_q - 1)) // fx.Int32(block_q)
+
         warp = traits.WARP_SIZE
         nb = fx.Int32(self.batch_size)
         slot = self.slot_i32
@@ -1133,6 +1198,8 @@ class DualwaveFp8KernelContext:
             if const_expr(c == 0):
                 # Slots count from cu_q[0], which need not be 0. Raw rocdl op: no stable uniform-broadcast API.
                 self.cu_q0 = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(cu_l)))
+                # Uniform-KV reference for the INTERLEAVED check below; same broadcast as cu_q0.
+                kv0 = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(kv_l)))
             rel = cu_l - self.cu_q0
             # Lane l takes cu_q[l - 1]; lane 0 takes the previous chunk's last entry (itself in chunk 0: len 0).
             if const_expr(c == 0):
@@ -1149,9 +1216,7 @@ class DualwaveFp8KernelContext:
             cu_prev = (lane == fx.Int32(0)).select(
                 prev_last, fx.shuffle_up(cu_l, 1, warp)
             )
-            start_l = fx.Int32(
-                fx.arith.shrui(cu_l - cu_prev + fx.Int32(block_q - 1), q_shift)
-            )
+            start_l = _q_blocks(cu_l - cu_prev)
             # Inclusive log-step scan of the previous sequences' block counts.
             for k in range_constexpr(warp.bit_length() - 1):
                 off = 1 << k
@@ -1172,7 +1237,10 @@ class DualwaveFp8KernelContext:
                 fx.math.ctpop(fx.Int64(rocdl.ballot(T.i64, as_mlir_value(hit))))
             )
             if const_expr(traits.INTERLEAVED):
-                bad = (l_i32 <= nb) & (rel != l_i32 * fx.Int32(self.seq_len))
+                # Lane nb re-reads the last seqused_k (lk clamp), so the KV compare is safe for it too.
+                bad = (l_i32 <= nb) & (
+                    (rel != l_i32 * fx.Int32(self.seq_len)) | (kv_l != kv0)
+                )
                 # Raw rocdl op: no stable wave-vote API.
                 n_bad = n_bad + fx.Int32(
                     fx.math.ctpop(fx.Int64(rocdl.ballot(T.i64, as_mlir_value(bad))))
@@ -1180,8 +1248,9 @@ class DualwaveFp8KernelContext:
         # Raw rocdl op: count is wave-uniform, but LLVM cannot prove it after the ctpop sum.
         b_i32 = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(count - fx.Int32(1))))
         if const_expr(traits.INTERLEAVED):
-            # Rank-major (slot = rank * B + b) is global longest-first for a uniform batch. It is only a hint:
-            # a ragged batch (e.g. a CUDA-graph replay) keeps the compact map, which the same grid covers.
+            # Rank-major (slot = rank * B + b) is global longest-first for a uniform batch (uniform q and KV
+            # lengths; with ragged KV the longest sequences would land in the last rank groups). It is only a
+            # hint: a ragged batch (e.g. a CUDA-graph replay) keeps the compact map, which the same grid covers.
             uniform = n_bad == fx.Int32(0)
             b_i32 = uniform.select(slot % nb, b_i32)
 
@@ -1218,9 +1287,7 @@ class DualwaveFp8KernelContext:
         # A sequence's q-blocks run longest-first (causal work grows with the block index, and workgroups
         # dispatch in id order); ranks past its blocks stay past its end. i32: SALU has no 64-bit ordered compare.
         seqlen_q_i32 = fx.Int32(self.seqlen_q_v)
-        num_q_blocks = fx.Int32(
-            fx.arith.shrui(seqlen_q_i32 + fx.Int32(block_q - 1), q_shift)
-        )
+        num_q_blocks = _q_blocks(seqlen_q_i32)
         q_block = (rank < num_q_blocks).select(num_q_blocks - fx.Int32(1) - rank, rank)
         self.q_block_idx = fx.Int64(q_block)
         self.q_start = fx.Index(q_block * fx.Int32(block_q))
@@ -1571,7 +1638,26 @@ class DualwaveFp8KernelContext:
             max_num_tiles = ((max_num_tiles + 1) // 2) * 2
             max_num_tiles = (max_num_tiles < 4).select(4, max_num_tiles)
         self.max_num_tiles = max_num_tiles
-        if const_expr(traits.SPLITK):
+        if const_expr(traits.SPLITK and _bn64_compact_grid(traits)):
+            # With _SPLIT_SCAP_FORCE = 0 production calls have S_cap == splits, so no split is dead; only the test
+            # hooks drive S_cap > s_rt today. The dead-split path is groundwork for a device-side per-tile split
+            # policy. The per-row l == 0 skip in the combine is load-bearing either way.
+            # Even split of this q-block's tiles over the runtime count s_rt <= NUM_KV_SPLITS (grid y, S_cap);
+            # bn64 takes any tile count, so splits past the end stay empty. Splits >= s_rt are dead: lo clamps to
+            # the tile count, so their loop runs zero trips, and store_bn64_partial writes nothing.
+            n_split = fx.Int32(self.kv_splits_rt)
+            self.split_n = n_split
+            self.split_live = self.split_idx < n_split
+            tiles_i32 = fx.Int32(max_num_tiles)
+            chunk = (tiles_i32 + n_split - fx.Int32(1)) // n_split
+            lo = self.split_idx * chunk
+            hi = lo + chunk
+            lo = (lo < tiles_i32).select(lo, tiles_i32)
+            hi = (hi < tiles_i32).select(hi, tiles_i32)
+            split_t0 = fx.Index(lo)
+            split_t_end = fx.Index(hi)
+            self.split_nonempty = None
+        elif const_expr(traits.SPLITK):
             chunk = (
                 (
                     (max_num_tiles + (traits.NUM_KV_SPLITS - 1)) // traits.NUM_KV_SPLITS
@@ -1606,7 +1692,10 @@ class DualwaveFp8KernelContext:
 
         self.split_t0 = split_t0
         self.split_t_end = split_t_end
-        if const_expr(_bn64_compact_grid(traits) and traits.KV_SUBPAGES == 1):
+        if const_expr(_bn64_compact_grid(traits) and traits.SPLITK):
+            # A split's first tile is t0, not tile 0; the clamp keeps an empty split on page entry 0.
+            self.page0 = self.page_ids(split_t0)
+        elif const_expr(_bn64_compact_grid(traits) and traits.KV_SUBPAGES == 1):
             # Tile 0's page list. An empty segment keeps page 0: tile 0's unconditional DMA then has an in-range base.
             self.page0 = [
                 (fx.Int32(split_t_end) > fx.Int32(0)).select(
@@ -1630,6 +1719,16 @@ class DualwaveFp8KernelContext:
     def ws_store_f32(self, f32_val, elem_index):
         pack = Vec.from_elements([f32_val], fx.Float32).bitcast(fx.Int32)
         fx.memref_store_vec(pack, self.ws_store_reg_32)
+        fx.copy(
+            self.ws_store_atom_32,
+            self.ws_store_reg_32,
+            fx.slice(self.ws_div, (None, fx.Int32(elem_index))),
+        )
+
+    def ws_store_i32(self, i32_val, elem_index):
+        fx.memref_store_vec(
+            Vec.from_elements([fx.Int32(i32_val)], fx.Int32), self.ws_store_reg_32
+        )
         fx.copy(
             self.ws_store_atom_32,
             self.ws_store_reg_32,

@@ -115,6 +115,16 @@ class DualwaveFp8GemmHelper(DualwaveFp8KernelContext):
                 v_s_lo = self._mfma_acc_fp8_wide(k_lo[ws], q_all_wide[ws], v_s_lo)
             for ws in range_constexpr(traits.HEAD_DIM // 64):
                 v_s_hi = self._mfma_acc_fp8_wide(k_hi[ws], q_all_wide[ws], v_s_hi)
+            if const_expr(traits.HEAD_DIM > 128):
+                # D256: each MFMA's K reads issue one MFMA ahead, so a few K operands are live instead of all 64
+                # VGPRs; reading K up front spilled 55 VGPRs at 2 waves/SIMD. Two ahead measured the same.
+                ahead = 1
+                rocdl.sched_group_barrier(traits.SCHED_DS_READ_MASK, 2 * ahead, 12)
+                for _ in range_constexpr(n_mfma - ahead):
+                    rocdl.sched_group_barrier(traits.SCHED_MFMA_MASK, 1, 12)
+                    rocdl.sched_group_barrier(traits.SCHED_DS_READ_MASK, 2, 12)
+                rocdl.sched_group_barrier(traits.SCHED_MFMA_MASK, ahead, 12)
+                return (v_s_lo, v_s_hi)
             if const_expr(traits.K_SHUFFLED and traits.CAUSAL):
                 # All K reads up front: no read waits behind an MFMA's issue. Non-causal shuffled
                 # spills with the extra live K operands.
@@ -210,12 +220,12 @@ class DualwaveFp8GemmHelper(DualwaveFp8KernelContext):
             fx.Int32,
         ).ir_value()
 
-    def _pv_fp8_direct(self, p_fp8, v_v, v_o):
+    def _pv_fp8_direct(self, p_fp8, v_v, v_o, dcs=None):
         v_o = _anchor_v_o(self.traits, v_o)
-        for dc in range_constexpr(self.traits.D_CHUNKS):
+        for dc in tuple(range(self.traits.D_CHUNKS)) if dcs is None else dcs:
             v_op = self._v_concat_i32x8(v_v, dc)
             v_o[dc] = self._mfma_acc_fp8_wide(v_op, p_fp8, v_o[dc])
         return v_o
 
-    def pv(self, v_p, v_v, v_o):
-        return self._pv_fp8_direct(v_p, v_v, v_o)
+    def pv(self, v_p, v_v, v_o, dcs=None):
+        return self._pv_fp8_direct(v_p, v_v, v_o, dcs)
