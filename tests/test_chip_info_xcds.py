@@ -351,7 +351,7 @@ def test_kfd_topology_ignores_function_bits(kfd, tmp_path):
 
 @pytest.mark.parametrize("partitions", [range(8), range(1, 8)])
 def test_kfd_topology_matches_partitioned_nodes(kfd, tmp_path, partitions):
-    # CPX/DPX/QPX nodes carry the partition id in location_id[31:28].
+    # Bits above location_id[15:0] are not part of the BDF.
     for k in partitions:
         _kfd_node(tmp_path, k, 0x74A2, (k << 28) | 0x1A00)
     assert chip_info.get_device_name() == "MI308"
