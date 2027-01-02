@@ -11,7 +11,7 @@ import logging
 import numpy as np
 import torch
 
-from .iod_locality import column_domains, fits, register, supported
+from .iod_locality import column_domains, register, scale_bytes, supported
 
 logger = logging.getLogger("aiter")
 
@@ -38,7 +38,7 @@ class Layout:
 
     def __init__(self, E, N, K, group=GROUP):
         assert supported(N, K), (N, K)
-        assert fits(E, N, K), "scales must fill whole granule pairs"
+        assert E > 0, E
         self.E, self.N, self.K, self.group = E, N, K, group
         self.NC, self.KA = N // UNIT_N, K // UNIT_K
         self.cdom = column_domains(self.NC, group)
@@ -112,12 +112,16 @@ def _span(t: torch.Tensor):
 
     nbytes = t.numel() * t.element_size()
     own = (t.data_ptr(), t.data_ptr() + nbytes)
+    if not t.is_cuda:
+        return own
     try:
         hip = ctypes.CDLL("libamdhip64.so")
         base, size = ctypes.c_void_p(), ctypes.c_size_t()
         err = hip.hipMemGetAddressRange(
             ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(t.data_ptr())
         )
+        if err:
+            hip.hipGetLastError()
     except (OSError, AttributeError):
         return own
     if err or not base.value or base.value + size.value < own[1]:
@@ -209,11 +213,16 @@ def _place(w, w_scales, E, N, K):
         (w, ROWS, ROW_B, qb, probes[0][0]),
         (w_scales, SUPERS, SC_ROW_B, qs, probes[1][0]),
     ):
-        v = t.view(E, lay.NC, rows, lay.KA, row_b)
-        units = t.new_empty((2, order.shape[1], rows, row_b))
+        n_logical = E * lay.NC * rows * lay.KA * row_b
+        v = t.view(-1)[:n_logical].view(E, lay.NC, rows, lay.KA, row_b)
+        per_gran = GRAN // (rows * row_b)
+        n_gran = -(-order.shape[1] // per_gran)
+        units = t.new_empty((2, n_gran * per_gran, rows, row_b))
+        if n_gran * per_gran > order.shape[1]:
+            units[:, order.shape[1] :].zero_()
         for d, (e, c, a) in enumerate(idx):
-            units[d] = v[e, c, :, a, :]
-        _scatter(t, units.view(2, -1, GRAN), ph, q)
+            units[d, : order.shape[1]] = v[e, c, :, a, :]
+        _scatter(t, units.view(2, n_gran, GRAN), ph, q)
         del units
     tab = table(lay, probes[0][0], qb, probes[1][0], qs)
     torch.cuda.synchronize()
@@ -234,19 +243,29 @@ def _place(w, w_scales, E, N, K):
 def try_place(raw_w, raw_s, e, interleave):
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
 
+    n, k = raw_w.shape[1], 2 * raw_w.shape[2]
     # Never mutate the caller's raw inputs. Failure even after scattering B
     # must leave them available for an ordinary stock shuffle.
-    kwargs = {
-        "is_guinterleave": interleave,
-        "gate_up": interleave,
-        "alloc": aligned_empty,
-    }
-    w = moe_shuffle_weight(raw_w, e, **kwargs)
-    scale = moe_shuffle_scale(raw_s, e, **kwargs)
-    n, k = raw_w.shape[1], 2 * raw_w.shape[2]
-    if _storage_unfit(w) or _storage_unfit(scale):
+    w = moe_shuffle_weight(
+        raw_w,
+        e,
+        is_guinterleave=interleave,
+        gate_up=interleave,
+        alloc=aligned_empty,
+    )
+    s_phys = scale_bytes(e, n, k)
+    s_logical = e * (n // 32) * k
+    scale_buf = aligned_empty((s_phys,), torch.uint8, raw_s.device)
+    scale = moe_shuffle_scale(
+        raw_s,
+        e,
+        is_guinterleave=interleave,
+        gate_up=interleave,
+        alloc=lambda shape, dtype, _dev: scale_buf[:s_logical].view(dtype).view(shape),
+    )
+    if _storage_unfit(w) or _storage_unfit(scale_buf):
         return None
-    tab = _place(w.view(torch.uint8), scale.view(torch.uint8), e, n, k)
+    tab = _place(w.view(torch.uint8), scale_buf, e, n, k)
     if tab is None:
         return None
     register(w, scale, n, k, phase=tab, w13=interleave)

@@ -170,10 +170,10 @@ def test_invalid_pair_never_reaches_placement(iod, case):
         assert torch.equal(t.view(torch.uint8), contents)
 
 
-def test_not_whole_granule_pairs_stays_unplaced(iod):
-    # Scale units do not fill whole granule pairs even for a supported shape.
-    E, N, K = 1, 4608, 5120
-    assert iod.supported(N, K) and not iod.fits(E, N, K)
+def test_unsupported_shape_stays_unplaced(iod):
+    # Split column with odd k-blocks has no balanced per-expert layout.
+    E, N, K = 1, 1280, 640
+    assert not iod.supported(N, K)
     w = _misaligned(E * N * K // 2, 512, shape=(E, N, K // 2))
     s = _misaligned(E * N // 32 * K, 0, shape=(E, N, K // 32))
     ptrs = (w.data_ptr(), s.data_ptr())
@@ -182,8 +182,49 @@ def test_not_whole_granule_pairs_stays_unplaced(iod):
     assert not iod._calls
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-q"]))
+@pytest.mark.parametrize("E,N,K", [(1, 4608, 5120), (5, 5120, 2304)])
+@pytest.mark.parametrize("scale_oom", [False, True])
+def test_partial_scale_granule_pair_places(
+    shuffle, iod_runtime, monkeypatch, E, N, K, scale_oom
+):
+    iod = iod_runtime
+    calls = []
+
+    def alloc(n, device):
+        calls.append(n)
+        if scale_oom and len(calls) == 2:
+            return None
+        return torch.full((n,), 0xCC, dtype=torch.uint8, device=device)
+
+    real_empty = torch.empty
+
+    def poisoned_empty(*args, **kwargs):
+        t = real_empty(*args, **kwargs)
+        if (
+            scale_oom
+            and t.dtype == torch.uint8
+            and t.numel() == iod.scale_bytes(E, N, K)
+        ):
+            t.fill_(0xCC)
+        return t
+
+    monkeypatch.setattr(iod, "contiguous_empty", alloc)
+    monkeypatch.setattr(torch, "empty", poisoned_empty)
+    w = torch.randint(256, (E, N, K // 2), dtype=torch.uint8)
+    s = torch.randint(256, (E * N, K // 32), dtype=torch.uint8)
+    out, scale = shuffle.moe_shuffle_weight_scale(w, s, E, True, True)
+    s_bytes = iod.scale_bytes(E, N, K)
+    assert s_bytes > s.numel()
+    assert calls == [w.numel(), s_bytes]
+    assert out.shape == (E, N, K // 2) and scale.shape == (E, N // 32, K)
+    assert scale.untyped_storage().nbytes() == s_bytes
+    assert iod.lookup(out, scale, N, K, 256, 128) == (1, iod.GROUP)
+    # Unused slots in the partial tail granule pair are zeroed; used slots match.
+    ref_w = torch.empty_like(out)
+    ref_s_buf = torch.zeros(s_bytes, dtype=torch.uint8)
+    iod.pack_reference(w, s, ref_w, ref_s_buf, True)
+    assert torch.equal(out, ref_w)
+    assert torch.equal(iod.scale_slots(scale, E, N, K), ref_s_buf.view(-1, iod.SC_UNIT))
 
 
 @pytest.fixture
@@ -382,3 +423,7 @@ def test_live_w13_mask_scoped_by_device_geometry_stage_and_storage(iod_runtime):
     del loc
     gc.collect()
     assert mask() == 0
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))

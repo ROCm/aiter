@@ -103,10 +103,29 @@ def supported(N, K) -> bool:
     return (K // UNIT_K) % 2 == 0 or not (column_domains(N // UNIT_N) < 0).any()
 
 
-def fits(E, N, K) -> bool:
-    """Whether E experts' scale units (1 KiB each) fill whole granule pairs on
-    each domain; the B units (one granule each) then do too."""
-    return (E * (N // UNIT_N) * (K // UNIT_K)) % (2 * SC_PER_GRAN) == 0
+def scale_bytes(E: int, N: int, K: int) -> int:
+    """Bytes of whole 32 KiB granule pairs holding E experts' placed scales."""
+    nbytes = E * (N // 32) * K
+    return -(-nbytes // (2 * GRAN)) * (2 * GRAN)
+
+
+def scale_slots(scale: torch.Tensor, E: int, N: int, K: int) -> torch.Tensor:
+    """[scale_bytes(E, N, K) // SC_UNIT, SC_UNIT] uint8 view of ``scale``'s storage."""
+    if not scale.is_contiguous():
+        raise ValueError("[iod_locality] placed scale tensor must be contiguous")
+    nbytes = scale_bytes(E, N, K)
+    u8 = scale.view(torch.uint8)
+    off = u8.storage_offset()
+    avail = u8.untyped_storage().nbytes() - off
+    if avail < nbytes:
+        raise ValueError(
+            f"[iod_locality] placed scale for E={E} N={N} K={K} needs "
+            f"{nbytes} B of storage, got {avail} B"
+        )
+    buf = torch.empty(0, dtype=torch.uint8, device=u8.device).set_(
+        u8.untyped_storage(), off, (nbytes,)
+    )
+    return buf.view(-1, SC_UNIT)
 
 
 def readable(tile_n, tile_k) -> bool:
@@ -208,8 +227,9 @@ def _units(t, E, N, KA, interleave, scale):
 
 def pack(weight, scale, out_w, out_s, interleave=False):
     """Write raw ``weight`` [E, N, K/2] and ``scale`` [E, N, K/32] (bytes, row
-    major, contiguous) into ``out_w`` / ``out_s`` (same sizes) in the placed
-    layout: on the GPU one kernel pass (``kernels/iod/pack``), elsewhere
+    major, contiguous) into ``out_w`` (E * N * K/2 B) and ``out_s`` (backing
+    storage of at least ``scale_bytes(E, N, K)`` B) in the placed layout: on
+    the GPU one kernel pass (``kernels/iod/pack``), elsewhere
     ``pack_reference``. ``interleave``: GGUU rows in, GUGU rows placed."""
     if not out_w.is_cuda:
         pack_reference(weight, scale, out_w, out_s, interleave)
@@ -221,6 +241,7 @@ def pack(weight, scale, out_w, out_s, interleave=False):
 
     E, N = int(weight.shape[0]), int(weight.shape[1])
     K = int(weight.shape[-1]) * 2
+    scale_slots(out_s, E, N, K)
     _run_compiled(
         build_pack.lazy(),
         weight.data_ptr(),
@@ -253,14 +274,13 @@ def pack_reference(
     nu = (N // UNIT_N) * KA
     b_slot, s_slot = (torch.from_numpy(x).to(out_w.device) for x in unit_slots(E, N, K))
     step = _experts_per_chunk(nu, chunk_bytes)
-    for src, dst, slots, is_scale in (
-        (weight, out_w, b_slot, False),
-        (scale, out_s, s_slot, True),
+    for src, dst_u, slots, is_scale in (
+        (weight, out_w.reshape(-1).view(torch.uint8).view(-1, GRAN), b_slot, False),
+        (scale, scale_slots(out_s, E, N, K), s_slot, True),
     ):
         v, ub = _units(
             src.reshape(-1).view(torch.uint8), E, N, KA, interleave, is_scale
         )
-        dst_u = dst.reshape(-1).view(torch.uint8).view(-1, ub)
         for e0 in range(0, E, step):
             e1 = min(E, e0 + step)
             dst_u[slots[e0 * nu : e1 * nu]] = v[e0:e1].reshape(-1, ub)
@@ -502,7 +522,9 @@ def place(
     ``interleave`` takes the GGUU stage-1 rows as GUGU. The results have the
     shapes ``moe_shuffle_weight`` / ``moe_shuffle_scale`` return (weight
     dtype kept, scale [E, N/32, K] uint8) but hold the placed layout, which
-    only the gfx1250 grouped MoE / S1F GEMMs read (``lookup``). On contiguous
+    only the gfx1250 grouped MoE / S1F GEMMs read (``lookup``). Scale backing
+    storage is rounded up to whole 32 KiB granule pairs (``scale_bytes``)
+    while returning the [E, N/32, K] view. On contiguous
     scale allocation OOM, pack the same layout in ordinary device memory
     and retain weight locality. None, the
     inputs untouched, when the shape has no placed layout, the runtime cannot
@@ -526,7 +548,7 @@ def place(
     if w.dtype != torch.uint8:
         w = w.view(torch.uint8)
     s = scale.detach().view(torch.uint8) if scale.dtype != torch.uint8 else scale
-    if not (supported(N, K) and fits(E, N, K)):
+    if not supported(N, K):
         logger.info(
             "[iod_locality] weight %s stays unplaced: no placed layout for "
             "E=%d N=%d K=%d",
@@ -552,8 +574,9 @@ def place(
             )
     if not _runtime_ok(w.device):
         return None
+    s_bytes = scale_bytes(E, N, K)
     try:
-        storage = _storage(w.numel(), s.numel(), w.device)
+        storage = _storage(w.numel(), s_bytes, w.device)
     except _WeightOOM:
         if w.is_cuda and partition(w.device.index or 0) == _PARTITION:
             return _fallback(
@@ -563,14 +586,16 @@ def place(
         return None
     if storage is None:
         return None
-    out_w, out_s = storage
+    out_w, scale_buf = storage
+    if s_bytes > s.numel():
+        scale_buf[-2 * GRAN :].zero_()
     with torch.cuda.device(w.device):
-        pack(w, s, out_w, out_s, interleave)
+        pack(w, s, out_w, scale_buf, interleave)
     out_w = out_w.view(E, N, K // 2).view(weight.dtype)
     out_w.is_shuffled = True
     out_w.aiter_shuffle_layout = (16, 16)
     out_w.aiter_shuffle_is_guinterleave = False
-    out_s = out_s.view(E, N // 32, K)
+    out_s = scale_buf[: s.numel()].view(E, N // 32, K)
     register(out_w, out_s, N, K, w13=interleave)
     from aiter.jit.utils.hip_runtime import get_hip_runtime_version
 
@@ -684,8 +709,9 @@ def read_experts(weight, scale, experts, out_w, out_s) -> None:
     b_slot, s_slot, step, (dst_w, dst_s) = _experts_of(
         weight, scale, experts, out_w, out_s
     )
+    _, N, K, _, E, _ = _PLACED[weight.data_ptr()]
     w = weight.view(torch.uint8).view(-1, GRAN)
-    s = scale.view(torch.uint8).view(-1, SC_UNIT)
+    s = scale_slots(scale, E, N, K)
     for i in range(0, len(experts), step):
         sl = slice(i, i + step)
         dst_w[sl].copy_(w[b_slot[sl]].view(dst_w[sl].shape))
@@ -699,8 +725,9 @@ def write_experts(weight, scale, experts, src_w, src_s) -> None:
     b_slot, s_slot, step, (src_wu, src_su) = _experts_of(
         weight, scale, experts, src_w, src_s
     )
+    _, N, K, _, E, _ = _PLACED[weight.data_ptr()]
     w = weight.view(torch.uint8).view(-1, GRAN)
-    s = scale.view(torch.uint8).view(-1, SC_UNIT)
+    s = scale_slots(scale, E, N, K)
     for i in range(0, len(experts), step):
         sl = slice(i, i + step)
         w.index_copy_(0, b_slot[sl].reshape(-1), src_wu[sl].reshape(-1, GRAN))
