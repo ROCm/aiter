@@ -193,7 +193,10 @@ int64_t lamportBufferSize(int64_t world_size);
 void initLamport(fptr_t _fa,
                  int64_t self_ptr,
                  const std::vector<int64_t>& ipc_handle_ptrs,
-                 const std::vector<int64_t>& offsets);
+                 const std::vector<int64_t>& offsets,
+                 int64_t one_shot_cap_bytes = -1,
+                 int64_t two_shot_cap_bytes = -1);
+void setLLCap(fptr_t _fa, int64_t cap_bytes);
 int64_t lamportKernel(fptr_t _fa, int64_t numel);
 void lamportAllReduce(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out, int64_t kernel);
 void lamportAllReduceAdd(fptr_t _fa,

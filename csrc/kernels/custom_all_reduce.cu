@@ -80,7 +80,9 @@ int64_t lamportBufferSize(int64_t world_size)
 void initLamport(fptr_t _fa,
                  int64_t self_ptr,
                  const std::vector<int64_t>& ipc_handle_ptrs,
-                 const std::vector<int64_t>& offsets)
+                 const std::vector<int64_t>& offsets,
+                 int64_t one_shot_cap_bytes,
+                 int64_t two_shot_cap_bytes)
 {
     auto fa        = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
     int world_size = ipc_handle_ptrs.size();
@@ -91,7 +93,17 @@ void initLamport(fptr_t _fa,
     {
         std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i], sizeof(hipIpcMemHandle_t));
     }
-    fa->initLamport((void*)self_ptr, ipc_handles.data(), offsets.data());
+    fa->initLamport((void*)self_ptr,
+                    ipc_handles.data(),
+                    offsets.data(),
+                    one_shot_cap_bytes,
+                    two_shot_cap_bytes);
+}
+
+// Caps LL / LL128 at cap_bytes (CustomAllreduce::set_ll_cap).
+void setLLCap(fptr_t _fa, int64_t cap_bytes)
+{
+    reinterpret_cast<aiter::CustomAllreduce*>(_fa)->set_ll_cap(cap_bytes);
 }
 
 // What all_reduce runs for a 2-byte message of numel elements (0 none, 1

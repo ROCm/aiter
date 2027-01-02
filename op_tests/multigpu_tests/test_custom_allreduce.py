@@ -1515,6 +1515,9 @@ if __name__ == "__main__":
     if args.transport == "symm":
         # Read at import time, so it must be set before the workers spawn.
         os.environ["AITER_CUSTOM_AR_USE_SYMM_MEM"] = "1"
+    # The kernel cases and the lamport suite expect the uncapped ranges.
+    for k in ("LAMPORT_ONE_SHOT", "LAMPORT_TWO_SHOT", "LL"):
+        os.environ.setdefault(f"AITER_CUSTOM_AR_{k}_MAX_SIZE", str(1 << 30))
     tps, dts = resolve_multigpu_args(args)
     if not tps:
         logger.warning("custom allreduce needs at least 2 GPUs; skipping")
