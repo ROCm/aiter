@@ -1451,8 +1451,9 @@ def test_a6w6_csv_rows_reach_the_4wave_kernel_through_public_replay(
         reader = csv.DictReader(stream)
         rows = [row for row in reader if row["kernelName"].startswith("flydsl_a6w6_")]
         fieldnames = reader.fieldnames
-    rows = rows[:3]
-    assert len(rows) == 3
+    split_rows = [row for row in rows if row["splitK"] != "0"]
+    rows = rows[:2] + split_rows[:1]
+    assert len({row["kernelName"] for row in rows}) == 3
     path = tmp_path / "a6w6_blockscale_tuned_gemm.csv"
     with path.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fieldnames)

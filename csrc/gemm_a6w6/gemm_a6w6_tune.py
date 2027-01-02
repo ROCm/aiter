@@ -22,6 +22,7 @@ import torch
 import aiter
 from aiter import dtypes, logger
 from aiter.jit.core import AITER_CONFIG_GEMM_A6W6, get_asm_dir
+from aiter.ops.gemm_op_a6w6 import a6w6_split_k
 from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
@@ -32,9 +33,12 @@ _FLYDSL_PREFIX = "flydsl_a6w6_"
 # kernelIds start above the assembly manifest's row indices.
 FLYDSL_KERNEL_ID_BASE = 1000
 FLYDSL_VARIANTS = tuple(
-    {"xcd_swizzle": group, "mblk_n": mblk_n, "bar": 8}
+    {"xcd_swizzle": group, "mblk_n": mblk_n, "bar": 8, "split_k": 1}
     for mblk_n in (2, 4)
     for group in (1, 2, 3, 4, 8)
+) + tuple(
+    {"xcd_swizzle": 4, "mblk_n": 4, "bar": 8, "split_k": split_k}
+    for split_k in (2, 3, 4, 6, 8)
 )
 # Profiling times each candidate once, which cannot order kernels within about 2 % of
 # each other, so the gain guard re-times this many of the fastest per shape, and the
@@ -151,13 +155,21 @@ def load_f6gemm_candidates() -> list[F6GemmCandidate]:
     return candidates
 
 
-def flydsl_candidates() -> list[tuple[int, str]]:
-    """(kernelId, kernelName) of each FlyDSL variant; every one runs any K."""
-    from aiter.ops.flydsl.gemm_a6w6_4wave import make_kernel_name
+def flydsl_candidates(M: int, N: int, K: int, cu_num: int) -> list[tuple[int, str]]:
+    """(kernelId, kernelName) of the FlyDSL variants worth timing for a shape: every
+    unsplit one, and the splits that divide K and leave each workgroup its own CU.
+    """
+    from aiter.ops.flydsl.gemm_a6w6_4wave import make_kernel_name, split_k_supported
 
+    max_split = cu_num // (_ceil(M, 256) // 256 * (_ceil(N, 256) // 256))
     return [
         (FLYDSL_KERNEL_ID_BASE + index, make_kernel_name(**variant))
         for index, variant in enumerate(FLYDSL_VARIANTS)
+        if variant["split_k"] == 1
+        or (
+            variant["split_k"] <= max_split
+            and split_k_supported(_ceil(K, 128), variant["split_k"])
+        )
     ]
 
 
@@ -568,10 +580,12 @@ class GemmA6W6Tuner(GemmCommonTuner):
         row = row.copy()
         kernel_id = self._kernel_id(kernel_name)
         key = (str(row["gfx"]), int(row["cu_num"]), *(int(row[k]) for k in "MNK"))
-        row["kernelId"], row["splitK"], row["kernelName"] = kernel_id, 0, kernel_name
+        split_k = a6w6_split_k(kernel_name)
+        row["kernelId"], row["splitK"] = kernel_id, split_k
+        row["kernelName"] = kernel_name
         row["us"], row["errRatio"] = round(us, 4), err_ratio
         row["tflops"], row["bw"] = self.calculate(
-            ((key, kernel_id, 0, kernel_name), us, err_ratio)
+            ((key, kernel_id, split_k, kernel_name), us, err_ratio)
         )
         return row
 
@@ -634,7 +648,7 @@ class GemmA6W6Tuner(GemmCommonTuner):
     def tune(self, untunedf, tunedf, args):
         del tunedf
         if args.splitK:
-            raise ValueError("A6W6 does not support split-K")
+            raise ValueError("A6W6 always tunes split-K; drop --splitK")
         if self.get_gfx() != "gfx950":
             raise RuntimeError(f"A6W6 tuning requires gfx950, got {self.get_gfx()}")
 
@@ -651,13 +665,14 @@ class GemmA6W6Tuner(GemmCommonTuner):
         seed = 0
         for _, row in untunedf.iterrows():
             M, N, K = int(row["M"]), int(row["N"]), int(row["K"])
-            compatible_candidates = flydsl_candidates() + [
+            compatible_candidates = flydsl_candidates(M, N, K, cu_num) + [
                 (candidate["kernel_id"], candidate["kernel_name"])
                 for candidate in self.candidates
                 if candidate_supports_shape(candidate, M, N, K)
             ]
             for kernel_id, kernel_name in compatible_candidates:
-                info = ((gfx, cu_num, M, N, K), kernel_id, 0, kernel_name)
+                split_k = a6w6_split_k(kernel_name)
+                info = ((gfx, cu_num, M, N, K), kernel_id, split_k, kernel_name)
                 tasks.append(
                     (
                         info,

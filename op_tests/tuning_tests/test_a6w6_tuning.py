@@ -124,27 +124,16 @@ class TestA6W6TuningLookup(unittest.TestCase):
         config = gemm_op_a6w6.get_GEMM_A6W6_config(9450, 5120, 5120, self.config)
         self.assertEqual(config["kernelName"], "padded_kernel")
 
-    def test_nonzero_splitk_is_rejected(self):
-        self._write_rows(
-            [
-                [
-                    "gfx950",
-                    256,
-                    256,
-                    256,
-                    128,
-                    1,
-                    1,
-                    1,
-                    "bad_kernel",
-                    1,
-                    1,
-                    0,
-                ]
-            ]
-        )
-        with self.assertRaisesRegex(ValueError, "splitK=0"):
-            gemm_op_a6w6._load_gemm_a6w6_configs(self.config)
+    def test_splitk_must_match_the_kernel_name(self):
+        split = "flydsl_a6w6_4w_256x256x128_m84b8_1x4_sk2"
+        for split_k, name in ((1, "bad_kernel"), (0, split), (4, split)):
+            self._write_rows(
+                [["gfx950", 256, 256, 256, 1024, 1, split_k, 1, name, 1, 1, 0]]
+            )
+            with self.assertRaisesRegex(ValueError, "splitK"):
+                gemm_op_a6w6._load_gemm_a6w6_configs(self.config)
+        self._write_rows([["gfx950", 256, 256, 256, 1024, 1, 2, 1, split, 1, 1, 0]])
+        self.assertEqual(len(gemm_op_a6w6._load_gemm_a6w6_configs(self.config)), 1)
 
     def test_duplicate_shape_is_rejected(self):
         row = [
@@ -187,13 +176,24 @@ class TestA6W6TuningLookup(unittest.TestCase):
             )
 
     def test_flydsl_candidates_name_their_variant(self):
-        candidates = flydsl_candidates()
+        candidates = flydsl_candidates(256, 256, 24 * 128, 256)
         self.assertEqual(len(candidates), len(FLYDSL_VARIANTS))
         self.assertEqual(len({name for _, name in candidates}), len(candidates))
         for index, (kernel_id, kernel_name) in enumerate(candidates):
             self.assertEqual(kernel_id, FLYDSL_KERNEL_ID_BASE + index)
             self.assertEqual(flydsl_kernel_id(kernel_name), kernel_id)
         self.assertIsNone(flydsl_kernel_id(gemm_op_a6w6._KERNEL_NAME))
+
+    def test_split_candidates_divide_k_and_fit_the_cus(self):
+        def splits(M, N, K):
+            names = [name for _, name in flydsl_candidates(M, N, K, 256)]
+            return {gemm_op_a6w6.a6w6_split_k(name) for name in names} - {0}
+
+        self.assertEqual(splits(256, 256, 24 * 128), {2, 3, 4, 6, 8})
+        self.assertEqual(splits(256, 256, 4 * 128 - 5), {2, 4})
+        self.assertEqual(splits(256, 256, 128), set())
+        self.assertEqual(splits(450, 6144, 24576), {2, 3, 4})  # 48 blocks
+        self.assertEqual(splits(9450, 5120, 5120), set())
 
     def test_compiled_selector_matches_exact_then_padded_shape(self):
         configs = (
@@ -428,7 +428,7 @@ class TestA6W6MinimumGainGuard(unittest.TestCase):
         return result.iloc[0]
 
     def test_keeps_the_fastest_validated_candidate_of_either_backend(self):
-        flydsl = [name for _, name in flydsl_candidates()]
+        flydsl = [name for _, name in flydsl_candidates(4096, 4096, 4096, 256)]
         row = self._guard(
             {
                 flydsl[2]: [1.003] * 3,  # below the threshold
@@ -442,13 +442,20 @@ class TestA6W6MinimumGainGuard(unittest.TestCase):
 
     def test_retimes_the_fastest_asm_kernel_outside_the_fastest_four(self):
         default = gemm_op_a6w6._default_gemm_a6w6_kernel(4096, 4096, 4096)
-        flydsl = [name for _, name in flydsl_candidates() if name != default]
+        candidates = flydsl_candidates(4096, 4096, 4096, 256)
+        flydsl = [name for _, name in candidates if name != default]
         speedups = {name: [1.001] * 3 for name in flydsl[:5]}
         speedups["asm_kernel"] = [1.02] * 3
         self.assertEqual(self._guard(speedups)["kernelName"], "asm_kernel")
 
+    def test_a_split_row_records_its_split(self):
+        split = "flydsl_a6w6_4w_256x256x128_m84b8_1x4_sk2"
+        row = self._guard({split: [1.5] * 3})
+        self.assertEqual((row["kernelName"], row["splitK"]), (split, 2))
+        self.assertEqual(row["kernelId"], flydsl_kernel_id(split))
+
     def test_keeps_the_default_when_no_candidate_clears_the_threshold(self):
-        flydsl = [name for _, name in flydsl_candidates()]
+        flydsl = [name for _, name in flydsl_candidates(4096, 4096, 4096, 256)]
         row = self._guard({flydsl[2]: [1.003] * 3, "asm_kernel": [0.99] * 3})
         self.assertEqual(
             row["kernelName"], gemm_op_a6w6._default_gemm_a6w6_kernel(4096, 4096, 4096)

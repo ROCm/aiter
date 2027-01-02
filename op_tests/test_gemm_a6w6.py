@@ -205,6 +205,76 @@ def test_flydsl_matches_asm_bitwise(shape, variant):
     )
 
 
+def _packed_operands(M, N, K, spread=0):
+    """Random operands, their packed forms, and an output to fill. ``spread`` scales
+    each block of 32 values by a random power of two up to ``2**spread``."""
+
+    def operand(rows):
+        t = torch.randn((rows, K))
+        if spread:
+            exponents = torch.randint(-spread, spread + 1, (rows, _ceil(K, 32) // 32))
+            t *= torch.exp2(exponents.float()).repeat_interleave(32, 1)[:, :K]
+        return t.to(torch.bfloat16)
+
+    torch.manual_seed(M + N + K)
+    x, w = operand(M), operand(N)
+    A, A_scale = quant_mxfp6_gemm(x)
+    B, B_scale = quant_mxfp6_gemm(w)
+    out = torch.full((_ceil(M, 256), _ceil(N, 256)), torch.nan, dtype=torch.bfloat16)
+    return x, w, (A, B, A_scale, B_scale), out
+
+
+@pytest.mark.parametrize(
+    "shape,split_k",
+    (
+        ((256, 256, 256), 2),  # one K tile per split
+        ((257, 513, 1025), 3),  # row, column and K padding; three K tiles per split
+        ((128, 768, 6144), 8),
+        ((450, 6144, 24576), 4),
+        ((576, 6144, 18432), 3),
+        ((544, 3072, 12288), 6),
+    ),
+)
+@torch.no_grad()
+def test_flydsl_split_k_matches_asm(shape, split_k):
+    from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+    from aiter.ops.flydsl.gemm_a6w6_4wave import make_kernel_name
+
+    if get_gfx() != "gfx950":
+        pytest.skip("A6W6 requires gfx950")
+    M, N, K = shape
+    kernel = make_kernel_name(mblk_n=4, split_k=split_k)
+    asm = _default_gemm_a6w6_asm_kernel(M, N, K)
+    # Operands of one magnitude: the order of the FP32 sums leaves no trace in BF16.
+    _, _, packed, actual = _packed_operands(M, N, K)
+    baseline = torch.empty_like(actual)
+    gemm_a6w6_flydsl_out(*packed, actual, _ceil(K, 128), kernel)
+    gemm_a6w6_asm(*packed, baseline, _ceil(K, 128), asm)
+    torch.cuda.synchronize()
+    assert torch.equal(actual[:M, :N], baseline[:M, :N])
+
+    # With scales far apart the sums round, and only their error can be compared.
+    x, w, packed, actual = _packed_operands(M, N, K, spread=12)
+    gemm_a6w6_flydsl_out(*packed, actual, _ceil(K, 128), kernel)
+    gemm_a6w6_asm(*packed, baseline, _ceil(K, 128), asm)
+    ref = x.float() @ w.float().T
+    split_error = (actual[:M, :N].float() - ref).norm() / ref.norm()
+    asm_error = (baseline[:M, :N].float() - ref).norm() / ref.norm()
+    assert split_error <= 1.001 * asm_error
+
+
+def test_flydsl_split_k_must_divide_k():
+    from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+
+    if get_gfx() != "gfx950":
+        pytest.skip("A6W6 requires gfx950")
+    _, _, packed, out = _packed_operands(256, 256, 5 * 128)
+    with pytest.raises(ValueError, match="split_k=2 does not divide"):
+        gemm_a6w6_flydsl_out(
+            *packed, out, 5 * 128, "flydsl_a6w6_4w_256x256x128_m84b8_1x4_sk2"
+        )
+
+
 def test_untuned_shapes_default_to_flydsl():
     pytest.importorskip("flydsl")
     # 257x513x129 has no tuned row.
