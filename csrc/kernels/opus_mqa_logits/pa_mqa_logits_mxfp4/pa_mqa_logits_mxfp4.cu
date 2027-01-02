@@ -672,7 +672,8 @@ void mqa_logits_mxfp4_launch(int64_t q,
                              int prefill_parts,
                              int grid,
                              int device,
-                             int64_t stream) {
+                             int64_t stream,
+                             int64_t kv_block_bytes) {
     aiter_detail::AiterThrowGuard throw_guard;
     constexpr int TOKEN_BYTES = 64;   // D = 128 fp4
     const ol::mqa_logits_instance& in = instance_at(instance);
@@ -697,6 +698,11 @@ void mqa_logits_mxfp4_launch(int64_t q,
                         prefill_parts <= ol::MAX_PREFILL_PARTS,
                     "cta_target must be >= 1 and prefill_parts in [1, ", ol::MAX_PREFILL_PARTS,
                     "]");
+    AITER_CHECK(kv_block_bytes >= 0 && kv_block_bytes % 512 == 0 &&
+                    kv_block_bytes / 512 <= 0xffffffffLL,
+                "kv_block_bytes must be a multiple of 512 below 2^41; got ", kv_block_bytes);
+    AITER_CHECK(kv_block_bytes == 0 || (std::string(in.arch) == "gfx1250" && in.heads == 32),
+                "block-strided KV planes are supported by the gfx1250 h32 kernels only");
     if (rows == 0 || grid == 0) return;
 
     mqa_logits_mxfp4_kargs k{};
@@ -723,6 +729,7 @@ void mqa_logits_mxfp4_launch(int64_t q,
     k.prefill_parts       = prefill_parts;
     k.kv_last_row         = static_cast<unsigned>(  // keys past 2^32 are never addressed (4.)
         std::min<int64_t>(kv_bytes / TOKEN_BYTES, 1LL << 32) - 1);
+    k.kv_block_units      = static_cast<unsigned>(kv_block_bytes / 512);
 
     HipDeviceGuard guard(device);
     HIP_CALL_LAUNCH(in.launch(mode, k, grid, reinterpret_cast<hipStream_t>(stream)));

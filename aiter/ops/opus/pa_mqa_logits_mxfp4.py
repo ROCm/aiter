@@ -123,6 +123,10 @@ _CANDIDATE_PREFILL_ROWS = 16384
 _PREFILL_ROUNDS = 8
 _PREFILL_MIN_WALK = 16
 _CAND_MAX_WALK = 32
+# gfx1250 non-gather rows at short widths: the PREFILL_MIN_WALK floor leaves one CTA per group,
+# so also aim for about GFX1250_PREFILL_CTAS CTAs with walks of at least GFX1250_PREFILL_MIN_WALK.
+_GFX1250_PREFILL_CTAS = 1024
+_GFX1250_PREFILL_MIN_WALK = 2
 # Candidate rows on gfx950 (one row a CTA over its own table of 2048 8-row pages, 256 tiles at
 # most): the walk -- tiles a CTA -- by the launch's row-tiles (rows x width tiles), short while
 # there are few tiles to share, longer as the grid fills. A row's parts are a multiple of
@@ -193,6 +197,7 @@ def _mqa_logits_mxfp4_launch_raw(
     grid: int,
     device: int,
     stream: int,
+    kv_block_bytes: int = 0,
 ) -> None: ...
 
 
@@ -239,6 +244,7 @@ def _mqa_logits_mxfp4_launch(
     cta_target: int,
     prefill_parts: int,
     grid: int,
+    kv_block_bytes: int = 0,
 ) -> None:
     device = q.get_device()
     flat = out_offsets.numel() > 0
@@ -268,6 +274,7 @@ def _mqa_logits_mxfp4_launch(
         grid,
         device,
         _raw_stream(device),
+        kv_block_bytes,
     )
 
 
@@ -790,21 +797,46 @@ def _prefill_parts(
     if inst.gather:
         rounds = max(1, -(-groups * width_tiles // (_CAND_MAX_WALK * resident)))
         return max(1, min(rounds * resident // groups, _MAX_PREFILL_PARTS))
-    return max(
-        1,
-        min(
-            _PREFILL_ROUNDS * resident // groups,
-            width_tiles // _PREFILL_MIN_WALK,
-            _MAX_PREFILL_PARTS,
-        ),
+    parts = min(_PREFILL_ROUNDS * resident // groups, width_tiles // _PREFILL_MIN_WALK)
+    if arch == GFX1250:
+        parts = max(
+            parts,
+            min(
+                _GFX1250_PREFILL_CTAS // groups,
+                width_tiles // _GFX1250_PREFILL_MIN_WALK,
+            ),
+        )
+    return max(1, min(parts, _MAX_PREFILL_PARTS))
+
+
+def _block_planes(kv_cache: torch.Tensor, page_size: int):
+    blocks = kv_cache.shape[0]
+    flat = kv_cache.view(blocks, -1)
+    keys = flat.shape[1] // (_TOKEN_BYTES + _SCALE_BYTES)
+    if kv_cache.dtype != torch.uint8 or not keys or keys % page_size:
+        raise ValueError(
+            f"a packed kv_cache must be uint8 blocks of whole {page_size}-row pages, got "
+            f"{kv_cache.dtype} {tuple(kv_cache.shape)}"
+        )
+    pages, base = blocks * keys // page_size, flat.storage_offset()
+    kv = flat.as_strided(
+        (pages, page_size, _TOKEN_BYTES),
+        (page_size * _TOKEN_BYTES, _TOKEN_BYTES, 1),
+        base,
     )
+    ks = flat.as_strided(
+        (pages, page_size, _SCALE_BYTES),
+        (page_size * _SCALE_BYTES, _SCALE_BYTES, 1),
+        base + keys * _TOKEN_BYTES,
+    )
+    return kv, ks, flat.stride(0), keys // page_size
 
 
 def mqa_logits_mxfp4(
     q: torch.Tensor,
     q_scale: torch.Tensor,
     kv_cache: torch.Tensor,
-    kv_scale: torch.Tensor,
+    kv_scale: torch.Tensor | None,
     weights: torch.Tensor,
     block_tables: torch.Tensor,
     query_start_loc: torch.Tensor,
@@ -815,8 +847,19 @@ def mqa_logits_mxfp4(
     weight_scale: float = 1.0,
     out: torch.Tensor | None = None,
     out_offsets: torch.Tensor | None = None,
+    kv_block_bytes: int = 0,
+    block_pages: int = 0,
 ) -> torch.Tensor:
     """Paged MQA logits of ``q``'s rows (see the module docstring); returns ``out``.
+
+    Block-strided planes (gfx1250, 32 heads): with ``kv_block_bytes`` > 0 the pages
+    live in blocks ``kv_block_bytes`` apart in both planes -- ``kv_cache`` / ``kv_scale`` are views
+    whose ``data_ptr`` is block 0's key / scale plane and whose ``numel`` covers every logical page
+    -- and each block holds ``block_pages`` (a power of two) consecutive 8-row pages. A full-layer
+    table entry is then one block; a candidate table names logical pages ``block * block_pages +
+    j``. ``kv_block_bytes`` must be a multiple of 512 and each block's key plane 512 B aligned.
+    ``kv_scale=None`` reads a packed ``kv_cache`` ``[blocks, ...]`` in place, each block its keys
+    then their scales, and derives both planes, ``kv_block_bytes`` and ``block_pages`` from it.
 
     ``out=None`` allocates ``[rows, max_seq_len]`` fp32 filled with ``-inf`` (pass one to avoid a
     per-call allocation; pre-fill it only if something reads past the windows). With
@@ -825,6 +868,10 @@ def mqa_logits_mxfp4(
     very ``query_start_loc`` / ``row_ends`` tensors.
     """
     inst = cfg._instance
+    if kv_scale is None:
+        kv_cache, kv_scale, kv_block_bytes, block_pages = _block_planes(
+            kv_cache, cfg.page_size
+        )
     if q.device != cfg.device:
         raise ValueError(f"q is on {q.device}; the config is for {cfg.device}")
     want, page_dim = _LAYOUT[cfg.arch]
@@ -869,11 +916,29 @@ def mqa_logits_mxfp4(
         raise ValueError("q / kv_cache must be fp4x2 (E2M1, 2 a byte) or uint8 bytes")
     if q_scale.dtype != torch.uint8 or kv_scale.dtype != torch.uint8:
         raise ValueError("q_scale / kv_scale hold E8M0 bytes and must be uint8")
+    blocked = kv_block_bytes > 0
+    if blocked:
+        if cfg.arch != GFX1250 or cfg.heads != 32:
+            raise ValueError(
+                "block-strided planes are supported on gfx1250 with 32 heads only"
+            )
+        if kv_block_bytes % 512 or block_pages < 1 or block_pages & (block_pages - 1):
+            raise ValueError(
+                f"kv_block_bytes must be a multiple of 512 and block_pages a power of two; got "
+                f"{kv_block_bytes} and {block_pages}"
+            )
+        if kv_cache.data_ptr() % 512 or kv_scale.data_ptr() % 4:
+            raise ValueError(
+                "a block's key plane must be 512 B and its scale plane 4 B aligned"
+            )
+        if not inst.gather and cfg.pages_per_block != block_pages:
+            raise ValueError(
+                "a full-layer table entry is one block: pages_per_block must equal block_pages"
+            )
     if not (
         q.is_contiguous()
         and q_scale.is_contiguous()
-        and kv_cache.is_contiguous()
-        and kv_scale.is_contiguous()
+        and (blocked or (kv_cache.is_contiguous() and kv_scale.is_contiguous()))
         and weights.is_contiguous()
     ):
         raise ValueError(
@@ -1008,10 +1073,11 @@ def mqa_logits_mxfp4(
         inst.id,
         mode,
         float(weight_scale),
-        cfg._tpb_shift,
+        (block_pages.bit_length() - 1) if (blocked and inst.gather) else cfg._tpb_shift,
         cta_target,
         parts,
         int(grid),
+        int(kv_block_bytes),
     )
     return out
 
