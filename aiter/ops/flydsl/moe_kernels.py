@@ -2188,6 +2188,8 @@ def _flydsl_moe_stage1_impl(
             raise ValueError(
                 f"per_token stage1 needs [{E}, {2 * inter_dim}, {model_dim}] weights"
             )
+        if out is not None and not out.is_contiguous():
+            raise ValueError("per_token stage1 out must be contiguous")
         a1_scale = _pt_scale(a1_scale, "a1_scale", token_num, dev)
         w1_scale = _pt_scale(w1_scale, "w1_scale", E * inter_dim * 2, dev)
         # The launch takes flat pointers. Even a flattenable view can have stride > 1.
@@ -2802,6 +2804,7 @@ def flydsl_moe_stage1(
 
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
+    out: a caller-provided buffer must be contiguous for per-token FP8.
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
     For fp4 stage1, the `w1`/`w1_scale` layout depends on the branch:
 
@@ -3078,6 +3081,8 @@ def _flydsl_moe_stage2_impl(
                 f"per_token stage2 needs [tokens, {topk}, {inter_dim}] activations "
                 f"and [{E}, {model_dim}, {inter_dim}] weights"
             )
+        if out is not None and not out.is_contiguous():
+            raise ValueError("per_token stage2 out must be contiguous")
         a2_scale = _pt_scale(a2_scale, "a2_scale", x_rows, inter_states.device)
         w2_scale = _pt_scale(w2_scale, "w2_scale", E * model_dim, inter_states.device)
         # Both the generic and fused reductions read packed operands.
@@ -3415,6 +3420,7 @@ def flydsl_moe_stage2(
 
     a: (token_num, topk, inter_dim), w1: (E, model_dim, inter_dim) pre-shuffled.
     Returns (token_num, model_dim) by default.
+    out: a caller-provided buffer must be contiguous for per-token FP8.
     bias: optional (E, model_dim) f32 bias added after GEMM.
 
     sort_block_m: block_size used by moe_sorting / stage1. When 0 (default),

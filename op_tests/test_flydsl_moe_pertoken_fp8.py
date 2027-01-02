@@ -624,6 +624,51 @@ def test_per_token_strided_operand(stage, mode, operand, layout):
 
 
 @_GFX950
+@pytest.mark.parametrize("stage", ["stage1", "atomic", "reduce"])
+def test_per_token_rejects_strided_output(stage):
+    """A stride-two view can flatten, but the launch would write into its gaps."""
+    ids = torch.zeros(1, 1, device="cuda", dtype=dtypes.i32)
+    sid, sw, experts, valid, _ = moe_sorting(
+        ids, torch.ones_like(ids, dtype=dtypes.fp32), 4, 256, dtypes.bf16, 32
+    )
+    shape = (1, 1, 128) if stage == "stage1" else (1, 256)
+    storage = torch.zeros(*shape, 2, device="cuda", dtype=dtypes.bf16)
+    out = storage[..., 0]
+    assert out.view(-1).stride() == (2,)
+    args = {
+        "sorted_token_ids": sid,
+        "sorted_expert_ids": experts,
+        "num_valid_ids": valid,
+        "out": out,
+        "b_dtype": "fp8",
+        "per_token": True,
+    }
+    with pytest.raises(ValueError, match="out must be contiguous"):
+        if stage == "stage1":
+            flydsl_moe_stage1(
+                a=torch.ones(1, 256, device="cuda").to(dtypes.fp8),
+                w1=torch.ones(4, 256, 256, device="cuda").to(dtypes.fp8),
+                a1_scale=torch.ones(1, device="cuda"),
+                w1_scale=torch.ones(4, 256, device="cuda"),
+                tile_n=64,
+                use_async_copy=True,
+                **args,
+            )
+        else:
+            flydsl_moe_stage2(
+                inter_states=torch.ones(1, 1, 128, device="cuda").to(dtypes.fp8),
+                w2=torch.ones(4, 256, 128, device="cuda").to(dtypes.fp8),
+                a2_scale=torch.ones(1, 1, device="cuda"),
+                w2_scale=torch.ones(4, 256, device="cuda"),
+                tile_k=128,
+                mode=stage,
+                sorted_weights=sw,
+                **args,
+            )
+    assert not storage.count_nonzero()
+
+
+@_GFX950
 @pytest.mark.parametrize("with_ids", [False, True])
 def test_per_token_reduce_skips_unwritten_slots(monkeypatch, with_ids):
     """Exercise the non-fused reduce path with duplicate and nonlocal routes."""
