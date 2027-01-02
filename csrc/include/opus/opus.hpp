@@ -3039,6 +3039,18 @@ template <index_t cnt> OPUS_D void s_wait_storecnt(number<cnt> = {})  { llvm_s_w
 template <index_t cnt> OPUS_D void s_wait_kmcnt(number<cnt> = {})     { llvm_s_wait_kmcnt(cnt); }
 template <index_t cnt> OPUS_D void s_wait_asynccnt(number<cnt> = {})  { llvm_s_wait_asynccnt(cnt); }
 template <index_t cnt> OPUS_D void s_wait_tensorcnt(number<cnt> = {}) { llvm_s_wait_tensorcnt(cnt); }
+#elif defined(__GFX11__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
+// gfx11 / gfx120x: combined s_waitcnt instruction (vmcnt[15:10], lgkmcnt[9:4], expcnt[2:0])
+template <index_t vmcnt, index_t lgkmcnt, index_t expcnt = 7>
+OPUS_D void s_waitcnt(number<vmcnt>, number<lgkmcnt>, number<expcnt> = {})
+{
+    static_assert(vmcnt >= 0 && vmcnt <= 63 && lgkmcnt >= 0 && lgkmcnt <= 63 && expcnt >= 0 && expcnt <= 7,
+                  "s_waitcnt: counter out of range for gfx11/gfx120x");
+    __builtin_amdgcn_s_waitcnt(((0b111111 & vmcnt) << 10) | ((0b111111 & lgkmcnt) << 4) | (0b111 & expcnt));
+}
+
+template <index_t vmcnt>   OPUS_D void s_waitcnt_vmcnt(number<vmcnt>) { s_waitcnt(number<vmcnt>{}, number<63>{}); }
+template <index_t lgkmcnt> OPUS_D void s_waitcnt_lgkmcnt(number<lgkmcnt>) { s_waitcnt(number<63>{}, number<lgkmcnt>{}); }
 #else
 // gfx9: combined s_waitcnt instruction
 template <index_t vmcnt, index_t lgkmcnt, index_t expcnt = 7>
