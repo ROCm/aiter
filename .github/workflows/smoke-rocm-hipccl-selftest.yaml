@@ -1,0 +1,31 @@
+name: ROCm hipCCL Smoke Selftest
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/scripts/smoke_rocm_hipccl.py'
+      - '.github/scripts/smoke_rocm_hipccl_selftest.py'
+      - '.github/workflows/smoke-rocm-hipccl-selftest.yaml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/scripts/smoke_rocm_hipccl.py'
+      - '.github/scripts/smoke_rocm_hipccl_selftest.py'
+      - '.github/workflows/smoke-rocm-hipccl-selftest.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run outcome-branch scenarios against a fake jit.core
+        run: python3 .github/scripts/smoke_rocm_hipccl_selftest.py
