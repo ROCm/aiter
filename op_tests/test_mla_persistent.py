@@ -13,7 +13,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -2142,6 +2142,272 @@ def check_fp8_gqa16_multi_tile_batch(
     )
 
 
+def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
+    """Calls the HIP stage 1 does not cover: same bits, or the same exception, as asm."""
+    nhead, batch_size, kv_len = 16, 2, 8192
+    kv = kv_buffer.view(-1, 1, 1, kv_buffer.shape[-1])
+    kv_indptr = (torch.arange(batch_size + 1) * kv_len).int()
+    kv_indices = torch.randint(0, kv.shape[0] // 2, (batch_size * kv_len,)).int()
+    qo_indptr = torch.arange(batch_size + 1).int()
+    kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
+    q = (torch.randn((batch_size, nhead, 576)) * 0.5).to(torch.bfloat16)
+    meta = _make_mla_metadata(
+        qo_indptr,
+        kv_indptr,
+        kv_last_page_lens,
+        nhead,
+        1,
+        dtypes.bf16,
+        dtypes.fp8,
+        1,
+        1,
+        1,
+        16,
+        metadata_mode="fast",
+    )
+
+    def run(
+        hip,
+        dtype=torch.bfloat16,
+        rows=batch_size,
+        kv=kv,
+        scale=kv_scale,
+        indices=kv_indices,
+        **kwargs,
+    ):
+        os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
+        calls[0] = 0
+        out = torch.zeros((rows, nhead, 512), dtype=dtype)
+        try:
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv,
+                out,
+                qo_indptr,
+                kv_indptr,
+                indices,
+                kv_last_page_lens,
+                1,
+                sm_scale=1.0 / math.sqrt(192),
+                kv_scale=scale,
+                num_kv_splits=16,
+                **{**meta, **kwargs},
+            )
+        except (RuntimeError, ValueError, AssertionError) as e:
+            return type(e)
+        torch.cuda.synchronize()
+        return out
+
+    covered = run("1")
+    assert calls[0] == 1, "covered call"
+    for value in ("false", "off", "00"):
+        run(value)
+        assert calls[0] == 0, f"AITER_MLA_DECODE_GFX942_HIP={value}"
+    big_kv = torch.zeros(((1 << 32) // 576 + 1, 1, 1, 576), dtype=kv.dtype)
+    big_kv[: kv.shape[0]] = kv
+    work = torch.zeros(8, dtype=torch.int)
+    try:
+        aiter.mla_decode_a16w8_qh16_gfx942_fwd(
+            q,
+            big_kv,
+            kv_indices,
+            work[:1],
+            work.view(1, 8),
+            1.0,
+            *(torch.zeros((1, 1, nhead, n)) for n in (512, 1)),
+            torch.zeros((batch_size, nhead, 512), dtype=torch.bfloat16),
+            kv_scale,
+        )
+        direct = "accepted"
+    except RuntimeError as e:
+        direct = str(e)
+    assert "2^32" in direct, f"direct call, KV of more than 2^32 elements: {direct}"
+    fp16 = run("0", dtype=torch.float16)
+    assert (fp16.float() - covered.float()).abs().max() < 1e-2, "fp16 output, asm"
+    for name, kwargs in (
+        ("fp16 output", {"dtype": torch.float16}),
+        ("two KV heads", {"nhead_kv": 2}),
+        ("KV of shape [-1, 2, 1, 576]", {"kv": kv.view(-1, 2, 1, 576)}),
+        ("extra output row", {"rows": batch_size + 1}),
+        ("fp64 kv_scale", {"scale": kv_scale.double()}),
+        ("g_kv_indptr", {"g_kv_indptr": kv_indptr}),
+        ("KV of more than 2^32 elements", {"kv": big_kv}),
+        ("int64 kv_indices", {"indices": kv_indices.long()}),
+        ("num_kv_splits_indptr given", {"num_kv_splits_indptr": qo_indptr * 16}),
+        ("no work_info_set", {"work_info_set": None}),
+    ):
+        want, got = run("0", **kwargs), run("1", **kwargs)
+        if isinstance(want, torch.Tensor):
+            same = isinstance(got, torch.Tensor) and torch.equal(
+                want.view(torch.int16), got.view(torch.int16)
+            )
+        else:
+            same = got is want
+        print(f"{name}: asm {want if isinstance(want, type) else 'runs'}")
+        assert calls[0] == 0 and same, f"{name}: HIP stage 1 differs from asm"
+
+
+def _check_gfx942_hip_stage1_folded(kv_buffer, kv_scale, calls):
+    """32, 48 and 64 heads are folded to 16 and take the HIP stage 1: same bits as asm."""
+    kv = kv_buffer.view(-1, 1, 1, kv_buffer.shape[-1])
+    for nhead, kv_lens, max_split in itertools.product(
+        (32, 48, 64),
+        ([8192], [1, 17, 4097], torch.randint(1, 9000, (32,)).tolist()),
+        (1, 16),
+    ):
+        batch_size = len(kv_lens)
+        kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
+        kv_indices = torch.randint(0, kv.shape[0], (int(kv_indptr[-1]),)).int()
+        qo_indptr = torch.arange(batch_size + 1).int()
+        kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
+        q = (torch.randn((batch_size, nhead, 576)) * 0.5).to(torch.bfloat16)
+        meta = _make_mla_metadata(
+            qo_indptr,
+            kv_indptr,
+            kv_last_page_lens,
+            nhead,
+            1,
+            dtypes.bf16,
+            dtypes.fp8,
+            1,
+            1,
+            1,
+            max_split,
+            metadata_mode="fast",
+        )
+        outs = []
+        for hip in ("0", "1"):
+            os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
+            calls[0] = 0
+            out = torch.full((batch_size, nhead, 512), math.nan, dtype=torch.bfloat16)
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv,
+                out,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                1,
+                sm_scale=1.0 / math.sqrt(192),
+                kv_scale=kv_scale,
+                num_kv_splits=max_split,
+                **meta,
+            )
+            torch.cuda.synchronize()
+            name = f"{nhead} heads, batch {batch_size}, split {max_split}"
+            assert calls[0] == int(hip), f"{name}, HIP={hip}: {calls[0]} calls"
+            assert not out.isnan().any(), f"{name}, HIP={hip}: rows not written"
+            outs.append(out.view(torch.int16))
+        num_diff = int((outs[0] != outs[1]).sum())
+        assert num_diff == 0, f"{name}: {num_diff} output values differ from asm"
+
+
+def check_gfx942_bf16_fp8_hip_stage1():
+    """gfx942 bf16-Q / fp8-KV 16-head decode: same bits as asm; qlen 2 and batches of 13 to num_workers / 16 stay on asm."""
+    if get_gfx_runtime() != "gfx942":
+        print("gfx942 bf16 Q / fp8 KV HIP stage 1: skipped, not gfx942")
+        return
+    nhead, qk_head_dim, kv_lora_rank, num_kv = 16, 576, 512, 1 << 20
+    torch.manual_seed(0)
+    kv_buffer, kv_scale = aiter.per_tensor_quant(
+        torch.randn((num_kv, qk_head_dim)) * 0.5, quant_dtype=dtypes.fp8
+    )
+    hip_fwd = aiter.mla_decode_a16w8_qh16_gfx942_fwd
+    calls = [0]
+
+    def counted(*args):
+        calls[0] += 1
+        return hip_fwd(*args)
+
+    cases = [
+        [8192],
+        [8192] * 16,
+        [1, 17, 4097],
+        [64] * 128,
+        torch.randint(1, 9000, (64,)).tolist(),
+    ]
+    old = os.environ.get("AITER_MLA_DECODE_GFX942_HIP")
+    try:
+        for kv_lens, decode_qlen, (max_split, mode), q_scale in itertools.product(
+            cases,
+            (1, 2),
+            ((16, "fast"), (16, "v1_0")),
+            (None, torch.ones(1)),
+        ):
+            batch_size = len(kv_lens)
+            kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
+            kv_indices = torch.randint(0, num_kv, (int(kv_indptr[-1]),)).int()
+            qo_indptr = torch.arange(batch_size + 1).int() * decode_qlen
+            kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
+            q = (torch.randn((batch_size * decode_qlen, nhead, qk_head_dim)) * 0.5).to(
+                torch.bfloat16
+            )
+            meta = _make_mla_metadata(
+                qo_indptr,
+                kv_indptr,
+                kv_last_page_lens,
+                nhead,
+                1,
+                dtypes.bf16,
+                dtypes.fp8,
+                1,
+                decode_qlen,
+                decode_qlen,
+                max_split,
+                metadata_mode=mode,
+            )
+            outs = []
+            for hip in ("0", "1"):
+                os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
+                calls[0] = 0
+                aiter.mla_decode_a16w8_qh16_gfx942_fwd = counted
+                out = torch.full(
+                    (batch_size * decode_qlen, nhead, kv_lora_rank),
+                    float("nan"),
+                    dtype=torch.bfloat16,
+                )
+                aiter.mla.mla_decode_fwd(
+                    q,
+                    kv_buffer.view(-1, 1, 1, qk_head_dim),
+                    out,
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    kv_last_page_lens,
+                    decode_qlen,
+                    sm_scale=1.0 / math.sqrt(192),
+                    q_scale=q_scale,
+                    kv_scale=kv_scale,
+                    num_kv_splits=max_split,
+                    **meta,
+                )
+                torch.cuda.synchronize()
+                items = 16 * batch_size
+                expect = int(
+                    hip == "1"
+                    and decode_qlen == 1
+                    and not 192 < items <= meta["work_indptr"].numel() - 1
+                )
+                assert calls[0] == expect, (kv_lens[:4], decode_qlen, hip, calls[0])
+                outs.append(out.view(torch.int16))
+            num_diff = int((outs[0] != outs[1]).sum())
+            assert num_diff == 0, (
+                f"batch {batch_size}, qlen {decode_qlen}, split {max_split}, {mode}: "
+                f"{num_diff} output values differ from the asm kernel"
+            )
+        aiter.mla_decode_a16w8_qh16_gfx942_fwd = counted
+        _check_gfx942_hip_stage1_folded(kv_buffer, kv_scale, calls)
+        _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls)
+    finally:
+        aiter.mla_decode_a16w8_qh16_gfx942_fwd = hip_fwd
+        if old is None:
+            os.environ.pop("AITER_MLA_DECODE_GFX942_HIP", None)
+        else:
+            os.environ["AITER_MLA_DECODE_GFX942_HIP"] = old
+    print("gfx942 bf16/fp8 HIP stage 1: bit-identical to asm")
+
+
 _HEADS = 16
 _KV_LEN = 2048
 _KV_LORA_RANK = 512
@@ -2580,6 +2846,8 @@ def main():
         return
     if args.cp_world_size != 1:
         parser.error("--cp-world-size is only supported with --softmax-underflow")
+    if args == parser.parse_args([]):
+        check_gfx942_bf16_fp8_hip_stage1()
     for nhead, decode_qlen in args.nhead:
         df = []
         for (
