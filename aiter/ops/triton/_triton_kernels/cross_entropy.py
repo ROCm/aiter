@@ -28,7 +28,7 @@ _ce_local_softmax_stats_kernel_repr = make_kernel_repr(
     "_ce_local_softmax_stats_kernel", ["BLOCK_SIZE"]
 )
 _ce_fused_loss_grad_kernel_repr = make_kernel_repr(
-    "_ce_fused_loss_grad_kernel", ["BLOCK_SIZE", "reduce_loss"]
+    "_ce_fused_loss_grad_kernel", ["BLOCK_SIZE", "reduce_loss", "SINGLE_BLOCK"]
 )
 _ce_grad_scale_kernel_repr = make_kernel_repr("_ce_grad_scale_kernel", ["BLOCK_SIZE"])
 
@@ -104,10 +104,14 @@ def _ce_fused_loss_grad_kernel(
     reduce_loss: tl.constexpr,
     label_smoothing: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SINGLE_BLOCK: tl.constexpr = False,
 ):
     """Fused cross-entropy loss + gradient computation.
 
-    Merges the per-rank online-softmax statistics (``m``, ``d``, ``X_y``)
+    With SINGLE_BLOCK, one program holds the complete row. It computes
+    the statistics directly and reuses the exponentials for the gradient.
+
+    Otherwise, merge the per-rank online-softmax statistics (``m``, ``d``, ``X_y``)
     gathered from all TP ranks into globally correct values, then:
 
     - Writes the softmax-based gradient into *X* in-place.
@@ -133,27 +137,36 @@ def _ce_fused_loss_grad_kernel(
         return
 
     loss_ptr += pid * loss_stride
-    base = pid * 3 * m_d_Xy_stride
-    m = tl.load(m_d_Xy_ptr + base)
-    d = tl.load(m_d_Xy_ptr + base + m_d_Xy_stride)
-    ori_Xy = tl.load(m_d_Xy_ptr + base + 2 * m_d_Xy_stride)
+    if SINGLE_BLOCK:
+        cols = tl.arange(0, BLOCK_SIZE)
+        x = tl.load(X_ptr + cols, mask=cols < n_cols, other=float("-inf"))
+        x = x.to(tl.float32)
+        m = tl.max(x, axis=0)
+        numer = tl.exp(x - m)
+        d = tl.sum(numer, axis=0)
+        ori_Xy = tl.max(tl.where(cols == y, x, float("-inf")), axis=0)
+    else:
+        base = pid * 3 * m_d_Xy_stride
+        m = tl.load(m_d_Xy_ptr + base)
+        d = tl.load(m_d_Xy_ptr + base + m_d_Xy_stride)
+        ori_Xy = tl.load(m_d_Xy_ptr + base + 2 * m_d_Xy_stride)
 
-    for i in range(1, world_size):
-        off = i * 3 * n_rows * m_d_Xy_stride
-        ptr = m_d_Xy_ptr + base + off
-        m_new = tl.load(ptr)
-        d_new = tl.load(ptr + m_d_Xy_stride)
-        Xy_new = tl.load(ptr + 2 * m_d_Xy_stride)
-        d = d * tl.exp(m - tl.maximum(m, m_new)) + d_new * tl.exp(
-            m_new - tl.maximum(m, m_new)
-        )
-        m = tl.maximum(m, m_new)
-        # Recover the target logit by max across ranks: only the owning rank
-        # loaded the real X_y; every other rank wrote -inf (see the stats
-        # kernel), so the max picks the true value. A genuinely -inf target
-        # logit (a masked vocab entry) is indistinguishable from "not my
-        # shard" — an accepted limitation of the sentinel.
-        ori_Xy = tl.maximum(ori_Xy, Xy_new)
+        for i in range(1, world_size):
+            off = i * 3 * n_rows * m_d_Xy_stride
+            ptr = m_d_Xy_ptr + base + off
+            m_new = tl.load(ptr)
+            d_new = tl.load(ptr + m_d_Xy_stride)
+            Xy_new = tl.load(ptr + 2 * m_d_Xy_stride)
+            d = d * tl.exp(m - tl.maximum(m, m_new)) + d_new * tl.exp(
+                m_new - tl.maximum(m, m_new)
+            )
+            m = tl.maximum(m, m_new)
+            # Recover the target logit by max across ranks: only the owning rank
+            # loaded the real X_y; every other rank wrote -inf (see the stats
+            # kernel), so the max picks the true value. A genuinely -inf target
+            # logit (a masked vocab entry) is indistinguishable from "not my
+            # shard" — an accepted limitation of the sentinel.
+            ori_Xy = tl.maximum(ori_Xy, Xy_new)
 
     n_valid: tl.float32 = 1.0
     if reduce_loss:
@@ -168,17 +181,23 @@ def _ce_fused_loss_grad_kernel(
     # adds 0 everywhere — no explicit rank guard is needed.
     local_y = y - rank * n_cols
 
-    for i in range(0, n_cols, BLOCK_SIZE):
+    # The single-block variant has one iteration with no second logits load.
+    end = BLOCK_SIZE if SINGLE_BLOCK else n_cols
+    for i in range(0, end, BLOCK_SIZE):
         offs = i + tl.arange(0, BLOCK_SIZE)
-        blk = tl.load(X_ptr + offs, mask=offs < n_cols, other=float("-inf"))
-        grad_dtype = blk.dtype
-        blk = blk.to(tl.float32)
+        if SINGLE_BLOCK:
+            blk = x
+            exp_blk = numer
+        else:
+            blk = tl.load(X_ptr + offs, mask=offs < n_cols, other=float("-inf"))
+            blk = blk.to(tl.float32)
+            exp_blk = tl.exp(blk - m)
         if label_smoothing > 0:
             scaled_x_sum += tl.sum(tl.where(offs < n_cols, -eps * blk, 0.0))
         if reduce_loss:
-            blk = (tl.exp(blk - m) / d - eps) / n_valid
+            blk = (exp_blk / d - eps) / n_valid
         else:
-            blk = tl.exp(blk - m) / d - eps
+            blk = exp_blk / d - eps
         # Apply the target-column correction in-register: avoids a debug_barrier,
         # an extra global load/store, and the bf16 rounding that would occur if
         # the corrected value were written and re-read through global memory.
@@ -186,7 +205,7 @@ def _ce_fused_loss_grad_kernel(
             blk += tl.where(offs == local_y, -(1 - label_smoothing) / n_valid, 0.0)
         else:
             blk += tl.where(offs == local_y, -(1 - label_smoothing), 0.0)
-        tl.store(X_ptr + offs, blk.to(grad_dtype), mask=offs < n_cols)
+        tl.store(X_ptr + offs, blk.to(X_ptr.dtype.element_ty), mask=offs < n_cols)
 
     loss = -(ori_Xy - m - tl.log(d))
     if label_smoothing > 0:
