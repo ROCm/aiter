@@ -84,9 +84,9 @@ from .scatter_epilog import (
 from .shared_expert import (
     SHARED_KSPLITS,
     default_shared_tile,
-    dense_gate_up_ksplit,
     make_shared_gemm1,
     make_shared_gemm2,
+    shared_gate_up_ksplit,
     shared_lds_bytes,
     shared_units,
     shared_variants,
@@ -3783,9 +3783,9 @@ class SmallMRuntime:
         return replace(config, gemm1_knobs=replace(config.gemm1_knobs, tok_done=False))
 
     def _shared_ksplit(self, rows: int) -> int:
-        """The shared GEMM1 K split of a ``rows``-row call: the dense tuned one (dense_gate_up_ksplit); the
+        """The shared GEMM1 K split of a ``rows``-row call: MegaMoE's table (shared_gate_up_ksplit); the
         SwiGLU-OAI tiles always run unsplit."""
-        return 1 if self._shared_oai else dense_gate_up_ksplit(rows, self.model_dim, self.inter_dim)
+        return 1 if self._shared_oai else shared_gate_up_ksplit(rows, self.model_dim, self.inter_dim, self._g1_num_cu)
 
     def _shared_act_rows(self) -> int:
         """Rows of the shared_in activation workspace: whole m-tiles of up to MTPR rows (64-row m-tiles, or the
@@ -3874,7 +3874,7 @@ class SmallMRuntime:
                         sorted({default_shared_tile(r) for r in range(1, self.mtpr + 1)
                             if nearest_token_bucket(r, FUSED_TOKEN_BUCKETS) == bucket}))]
                 else:
-                    sh_variants = shared_variants(bucket, self.mtpr, self.model_dim, self.inter_dim)
+                    sh_variants = shared_variants(bucket, self.mtpr, self.model_dim, self.inter_dim, self._g1_num_cu)
                     if tile and self._shared_tile_fits(config, tile):
                         sh_variants += [(split, tile) for split in sorted({split for split, _ in sh_variants})]
                 variants += [(sh_config, split, sh_tile) for split, sh_tile in sh_variants]
