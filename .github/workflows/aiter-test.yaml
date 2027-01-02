@@ -145,7 +145,7 @@ jobs:
 
           for file in "${changed_files[@]}"; do
             case "${file}" in
-              .github/workflows/aiter-test.yaml)
+              .github/workflows/aiter-test.yaml|.github/workflows/ci-config.yaml)
                 run_tests=true
                 reason=matching_changed_files
                 break
@@ -1040,6 +1040,9 @@ jobs:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
     runs-on: ubuntu-latest
     needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels]
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       shard_count: 8
       standard_matrix: ${{ steps.standard_matrix.outputs.matrix }}
@@ -1051,8 +1054,29 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Select Aiter tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          args=(--output selected_aiter_tests.list)
+          : > changed_aiter_files.list
+          if [ -z "${PR_NUMBER:-}" ]; then
+            args+=(--all)
+          else
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)' \
+              > changed_aiter_files.list
+            args+=(--changed-files changed_aiter_files.list)
+          fi
+
+          python3 .github/scripts/select_aiter_tests.py "${args[@]}"
+
       - name: Split Aiter Tests (8 shards)
-        run: ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
+        run: ./.github/scripts/split_tests.sh --shards 8 --test-type aiter --select-file selected_aiter_tests.list
 
       - name: Build standard test matrix
         id: standard_matrix
@@ -1113,7 +1137,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aiter_shards
-          path: aiter_shard_*.list
+          path: |
+            aiter_shard_*.list
+            selected_aiter_tests.list
+            changed_aiter_files.list
           retention-days: 7
 
   prepare_triton_wheel:
@@ -1599,6 +1626,10 @@ jobs:
         env:
           CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && '10' || '' }}
           AITER_GEMM_A8W8_SAMPLE_FP8: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+          AITER_FULL_MATRIX: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+              && matrix.label == 'MI35X'
+              && 'true' || 'false' }}
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
               && matrix.label == 'MI35X'
@@ -1607,12 +1638,14 @@ jobs:
           set -ex
           iteration_env=()
           if [[ -n "$CI_AITER_TEST_ITERS" ]]; then
-              iteration_env=(-e CI_AITER_TEST_ITERS)
+              # get_ci_test_iters requires the Actions marker inside the container.
+              iteration_env=(-e GITHUB_ACTIONS=true -e CI_AITER_TEST_ITERS)
           fi
           docker exec \
           -w /workspace \
           "${iteration_env[@]}" \
           -e AITER_GEMM_A8W8_SAMPLE_FP8 \
+          -e AITER_FULL_MATRIX \
           -e AITER_MOE_2STAGE_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"

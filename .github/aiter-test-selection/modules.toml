@@ -1,0 +1,281 @@
+# Python imports are detected automatically. Use these rules for indirect,
+# native and shared dependencies. Patterns match repository-relative paths.
+# A test may match multiple modules. Unmatched tests run on every PR.
+# P0 and full_only.list take precedence over these module patterns.
+
+# Narrow dependencies that do not require the whole attention or MoE suite.
+[msa_nvfp4_ref]
+sources = ["op_tests/msa_nvfp4_ref.py"]
+tests = [
+  "op_tests/test_msa_block_select_nvfp4.py",
+  "op_tests/test_msa_block_select_decode_grid.py",
+]
+
+[causal_conv1d_update_refs]
+sources = ["op_tests/triton_tests/utils/causal_conv1d_update_refs.py"]
+tests = ["op_tests/test_flydsl_causal_conv1d_update.py"]
+
+# The shared expert calls get_hip_quant through fused_moe_dp_shared_expert.
+[shared_expert_quant]
+sources = ["aiter/ops/quant.py"]
+tests = ["op_tests/test_moe_dp_share_expert.py"]
+
+[attention]
+sources = [
+  "aiter/configs/**/*mqa*",
+  "aiter/configs/**/*mla*",
+  "aiter/configs/**/*mha*",
+  "aiter/ops/**/*attn*",
+  "aiter/ops/paged_prefill*",
+  "csrc/**/paged_prefill*",
+  "aiter/ops/**/*mqa*",
+  "csrc/**/*attn*",
+  "csrc/**/*mha*",
+  "csrc/**/*mla*",
+  "csrc/**/*mqa*",
+  "hsa/**/*mha*",
+  "hsa/**/*mla*",
+  "hsa/**/*mqa*",
+  "aiter/aot/flydsl/**",
+  "aiter/configs/gfx1250/**",
+  "aiter/ops/**/*gfx1250*",
+  "aiter/ops/**/*mha*",
+  "aiter/ops/**/*mla*",
+  "aiter/ops/*attention*",
+  "aiter/ops/flydsl/**",
+  "csrc/**/*attention*",
+  "csrc/py_itfs_ck/mha_*",
+  "op_tests/flydsl_tests/**",
+  "op_tests/test_flydsl*.py",
+  "op_tests/test_mha*.py",
+  "op_tests/test_mla*.py",
+  "op_tests/test_pa*.py",
+]
+tests = [
+  "op_tests/test_*mha*.py",
+  "op_tests/test_*mla*.py",
+  "op_tests/test_*mqa*.py",
+  "op_tests/test_*attention*.py",
+  "op_tests/test_pa*.py",
+  "op_tests/test_*prefill*.py",
+  "op_tests/test_*index_score*.py",
+  "op_tests/test_flydsl_qsa*.py",
+  "op_tests/test_msa_*.py",
+  "op_tests/test_*gdn*.py",
+  "op_tests/test_*causal_conv*.py",
+  "op_tests/cpp/test_pa_decode_gluon_aot.py",
+  "op_tests/test_flydsl_fp8_quant.py",
+  "op_tests/test_flydsl_gather_kv_b_proj.py",
+  "op_tests/test_flydsl_gdr_mtp.py",
+  "op_tests/test_flydsl_pa_decode.py",
+  "op_tests/test_flydsl_qk_norm_rope_quant.py",
+  "op_tests/test_flydsl_sparse_pa_nvfp4.py",
+  "op_tests/test_flydsl_topk_per_row_small_k.py",
+  "op_tests/test_fused_norm_rope_attn_rope_cast.py",
+  "op_tests/test_fused_qk_norm_rope_group_quant.py",
+  "op_tests/test_fused_qk_rmsnorm_e8m0.py",
+  "op_tests/test_gated_delta_rule.py",
+  "op_tests/test_gemm_a16w8_asm.py",
+  "op_tests/test_inverse_rope_group_quant.py",
+  "op_tests/test_ipc_base_ptr.py",
+  "op_tests/test_kpool_compress.py",
+  "op_tests/test_metadata.py",
+  "op_tests/test_ps_metadata_sizing.py",
+  "op_tests/test_triton_only_imports.py",
+]
+
+[gemm]
+sources = [
+  "hsa/**/*gemm*",
+  "gradlib/**/*gemm*",
+  "aiter/aot/flydsl/**",
+  "aiter/configs/**/*gemm*.csv",
+  "aiter/configs/gfx1250/**",
+  "aiter/ops/**/*gemm*",
+  "aiter/ops/**/*gfx1250*",
+  "aiter/ops/flydsl/**",
+  "aiter/tuned_gemm.py",
+  "csrc/**/*gemm*",
+  "op_tests/flydsl_tests/**",
+  "op_tests/test_*gemm*.py",
+  "op_tests/test_flydsl*.py",
+]
+tests = [
+  "op_tests/test_*gemm*.py",
+  "op_tests/test_*bmm*.py",
+  "op_tests/test_opus_*.py",
+  "op_tests/test_a6w6*.py",
+  "op_tests/test_a8w8*.py",
+  "op_tests/test_hipb*.py",
+  "op_tests/test_mxfp*.py",
+  "op_tests/flydsl_tests/test_*gemm*.py",
+  "op_tests/test_dsv41_indexer_query.py",
+  "op_tests/test_flydsl_conv_implicit.py",
+  "op_tests/test_flydsl_gate_up_silu_host.py",
+  "op_tests/test_flydsl_qkv_chain.py",
+  "op_tests/test_fused_qk_norm_mrope_cache_quant.py",
+  "op_tests/test_fused_qknorm_idxrqknorm.py",
+  "op_tests/test_gfx1250_strict_alias.py",
+  "tests/test_flydsl_pull_mxfp8_ready.py",
+]
+
+[jit]
+sources = [
+  "aiter/aot/flydsl/**",
+  "aiter/jit/**",
+  "aiter/ops/flydsl/**",
+  "op_tests/flydsl_tests/**",
+  "op_tests/test_flydsl*.py",
+]
+tests = [
+  "op_tests/test_*jit*.py",
+  "op_tests/test_*build*.py",
+  "op_tests/test_*gdn*.py",
+  "op_tests/test_all2all_manager_lifecycle.py",
+  "op_tests/test_flydsl_causal_conv1d_update.py",
+  "op_tests/test_flydsl_hc_mix.py",
+  "op_tests/test_split_gdr_update.py",
+  "tests/test_flydsl_warm_up_windows.py",
+  "tests/test_multigpu_args.py",
+]
+
+[moe]
+sources = [
+  "hsa/**/*moe*",
+  "hsa/**/fused_decode_sort_quant/**",
+  "aiter/aot/flydsl/**",
+  "aiter/configs/**/*moe*.csv",
+  "aiter/configs/gfx1250/**",
+  "aiter/fused_moe*.py",
+  "aiter/moev2/**",
+  "aiter/ops/**/*gfx1250*",
+  "aiter/ops/**/*moe*",
+  "aiter/ops/flydsl/**",
+  "csrc/**/*moe*",
+  "op_tests/flydsl_tests/**",
+  "op_tests/test_flydsl*.py",
+  "op_tests/test_moe*.py",
+  "tests/moe_dispatch/**",
+  "tests/test_moev2_*.py",
+]
+tests = [
+  "op_tests/test_*moe*.py",
+  "op_tests/test_iq2r*.py",
+  "tests/test_*moe*.py",
+  "op_tests/flydsl_tests/test_gemm2_valid_token_count.py",
+  "op_tests/flydsl_tests/test_iod_layout.py",
+  "op_tests/test_flydsl_herd.py",
+  "op_tests/test_flydsl_rot_quant.py",
+  "op_tests/test_grouped_gemm_stream.py",
+  "op_tests/test_topk_softmax_shared_gate.py",
+  "tests/test_iod_locality_realign.py",
+]
+
+[normalization]
+sources = [
+  "csrc/include/**/*norm*",
+  "hsa/**/*norm*",
+  "aiter/aot/flydsl/**",
+  "aiter/configs/gfx1250/**",
+  "aiter/ops/**/*gfx1250*",
+  "aiter/ops/**/*norm*",
+  "aiter/ops/flydsl/**",
+  "csrc/kernels/**/*norm*",
+  "op_tests/flydsl_tests/**",
+  "op_tests/test_*norm*.py",
+  "op_tests/test_flydsl*.py",
+]
+tests = [
+  "op_tests/test_*norm*.py",
+  "op_tests/flydsl_tests/test_*allreduce*.py",
+  "op_tests/test_flydsl_mega_mhc.py",
+  "op_tests/test_flydsl_quick_allreduce_quant.py",
+  "op_tests/test_gdr_decode_packed_bf16.py",
+  "op_tests/test_hc_gated_residual.py",
+  "op_tests/test_quant_mxfp4.py",
+]
+
+[quantization]
+sources = [
+  "hsa/**/*quant*",
+  "aiter/aot/flydsl/**",
+  "aiter/configs/gfx1250/**",
+  "aiter/ops/**/*gfx1250*",
+  "aiter/ops/**/*quant*",
+  "aiter/ops/flydsl/**",
+  "csrc/kernels/**/*quant*",
+  "op_tests/flydsl_tests/**",
+  "op_tests/test_*quant*.py",
+  "op_tests/test_flydsl*.py",
+]
+tests = [
+  "op_tests/test_*quant*.py",
+  "op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py",
+  "op_tests/test_dtype_parser.py",
+  "op_tests/test_flydsl_compress_attn.py",
+  "op_tests/test_flydsl_index_score_decode_nvfp4.py",
+  "op_tests/test_silu_and_mul_mxfp8.py",
+]
+
+[communication]
+sources = [
+  "aiter/ops/**/*all_reduce*",
+  "csrc/**/*all_reduce*",
+  "csrc/**/ar_2shot_rms*",
+  "aiter/dist/**",
+  "aiter/ops/**/*gdr*",
+  "aiter/ops/**/*mhc*",
+  "aiter/ops/communication*",
+  "csrc/kernels/**/*gdr*",
+  "csrc/kernels/**/*mhc*",
+]
+tests = [
+  "op_tests/test_*mori*.py",
+  "op_tests/test_*allreduce*.py",
+  "op_tests/test_*all2all*.py",
+  "op_tests/test_*gdr*.py",
+  "op_tests/test_*mhc*.py",
+  "tests/test_mori*.py",
+]
+
+[sampling]
+sources = [
+  "aiter/ops/**/*sampling*",
+  "aiter/ops/**/*topk*",
+  "aiter/ops/sample.py",
+  "csrc/cpp_itfs/sampling/**",
+  "csrc/kernels/sample_kernels.cu",
+  "csrc/kernels/topk_*",
+  "op_tests/test_sampl*.py",
+  "op_tests/test_topk*.py",
+]
+tests = [
+  "op_tests/test_*topk*.py",
+  "op_tests/test_*sampl*.py",
+  "op_tests/test_spec_verify_pick.py",
+]
+
+[opus]
+sources = ["csrc/include/opus/**", "op_tests/opus/**"]
+tests = [
+  "op_tests/test_opus*",
+  "op_tests/test_pa*",
+  "op_tests/test_ps_metadata*",
+  "op_tests/test_sparse_mla*",
+  "op_tests/test_triton_only_imports.py",
+  "op_tests/test_unified_attention.py",
+  "op_tests/test_quant_mxfp4_gemm_fused.py",
+  "tests/test_flydsl_pull_mxfp8_ready.py",
+]
+
+[causal_conv]
+sources = ["aiter/ops/**/*causal_conv*", "csrc/**/*causal_conv*"]
+tests = ["op_tests/test_*causal_conv*.py"]
+
+[qsa]
+sources = ["aiter/ops/**/*qsa*", "csrc/**/*qsa*", "hsa/**/*qsa*", "aiter/configs/**/*qsa*"]
+tests = ["tests/test_qsa_*.py", "op_tests/test_*qsa*.py"]
+
+[gated_delta]
+sources = ["aiter/ops/**/gated_delta_net/**", "aiter/ops/**/*gdn*", "csrc/**/*gdn*"]
+tests = ["op_tests/test_*gdn*.py", "op_tests/test_*gdr*.py", "op_tests/test_gated_delta_rule.py"]

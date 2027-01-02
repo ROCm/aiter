@@ -120,12 +120,26 @@ def assert_wheel_build_cache_and_deps_wiring(text: str) -> None:
         )
 
 
+def assert_standard_iteration_cap(text: str) -> None:
+    standard = job_body(text, "standard")
+    required = (
+        "CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && '10' || '' }}",
+        'if [[ -n "$CI_AITER_TEST_ITERS" ]]; then',
+        "iteration_env=(-e GITHUB_ACTIONS=true -e CI_AITER_TEST_ITERS)",
+        '"${iteration_env[@]}"',
+    )
+    for fragment in required:
+        if fragment not in standard:
+            raise AssertionError(f"Missing Standard iteration cap wiring: {fragment}")
+
+
 def main() -> int:
     text = WORKFLOW.read_text(encoding="utf-8")
 
     for job_name in ("detect_aiter_test_scope", "ci-gate"):
         assert_job_gates_non_aiter_labels(text, job_name)
     assert_wheel_build_cache_and_deps_wiring(text)
+    assert_standard_iteration_cap(text)
 
     expected = {
         ("opened", ""): True,

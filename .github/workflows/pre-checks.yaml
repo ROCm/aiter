@@ -82,6 +82,7 @@ jobs:
           python3 .github/scripts/aiter_run_ci_approval_selftest.py
           python3 .github/scripts/aiter_heavy_ci_status_selftest.py
           python3 .github/scripts/aiter_build_input_hash_selftest.py
+          python3 .github/scripts/select_aiter_tests_selftest.py
           bash .github/scripts/aiter_sccache_selftest.sh
 
   black:
