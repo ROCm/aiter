@@ -8,6 +8,11 @@ from aiter.ops.triton._triton_kernels.conv.causal_conv1d import (
     _causal_conv1d_fwd_kernel,
     _causal_conv1d_update_kernel,
 )
+from aiter.ops.triton.utils.conv_config_utils import (
+    format_shape_key_1d,
+    get_conv_config,
+    has_conv_config,
+)
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -367,7 +372,7 @@ def causal_conv1d_update(
     else:
         stride_inter_seq = stride_inter_step = stride_inter_dim = stride_inter_win = 0
 
-    _causal_conv1d_update_kernel[grid](
+    args = (
         # Pointers to matrices
         x,
         weight,
@@ -403,17 +408,30 @@ def causal_conv1d_update(
         stride_o_token,
         # others
         pad_slot_id,
-        # META
-        HAS_BIAS=bias is not None,
-        KERNEL_WIDTH=width,
-        SILU_ACTIVATION=activation in ["silu", "swish"],
-        IS_CONTINUOUS_BATCHING=conv_state_indices is not None,
-        IS_SPEC_DECODING=num_accepted_tokens is not None,
-        NP2_STATELEN=np2_statelen,
-        USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
-        SAVE_INTERMEDIATE=intermediate_conv_window is not None,
     )
+    meta = {
+        "HAS_BIAS": bias is not None,
+        "KERNEL_WIDTH": width,
+        "SILU_ACTIVATION": activation in ["silu", "swish"],
+        "IS_CONTINUOUS_BATCHING": conv_state_indices is not None,
+        "IS_SPEC_DECODING": num_accepted_tokens is not None,
+        "NP2_STATELEN": np2_statelen,
+        "USE_PAD_SLOT": pad_slot_id is not None,
+        "SAVE_INTERMEDIATE": intermediate_conv_window is not None,
+    }
+    config_name = "CAUSAL_CONV1D_UPDATE"
+    if has_conv_config(config_name):
+        shape_key = None
+        if x.stride(1) == 1 and num_accepted_tokens is None:
+            shape_key = format_shape_key_1d(batch, dim, seqlen, width, str(x.dtype))
+        config = get_conv_config(
+            config_name,
+            shape_key=shape_key,
+            variants=("SD" if conv_state.stride(1) == 1 else "DS",),
+        )
+        _causal_conv1d_update_kernel[grid](*args, **meta, **config)
+    else:
+        _causal_conv1d_update_kernel[grid](*args, **meta, BLOCK_N=256)
     if unsqueeze:
         out = out.squeeze(-1)
     return out
