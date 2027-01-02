@@ -532,7 +532,7 @@ def fused_moe_bf16_g1u1_gfx1201_large_m(
         the caller's buffer when supplied.
 
     Limits:
-        Requires gfx1201 configs for route alignment and both GEMMs.
+        Requires matching configs for route alignment and both GEMMs.
     """
     assert hidden_states.is_contiguous()
     assert w1.is_contiguous()

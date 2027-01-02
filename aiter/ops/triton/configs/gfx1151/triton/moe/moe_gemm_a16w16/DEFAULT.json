@@ -1,0 +1,22 @@
+{
+  "bm64_n256_k2048": {
+    "block_n": 16,
+    "block_k": 128,
+    "group_m": 1,
+    "xcd_swizzle": 1,
+    "w_cache_modifier": ".cg",
+    "w_cache_modifier_block_m_leq": 0,
+    "num_warps": 4,
+    "num_stages": 1
+  },
+  "bm64_n2048_k128": {
+    "block_n": 64,
+    "block_k": 128,
+    "group_m": 1,
+    "xcd_swizzle": 1,
+    "w_cache_modifier": ".cg",
+    "w_cache_modifier_block_m_leq": 64,
+    "num_warps": 4,
+    "num_stages": 1
+  }
+}
