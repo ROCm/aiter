@@ -123,10 +123,13 @@ PROBES += ("aiter::_direct_args_probe", "aiter::_direct_mutable_custom_probe")
 def _direct_mutable_custom_probe(
     x: torch.Tensor,
     out: torch.Tensor,
-    lse: torch.Tensor | None = None,
+    lse: torch.Tensor | None,
 ) -> None:
     # Write through .data to mimic a raw C++/HIP kernel that does not itself
-    # bump autograd's version counter.
+    # bump autograd's version counter. No default on lse (matching _launch_op):
+    # PyTorch 2.11's ADInplaceOrView wrapper indexes mutated_idxs into positional
+    # args after default stripping and raises IndexError when a trailing mutated
+    # arg equals its default.
     out.data.copy_(x)
     if lse is not None:
         lse.data.fill_(1.0)
