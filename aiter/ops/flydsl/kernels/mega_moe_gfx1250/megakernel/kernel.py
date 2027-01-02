@@ -113,6 +113,12 @@ def make_megakernel(
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
+    rbk=None,
+    gm1=None,
+    gm2=None,
+    half_gemm=None,
+    prefetch_min_tok=None,
+    reduce_items=None,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -172,6 +178,13 @@ def make_megakernel(
     takes config.WEIGHT_TDM_TH's by shape (config.slots_tile sets it per step
     size).
     ``short_rows``: override GEMM_SHORT_ROWS for this step's tile only.
+    ``rbk`` / ``gm1`` / ``gm2`` (STREAM): override the producer run batch and
+    GEMM1 / GEMM2 m-tile group widths for this variant's tile.
+    ``half_gemm`` (M128 STREAM): enable or disable the half-height GEMM pair
+    and packed register m-tile decoder independent of ``ep4``.
+    ``prefetch_min_tok`` (slots): override config.SLOTS_PREFETCH_MIN_TOK for
+    this variant's tile.
+    ``reduce_items`` (compact): override config.REDUCE_ITEMS for this variant.
     """
     COMPACT = layout == "compact"
     if layout not in ("slots", "compact"):
@@ -270,7 +283,7 @@ def make_megakernel(
             SEG_COLS == 3 and (3 * NPOS2 % (16 * WAVE) or npes * EPR >= 1 << 15)
         ):
             raise ValueError(f"seg_cols={SEG_COLS} does not fit {npes * EPR} positions")
-        RBK = s1f_block_runs(max_tok_per_rank)
+        RBK = int(rbk) if rbk is not None else s1f_block_runs(max_tok_per_rank)
         # GEMM1 claimed per XCC (protocol.gemm_queue): faster with two
         # n-tiles an XCC (DSR1 4096 tpr -12 us); three (Pro) read a little
         # slower, so they keep the one queue.
@@ -306,8 +319,8 @@ def make_megakernel(
             R1=R1 or 1,
             R2=R2 or 1,
             GMX=32,
-            GM1=32,
-            GM2=32,
+            GM1=int(gm1) if gm1 is not None else 32,
+            GM2=int(gm2) if gm2 is not None else 32,
             FM=FM,
             FSH=FM.bit_length() - 1,
             SUB=SUB,
@@ -456,7 +469,9 @@ def make_megakernel(
             (4, 5120, 2304, 384, 96, 6, 128),
             (8, 5120, 2304, 384, 48, 6, 64),
             (16, 5120, 2304, 384, 24, 6, 32),
+            (16, 5120, 2304, 400, 25, 6, 32),
         )
+        or (ep4 == "iod" and EPR == 25)
         or (npes == 16 and (not STREAM or TM != 128))
         or stage1_act != 1
         or int(max_tok_per_rank) > EP4_MAX_TOKENS
@@ -512,14 +527,18 @@ def make_megakernel(
         and b_placed2
         and loc_group1 == loc_group2 == 2
     )
-    # EP16 retains the ordinary full-height GEMMs, single-chunk LDS decoder
-    # and all-peer close. Its helper is the 25th packed endpoint.
-    HALF = EP4 and STREAM and not IS_EP16
+    # EP16 retains all-peer close; its helper is at index EPR (24 or 25).
+    # config.compact_variants may still opt M128 STREAM steps into half_gemm.
+    HALF = (
+        (bool(half_gemm) and STREAM and TM == 128)
+        if half_gemm is not None
+        else (EP4 and STREAM and not IS_EP16)
+    )
     EP8_OPT = int(os.environ.get("AITER_EP8_OPT", "2")) if IS_EP8 else 0
     SPLIT = (IS_EP4 or IS_EP16 or (IS_EP8 and EP8_OPT >= 1)) and STREAM and TM == 128
     SPLIT_EPLB = IS_EP4 or IS_EP16 or (IS_EP8 and EP8_OPT >= 2)
     # The source vetoes and moved counts are LDS-only, not plan replicas.
-    # At EP16 they need 24+1+16 words per array, beyond the 32 native
+    # At EP16 they need EPR+1+16 (41 or 42) words per array, beyond the 32 native
     # entries. plan_split also needs two scratch words per destination.
     table_words = max(EPR_PAD, EPR + 1 + npes) if SPLIT else EPR_PAD
     scan_bytes = max(64, 8 * npes) if SPLIT else 64
@@ -555,7 +574,13 @@ def make_megakernel(
     )
     if HALF:
         st_kw.update(
-            RBK=8 if max_tok_per_rank >= EP4_PREFILL_TOKENS else 4, GM1=16, GM2=16
+            RBK=(
+                int(rbk)
+                if rbk is not None
+                else (8 if max_tok_per_rank >= EP4_PREFILL_TOKENS else 4)
+            ),
+            GM1=int(gm1) if gm1 is not None else 16,
+            GM2=int(gm2) if gm2 is not None else 16,
         )
     shard = None
     if SPLIT:
@@ -572,8 +597,12 @@ def make_megakernel(
         # The helper runs last. Eight monotone queues own BOTH GEMMs.
         st_kw["SF"] = 0
         CLOC = 0
-    if (EP4 or NARROW_24) and (
-        protocol.PEER_OFFSET + protocol.PEER_LINES * 128 > SRC_OFF
+    ctl_head_bytes = (
+        npes * SEGS_PAD * 4 if COMPACT else 2 * EPR_PAD * protocol.RUN_STRIDE * 4
+    )
+    if (EP4 or NARROW_24 or HALF) and (
+        ctl_head_bytes > protocol.SENT_OFFSET
+        or protocol.PEER_OFFSET + protocol.PEER_LINES * 128 > SRC_OFF
         or protocol.SENT_OFFSET + 128 * 128 > protocol.PEER_OFFSET
     ):
         raise ValueError("completion flags overlap the peer control region")
@@ -584,7 +613,11 @@ def make_megakernel(
     # (Off on a placed W1, whose slice is not at the unplaced address.)
     from .config import SLOTS_PREFETCH_MIN_TOK, by_shape
 
-    PREF_MIN_TOK = by_shape(SLOTS_PREFETCH_MIN_TOK, H, I, npes)
+    PREF_MIN_TOK = (
+        int(prefetch_min_tok)
+        if prefetch_min_tok is not None
+        else by_shape(SLOTS_PREFETCH_MIN_TOK, H, I, npes)
+    )
     pref_limit = (96 if NARROW_24 else 256) * 1024
     PREF_B = 0 if (COMPACT or b_placed1) else min(pref_limit, int(tile_n) * (H // 2))
     # Every CTA of the grid must be resident: a 4-wave CTA puts one wave on
@@ -595,7 +628,15 @@ def make_megakernel(
     # by shape, for compact).
     from .config import REDUCE_ITEMS
 
-    RED_UN = by_shape(REDUCE_ITEMS, H, I, npes) if COMPACT else 1
+    RED_UN = (
+        (
+            int(reduce_items)
+            if reduce_items is not None
+            else by_shape(REDUCE_ITEMS, H, I, npes)
+        )
+        if COMPACT
+        else 1
+    )
     from .config import WEIGHT_TDM_TH
 
     if weight_th is None:
@@ -638,6 +679,7 @@ def make_megakernel(
             ("li", int(lds_interleave2), 0),
             ("sc", st_kw["SEG_COLS"] if STREAM else 4, 4),
             ("ru", RED_UN, 2 if COMPACT else 1),
+            ("hf", int(HALF), int(EP4 and STREAM and not IS_EP16)),
         )
         if val != default
     )
@@ -880,7 +922,7 @@ def make_megakernel(
                 TM // 2, rep_h, 0, 0
             )
             if bh1 != block or bh2 != block:
-                raise ValueError("EP4 half-height GEMMs need the same CTA")
+                raise ValueError("half-height GEMMs need the same CTA")
             ARENA = max(ARENA, lh1["arena"], lh2["arena"])
             if HANDOFF:
                 for lay in (lay1, lay2, lh1, lh2):
