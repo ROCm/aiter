@@ -36,6 +36,7 @@ HDIMS = 128
 KV_CACHE_BLOCK_SIZE = 64
 COMPRESS_RATIO = 4
 PAGE_SIZE = KV_CACHE_BLOCK_SIZE // COMPRESS_RATIO
+SUPPORTED_GFX = ("gfx942", "gfx950")
 
 
 @flyc.kernel(known_block_size=(BLOCK_SIZE, 1, 1))
@@ -454,6 +455,66 @@ def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
 
+def _static_geometry_problem(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    compress_ratio: int,
+) -> str | None:
+    """Single authority for fixed geometry, independent of live Q strides.
+
+    Both the binding and full launch validation use these rules. A binding
+    may see a strided prototype Q and later serve contiguous rows.
+    """
+    if compress_ratio != COMPRESS_RATIO:
+        return f"compress_ratio must be {COMPRESS_RATIO}, got {compress_ratio}"
+    if q.dtype != torch.bfloat16 or compressed_k_cache.dtype != torch.bfloat16:
+        return "q and compressed_k_cache must be bf16"
+    if tuple(q.shape[1:]) != (Q_HEADS, HDIMS):
+        return f"q must have shape [tokens, {Q_HEADS}, {HDIMS}]"
+    if (
+        tuple(compressed_k_cache.shape[1:]) != (PAGE_SIZE, K_HEADS, HDIMS)
+        or not compressed_k_cache.is_contiguous()
+    ):
+        return (
+            "compressed_k_cache must be a contiguous "
+            f"[pages, {PAGE_SIZE}, {K_HEADS}, {HDIMS}] tensor"
+        )
+    return None
+
+
+def _geometry_problem(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    compress_ratio: int,
+) -> str | None:
+    problem = _static_geometry_problem(q, compressed_k_cache, compress_ratio)
+    if problem is not None:
+        return problem
+    if not q.is_contiguous():
+        return f"q must be a contiguous [tokens, {Q_HEADS}, {HDIMS}] tensor"
+    return None
+
+
+def supports(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    compress_ratio: int,
+) -> bool:
+    """Whether this kernel's fixed tensor geometry accepts the call.
+
+    Checks geometry only (``Q_HEADS``, ``HDIMS``, ``COMPRESS_RATIO``,
+    ``PAGE_SIZE``, BF16 dtypes, contiguous Q, non-empty ``page_table``); it
+    does not check the live GPU architecture, page-table strides, or 2 GiB
+    buffer-addressing limits. Callers dispatching between scorers must use
+    ``aiter.ops.qsa.qsa_paged_mqa_logits_supports_flydsl``.
+    """
+    return (
+        page_table.shape[0] > 0
+        and _geometry_problem(q, compressed_k_cache, compress_ratio) is None
+    )
+
+
 def _check_supported(
     q: torch.Tensor,
     compressed_k_cache: torch.Tensor,
@@ -462,25 +523,23 @@ def _check_supported(
     columns: int,
 ) -> None:
     """The kernel hard-codes these; anything else would be silently mis-scored."""
-    if compress_ratio != COMPRESS_RATIO:
-        raise ValueError(
-            f"compress_ratio must be {COMPRESS_RATIO}, got {compress_ratio}"
-        )
-    if q.dtype != torch.bfloat16 or compressed_k_cache.dtype != torch.bfloat16:
-        raise ValueError("q and compressed_k_cache must be bf16")
-    if tuple(q.shape[1:]) != (Q_HEADS, HDIMS) or not q.is_contiguous():
-        raise ValueError(f"q must be a contiguous [tokens, {Q_HEADS}, {HDIMS}] tensor")
-    if (
-        tuple(compressed_k_cache.shape[1:]) != (PAGE_SIZE, K_HEADS, HDIMS)
-        or not compressed_k_cache.is_contiguous()
-    ):
-        raise ValueError(
-            "compressed_k_cache must be a contiguous "
-            f"[pages, {PAGE_SIZE}, {K_HEADS}, {HDIMS}] tensor"
-        )
+    problem = _geometry_problem(q, compressed_k_cache, compress_ratio)
+    if problem is not None:
+        raise ValueError(problem)
     if page_table.shape[0] == 0:
         raise ValueError("page_table must have at least one request")
-    if q.shape[0] * columns * 4 > _MAX_BYTES:
+    _check_buffers(compressed_k_cache, q.shape[0], columns)
+
+
+def _buffers_fit(compressed_k_cache: torch.Tensor, rows: int, columns: int) -> bool:
+    return (
+        rows * columns * 4 <= _MAX_BYTES
+        and compressed_k_cache.numel() * 2 <= _MAX_BYTES
+    )
+
+
+def _check_buffers(compressed_k_cache: torch.Tensor, rows: int, columns: int) -> None:
+    if rows * columns * 4 > _MAX_BYTES:
         raise ValueError("logits exceed the kernel's 2 GiB buffer addressing")
     if compressed_k_cache.numel() * 2 > _MAX_BYTES:
         raise ValueError(
@@ -503,8 +562,38 @@ def qsa_paged_mqa_logits_flydsl(
 ) -> None:
     """Fill `logits` [rows, columns] fp32 over each row's [0, visible) and
     `visible_groups` [rows] int32 in place."""
-    rows, columns = logits.shape
+    columns = logits.shape[1]
     _check_supported(q, compressed_k_cache, page_table, compress_ratio, columns)
+    if q.device.type != "cuda":
+        raise ValueError("FlyDSL scorer launch requires CUDA Q")
+    _launch(
+        q,
+        compressed_k_cache,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        divisor,
+        logits,
+        visible_groups,
+        row_starts,
+    )
+
+
+def _launch(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    token_to_request: torch.Tensor,
+    query_positions: torch.Tensor,
+    context_lens: torch.Tensor,
+    divisor: float,
+    logits: torch.Tensor,
+    visible_groups: torch.Tensor,
+    row_starts: torch.Tensor | None,
+) -> None:
+    """Launch after geometry binding and per-call buffer validation."""
+    rows, columns = logits.shape
     if row_starts is None:
         row_starts = torch.empty(rows, dtype=torch.int32, device=q.device)
     # The kernel reads int32 indices and uses `width` as the page-table row stride.
