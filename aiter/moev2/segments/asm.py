@@ -707,7 +707,9 @@ class AsmFmoe1Stage(Segment):
 
     def param_space(self, p):
         """Legacy's `gen_1stage_asm_task`: the kernels of the 1-stage tables (`xbf16`:
-        the `blockscaleBf16` table for 1x128 fp8, which legacy reads on gfx950 only),
+        the `blockscaleBf16` table for 1x128 fp8, which legacy reads on gfx950 only,
+        but for the FLAT kernels that the `blockscaleFp8` table lists too: they quantize
+        bf16 X themselves, so both tuners list them with `xbf16` only),
         `block_m` their `subGU_m`, `flat` from the table. A kernel whose `subGU_n` does
         not divide `inter_dim`, or with `smf`, is left out. Per-1x32 reads the
         `pertokenMXfp4` table: legacy times its post-reduce kernels, for MXFP4 x MXFP4
@@ -753,13 +755,18 @@ class AsmFmoe1Stage(Segment):
             return tuple(out)
         quant = {dtypes.i8: "Int8", dtypes.fp8: "Fp8"}.get(p.act_in.dtype, "")
         blockscale = p.quant_type == QuantType.per_1x128
-        tables = [(("blockscale" if blockscale else "pertoken") + quant, False)]
+        fits = _fmoe_1stage_fits(
+            p, ("blockscale" if blockscale else "pertoken") + quant
+        )
+        xbf16_fits = ()
         if blockscale and p.act_in.dtype == dtypes.fp8:
-            tables.append(("blockscaleBf16", True))
+            xbf16_fits = _fmoe_1stage_fits(p, "blockscaleBf16")
+            a16_flat = {(name, flat) for name, _, _, flat in xbf16_fits if flat}
+            fits = tuple(k for k in fits if (k[0], k[3]) not in a16_flat)
         return tuple(
             Params(kernel=name, block_m=tile_m, xbf16=xbf16, flat=flat)
-            for quant_name, xbf16 in tables
-            for name, tile_m, _, flat in _fmoe_1stage_fits(p, quant_name)
+            for xbf16, kernels in ((False, fits), (True, xbf16_fits))
+            for name, tile_m, _, flat in kernels
         )
 
 
