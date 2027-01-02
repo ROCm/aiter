@@ -82,6 +82,7 @@ class KernelSpec:
     cta_split: Callable | None = None
     # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
     vector_tiles: bool = False
+    tune_single_k_step: bool = False
     # A family can opt in to timing both TN layouts through its DEFAULT.json.
     token_major_key: str | None = None
 
@@ -217,6 +218,7 @@ def add_splitk_block_size(config, K):
 @kernel(
     "BATCHED_GEMM-A16W16",
     token_major_key="TILE_MAJOR_INTERLEAVED",
+    tune_single_k_step=True,
     dims=("B", "M", "N", "K"),
     gluon_archs=(
         "gfx1250",

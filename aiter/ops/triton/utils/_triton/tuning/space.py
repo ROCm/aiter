@@ -181,7 +181,7 @@ def filter_by_shape(key, values, shape, backend, allow_oversized_tiles):
     return kept or [min(values)]
 
 
-def should_skip_generic(shape, config, backend):
+def should_skip_generic(shape, config, backend, *, tune_single_k_step=False):
     """Pruning rules shared by all GEMM kernels (the old pre-pruning rules). True = reject."""
     M, K = shape["M"], shape["K"]
     block_m = config.get("BLOCK_SIZE_M", config.get("BLOCK_M"))
@@ -201,7 +201,9 @@ def should_skip_generic(shape, config, backend):
     if backend == "triton" and num_stages is not None:
         several_k_steps = block_k < k_per_split
         if not several_k_steps:
-            return num_stages > 1  # one K step: num_stages makes no other kernel
+            if tune_single_k_step and split_k == 1 and block_k == K and num_stages == 2:
+                return False
+            return num_stages > 1
         # triton pipelines (num_stages > 1) a dot kernel when there are several K steps;
         # a vector tile (no tl.dot, BLOCK_SIZE_N below MIN_DOT_TILE) is swept both ways,
         # and so is LOAD_B_NK, whose best tiles are not pipelined
@@ -284,7 +286,9 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
         skipped = {"generic rules": 0, "LDS": 0, "registers": 0, "kernel rules": 0}
         for combination in itertools.product(*candidate_lists.values()):
             config = dict(zip(keys, combination))
-            if should_skip_generic(shape, config, backend):
+            if should_skip_generic(
+                shape, config, backend, tune_single_k_step=spec.tune_single_k_step
+            ):
                 skipped["generic rules"] += 1
                 continue
             if exceeds_lds(config, spec, arch, backend):
