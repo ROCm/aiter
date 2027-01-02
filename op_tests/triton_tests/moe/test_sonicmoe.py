@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from aiter.ops.triton.moe.sonicmoe import (
     SonicMoEActivationType,
+    TC_topk_router_metadata_triton,
     grouped_gemm,
     moe_general_routing_inputs,
     moe_pre_routed_inputs,
@@ -156,6 +157,76 @@ def test_sonicmoe_pre_routed_forward_backward(activation):
     ref_grads = torch.autograd.grad(ref, (x, scores, w1, w2), grad)
     for actual, expected in zip(actual_grads, ref_grads):
         torch.testing.assert_close(actual, expected, rtol=7e-2, atol=7e-2)
+
+
+@pytest.mark.parametrize("top_k", [256, 257])
+def test_topk_routing_large_k(top_k):
+    tokens, experts = 5, 512
+    logits = torch.randn(tokens, experts, device="cuda", dtype=torch.float32)
+    indices = logits.topk(top_k).indices.int()
+    entries = indices.numel()
+    counts = torch.empty(experts, device="cuda", dtype=torch.int32)
+    offsets = torch.empty(experts + 1, device="cuda", dtype=torch.int32)
+    gather = torch.empty(entries, device="cuda", dtype=torch.int32)
+    scatter = torch.empty_like(gather)
+    reverse = torch.empty_like(gather)
+
+    TC_topk_router_metadata_triton(
+        indices, experts, counts, offsets, gather, scatter, reverse
+    )
+
+    flat = indices.flatten()
+    order = flat.argsort(stable=True)
+    expected_counts = torch.bincount(flat.long(), minlength=experts)
+    torch.testing.assert_close(counts, expected_counts.int())
+    torch.testing.assert_close(offsets, F.pad(expected_counts.cumsum(0), (1, 0)).int())
+    torch.testing.assert_close(scatter, order.int())
+    torch.testing.assert_close(reverse, order.argsort().int())
+    torch.testing.assert_close(gather, (order // top_k).int())
+
+
+@pytest.mark.parametrize(
+    "n,k,gather,wgrad",
+    [
+        (1536, 2048, True, False),
+        (1536, 2048, False, False),
+        (2048, 768, False, False),
+        (768, 2048, False, False),
+        (2048, 1536, False, False),
+        (1536, 2048, True, True),
+        (1536, 2048, False, True),
+        (2048, 768, False, True),
+    ],
+)
+def test_grouped_gemm_qwen3(monkeypatch, n, k, gather, wgrad):
+    monkeypatch.setenv("SONIC_MOE_USE_QWEN3_TUNED_GEMM", "1")
+    _check_grouped_gemm(n, k, gather, wgrad, experts=16, rows=32)
+
+
+@pytest.mark.parametrize("n", [512, 2304], ids=["medium_NK", "large_NK"])
+@pytest.mark.parametrize("wgrad", [False, True], ids=["forward", "wgrad"])
+def test_grouped_gemm_defaults(monkeypatch, n, wgrad):
+    monkeypatch.setenv("SONIC_MOE_USE_QWEN3_TUNED_GEMM", "0")
+    # Exercise a second forward tile with just one valid row on gfx1100.
+    _check_grouped_gemm(n, k=256, gather=False, wgrad=wgrad, experts=2, rows=257)
+
+
+def _check_grouped_gemm(n, k, gather, wgrad, experts, rows):
+    tokens = experts * rows
+    offsets = torch.arange(experts + 1, device="cuda", dtype=torch.int32) * rows
+    a = torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16) * 0.02
+    b_shape = (tokens, n) if wgrad else (experts, k, n)
+    b = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16) * 0.02
+    idx = torch.randperm(tokens, device="cuda", dtype=torch.int32) if gather else None
+
+    actual = grouped_gemm(a, b, offsets, A_idx=idx, A_is_transposed=wgrad)
+
+    x = (a[idx] if gather else a).view(experts, rows, k).float()
+    if wgrad:
+        expected = torch.bmm(x.transpose(1, 2), b.view(experts, rows, n).float())
+    else:
+        expected = torch.bmm(x, b.float()).flatten(0, 1)
+    torch.testing.assert_close(actual.float(), expected, rtol=1e-2, atol=1e-3)
 
 
 @pytest.mark.skipif(get_arch() != "gfx942", reason="fnuz blockwise FP8 is gfx942-only")
