@@ -410,7 +410,8 @@ def flydsl_hgemm(
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
 
     ``stream`` is the stream to launch on, by default the current one of A's device.
-    Copies of the operands and a new result are made on it too.
+    Copies of the operands and a new result are made on it too. A caller that reads a
+    new result on another stream calls ``record_stream`` on it before releasing it.
 
     ``split_k_workspace`` reduces BF16 split-K partials with a second kernel
     instead of atomics (gfx950 only).
