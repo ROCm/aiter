@@ -29,7 +29,8 @@ Off gfx1250 B0+ (e.g. the MI35X CI lane) the default run skips the kv_layout="de
 the head_major checks that need no PA kernel: layout, writers, host metadata, the SWA kernel rule and
 the argument refusals; on any gfx1250 (also A0) the GPU metadata tables too.
 The pytest node test_head_major runs the same checks as --layout head_major --skip-perf.
-These include page-home math on CPU with FlyDSL and the IOD probe on supported devices.
+These include page-home math on CPU with FlyDSL, the IOD probe and GPU routing
+records on supported devices. The record checks do not launch an ASM reader.
 Set AITER_TEST_REQUIRE_PAGE_HOMES=1 on a dedicated lane to require the probe.
 head_major Checks
   * layout: the K / V byte offsets of a head block are permutations of its 16384 bytes and follow
@@ -2184,6 +2185,11 @@ def check_gpu_metadata_launch_edges():
     aiter.update_pa_decode_bf16_metadata_(mf, lens)
     flat_out = hm_attn(q, inp.kv, lens, inp.kv_indices, metadata=mf)
     ok &= torch.equal(bits(out[:24]), bits(flat_out[:24]))
+    # ctypes passes Python ints as int64. The low 32 bits alone would be legal.
+    for name in ("ring_slots", "timeout_us", "q8_slots", "h2_slots", "pipe", "cluster"):
+        oversized = dataclasses.replace(mf, **{name: 2**32 + getattr(mf, name)})
+        with pytest.raises(RuntimeError, match=name):
+            hm_attn(q, inp.kv, lens, inp.kv_indices, metadata=oversized)
     clean = hm_attn(
         q, inp.kv, lens, inp.kv_indices, metadata=dataclasses.replace(mf, check=True)
     )
@@ -3278,6 +3284,108 @@ def check_page_homes():
         with pytest.raises(RuntimeError, match="before graph capture"):
             homes.order_free_pages(free)
     print("PASS page homes: IOD probe, read-only KV, stable order and refusals")
+    return homes
+
+
+LOCAL_KV_HEADS = 4
+LOCAL_POLICIES = ("fixed", "local", "auto")
+
+
+def _check_q1_selection(m, expected):
+    # The reader uses word 12, not the diagnostic tensor.
+    assert aiter.pa_decode_bf16_metadata_info(m)["paired_layers"] == expected
+    for records, paired in zip(m._locality.records, expected):
+        assert ((records[:, 12] >= 0) == paired).all()
+
+
+def _check_local_q1_votes(homes):
+    """One 129-page split per worker: all four waves vote and lane 0 loops."""
+    batch, pages = 4, 129
+    lengths = [256 * pages * P256 // batch] * batch
+    lens = torch.tensor(lengths, dtype=torch.int32)
+    homes.colors[0, 0], homes.colors[0, 1] = 0, 1
+    homes.colors[1, 0], homes.colors[1, 1] = 1, 0
+    # Same page IDs, opposite majorities across layers and adjacent workers.
+    rows = [[(w % 2) ^ (j % 20 == 8) for j in range(pages)] for w in range(256)]
+    idx = torch.tensor(rows, dtype=torch.int32).flatten()
+    m = homes._routing_plan(idx, batch, policy="local")
+    aiter.update_pa_decode_bf16_metadata_(m, lens)
+    route = m._locality
+    assert m.work_indptr.tolist() == list(range(257))
+    for layer, sign in enumerate((1, -1)):
+        votes = [sign * (2 * sum(row) - pages) * 4 for row in rows]
+        expected = [[v, 4 * pages, 4 * pages, 0] for v in votes]
+        assert route.scores[layer].tolist() == expected
+        pair = route.records[layer, :, 6].view(-1, 2, 64)
+        assert pair[:, 0].flatten().tolist() == [int(v > 0) for v in votes]
+        assert torch.equal(pair[:, 1], pair[:, 0] ^ 1)
+    assert torch.equal(route.paired_table[:, :3], m.request_table[:, :3])
+    assert torch.equal(route.paired_table[:, 3], 2 * m.request_table[:, 3])
+
+    homes.colors[1].fill_(2)
+    auto = homes._routing_plan(idx, batch)
+
+    def step(_):
+        aiter.update_pa_decode_bf16_metadata_(auto, lens)
+
+    graph = capture(step, 1, 1)
+    # Seven opposing pages give 122/129 (<95%); replacing the final
+    # one with a majority page gives 123/129 (>95%).
+    blocks = idx.view(-1, pages)
+    for column, paired in ((8, 0), (0, 1), (8, 0)):
+        blocks[:, -1].copy_(blocks[:, column])
+        graph.replay()
+        _check_q1_selection(auto, [paired, 0])
+        assert not auto._locality.records[..., 13].any()
+
+
+def _check_local_q1_tables(homes):
+    """Only scheduled IDs count. A bad ID empties all layers until the next update."""
+    batch, stride = 4, 6
+    table = torch.arange(batch * stride, dtype=torch.int32).view(batch, stride)
+    table[:, -1] = -1
+    lens = torch.full((batch,), 5 * P256, dtype=torch.int32)
+    homes.colors[0].fill_(1)
+    homes.colors[0, 0] = 2
+    homes.colors[1].fill_(2)
+    for policy in LOCAL_POLICIES:
+        m = homes._routing_plan(table, batch, policy=policy)
+        route = m._locality
+        for page in (0, -1, homes.num_pages, 0):
+            table[0, 0] = page
+            aiter.update_pa_decode_bf16_metadata_(m, lens)
+            info = aiter.pa_decode_bf16_metadata_info(m)
+            if page:
+                assert info["status"] == 7 and not route.records[..., 8:12].any()
+                assert info["paired_layers"] == [0, 0]
+                continue
+            assert info["status"] == 0
+            _check_q1_selection(m, [1, 0] if policy == "auto" else [1, 1])
+            assert route.scores[0, :, :3].sum(0).tolist() == [76, 76, 80]
+            pair = route.records[0, :, 6].view(-1, 2, 64)
+            assert torch.equal(pair[:, 1], pair[:, 0] ^ 1)
+            assert torch.equal(
+                pair[:, 0].flatten(),
+                (route.scores[0, :, 0] > 0).int() * (policy != "fixed"),
+            )
+    inp = Inputs([5 * P256] * batch, 1, LOCAL_KV_HEADS, seed=37, model=True)
+    with pytest.raises(ValueError, match="ordinary PS"):
+        hm_persistent(inp, -1, m)
+    for stride in (0, 1, 3):
+        with pytest.raises(ValueError, match="row_stride .*must match"):
+            homes._routing_plan(table, batch, row_stride=stride)
+    for bad in (table[0, 0], table.unsqueeze(0)):
+        with pytest.raises(ValueError, match="1-D or 2-D"):
+            homes._routing_plan(bad, batch)
+    for bad in (table.long(), table[::2], table[:0]):
+        with pytest.raises(ValueError, match="original int32 device page table"):
+            homes._routing_plan(bad, batch)
+    with pytest.raises(ValueError, match="original int32 device page table"):
+        aiter.update_pa_decode_bf16_metadata_(
+            dataclasses.replace(m, row_stride=0), lens
+        )
+    with pytest.raises(ValueError, match="routing policy"):
+        homes._routing_plan(table, batch, policy="unknown")
 
 
 def perf(name, rounds=5, data="randn", gate_modes=("none", "gate", "torch")):
@@ -3428,7 +3536,10 @@ def run_head_major(args):
         check_page_home_device()
         check_page_colors()
         if aiter.PaDecodeBf16PageHomes.is_supported():
-            check_page_homes()
+            homes = check_page_homes()
+            _check_local_q1_votes(homes)
+            _check_local_q1_tables(homes)
+            print("PASS local Q1: per-layer votes, records and status 7 recovery")
         else:
             with pytest.raises(ValueError, match="page homes: requires"):
                 aiter.PaDecodeBf16PageHomes([torch.empty(0, device="cpu")])

@@ -11,6 +11,7 @@ from collections import namedtuple as _namedtuple
 from dataclasses import dataclass as _dataclass
 from dataclasses import field as _field
 from numbers import Real as _Real
+from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
 
 import numpy as _np
@@ -40,6 +41,9 @@ from .opus.mla import (  # noqa: F401
     opus_mla_decode_fwd,
     opus_mla_decode_mxfp8_fwd,
 )
+
+if _TYPE_CHECKING:
+    from .asm.pa_decode_bf16_locality import _PaHmLocality
 
 MD_NAME = "module_attention"
 _PA_FWD_ASM_SUPPORTED_ARCHS = ("gfx942", "gfx950")
@@ -1298,6 +1302,7 @@ _PA_HM_META_STATUS = {
     4: "work-item capacity exceeded (empty schedule)",
     6: "requests dropped (length in [1, q_len) or more pages than row_stride; their rows are "
     "not written, the other requests are computed)",
+    7: "scheduled page outside the local Q1 page table or cache (no rows written)",
 }
 _PA_HM_INFO_DROPPED = 18  # dropped requests; [19]: the first dropped request (-1: none)
 # KV cache [pages, 2, kv_heads, 16384]: one KV head's K (or V) block of a page
@@ -1488,7 +1493,8 @@ class PaDecodeBf16Metadata:
         records [grid_workers, 16] (q8 first-item records; None: same output, ~0.5 % slower),
         kv_indptr [max_batch + 1] (64-token chunks: 4 x cumsum(ceil(len / 256)), or 4 b row_stride
         in block-table mode), info [32] (status, split rows, items, groups, ...);
-        counters (shared, zero between launches), split_o fp16 [rows, kv_heads * 8, 64],
+        counters (shared by default, private for local Q1, zero between launches),
+        split_o fp16 [rows, kv_heads * 8, 64],
         split_lse fp32 [rows, kv_heads * 8].
     window_left: -1: items cover whole contexts (valid for any launch window); 2047: only the
         visible pages (valid only for launches with that window).
@@ -1557,6 +1563,7 @@ class PaDecodeBf16Metadata:
     _staging: torch.Tensor | None = _field(default=None, repr=False)
     _info: torch.Tensor | None = _field(default=None, repr=False)
     _pad: int = _field(default=1, repr=False)  # build-time grid padding (GPU generator)
+    _locality: "_PaHmLocality | None" = _field(default=None, repr=False)
 
 
 def _pa_hm_cus(device: torch.device) -> int:
@@ -2059,9 +2066,10 @@ def update_pa_decode_bf16_metadata_(
     no work).
       GPU generator: context_lens = device int32 [<= max_batch] (the PA launches' context_lens
         buffer; the first length <= 0 ends the batch, so CUDA-graph padding requests must have
-        length 0; num_requests (device int32 [1]) bounds it too). One kernel on the current stream,
-        no host work and no sync: call it once per step before the step's PA launches, or capture it
-        in the step's graph. A request with a length in [1, q_len) (or more pages than row_stride) is
+        length 0; num_requests (device int32 [1]) bounds it too). One scheduling kernel,
+        plus two routing kernels for all layers with local Q1 metadata, on the current stream.
+        No host sync: call it once per step before the step's PA launches, or capture it in the
+        step's graph. A request with a length in [1, q_len) (or more pages than row_stride) is
         dropped: no work, its output rows are not written, the other requests are computed; status 6
         (pa_decode_bf16_metadata_info; check=True raises). Status 1, 2 or 4 gives an empty schedule
         (no row written).
@@ -2073,6 +2081,8 @@ def update_pa_decode_bf16_metadata_(
         copy on the current stream.
     Returns `metadata`."""
     fn = "update_pa_decode_bf16_metadata_"
+    if metadata._locality is not None:
+        metadata._locality.validate(metadata)
     if metadata.generator == "gpu":
         lens = _pa_hm_gpu_lens(context_lens, metadata._buffer.device)
         if not 1 <= lens.numel() <= metadata.max_batch:
@@ -2080,6 +2090,8 @@ def update_pa_decode_bf16_metadata_(
                 f"{fn}: {lens.numel()} lengths not in [1, max_batch {metadata.max_batch}]"
             )
         _pa_hm_fill_gpu(metadata, lens, num_requests)
+        if metadata._locality is not None:
+            metadata._locality.update(metadata)
         return metadata
     lens = _pa_hm_lens(context_lens)
     if not 1 <= lens.numel() <= metadata.max_batch:
@@ -2113,10 +2125,13 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
 
     Also returns dropped, first_dropped (-1 if none), split_rows, items, groups, max_items
     (largest item count per worker) and balanced (the cost-aware fill was chosen).
+    With local Q1 metadata, status 7 indicates an invalid scheduled page (no
+    output written), and paired_layers reports the per-layer head-pair decisions
+    from this update, not which code object was loaded.
     """
     torch.cuda.current_stream().synchronize()
     w = metadata.info.tolist()
-    return {
+    result = {
         "status": w[0],
         "dropped": w[_PA_HM_INFO_DROPPED],
         "first_dropped": w[_PA_HM_INFO_DROPPED + 1] if w[_PA_HM_INFO_DROPPED] else -1,
@@ -2126,6 +2141,9 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
         "max_items": w[4],
         "balanced": bool(w[5]),
     }
+    if metadata._locality is not None:
+        result["paired_layers"] = metadata._locality.selected.tolist()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2603,6 +2621,8 @@ def _pa_decode_bf16_head_major(
         )
     if metadata.batch > context_lens.numel():
         raise ValueError(f"{fn}: metadata built for more requests than context_lens")
+    if metadata._locality is not None:
+        raise ValueError(f"{fn}: ordinary PS cannot consume per-layer routing records")
     mode = metadata.fuse_mode
     if mode not in _PA_HM_MODES:
         raise ValueError(
