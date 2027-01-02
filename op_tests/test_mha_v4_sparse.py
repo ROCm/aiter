@@ -30,11 +30,13 @@ from aiter.jit.core import AITER_ROOT_DIR
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.mha_v4 import (
     MHA_V4_SOL_MODE,
+    MHA_V4_SOL_PREQUANTIZED_RECIPES,
     MHA_V4_SPARSE_MODE,
     AttentionFormat,
     AttentionPack,
     AttentionScaleMode,
     _resolve_raw_recipe,
+    _sol_prequantized_means,
     mha_v4,
     mha_v4_block_tile,
     mha_v4_block_tiles,
@@ -44,9 +46,11 @@ from aiter.ops.mha_v4 import (
     mha_v4_packed,
     mha_v4_ragged_kv,
     mha_v4_sol,
+    mha_v4_sol_prequantized,
     mha_v4_sparse_work_table,
     native_fp8_format,
     scale_modes_for_formats,
+    sol_prepare_pooled,
 )
 from aiter.ops.mha_v4_quant import (
     MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
@@ -82,10 +86,12 @@ from aiter.ops.triton.attention.utils import (
     _sol_attn_block_mean,
     _sol_attn_block_variance,
     _sol_attn_pool_mx,
+    _sol_attn_pool_q,
     _sol_attn_pool_reuse_descale,
     block_attn_mask_to_ragged_lut,
     sol_prepare,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 try:
@@ -2742,6 +2748,183 @@ def test_mha_v4_sol_mxfp4_fills_both_pooled_scale_slots(beta):
         assert not torch.equal(baseline, perturbed), f"{slot} is not being read"
 
 
+def _sol_attn_structured_inputs(sequence, heads=2, seed=0, batch=1, gqa_ratio=1):
+    """BF16 Q/K/V whose attention concentrates near the diagonal, so routing has blocks to tell
+    apart: Q and K share a smooth positional trajectory, plus noise; V drifts smoothly. Q has
+    gqa_ratio heads per K/V head, each on its K/V head's trajectory.
+    """
+    torch.manual_seed(seed)
+    shape = (batch, sequence, heads, 128)
+    walk = torch.randn(shape, device="cuda").cumsum(dim=1)
+    direction = walk / walk.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    amplitude = 2.0 * 128**0.5
+    drift = 4.0 * torch.randn(shape, device="cuda").cumsum(dim=1) / sequence**0.5
+    q_mean = (amplitude * direction).repeat_interleave(gqa_ratio, dim=2)
+    return tuple(
+        (mean + torch.randn(mean.shape, device="cuda")).to(torch.bfloat16)
+        for mean in (q_mean, amplitude * direction, drift)
+    )
+
+
+# The rows mha_v4_sol_prequantized serves: every Sol-Attn row with an MX operand.
+_SOL_ATTN_PREQUANTIZED_RECIPES = [
+    r
+    for r in _SOL_ATTN_RECIPES
+    if r.id in ("mxfp4_fp6p", "mxfp6_fp6p", "f6f4_fp6p", "f6f8", "f8f6_fp6p")
+]
+
+
+def _prequantized(recipe, q, k, v):
+    """Q/K/V as Attention A2A's input hop delivers them for `recipe`'s row: codes and descales."""
+    q, k, v = recipe.quantize(q, k, v)
+    return q.quantized, k.quantized, v.quantized, q.descale, k.descale, v.descale
+
+
+def _means_from_codes(recipe, operands, tile_m, tile_n):
+    """The Q tile means and K/V block means mha_v4_sol_prequantized takes from `recipe`'s codes:
+    an MX operand's from the pooling kernel, an FP8 one's as stored."""
+    return _sol_prequantized_means(
+        *operands, recipe.qk_format, recipe.v_format, (tile_m, tile_n)
+    )
+
+
+def test_mha_v4_sol_prequantized_serves_every_row_with_an_mx_operand():
+    served = {
+        (r.qk_format, r.qk_format, r.v_format) for r in _SOL_ATTN_PREQUANTIZED_RECIPES
+    }
+    assert len(served) == 5
+    assert served <= set(MHA_V4_SOL_PREQUANTIZED_RECIPES)
+    fp8 = native_fp8_format()
+    placeholder = torch.empty(0)
+    with expect_raises(NotImplementedError, match="with an MX operand"):
+        mha_v4_sol_prequantized(*[placeholder] * 6, fp8, fp8, fp8)
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@parametrize("recipe", _sol_attn_recipe_params(_SOL_ATTN_PREQUANTIZED_RECIPES))
+@parametrize("sequence_k", [2048, 2048 - 37])
+def test_sol_prepare_pooled_on_the_sources_means_is_sol_prepare(recipe, sequence_k):
+    """Handed the means sol_prepare takes -- a packed operand's from its BF16 source, an FP8 one's
+    from its codes -- sol_prepare_pooled routes and packs exactly as sol_prepare does, so
+    mha_v4_sol_prequantized differs from the raw route only in where its means come from.
+    """
+    q, k, v = _sol_attn_structured_inputs(sequence_k)
+    tile_m, tile_n = recipe.block_tile()
+    q_op, k_op, v_op = recipe.quantize(q, k, v)
+    expected = recipe.prepare(q_op, k_op, v_op, beta=0.4, heads=2)
+    if recipe.packed_format is None:
+        q_mean = _sol_attn_pool_q(q_op.quantized, tile_m)
+        k_mean = _sol_attn_pool_reuse_descale(k_op.quantized, tile_n)
+    else:
+        q_mean = _sol_attn_pool_q(q, tile_m)
+        k_mean = _sol_attn_block_mean(k.float(), tile_n)
+    if recipe.v_packed is None:
+        v_mean = _sol_attn_pool_reuse_descale(v_op.quantized, tile_n)
+    else:
+        v_mean = _sol_attn_block_mean(v.float(), tile_n)
+    pooled = sol_prepare_pooled(
+        q_mean,
+        k_mean,
+        v_mean,
+        sequence_k,
+        0.4,
+        tile_m,
+        tile_n,
+        k_packed_format=recipe.packed_format,
+        v_packed_format=recipe.v_packed,
+        k_rotated=False,
+    )
+
+    def same(actual, wanted):
+        if actual is None or wanted is None:
+            return actual is None and wanted is None
+        if actual.element_size() == 1:
+            actual, wanted = actual.view(torch.uint8), wanted.view(torch.uint8)
+        return torch.equal(actual, wanted)
+
+    for name in (
+        "block_attn_mask",
+        "block_bitmap",
+        "lut_start",
+        "lut_count",
+        "mean_k_pooled" if recipe.packed_format else "mean_k",
+        "mean_v_pooled" if recipe.v_packed else "mean_v",
+        "mean_k_scale",
+        "mean_v_scale",
+    ):
+        assert same(pooled[name], expected[name]), name
+    # Overallocated: only the spans the LUT names are written.
+    used = int(expected["lut_count"].sum())
+    assert torch.equal(
+        pooled["kv_block_indices"][:used], expected["kv_block_indices"][:used]
+    )
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@parametrize("recipe", _sol_attn_recipe_params(_SOL_ATTN_PREQUANTIZED_RECIPES))
+@parametrize("beta, batch, gqa_ratio", [(0.4, 1, 1), (1.0, 1, 1), (0.4, 2, 2)])
+def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(
+    recipe, beta, batch, gqa_ratio
+):
+    """Routing and pooling on the codes instead of the BF16 inputs changes a few selections, the
+    means carrying the codes' rounding, but leaves the output as close to dense attention as
+    mha_v4_sol's. A block near the threshold can land either way, and at a high beta the outputs
+    can be several percent apart at the same distance from dense attention: at beta 1.0 other
+    input draws put the prequantized route at 0.95-1.06x of the raw route's error, beyond the
+    bound, so the batch 2 / GQA draw runs at the default beta, where the two agree."""
+    q, k, v = _sol_attn_structured_inputs(2048 - 37, batch=batch, gqa_ratio=gqa_ratio)
+    formats = (recipe.qk_format, recipe.qk_format, recipe.v_format)
+    operands = _prequantized(recipe, q, k, v)
+    raw = mha_v4_sol(q, k, v, *formats, beta=beta)
+    prequantized = mha_v4_sol_prequantized(*operands, *formats, beta=beta)
+    torch.cuda.synchronize()
+
+    def relative(actual, target):
+        return ((actual.float() - target.float()).norm() / target.float().norm()).item()
+
+    k_heads, v_heads = (x.repeat_interleave(gqa_ratio, dim=2) for x in (k, v))
+    reference = _reference(q, k_heads, v_heads)
+    assert torch.isfinite(prequantized).all()
+    assert relative(prequantized, reference) <= 1.02 * relative(raw, reference) + 1e-3
+
+    tile_m, tile_n = recipe.block_tile()
+    from_sources = recipe.prepare(
+        *recipe.quantize(q, k, v), beta=beta, heads=q.shape[2]
+    )
+    from_codes = sol_prepare_pooled(
+        *_means_from_codes(recipe, operands, tile_m, tile_n),
+        k.shape[1],
+        beta,
+        tile_m,
+        tile_n,
+        k_packed_format=recipe.packed_format,
+        v_packed_format=recipe.v_packed,
+    )
+    differ = from_codes["block_attn_mask"] != from_sources["block_attn_mask"]
+    assert differ.float().mean().item() < 0.02
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@parametrize("recipe", _sol_attn_recipe_params(_SOL_ATTN_PREQUANTIZED_RECIPES))
+def test_mha_v4_sol_prequantized_compiles_without_graph_breaks(recipe):
+    """The route traces as one graph, packed_kv_records' view of the K/V records included, and the
+    compiled graph gives the eager output, at a key length that ends inside a tile."""
+    operands = _prequantized(recipe, *_sol_attn_structured_inputs(2048 - 37))
+    formats = (recipe.qk_format, recipe.qk_format, recipe.v_format)
+
+    def call(*operands):
+        return mha_v4_sol_prequantized(*operands, *formats, beta=0.4)
+
+    explained = torch._dynamo.explain(call)(*operands)
+    assert explained.break_reasons == [], [
+        str(reason.reason) for reason in explained.break_reasons
+    ]
+    eager = call(*operands)
+    compiled = torch.compile(call, fullgraph=True)(*operands)
+    torch.cuda.synchronize()
+    assert torch.equal(eager, compiled)
+
+
 _SOL_ATTN_K_ONLY_POOLED_SCALE = next(
     r
     for r in _SOL_ATTN_RECIPES
@@ -4056,6 +4239,310 @@ def test_mha_v4_sol_sorted_dispatch_needs_a_row_that_declares_it():
         mha_v4_packed(
             q, q, q, q, q, q, bf16, bf16, bf16, none, none, none, sorted_dispatch=True
         )
+
+
+@parametrize(
+    ("arch", "refused"), [("gfx942", False), ("gfx950", False), ("gfx90a", True)]
+)
+def test_mha_v4_packed_sol_tilt_is_refused_where_the_rows_ignore_it(arch, refused):
+    """An arch without tilt-capable Sol rows has to fail loudly, not return the untilted
+    result; where every Sol row has the tilt, the call reaches its next argument check.
+    """
+    dummy = torch.empty(0)
+    bf16, none = AttentionFormat.BF16, AttentionScaleMode.NONE
+    tilt = (2, 4096, torch.zeros(3, dtype=torch.int32))
+    error, match = (
+        (NotImplementedError, f"sol_tilt is not implemented on {arch}")
+        if refused
+        else (ValueError, "needs the pooled triple")
+    )
+    with (
+        mock.patch.object(arch_info, "get_arch", return_value=arch),
+        expect_raises(error, match=match),
+    ):
+        mha_v4_packed(
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            bf16,
+            bf16,
+            bf16,
+            none,
+            none,
+            none,
+            sol_tilt=tilt,
+        )
+
+
+@parametrize(
+    ("arch", "q_format", "words", "refused"),
+    [
+        ("gfx942", AttentionFormat.FP8_E4M3_FNUZ, 1, True),
+        ("gfx942", AttentionFormat.FP8_E4M3_FNUZ, 2, False),
+        ("gfx942", AttentionFormat.INT8, 1, True),
+        ("gfx942", AttentionFormat.INT8, 2, False),
+        ("gfx942", AttentionFormat.BF16, 2, True),
+        ("gfx942", AttentionFormat.BF16, 3, False),
+        ("gfx950", AttentionFormat.FP8_E4M3, 1, False),
+    ],
+)
+def test_mha_v4_packed_sol_tilt_refuses_a_shift_shorter_than_the_gfx942_row_reads(
+    arch, q_format, words, refused
+):
+    """A gfx942 Sol row reads every word of its shift tensor, so a shorter one is refused
+    before the launch; the full length, and gfx950's one-word FP8 shift, reach the next
+    argument check.
+    """
+    dummy = torch.empty(0)
+    bf16, none = AttentionFormat.BF16, AttentionScaleMode.NONE
+    tilt = (2, 4096, torch.zeros(words, dtype=torch.int32))
+    match = (
+        "int32 words from sol_tilt's shift" if refused else "needs the pooled triple"
+    )
+    with (
+        mock.patch.object(arch_info, "get_arch", return_value=arch),
+        expect_raises(ValueError, match=match),
+    ):
+        mha_v4_packed(
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            q_format,
+            q_format,
+            bf16,
+            none,
+            none,
+            none,
+            sol_tilt=tilt,
+        )
+
+
+def _sol_tilt_correlated_operands(sequence, heads, seed):
+    """BSHD BF16 self-attention operands with the in-block covariance the tilt models.
+    Queries target loose 128-token key clusters, so pooled blocks keep mass, and V is
+    partly linear in K.
+    """
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    dim, cluster = 128, 128
+    centers = torch.randn(sequence // cluster, dim, generator=g, device="cuda") * 0.5
+
+    def spread(rows):
+        return rows + torch.randn(sequence, dim, generator=g, device="cuda")
+
+    k = spread(centers.repeat_interleave(cluster, 0))
+    targets = torch.arange(sequence // (2 * cluster), device="cuda") % len(centers)
+    q = spread(centers[targets].repeat_interleave(2 * cluster, 0))
+    mix = torch.randn(dim, dim, generator=g, device="cuda") / dim**0.5
+    v = 0.5 * torch.randn(sequence, dim, generator=g, device="cuda") + k @ mix
+    return tuple(
+        x.bfloat16()[None, :, None].expand(1, sequence, heads, dim).contiguous()
+        for x in (q, k, v)
+    )
+
+
+_GFX942_TILT_PARAMS = [
+    param(name, tile, id=f"{name}-{tile[0]}x{tile[1]}")
+    for name in ("bf16", "fp8", "bf16fp8", "i8fp8")
+    for tile in ((256, 64), (64, 64))
+]
+
+
+@skipif(get_gfx() != "gfx942", reason="gfx942 Sol rows")
+@parametrize(("name", "block_tile"), _GFX942_TILT_PARAMS)
+def test_mha_v4_sol_tilt_adds_the_decoded_low_rank_update_on_gfx942(name, block_tile):
+    """Each gfx942 Sol row adds P * sigma * (q . A_i) * B_i per pooled block, to within
+    rounding, with rank 0 the untilted launch and each rank closer to dense attention.
+    """
+    from aiter.ops.triton.attention.sol_tilt import (
+        sol_jensen_cap,
+        sol_q_abs_max,
+        sol_tilt_planes,
+        sol_tilt_scaled_params,
+        sol_tilt_valu_params,
+    )
+    from aiter.ops.triton.attention.utils import SOL_ATTN_FP8_VAR_DIVISOR
+    from aiter.test_mha_common import block_attn_mask_to_token_mask
+
+    recipe = next(r for r in _SOL_ATTN_RECIPES if r.id == name)
+    q_tile, kv_tile = block_tile
+    heads, sequence = 2, 64 * kv_tile
+    q_src, k_src, v_src = _sol_tilt_correlated_operands(sequence, heads, seed=1234)
+    q, k, v = recipe.quantize(q_src, k_src, v_src)
+    plan = recipe.prepare(
+        q, k, v, beta=0.5, heads=heads, block_tile=block_tile, k_variance=True
+    )
+    mask = plan["block_attn_mask"]
+    scale = _SOL_ATTN_SOFTMAX_SCALE
+    bf16_qk = recipe.qk_format == AttentionFormat.BF16
+    qd = None if bf16_qk else q.descale.reshape(1).float()
+    kd = None if bf16_qk else k.descale.reshape(1).float()
+    q_abs_max = sol_q_abs_max(q.quantized, q_tile)
+    var, _, gain = sol_jensen_cap(
+        q.quantized,
+        qd,
+        kd,
+        plan["mean_k_var"],
+        scale,
+        kv_tile,
+        block_attn_mask=mask,
+        q_tile=q_tile,
+        q_abs_max=q_abs_max,
+    )
+
+    def launch(mean_k, mean_v, tilt):
+        return mha_v4_packed(
+            q.quantized,
+            k.quantized,
+            v.quantized,
+            q.descale,
+            k.descale,
+            v.descale,
+            recipe.qk_format,
+            recipe.qk_format,
+            recipe.v_format,
+            recipe.qk_scale_mode,
+            recipe.qk_scale_mode,
+            recipe.v_scale_mode,
+            kv_block_indices=plan["kv_block_indices"],
+            lut_start=plan["lut_start"],
+            lut_count=plan["lut_count"],
+            mean_k=mean_k,
+            mean_v=mean_v,
+            block_bitmap=plan["block_bitmap"],
+            block_tile=block_tile,
+            mean_k_var=var,
+            v_pack=recipe.v_pack,
+            sol_tilt=tilt,
+        )
+
+    def planes_for(rank):
+        common = (
+            k.quantized,
+            v.quantized,
+            q_abs_max,
+            plan["mean_k"],
+            plan["mean_v"],
+            scale,
+            rank,
+            kv_tile,
+        )
+        if bf16_qk:
+            bf16_v = recipe.v_format == AttentionFormat.BF16
+            planes = sol_tilt_planes(
+                *common,
+                k_format="bf16",
+                v_format="bf16" if bf16_v else "e4m3",
+                v_descale=1.0 if bf16_v else v.descale,
+                block_gain=gain.sqrt(),
+            )
+            return planes, sol_tilt_scaled_params(planes, planes.v_plane_stride)
+        planes = sol_tilt_planes(
+            *common,
+            k_format="int8" if recipe.qk_format == AttentionFormat.INT8 else "e4m3",
+            v_format="e4m3",
+            q_descale=q.descale,
+            k_descale=k.descale,
+            v_descale=v.descale,
+            block_gain=gain.sqrt(),
+        )
+        assert planes.k_plane_stride == planes.v_plane_stride
+        return planes, sol_tilt_valu_params(planes, q.descale, k.descale)
+
+    # The reference: the joint softmax with the Jensen term, plus each decoded update.
+    q_ref, k_ref, v_ref = (t.float() for t in recipe.reference_operands(q, k, v))
+    mean_k_ref = recipe.dequantize_pooled(plan, "mean_k", k).float()
+    mean_v_ref = recipe.dequantize_pooled(plan, "mean_v", v).float()
+    var_ref = var.float()
+    if not bf16_qk:
+        var_ref = var_ref * SOL_ATTN_FP8_VAR_DIVISOR * kd.item() ** 2
+    exact = torch.einsum("bthd,bshd->bhts", q_ref * scale, k_ref)
+    allowed = block_attn_mask_to_token_mask(
+        mask, sequence, sequence, q_tile, kv_tile, q_ref.device
+    )
+    pooled = (
+        torch.einsum("bthd,bjhd->bhtj", q_ref * scale, mean_k_ref)
+        + math.log(kv_tile)
+        + 0.5 * scale**2 * torch.einsum("bthd,bjhd->bhtj", q_ref**2, var_ref)
+    )
+    rows = torch.arange(sequence, device=q_ref.device) // q_tile
+    weights = torch.softmax(
+        torch.cat(
+            [
+                exact.masked_fill(~allowed, float("-inf")),
+                pooled.masked_fill(mask[:, :, rows, :], float("-inf")),
+            ],
+            dim=-1,
+        ),
+        dim=-1,
+    )
+    pooled_weights = weights[..., sequence:]
+    untilted_ref = torch.einsum(
+        "bhts,bshd->bthd", weights, torch.cat([v_ref, mean_v_ref], dim=1)
+    )
+    q_decoded = q.quantized.float() * (1.0 if bf16_qk else q.descale.float().item())
+    k_unit = 1.0 if bf16_qk else k.descale.float().item()
+    v_unit = (
+        1.0 if recipe.v_format == AttentionFormat.BF16 else v.descale.float().item()
+    )
+
+    def tilt_ref(planes):
+        def plane(view, stride, i):
+            return view.as_strided(
+                view.shape,
+                view.stride(),
+                view.storage_offset() + i * stride // view.element_size(),
+            )
+
+        update = 0.0
+        for i in range(1, planes.rank + 1):
+            a = plane(planes.mean_k, planes.k_plane_stride, i).float() * k_unit
+            b = plane(planes.mean_v, planes.v_plane_stride, i).float() * v_unit
+            score = planes.units[2] * torch.einsum("bthk,bjhk->bhtj", q_decoded, a)
+            update = update + torch.einsum(
+                "bhtj,bjhv->bthv", pooled_weights * score, planes.units[3] * b
+            )
+        return update
+
+    qf, kf, vf = (t.float() for t in (q_src, k_src, v_src))
+    dense = torch.einsum(
+        "bhts,bshd->bthd",
+        torch.softmax(torch.einsum("bthd,bshd->bhts", qf * scale, kf), dim=-1),
+        vf,
+    )
+
+    def rel(x, y):
+        return ((x.float() - y.float()).norm() / y.float().norm()).item()
+
+    untilted = launch(plan["mean_k"], plan["mean_v"], None)
+    planes, params = planes_for(1)
+    zero = launch(planes.mean_k, planes.mean_v, (0, planes.k_plane_stride, params))
+    torch.cuda.synchronize()
+    assert torch.equal(untilted, zero)
+    to_dense = rel(untilted, dense)
+    for rank in (1, 2, 4):
+        planes, params = planes_for(rank)
+        out = launch(
+            planes.mean_k, planes.mean_v, (rank, planes.k_plane_stride, params)
+        )
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        term = tilt_ref(planes)
+        assert term.norm() > 0.005 * untilted_ref.norm(), "no tilt to measure"
+        rounded = (untilted_ref + term).to(out.dtype).float() - untilted_ref.to(
+            out.dtype
+        ).float()
+        # The kernel's update lands where rounding the reference's alone would put it.
+        assert rel(out.float() - untilted.float(), term) < 1.5 * rel(
+            rounded, term
+        ), rank
+        assert rel(out, dense) < to_dense, (rank, rel(out, dense), to_dense)
+        to_dense = rel(out, dense)
 
 
 @skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 manifest")

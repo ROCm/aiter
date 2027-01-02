@@ -80,6 +80,12 @@ def gemm_a16w16_asm(
     kernelName: str | None = None,
     bpreshuffle: bool = False,
 ):
+    """out = A @ B.T (+ bias when given), written into out.
+
+    out is [M, N] with unit column stride and a row stride >= N (any row stride when M == 1), so it
+    may be a column slice of a wider row-major tensor. Its base address and its row stride in bytes
+    must be multiples of 4 (split-K reduces a bf16 out with 32-bit atomics). Other layouts raise.
+    """
     if splitK is None or splitK > 1:
         sema = get_semaphore_workspace(out.device)
     else:

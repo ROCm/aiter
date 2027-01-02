@@ -242,6 +242,16 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     AITER_CHECK(out->dtype() == AITER_DTYPE_fp32 || out->dtype() == AITER_DTYPE_bf16,
                 "GEMM A16W16 asm: out must be Float32 or Bf16, got ", AiterDtype_to_str(out->dtype()));
 
+    // out may be a column slice of a wider row-major tensor: its row stride is the kernel's ldd.
+    // A single row's stride is arbitrary in torch (a contiguous [1, N] may have any), so it keeps N.
+    const int64_t ldd = A->size(0) > 1 ? out->stride(0) : B->size(0);
+    // Split-K reduces a bf16 out with 32-bit atomics (global_atomic_pk_add_bf16): rows must be 4-byte aligned.
+    AITER_CHECK(out->dim() == 2 && out->size(0) == A->size(0) && out->size(1) == B->size(0) &&
+                    out->stride(1) == 1 && ldd >= B->size(0) &&
+                    (ldd * out->element_size()) % 4 == 0 &&
+                    reinterpret_cast<uintptr_t>(out->ptr) % 4 == 0,
+                "GEMM A16W16 asm: out must be [M, N] with unit column stride, a row stride >= N, and a 4-byte "
+                "aligned base address and row stride in bytes");
     const HipDeviceGuard device_guard(A->device_id);
 
     std::string arch_id = get_gpu_arch();
@@ -262,7 +272,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     args.beta       = 0.0f;
     args.stride_A0  = A->stride(0) * A->element_size();
     args.stride_B0  = B->stride(0) * B->element_size();
-    args.stride_C0 = args.stride_D0 = Ndim * out->element_size();
+    args.stride_C0 = args.stride_D0 = ldd * out->element_size();
     args.M                          = Mdim;
     args.N                          = Ndim;
     args.K                          = Kdim;

@@ -277,12 +277,21 @@ python -m aiter.aot.flydsl.fmha --cu-num 80 --entries-only --suite models
   in `fmha_models.py`. This includes packed ViT QKV, mixed lengths, FP8
   prefill with per-tensor descales and KV pools larger than 4 GiB. The jobs
   preserve the benchmark flags and include KV lengths up to 1M. The CLI
-  groups jobs by the objects the runtime selectors request.
+  groups jobs by the objects the runtime selectors request. On gfx942 this
+  suite also includes the two deterministic entries described below.
+- `--suite deterministic` builds only the gfx942 BF16 D128 sliding-window
+  varlen kernels for North Mini Code TP1 (32 Q heads, 4 KV heads, default
+  scale, with and without LSE). Both use the cached-prefix example from
+  [#10060](https://github.com/ROCm/aiter/pull/10060) (B=9, Q=64, KV=16384,
+  window `(4095, 0)`). The fixed kernel takes lengths and window bounds at
+  launch, so `--expand` adds no length variants. Changing the head count,
+  scale or KV addressing mode requires a separate entry.
 - `--suite examples` selects the small GQA examples, including dense forward,
   single-token queries and split-KV. Plain `--suite all` or a command without
-  any shape or precision options uses both suites. The example defaults
-  are causal BF16 without LSE. `--dtype fp16`, `--dtype fp8` (prefill only),
-  `--non-causal` and `--return-lse` apply to examples or explicit shapes.
+  any shape or precision options uses the model and example suites. The
+  example defaults are causal BF16 without LSE. `--dtype fp16`, `--dtype fp8`
+  (prefill only), `--non-causal` and `--return-lse` apply to examples or
+  explicit shapes.
 - Use repeated `--shape` options or a space-separated
   `AITER_FLYDSL_AOT_FMHA_SHAPES` to select per-rank model shapes. Explicit
   CLI shapes or a suite override the environment. Use
@@ -311,6 +320,7 @@ from aiter.aot.flydsl.fmha import warmup
 
 warmup(expand=True)  # Reads AITER_FLYDSL_AOT_FMHA_SHAPES above.
 # For the fixed benchmark suite use warmup(suite="models").
+# For only the two gfx942 deterministic entries use warmup(suite="deterministic").
 ```
 
 **On a disk miss**, a configured shape list is replayed first using causal
