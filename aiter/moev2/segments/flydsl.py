@@ -39,6 +39,15 @@ from csrc.opus_moe.opus_moe_common import (
     opus_a8w4_stage1_output_cols_per_tile,
 )
 
+# Opt-in gfx950 ASM stage 2 for one MXFP4 a4w4 shape (aiter/ops/asm/moe_stage2_mxfp4_t1.py).
+# The hook in mxmoe._mxfp4_a4w4_stage2_fw reads this module attribute at call time,
+# so it is the one switch to toggle.
+_MXFP4_MOE_STAGE2_T1 = os.environ.get("AITER_MXFP4_MOE_STAGE2_T1", "0") == "1"
+if _MXFP4_MOE_STAGE2_T1:
+    from aiter.ops.asm.moe_stage2_mxfp4_t1 import check_installed
+
+    check_installed()
+
 
 @functools.lru_cache(maxsize=1)
 def _get_flydsl_moe_kernels():
