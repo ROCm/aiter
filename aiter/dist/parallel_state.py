@@ -1505,7 +1505,10 @@ class GroupCoordinator:
         received from ranks 0..W-1, in rank order, along `gather_dim`. The
         result has the scatter dim divided and the gather dim multiplied by
         world_size (for scatter_dim == gather_dim the shape is unchanged: the
-        `all_to_all_single` layout). The output is a new contiguous tensor.
+        `all_to_all_single` layout). The output is contiguous, and new except
+        where the gfx1250 2D SDMA serves the call (4 ranks, scatter_dim 0,
+        gather_dim last, large blocks): there it is a view of a fixed buffer that
+        the group's next all-to-all overwrites, so clone it to keep it longer.
 
         `scales` is a second tensor exchanged with the same scatter and gather
         dims (its gather dim has its own length), for block-scaled payloads: the
@@ -1513,11 +1516,14 @@ class GroupCoordinator:
         `[rows / W, W * C]` and `[rows / W, W * C / 32]` in one launch. Returns
         `(out, scales_out)` then.
 
-        Fast path (custom_all_reduce IPC kernel, gfx9, 2, 4 or 8 ranks): 2D
-        contiguous matrices, scatter_dim 0, gather_dim 0 or last, 16-byte rows;
-        anything else uses NCCL. Every rank must pass the same shapes and
-        flags. With `registered=True` the inputs are not copied: they are views
-        from `all_to_all_buffer` (written by the producer, right before the call).
+        Fast path (custom_all_reduce kernel): 2D contiguous matrices,
+        scatter_dim 0, gather_dim 0 or last, 16-byte rows; gfx9 at 2, 4 or 8
+        ranks on its IPC transport (with or without `scales`), gfx1250 at 2 or
+        4 ranks on any of its transports (without `scales`). Anything else uses
+        NCCL. Every rank
+        must pass the same shapes and flags. With `registered=True` the inputs
+        are not copied: they are views from `all_to_all_buffer` (written by the
+        producer, right before the call).
         """
         world_size = self.world_size
         if world_size == 1:
