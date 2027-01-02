@@ -88,6 +88,7 @@ def build_band_stream(
     K_STAGGER,
     C_AUX,
     A_WSKIP,
+    device=None,
 ):
     WARP_SIZE = 64
     VMCNT_MAX = 63
