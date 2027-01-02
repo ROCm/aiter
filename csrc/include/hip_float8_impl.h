@@ -6,6 +6,12 @@
 #define __HIP__MI300__
 #endif
 
+#if defined(__HIPCC__) &&                                            \
+    (defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || \
+     defined(__gfx1250__) || defined(__gfx1250_strict__))
+#define __HIP__FP8_OCP__
+#endif
+
 #ifdef __HIPCC__
 #define HIP_FP8_HOST_DEVICE __host__ __device__
 #define HIP_FP8_HOST __host__
@@ -19,7 +25,7 @@
 namespace hip_fp8_impl
 {
 
-#ifdef __HIP__MI300__
+#if defined(__HIP__MI300__) || defined(__HIP__FP8_OCP__)
   HIP_FP8_DEVICE uint8_t to_fp8_from_fp32(float v)
   {
     uint8_t i8data;
@@ -36,7 +42,12 @@ namespace hip_fp8_impl
     if ((val.i32val & 0x7F800000) !=
         0x7F800000)
     { /// propagate NAN/INF, no clipping
-      val.fval = __builtin_amdgcn_fmed3f(val.fval, 240.0, -240.0);
+#ifdef __HIP__MI300__
+      constexpr float kMaxFp8 = 240.0f;
+#else
+      constexpr float kMaxFp8 = 448.0f;
+#endif
+      val.fval = __builtin_amdgcn_fmed3f(val.fval, kMaxFp8, -kMaxFp8);
     }
 
     ival = __builtin_amdgcn_cvt_pk_fp8_f32(val.fval, val.fval, ival,
@@ -46,7 +57,7 @@ namespace hip_fp8_impl
 
     return i8data;
   }
-#endif // __HIP__MI300__
+#endif // __HIP__MI300__ || __HIP__FP8_OCP__
 
   HIP_FP8_HOST inline int clz(uint32_t x) { return __builtin_clz(x); }
 #if defined(__HIPCC__) || defined(__CUDA_ARCH__)
@@ -98,6 +109,7 @@ namespace hip_fp8_impl
       bias = 15;
     }
 
+    constexpr bool is_e4m3_fn = (!negative_zero_nan && we == 4 && wm == 3);
     uint32_t signed_inf = (sign << 7) + (((1 << we) - 1) << wm);
 
     // Deal with inf and NaNs
@@ -121,19 +133,21 @@ namespace hip_fp8_impl
     }
     else
     {
-      if (sizeof(T) == 4)
+      const bool is_special =
+          (sizeof(T) == 4) ? ((x & 0x7F800000) == 0x7F800000)
+                           : ((x & 0x7C00) == 0x7C00);
+      if (is_special)
       {
-        if ((x & 0x7F800000) == 0x7F800000)
+        if constexpr (is_e4m3_fn)
         {
-          return signed_inf + (mantissa != 0 ? 1 : 0);
+          // OCP E4M3FN has no Inf: NaN -> 0x7F/0xFF; +-Inf saturates to +-448 when clip=true
+          if (mantissa != 0 || !clip)
+          {
+            return (sign << 7) | 0x7F;
+          }
+          return (sign << 7) | 0x7E;
         }
-      }
-      else
-      {
-        if ((x & 0x7C00) == 0x7C00)
-        {
-          return signed_inf + (mantissa != 0 ? 1 : 0);
-        }
+        return signed_inf + (mantissa != 0 ? 1 : 0);
       }
     }
     if (x == 0)
@@ -193,8 +207,16 @@ namespace hip_fp8_impl
       mantissa += (1 << mfmt); // Add the implicit 1 into mantissa
     }
 
-    bool midpoint = (mantissa & ((1 << (mfmt - wm + exponent_diff)) - 1)) ==
-                    static_cast<uint32_t>(1 << (mfmt - wm + exponent_diff - 1));
+    // Guard against shift-count >= 32 UB (on AMDGPU v_lshrrev_b32 masks shift
+    // counts mod 32, turning tiny floats like 1e-12 into non-zero FP8 values).
+    if (exponent_diff > mfmt)
+    {
+      return negative_zero_nan ? 0 : (sign << 7);
+    }
+
+    const int mid_shift = mfmt - wm + exponent_diff;
+    bool midpoint = (static_cast<uint64_t>(mantissa) & ((1ULL << mid_shift) - 1ULL)) ==
+                    (1ULL << (mid_shift - 1));
     /* This part is a bit tricky. The judgment of whether it is a tie needs to be
    done before we shift right as shift right could rip off some residual part
    and make something not midpoint look like midpoint. For example, the fp16
@@ -244,17 +266,40 @@ namespace hip_fp8_impl
     mantissa >>= (mfmt - wm);
 
     // above range: quantize to maximum possible float of the same sign
-    const int max_exp = (1 << we) - (negative_zero_nan ? 1 : 2);
-    if (f8_exponent > max_exp)
+    if constexpr (is_e4m3_fn)
     {
-      if (clip)
+      // OCP E4M3FN max finite is 0x7E (exp=15, mant=6, 448.0); 0x7F/0xFF is NaN.
+      // Note: `mantissa` still carries the implicit 1 bit (`1 << wm`) for normals here.
+      const int max_exp = (1 << we) - 1;
+      const uint32_t max_mant = (1u << wm) - 2u;
+      if (f8_exponent > max_exp ||
+          (f8_exponent == max_exp && (mantissa & ((1u << wm) - 1u)) > max_mant))
       {
-        mantissa = (1 << wm) - 1;
-        f8_exponent = max_exp;
+        if (clip)
+        {
+          mantissa = max_mant;
+          f8_exponent = max_exp;
+        }
+        else
+        {
+          return (sign << 7) | 0x7F;
+        }
       }
-      else
+    }
+    else
+    {
+      const int max_exp = (1 << we) - (negative_zero_nan ? 1 : 2);
+      if (f8_exponent > max_exp)
       {
-        return signed_inf;
+        if (clip)
+        {
+          mantissa = (1 << wm) - 1;
+          f8_exponent = max_exp;
+        }
+        else
+        {
+          return signed_inf;
+        }
       }
     }
 
@@ -329,9 +374,20 @@ namespace hip_fp8_impl
       {
         return fNeg0;
       }
-      if (exponent == ((1 << we) - 1))
+      if constexpr (we == 4 && wm == 3)
       {
-        return (mantissa == 0) ? (sign ? fNegInf : fInf) : fNaN;
+        // OCP E4M3FN: only 0x7F and 0xFF are NaN; 0x78..0x7E are finite (256..448).
+        if (exponent == ((1 << we) - 1) && mantissa == ((1 << wm) - 1))
+        {
+          return fNaN;
+        }
+      }
+      else
+      {
+        if (exponent == ((1 << we) - 1))
+        {
+          return (mantissa == 0) ? (sign ? fNegInf : fInf) : fNaN;
+        }
       }
     }
     typename std::conditional<sizeof(T) == 2, uint16_t, uint32_t>::type retval;
