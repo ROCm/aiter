@@ -1999,8 +1999,12 @@ def _assert_pt_fp8_plan(problem, resolution):
     """The native plan selects the same pair and sort block as legacy."""
     assert resolution.plan is not None, resolution.declined
     assert resolution.plan.structure()[0] == (
-        "sort", "quant.a1", "flydsl.gemm1", "quant.inter", "flydsl.gemm2"
-    )  # fmt: skip
+        "sort",
+        "quant.a1",
+        "flydsl.gemm1",
+        "quant.inter",
+        "flydsl.gemm2",
+    )
     args, kwargs = problem.legacy_key()
     expected = legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
     md = resolution.metadata
@@ -2145,8 +2149,12 @@ def test_per_token_fp8_defaults_run_1stage_fmoe_in_its_region(monkeypatch):
     _assert_default_1stage(res)
     res = _default_resolve(monkeypatch, 16, QuantType.per_Token)
     assert res.plan.structure()[0] == (
-        "sort", "quant.a1", "flydsl.gemm1", "quant.inter", "flydsl.gemm2"
-    )  # fmt: skip
+        "sort",
+        "quant.a1",
+        "flydsl.gemm1",
+        "quant.inter",
+        "flydsl.gemm2",
+    )
     assert (res.metadata.block_m, res.metadata.ksplit) == (32, 0)
     res = _default_resolve(monkeypatch, 16, QuantType.per_Token, cu_num=128)
     assert res.plan.structure()[0] == (
