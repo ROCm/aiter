@@ -188,28 +188,54 @@ class MegaKernel:
 
     def _placement(self, w1, w1_scale, w2, w2_scale):
         """The IOD phase tables of W1 / W2 and the builder's placed-B
-        constants (``b_placed1``, ``loc_group1``, ``b_placed2``,
-        ``loc_group2``): zeros for a weight left unplaced. The EP4 launcher
-        also keys on whether both tables have predecoded helper rows."""
-        from aiter.ops.flydsl.iod_locality import is_placed
-        from aiter.ops.flydsl.mega_iod_locality import lookup
+        constants ``(b_placed1, loc_group1, b_placed2, loc_group2,
+        ep4_predecoded, grouped_layout)``: zeros for a weight left unplaced.
+        Supports both grouped ``iod_locality`` (Compact=1 / LOC1=2, GROUP=4)
+        and ``mega_iod_locality``."""
+        from aiter.ops.flydsl import iod_locality, mega_iod_locality
 
-        if is_placed(w1) or is_placed(w2):
-            raise ValueError(
-                "The megakernel requires moe_shuffle_weight_iod or unplaced weights. "
-                "Use allow_relayout=False with moe_shuffle_weight_scale."
-            )
         geo, t = self.config.geometry, self.tile
         h, i = self.config.hidden_dim, geo.inter_dim
-        tab1, bp1, g1 = lookup(w1, w1_scale, 2 * i, h, t["tile_n"], t["tile_k"])
-        tab2, bp2, g2 = lookup(w2, w2_scale, h, i, t["tile_n2"], t["tile_k2"])
-        placed = (bp1, g1 or 1, bp2, g2 or 1)
+        w1_iod = iod_locality.is_placed(w1)
+        w2_iod = iod_locality.is_placed(w2)
+        if w1_iod or w2_iod:
+            if (
+                not w1_iod
+                and mega_iod_locality.lookup(
+                    w1, w1_scale, 2 * i, h, t["tile_n"], t["tile_k"]
+                )[1]
+            ) or (
+                not w2_iod
+                and mega_iod_locality.lookup(
+                    w2, w2_scale, h, i, t["tile_n2"], t["tile_k2"]
+                )[1]
+            ):
+                raise ValueError(
+                    "Cannot mix iod_locality and mega_iod_locality weights "
+                    "across w1 and w2"
+                )
+            bp1, g1 = iod_locality.lookup(
+                w1, w1_scale, 2 * i, h, t["tile_n"], t["tile_k"]
+            )
+            bp2, g2 = iod_locality.lookup(
+                w2, w2_scale, h, i, t["tile_n2"], t["tile_k2"]
+            )
+            tab1 = iod_locality.phase_table(w1) if bp1 == 2 else None
+            tab2 = iod_locality.phase_table(w2) if bp2 == 2 else None
+            return (tab1, tab2), (bp1, g1 or 1, bp2, g2 or 1, False, True)
+        tab1, bp1, g1 = mega_iod_locality.lookup(
+            w1, w1_scale, 2 * i, h, t["tile_n"], t["tile_k"]
+        )
+        tab2, bp2, g2 = mega_iod_locality.lookup(
+            w2, w2_scale, h, i, t["tile_n2"], t["tile_k2"]
+        )
+        ready = False
         if t.get("ep4") == "iod" and bp1 and bp2:
             # A model loaded before enabling the megakernel can still use
             # the native placed reader. X1 vetoes a move from/to such a rank.
             epr = self.config.experts_per_rank
             ready = tab1.numel() == epr * 9 * 16 and tab2.numel() == epr * 10 * 16
-            placed = (*placed, ready)
+        placed = (bp1, g1 or 1, bp2, g2 or 1, ready, False)
         return (tab1, tab2), placed
 
     def _shared_spec(self, se, tokens):
@@ -315,7 +341,8 @@ class MegaKernel:
             loc_group1=placed[1],
             b_placed2=placed[2],
             loc_group2=placed[3],
-            ep4_predecoded=len(placed) == 5 and placed[4],
+            ep4_predecoded=bool(placed[4]),
+            grouped_layout=bool(placed[5]),
             shared_experts=shared,
             external_add=external_add,
             routed_scale=float(routed_scale),
@@ -377,7 +404,7 @@ class MegaKernel:
         self,
         stage1_act,
         args,
-        placed=(0, 1, 0, 1),
+        placed=(0, 1, 0, 1, False, False),
         shared=(),
         routed_scale=1.0,
         external_add=False,
@@ -447,7 +474,7 @@ class MegaKernel:
         if torch.cuda.is_current_stream_capturing():
             return
         stage1_act, sl = self._activation()
-        placed = (0, 1, 0, 1)
+        placed = (0, 1, 0, 1, False, False)
         if weights is not None:
             from aiter.ops.flydsl.grouped_moe_gfx1250 import _grouped_weight_uint8
 

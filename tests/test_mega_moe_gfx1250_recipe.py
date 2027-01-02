@@ -1576,3 +1576,799 @@ def test_s1f_uses_bound_ep_group_only(monkeypatch):
     cfg.geometry.world_size = 1
     assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
     assert calls == [(1, group)]
+
+
+# -- megakernel grouped iod_locality (AITER_IOD_PLACE=1) -----------------------
+
+
+def _mk_config(cap=2048, world=4, experts=384, hidden=5120, inter=2304):
+    rec = MM.MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Silu,
+        gate_mode=MM.GateMode.INTERLEAVE.value,
+        quant_type=QuantType.per_1x32,
+        swiglu_limit=0.0,
+    )
+    geo = MM.MegaMoEGeometry(0, world, hidden, inter, experts, 6, cap)
+    return MM.MegaMoEConfig(recipe=rec, geometry=geo)
+
+
+def _mk_host(cfg, tile):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+
+    obj = object.__new__(host.MegaKernel)
+    obj.__dict__.update(
+        config=cfg,
+        tile=dict(tile),
+        layout="slots",
+        stream=False,
+        cap=128,
+        rows=128,
+        mt_cap=8,
+        row=2880,
+        regions=("slots_rows", "slots_rowmap", "slots_ctl"),
+        workers=512,
+        ctas_per_cu=2,
+        _launches={},
+        _ladder=None,
+        _rung=0,
+        _lined_up=True,
+    )
+    return obj
+
+
+def test_megakernel_placement_iod_compact_loc1_and_mixed_refusal(monkeypatch):
+    from aiter.ops.flydsl import iod_locality as il
+    from aiter.ops.flydsl import mega_iod_locality as mil
+
+    cfg = _mk_config()
+    tile = {
+        "tile_m": 64,
+        "tile_n": 256,
+        "tile_k": 128,
+        "num_buffers": 3,
+        "tile_n2": 512,
+        "tile_k2": 128,
+        "num_buffers2": 3,
+    }
+    mk_obj = _mk_host(cfg, tile)
+    w1, s1 = torch.empty(16, dtype=torch.uint8), torch.empty(16, dtype=torch.uint8)
+    w2, s2 = torch.empty(16, dtype=torch.uint8), torch.empty(16, dtype=torch.uint8)
+    t1, t2 = torch.zeros(16, dtype=torch.int32), torch.ones(16, dtype=torch.int32)
+    want_w1 = (w1, s1, 4608, 5120, 256, 128)
+    want_w2 = (w2, s2, 5120, 2304, 512, 128)
+    il_calls, mil_calls = [], []
+    placed_map, mil_map = {}, {}
+    tabs = {w1.data_ptr(): t1, w2.data_ptr(): t2}
+
+    def fake_il_lookup(w, sc, n, k, tn, tk):
+        il_calls.append((w, sc, n, k, tn, tk))
+        return placed_map.get(w.data_ptr(), (0, 0))
+
+    def fake_mil_lookup(w, sc, n, k, tn, tk):
+        mil_calls.append((w, sc, n, k, tn, tk))
+        return mil_map.get(w.data_ptr(), (None, 0, 0))
+
+    monkeypatch.setattr(il, "is_placed", lambda w: w.data_ptr() in placed_map)
+    monkeypatch.setattr(il, "lookup", fake_il_lookup)
+    monkeypatch.setattr(il, "phase_table", lambda w: tabs[w.data_ptr()])
+    monkeypatch.setattr(mil, "lookup", fake_mil_lookup)
+
+    # Unplaced -> canonical 6-tuple with grouped_layout=False, exact lookup args.
+    assert mk_obj._placement(w1, s1, w2, s2) == (
+        (None, None),
+        (0, 1, 0, 1, False, False),
+    )
+    assert mil_calls == [want_w1, want_w2]
+
+    # iod_locality Compact (code=1), LOC1 (code=2), mixed Compact+LOC1, partial.
+    placed_map.update({w1.data_ptr(): (1, il.GROUP), w2.data_ptr(): (1, il.GROUP)})
+    il_calls.clear()
+    assert mk_obj._placement(w1, s1, w2, s2) == (
+        (None, None),
+        (1, il.GROUP, 1, il.GROUP, False, True),
+    )
+    assert il_calls == [want_w1, want_w2]
+
+    placed_map.update({w1.data_ptr(): (2, il.GROUP), w2.data_ptr(): (2, il.GROUP)})
+    got_tabs, got_placed = mk_obj._placement(w1, s1, w2, s2)
+    assert got_tabs == (t1, t2) and got_placed == (2, 4, 2, 4, False, True)
+
+    placed_map[w1.data_ptr()] = (1, il.GROUP)
+    got_tabs, got_placed = mk_obj._placement(w1, s1, w2, s2)
+    assert got_tabs == (None, t2) and got_placed == (1, 4, 2, 4, False, True)
+
+    del placed_map[w2.data_ptr()]
+    mil_calls.clear()
+    assert mk_obj._placement(w1, s1, w2, s2) == (
+        (None, None),
+        (1, 4, 0, 1, False, True),
+    )
+    assert mil_calls == [want_w2]
+
+    # Mixed iod_locality + mega_iod_locality refused in both directions.
+    mil_map[w2.data_ptr()] = (t2, 1, 2)
+    with pytest.raises(ValueError, match="Cannot mix iod_locality"):
+        mk_obj._placement(w1, s1, w2, s2)
+
+    placed_map.clear()
+    placed_map[w2.data_ptr()] = (1, il.GROUP)
+    mil_map.clear()
+    mil_map[w1.data_ptr()] = (t1, 1, 2)
+    mil_calls.clear()
+    with pytest.raises(ValueError, match="Cannot mix iod_locality"):
+        mk_obj._placement(w1, s1, w2, s2)
+    assert mil_calls == [want_w1]
+
+    # Legacy mega_iod_locality preserves grouped_layout=False and ep4_predecoded.
+    placed_map.clear()
+    mk_obj.tile["ep4"] = "iod"
+    epr = cfg.experts_per_rank
+    ep4_t1 = torch.zeros(epr * 9 * 16, dtype=torch.int32)
+    ep4_t2 = torch.zeros(epr * 10 * 16, dtype=torch.int32)
+    mil_map.update({w1.data_ptr(): (ep4_t1, 1, 2), w2.data_ptr(): (ep4_t2, 1, 2)})
+    assert mk_obj._placement(w1, s1, w2, s2) == (
+        (ep4_t1, ep4_t2),
+        (1, 2, 1, 2, True, False),
+    )
+
+
+def test_megakernel_build_and_cache_key_forward_grouped_layout(monkeypatch):
+    from aiter.ops.flydsl.kernels import tensor_shim as ts
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+
+    tile = {
+        "tile_m": 64,
+        "tile_n": 256,
+        "tile_k": 128,
+        "num_buffers": 3,
+        "tile_n2": 512,
+        "tile_k2": 128,
+        "num_buffers2": 3,
+    }
+    mk_obj = _mk_host(_mk_config(), tile)
+    mk_obj.res = types.SimpleNamespace(
+        arena=types.SimpleNamespace(offset=lambda n: 0, handle=7, size=lambda n: 4096),
+        combine_input_offset=0,
+        combine_slot_stride=10240,
+    )
+    seen = []
+    monkeypatch.setattr(
+        host, "make_megakernel", lambda **kw: seen.append(kw) or ("L", len(seen))
+    )
+    monkeypatch.setattr(ts, "_preload_compiled", lambda fn, *a: None)
+
+    variants = [
+        (0, 1, 0, 1, False, False),
+        (1, 4, 1, 4, False, True),
+        (2, 4, 2, 4, False, True),
+        (1, 2, 1, 2, True, False),
+    ]
+    for placed in variants:
+        mk_obj._launcher(1, placed, (), ())
+    mk_obj._launcher(1, (0, 1, 0, 1, False, False), (), ())
+    assert len(mk_obj._launches) == 4 and len(seen) == 4
+    keys = (
+        "b_placed1",
+        "loc_group1",
+        "b_placed2",
+        "loc_group2",
+        "ep4_predecoded",
+        "grouped_layout",
+    )
+    assert [tuple(kw[k] for k in keys) for kw in seen] == variants
+
+
+def _probe_make_megakernel(monkeypatch, **overrides):
+    import flydsl.compiler as flyc
+
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import kernel
+
+    got = {"tdm": []}
+
+    class Stop(Exception):
+        pass
+
+    def fake_kctx(*args, **static):
+        if not args:
+            got["static"] = static
+        return types.SimpleNamespace(**static)
+
+    def fake_tdm(**kw):
+        got["tdm"].append(kw)
+        return (None, 128, f"g{len(got['tdm'])}", None, {"arena": 65536})
+
+    def fake_kernel(*, name, **kw):
+        got["kname"] = name
+        raise Stop()
+
+    monkeypatch.setattr(kernel, "KCtx", fake_kctx)
+    monkeypatch.setattr(kernel, "build_gemm_a8w4_tdm_task", fake_tdm)
+    monkeypatch.setattr(
+        kernel.shared,
+        "build_shared_tasks",
+        lambda *a, **k: (None, None, "_sh", 65536),
+    )
+    monkeypatch.setattr(flyc, "jit", lambda fn: fn)
+    monkeypatch.setattr(flyc, "kernel", fake_kernel)
+    base = {
+        "rank": 0,
+        "npes": 4,
+        "experts": 384,
+        "experts_per_rank": 96,
+        "topk": 6,
+        "model_dim": 5120,
+        "inter_dim": 2304,
+        "max_tok_per_rank": 2048,
+        "cap": 2048,
+        "row_stride": 2880,
+        "off_disp": 0,
+        "off_rowmap": 0,
+        "off_ctl": 0,
+        "off_comb_inp": 0,
+        "comb_slot_stride": 10240,
+        "arena_handle": 0,
+        "stage1_act": 1,
+        "workers": 512,
+        "tile_m": 64,
+        "tile_n": 256,
+        "tile_k": 128,
+        "num_buffers": 3,
+        "tile_n2": 512,
+        "tile_k2": 128,
+        "num_buffers2": 3,
+    }
+    base.update(overrides)
+    import inspect
+
+    launch = kernel.make_megakernel(**base)
+    nargs = len(inspect.signature(launch).parameters)
+    with pytest.raises(Stop):
+        launch(*([None] * nargs))
+    return got
+
+
+def test_megakernel_grouped_layout_queues_tdm_sfx_and_ep4_refusal(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import kernel
+
+    assert kernel._placed_kw(0, 4, True) == {}
+    assert kernel._placed_kw(1, 4, True) == {
+        "b_placed": 1,
+        "loc_group": 4,
+        "grouped_layout": True,
+    }
+    assert kernel._grouped_run(1, 4, 256) == 4 and kernel._grouped_run(2, 4, 512) == 2
+    assert kernel._grouped_run(1, 4, 128) == 0 and kernel._grouped_run(0, 4, 256) == 0
+
+    # Compact (bp=1) and LOC1 (bp=2) slots: R1S=4, R2S=2, X1S=0, SLOC=1, distinct kname.
+    knames = []
+    for bp in (1, 2):
+        got = _probe_make_megakernel(
+            monkeypatch,
+            b_placed1=bp,
+            loc_group1=4,
+            b_placed2=bp,
+            loc_group2=4,
+            grouped_layout=True,
+        )
+        st = got["static"]
+        assert (st["R1S"], st["R2S"], st["X1S"], st["SLOC"]) == (4, 2, 0, 1)
+        assert all(
+            d["grouped_layout"] is True and d["b_placed"] == bp and d["loc_group"] == 4
+            for d in got["tdm"]
+        )
+        knames.append(got["kname"])
+    unp = _probe_make_megakernel(monkeypatch)["kname"]
+    leg = _probe_make_megakernel(
+        monkeypatch,
+        b_placed1=1,
+        loc_group1=2,
+        b_placed2=1,
+        loc_group2=2,
+    )["kname"]
+    assert "_gl" not in unp and "_lg" not in unp
+    assert "_bp11_lg22" in leg and "_gl" not in leg
+    assert "_bp11_gl1_lg44" in knames[0] and "_bp22_gl1_lg44" in knames[1]
+
+    # Partial placed/unplaced and odd NT1=9 disable SLOC with no ZeroDivisionError.
+    mix = _probe_make_megakernel(
+        monkeypatch,
+        b_placed1=1,
+        loc_group1=4,
+        b_placed2=0,
+        loc_group2=1,
+        grouped_layout=True,
+    )
+    assert mix["static"]["SLOC"] == 0 and "grouped_layout" not in mix["tdm"][1]
+    odd = _probe_make_megakernel(
+        monkeypatch,
+        tile_n=512,
+        b_placed1=1,
+        loc_group1=4,
+        b_placed2=1,
+        loc_group2=4,
+        grouped_layout=True,
+    )
+    assert odd["static"]["SLOC"] == 0
+
+    # Compact STREAM odd EPR=25 -> CLOC=1; XQ (DSR1 NT1=16, NT2=28) -> LOC=1.
+    cloc = _probe_make_megakernel(
+        monkeypatch,
+        layout="compact",
+        mt_cap=512,
+        stream=True,
+        npes=16,
+        experts=400,
+        experts_per_rank=25,
+        tile_m=128,
+        tile_k=256,
+        tile_n2=256,
+        tile_k2=256,
+        b_placed1=1,
+        loc_group1=4,
+        b_placed2=1,
+        loc_group2=4,
+        grouped_layout=True,
+    )["static"]
+    assert (cloc["R1S"], cloc["R2S"], cloc["X1S"], cloc["CLOC"]) == (4, 4, 0, 1)
+
+    # Compact STREAM + shared_experts (SE=1, SH_NCTA=144): CLOC stays 1 on both
+    # grouped iod_locality and mega_iod_locality, and turns off when GD <= 0.
+    se144 = (1, 2304, 0.0, (128, 256, 128, 3, 2), False, 144, True, False)
+    cloc_se = _probe_make_megakernel(
+        monkeypatch,
+        npes=16,
+        experts=448,
+        experts_per_rank=28,
+        layout="compact",
+        stream=True,
+        mt_cap=32,
+        tile_m=128,
+        tile_k=256,
+        tile_n2=256,
+        tile_k2=256,
+        producers=64,
+        shared_experts=se144,
+        b_placed1=1,
+        loc_group1=4,
+        b_placed2=1,
+        loc_group2=4,
+        grouped_layout=True,
+    )["static"]
+    assert (cloc_se["SE"], cloc_se["SH_CTAS"], cloc_se["CLOC"]) == (1, 144, 1)
+    cloc_se_leg = _probe_make_megakernel(
+        monkeypatch,
+        npes=16,
+        experts=448,
+        experts_per_rank=28,
+        layout="compact",
+        stream=True,
+        mt_cap=32,
+        tile_m=128,
+        tile_k=256,
+        tile_n2=256,
+        tile_k2=256,
+        producers=64,
+        shared_experts=se144,
+        b_placed1=1,
+        loc_group1=2,
+        b_placed2=1,
+        loc_group2=2,
+        grouped_layout=False,
+    )["static"]
+    assert (cloc_se_leg["SE"], cloc_se_leg["CLOC"]) == (1, 1)
+    # Boundary G // 8 == KB + KT: G=256 (32), P=128 (KB=17), SH_NCTA=120 (KT=15) -> 0;
+    # SH_NCTA=112 (KT=14) -> 1.
+    for sh_ctas, want_cloc in ((120, 0), (112, 1)):
+        se_b = (1, 2304, 0.0, (128, 256, 128, 3, 2), False, sh_ctas, False, False)
+        got_b = _probe_make_megakernel(
+            monkeypatch,
+            npes=16,
+            experts=448,
+            experts_per_rank=28,
+            layout="compact",
+            stream=True,
+            mt_cap=32,
+            workers=256,
+            tile_m=128,
+            tile_k=256,
+            tile_n2=256,
+            tile_k2=256,
+            producers=128,
+            shared_experts=se_b,
+            b_placed1=1,
+            loc_group1=4,
+            b_placed2=1,
+            loc_group2=4,
+            grouped_layout=True,
+        )["static"]
+        assert got_b["CLOC"] == want_cloc
+
+    xq = _probe_make_megakernel(
+        monkeypatch,
+        layout="compact",
+        mt_cap=512,
+        stream=True,
+        model_dim=7168,
+        inter_dim=2048,
+        experts=256,
+        experts_per_rank=64,
+        topk=8,
+        row_stride=3840,
+        comb_slot_stride=14336,
+        tile_m=128,
+        tile_k=256,
+        tile_n2=256,
+        tile_k2=256,
+        b_placed1=2,
+        loc_group1=4,
+        b_placed2=2,
+        loc_group2=4,
+        grouped_layout=True,
+    )["static"]
+    assert (xq["R1"], xq["R2"], xq["LOC"]) == (4, 4, 1)
+
+    # grouped_layout=True disables PHASE and refuses ep4="iod".
+    ph = _probe_make_megakernel(
+        monkeypatch,
+        max_tok_per_rank=128,
+        cap=128,
+        tile_m=32,
+        ep4="plain",
+        ep4_predecoded=True,
+        b_placed1=1,
+        loc_group1=2,
+        b_placed2=1,
+        loc_group2=2,
+        grouped_layout=True,
+    )["static"]
+    assert ph["PHASE"] is False
+    with pytest.raises(ValueError, match="unexpected DSV4.1"):
+        _probe_make_megakernel(
+            monkeypatch,
+            max_tok_per_rank=128,
+            cap=128,
+            tile_m=32,
+            ep4="iod",
+            b_placed1=1,
+            loc_group1=4,
+            b_placed2=1,
+            loc_group2=4,
+            grouped_layout=True,
+        )
+
+
+@pytest.mark.parametrize("nt", [2, 6, 10, 14, 16, 18, 20, 28, 32])
+@pytest.mark.parametrize("tile_n,r", [(256, 4), (512, 2)])
+def test_domain_n_tile_matches_iod_locality_and_mega_iod_locality(nt, tile_n, r):
+    from aiter.ops.flydsl import iod_locality as il
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import protocol
+
+    step = tile_n // 256
+    dom = il.column_domains(nt * step, il.GROUP)
+    seen = []
+    for d in (0, 1):
+        got = [
+            protocol._domain_n_tile(d, k, r, nt, int, lambda c, a, b: a if c else b)
+            for k in range(nt // 2)
+        ]
+        seen.extend(got)
+        assert all(int(c) == d for n in got for c in dom[n * step : (n + 1) * step])
+        if nt % r == 0:
+            nrun = nt // r
+            full = nrun - (nrun % 2)
+            want = [
+                i for run in range(d, full, 2) for i in range(run * r, (run + 1) * r)
+            ]
+            if nrun % 2:
+                want.extend(
+                    range(full * r + d * (r // 2), full * r + (d + 1) * (r // 2))
+                )
+            assert got == want
+    assert sorted(seen) == list(range(nt))
+
+
+def test_s1f_ctl_and_megakernel_config_under_grouped_iod(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    monkeypatch.setenv("AITER_IOD_PLACE", "1")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+
+    assert "AITER_IOD_PLACE" in s1f_ctl.iod_placement_reason()
+    assert s1f_ctl._s1f_expected_placement(_mk_config()) == (0, 1)
+    # Shape placed by iod_locality (K=384) whose K S1F tile_k=256 cannot read.
+    bad_s1f = _config(D.MORI, C.MORI, "bf16", ("bf16",), 4, 384, 6, 256, 384)
+    assert any("AITER_IOD_PLACE" in r for r in s1f_ctl.blocking_reasons(bad_s1f))
+    # Shape left unplaced by iod_locality (K=9344 > 64*128, not div by 256) passes.
+    unplaced_s1f = _config(D.MORI, C.MORI, "bf16", ("bf16",), 4, 9344, 6, 2304, 384)
+    assert not any(
+        "AITER_IOD_PLACE" in r for r in s1f_ctl.blocking_reasons(unplaced_s1f)
+    )
+    unplaced_cfg = _mk_config(hidden=9216, inter=2304)
+
+    assert mk._is_grouped_iod() is True
+    cfg_ep4 = _mk_config(cap=128, world=4, experts=384)
+    assert mk._dsv_ep4(cfg_ep4) is True
+    assert mk._slots_tile(cfg_ep4, 128)["ep4"] == "plain"
+    for cfg in (_mk_config(cap=8192, world=4), _mk_config(cap=2048, world=8)):
+        assert all(
+            t["ep4"] == "plain" for _, _, t, _ in mk.compact_variants(cfg) if "ep4" in t
+        )
+    assert mk._slots_tile(_mk_config(cap=2048, world=8), 64)["ep4"] == "plain"
+    monkeypatch.setenv("AITER_EP16_EPLB", "1")
+    assert mk.compact_variants(_mk_config(cap=4096, world=16))[-1][2]["ep4"] == "plain"
+    monkeypatch.delenv("AITER_EP16_EPLB")
+
+    good_tile = {"tile_n": 256, "tile_k": 128, "tile_n2": 512, "tile_k2": 128}
+    bad_w1 = {"tile_n": 256, "tile_k": 64, "tile_n2": 512, "tile_k2": 128}
+    bad_w2 = {"tile_n": 256, "tile_k": 128, "tile_n2": 512, "tile_k2": 64}
+    assert mk._reads_placed(good_tile, cfg_ep4) is True
+    assert mk._reads_placed(bad_w1, cfg_ep4) is False
+    assert mk._reads_placed(bad_w2, cfg_ep4) is False
+    assert mk._reads_placed(bad_w1, unplaced_cfg) is True
+
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    assert "AITER_MOE_LOC" in s1f_ctl.iod_placement_reason()
+    assert mk._is_grouped_iod() is False
+    assert mk._slots_tile(cfg_ep4, 128)["ep4"] == "iod"
+    assert s1f_ctl._s1f_expected_placement(cfg_ep4)[0] > 0
+
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    monkeypatch.setenv("AITER_IOD_PLACE", "0")
+    assert s1f_ctl.iod_placement_reason() is None
+    assert mk._reads_placed(good_tile, cfg_ep4) is False
+    assert mk._dsv_ep4(cfg_ep4) is False
+
+    monkeypatch.setenv("AITER_IOD_PLACE", "1")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
+    assert s1f_ctl.iod_placement_reason() is None
+
+
+def test_cloc_gemm_queue_with_shared_experts_covers_every_item_once(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import protocol
+
+    assert protocol.cloc_layout(512, 64, 144) == (9, 18, 148)
+    assert protocol.cloc_layout(512, 64, 0) == (9, 0, 220)
+    assert protocol.cloc_layout(256, 128, 120) == (17, 15, 0)
+    assert protocol.cloc_layout(256, 128, 112) == (17, 14, 4)
+
+    class _I32(int):
+        def __new__(cls, v):
+            return super().__new__(cls, int(v))
+
+        def __add__(self, o):
+            return _I32(int(self) + int(o))
+
+        def __sub__(self, o):
+            return _I32(int(self) - int(o))
+
+        def __mul__(self, o):
+            return _I32(int(self) * int(o))
+
+        def __floordiv__(self, o):
+            return _I32(int(self) // int(o))
+
+        def __rshift__(self, o):
+            return _I32(int(self) >> int(o))
+
+        def __lshift__(self, o):
+            return _I32(int(self) << int(o))
+
+        def __and__(self, o):
+            return _I32(int(self) & int(o))
+
+        def __or__(self, o):
+            return _I32(int(self) | int(o))
+
+        def __lt__(self, o):
+            return _I32(int(self) < int(o))
+
+        def __le__(self, o):
+            return _I32(int(self) <= int(o))
+
+        def __gt__(self, o):
+            return _I32(int(self) > int(o))
+
+        def __ge__(self, o):
+            return _I32(int(self) >= int(o))
+
+        def __eq__(self, o):
+            return _I32(int(self) == int(o))
+
+        def __ne__(self, o):
+            return _I32(int(self) != int(o))
+
+        def select(self, a, b):
+            return _I32(a if int(self) else b)
+
+    lds = {}
+    q_heads = {}
+    seen_initial = {}
+    rot_box = [0]
+
+    def fake_atomic(_rsrc, off, val, _scope):
+        k = int(off)
+        old = q_heads.get(k, 0)
+        q_heads[k] = old + int(val)
+        return _I32(old)
+
+    def fake_store_lds(addr, val):
+        lds[int(addr)] = int(val)
+
+    def fake_load_lds(addr):
+        return _I32(lds.get(int(addr), 0))
+
+    class _StopAfterInit(Exception):
+        pass
+
+    def fake_g1(*args):
+        raise _StopAfterInit()
+
+    monkeypatch.setattr(protocol, "const_expr", bool)
+    monkeypatch.setattr(
+        protocol,
+        "fx",
+        types.SimpleNamespace(Int32=_I32, Int64=_I32, Float32=float),
+    )
+    monkeypatch.setattr(
+        protocol,
+        "comm_ops",
+        types.SimpleNamespace(store_i32_lds=fake_store_lds, load_i32_lds=fake_load_lds),
+    )
+    monkeypatch.setattr(
+        protocol,
+        "rocdl",
+        types.SimpleNamespace(
+            s_wait_dscnt=lambda _n: None,
+            s_barrier_signal=lambda _n: None,
+            s_barrier_wait=lambda _n: None,
+        ),
+    )
+    monkeypatch.setattr(protocol, "_buffer_atomic_add_ret", fake_atomic)
+    monkeypatch.setattr(protocol, "_uniform", lambda x: _I32(x))
+    monkeypatch.setattr(protocol, "launch_rotation", lambda: _I32(rot_box[0]))
+    monkeypatch.setattr(
+        protocol, "create_buffer_resource_from_addr", lambda *a, **k: None
+    )
+
+    G, P, NSH = 512, 64, 144
+    NT1, NT2, N_MT = 18, 20, 14
+    U = N_MT * (NT1 + NT2)
+    h0 = protocol.CTL_QHEAD * 4
+    h1 = protocol.CTL_QHEAD1 * 4
+
+    init_u = {}
+
+    def stop_while(_before, _after, *, result_names=(), result_values=()):
+        init_u.update({k: int(v) for k, v in zip(result_names, result_values)})
+        raise _StopAfterInit()
+
+    monkeypatch.setitem(
+        protocol.gemm_queue.__globals__, "scf_while_dispatch", stop_while
+    )
+
+    for rot in (0, 3):
+        rot_box[0] = rot
+        q_heads.clear()
+        seen_initial.clear()
+        for bid in range(G):
+            lds.clear()
+            kc = types.SimpleNamespace(
+                COMPACT=True,
+                DEFER_SC=0,
+                EARLY=0,
+                EPR=28,
+                EPR_CH=1,
+                G=G,
+                GATE_P=0,
+                GATE_R=0,
+                H=5120,
+                MT_PER_E=1,
+                N1=4608,
+                NT1=NT1,
+                NT2=NT2,
+                POLL_SL=1,
+                TM=128,
+                addr_ctl=_I32(0),
+                alive=lambda _t: _I32(1),
+                arg_a2=None,
+                arg_a2_scale=None,
+                arg_disp=None,
+                arg_disp_scale=None,
+                arg_rowmap=None,
+                arg_w1=None,
+                arg_w1_scale=None,
+                arg_w2=None,
+                arg_w2_scale=None,
+                bc=_I32(0),
+                bid=_I32(bid),
+                loc1=(),
+                loc2=(),
+                f32_swiglu_limit=0.0,
+                g1_task=fake_g1,
+                g2_task=fake_g1,
+                g1h_task=fake_g1,
+                g2h_task=fake_g1,
+                f32_situ_beta=0.0,
+                f32_situ_linear_beta=0.0,
+                gen=_I32(1),
+                i32_rows=_I32(128),
+                is_t0=True,
+                lane=_I32(0),
+                lds_end=_I32(1024),
+                lds_rows=_I32(2048),
+                meta1_holder=[None],
+                meta2_holder=[None],
+                par=_I32(0),
+                ready1_holder=[None],
+                ready2_holder=[None],
+                rsrc_ctl=None,
+                rsrc_actl=None,
+                spin_end=lambda: _I32(0),
+                spin_fail=lambda _s: None,
+                wait_gate=lambda *a: None,
+                STREAM=True,
+                npes=16,
+                SPLIT=False,
+                HALF=False,
+                SLOT_DECODE=False,
+                P=P,
+                SUB=1,
+                TILE_CAP=32,
+                is_prod=(1 <= bid <= P),
+                peer_va=lambda _r, _o: _I32(0),
+                rank=_I32(0),
+                FLAG_OFF=0,
+                addr_tsrc=_I32(0),
+                SF=0,
+                XQ=0,
+                CLOC=1,
+                SE=1,
+                SH_CTAS=NSH,
+                SLOC=0,
+                G2E=0,
+                X1S=0,
+                R1S=4,
+                R2S=4,
+                GM1=8,
+                GM2=8,
+                PHASE=False,
+                COPY_OK=False,
+            )
+            init_u.clear()
+            try:
+                protocol.gemm_queue(kc, _I32(N_MT))
+                raise AssertionError("expected scf_while_dispatch stop")
+            except _StopAfterInit:
+                seen_initial[bid] = (dict(lds), init_u["u"])
+
+        # Every dynamic CTA (bid < 72 or bid >= 368) claimed from domain heads
+        # (starting at GD=148), never hitting SHQ (which would write SQ-NSH).
+        dyn_bids = [b for b in range(G) if b < 72 or b >= G - NSH]
+        stat_bids = [b for b in range(G) if 72 <= b < G - NSH]
+        assert len(dyn_bids) == 72 + NSH and len(stat_bids) == 296
+        assert set(q_heads) == {h0, h1}
+        assert q_heads[h0] + q_heads[h1] == len(dyn_bids)
+        ll0 = N_MT * (NT1 // 2 + NT2 // 2)
+        assert ll0 == 266
+        all_items = [seen_initial[b][1] for b in range(G)]
+        # All 512 CTAs get 512 distinct in-range items (296 static + 216 dynamic).
+        assert len(set(all_items)) == G
+        assert all(0 <= i < U for i in all_items)
+        # Static CTAs bijectively cover [0, 148) on domain 0 and [266, 414) on domain 1.
+        stat_items = {seen_initial[b][1] for b in stat_bids}
+        assert stat_items == set(range(148)) | set(range(ll0, ll0 + 148))
+        assert all(not seen_initial[b][0] for b in stat_bids)
+        # Dynamic CTAs (producers + shared CTAs) claim strictly at w >= GD=148.
+        dyn_items = [seen_initial[b][1] for b in dyn_bids]
+        assert all(
+            list(seen_initial[b][0].values()) == [seen_initial[b][1]] for b in dyn_bids
+        )
+        for item in dyn_items:
+            w = item if item < ll0 else item - ll0
+            assert 148 <= w < ll0

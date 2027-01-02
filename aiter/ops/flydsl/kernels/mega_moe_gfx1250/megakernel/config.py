@@ -132,10 +132,21 @@ def _dsv_stream_compatible(config) -> bool:
     )
 
 
+def _is_grouped_iod() -> bool:
+    """Whether grouped iod_locality is active without AITER_MOE_LOC."""
+    from aiter.ops.flydsl import iod_locality, mega_iod_locality
+
+    return bool(iod_locality.mode()) and not mega_iod_locality.mode()
+
+
 def _dsv_ep4(config) -> bool:
     """DSV4.1 Flash at EP4. Plain weights take it from EP4_PREFILL_TOKENS on."""
-    loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
-    if loc == "0" and config.geometry.max_tokens_per_rank < EP4_PREFILL_TOKENS:
+    from ..s1f_ctl import iod_placement_reason
+
+    if (
+        iod_placement_reason() is None
+        and config.geometry.max_tokens_per_rank < EP4_PREFILL_TOKENS
+    ):
         return False
     return _dsv_recipe(config, 4)
 
@@ -470,14 +481,15 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             stream_until = 256
     if max_tokens_per_rank <= stream_until:
         tile["weight_th"] = (1, 1)
+    ep4_layout = "iod" if (placed and not _is_grouped_iod()) else "plain"
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
-        tile["ep4"] = "iod"
+        tile["ep4"] = ep4_layout
         if max_tokens_per_rank > 64:
             # Let long runs share one W1 slice over two M16 groups.
             tile["tile_m"] = 32
     elif _dsv_stream(config):
         if config.world_size == 8:
-            tile["ep4"] = "iod" if placed else "plain"
+            tile["ep4"] = ep4_layout
             if max_tokens_per_rank > stream_until:
                 # Hot experts span multiple M64 tiles. Reuse the weights
                 # through L2 and split W2 into 20 columns on both layouts.
@@ -543,14 +555,27 @@ def _placed_layouts(config) -> tuple:
 
 
 def _reads_placed(tile, config) -> bool:
-    """Whether a tile's GEMMs read the IOD-placed W1 and W2."""
-    from aiter.ops.flydsl import mega_iod_locality
+    """Whether a tile's GEMMs read the active IOD placement for this shape."""
+    from aiter.ops.flydsl import iod_locality, mega_iod_locality
 
-    l1, l2 = _placed_layouts(config)
-    return bool(
-        mega_iod_locality.placed_ratio(l1, tile["tile_n"], tile["tile_k"])
-        and mega_iod_locality.placed_ratio(l2, tile["tile_n2"], tile["tile_k2"])
-    )
+    if mega_iod_locality.mode():
+        l1, l2 = _placed_layouts(config)
+        return bool(
+            mega_iod_locality.placed_ratio(l1, tile["tile_n"], tile["tile_k"])
+            and mega_iod_locality.placed_ratio(l2, tile["tile_n2"], tile["tile_k2"])
+        )
+    if iod_locality.mode():
+        H, I = config.hidden_dim, config.geometry.inter_dim
+        tn1, tk1 = tile["tile_n"], tile["tile_k"]
+        tn2, tk2 = tile["tile_n2"], tile["tile_k2"]
+        w1_ok = not iod_locality.supported(2 * I, H) or (
+            iod_locality.readable(tn1, tk1) and (2 * I) % tn1 == 0 and H % tk1 == 0
+        )
+        w2_ok = not iod_locality.supported(H, I) or (
+            iod_locality.readable(tn2, tk2) and H % tn2 == 0 and I % tk2 == 0
+        )
+        return bool(w1_ok and w2_ok)
+    return False
 
 
 def _compact_tiles(config):
@@ -868,8 +893,9 @@ def compact_variants(config) -> list:
                 config.world_size,
             )
         )
+    ep4_layout = "iod" if (placed and not _is_grouped_iod()) else "plain"
     if ep4 or ep8:
-        layout = "iod" if placed else "plain"
+        layout = ep4_layout
         for _, _, tile, ctas in out:
             if stream_reason(config, tile, ctas) is None:
                 tile["ep4"] = layout
@@ -906,7 +932,7 @@ def compact_variants(config) -> list:
             if lo < cut:
                 out[-1] = (lo, cut, tile, ctas)
                 out.append((cut, hi, dict(tile), ctas))
-            out[-1][2]["ep4"] = "iod" if placed else "plain"
+            out[-1][2]["ep4"] = ep4_layout
     return _split_g2_early(config, out)
 
 

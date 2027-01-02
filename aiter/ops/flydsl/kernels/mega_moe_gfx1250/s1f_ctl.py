@@ -310,16 +310,18 @@ def _wire_row(config) -> int:
 
 def iod_placement_reason() -> str | None:
     """All ranks choose the same tiles, even if a local placement probe failed."""
-    from aiter.ops.flydsl import mega_iod_locality
+    from aiter.ops.flydsl import iod_locality, mega_iod_locality
 
     if mega_iod_locality.mode():
         return "AITER_MOE_LOC requires tiles compatible with the MegaMoE IOD layout"
+    if iod_locality.mode():
+        return "AITER_IOD_PLACE requires tiles compatible with the iod_locality layout"
     return None
 
 
 def _s1f_expected_placement(config) -> tuple:
     """The (b_placed, loc_group) ``_w1_placement`` finds for a W1 this run
-    placed, for a preload that has no weights yet; (0, 1) without placement."""
+    placed via ``mega_iod_locality``, for preload; (0, 1) without it."""
     from aiter.ops.flydsl import mega_iod_locality
 
     if not mega_iod_locality.mode():
@@ -340,8 +342,16 @@ def blocking_reasons(config) -> list:
     """
     reasons = []
     iod = iod_placement_reason()
-    if iod and not _s1f_expected_placement(config)[0]:
-        reasons.append(iod)
+    if iod:
+        from aiter.ops.flydsl import iod_locality, mega_iod_locality
+
+        if mega_iod_locality.mode():
+            ok = bool(_s1f_expected_placement(config)[0])
+        else:
+            n, k = 2 * config.geometry.inter_dim, config.hidden_dim
+            ok = not iod_locality.supported(n, k) or k % _S1F_TILE_K == 0
+        if not ok:
+            reasons.append(iod)
     if config.dispatch_wire != "fp4":
         reasons.append(f"needs the fp4 dispatch wire, got {config.dispatch_wire}")
     if config.world_size > 16:

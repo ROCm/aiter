@@ -29,11 +29,22 @@ from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
 )
 
 
-def _placed_kw(b_placed, loc_group):
+def _placed_kw(b_placed, loc_group, grouped_layout=False):
     """The builder's placed-B keywords for one GEMM (none when unplaced)."""
     if not b_placed:
         return {}
-    return {"b_placed": b_placed, "loc_group": loc_group}
+    return {
+        "b_placed": b_placed,
+        "loc_group": loc_group,
+        "grouped_layout": bool(grouped_layout),
+    }
+
+
+def _grouped_run(b_placed, loc_group, tile_n):
+    """n-tiles per IOD domain run under grouped_layout (256-column units)."""
+    if not b_placed or int(tile_n) not in (256, 512):
+        return 0
+    return int(loc_group) // (int(tile_n) // 256)
 
 
 from ..config import _WAVE_SIZE as WAVE
@@ -110,6 +121,7 @@ def make_megakernel(
     seg_cols=4,
     ep4=None,
     ep4_predecoded=False,
+    grouped_layout=False,
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
@@ -288,11 +300,17 @@ def make_megakernel(
         # IOD-placed W1 and W2: n-tiles come in runs of R alternating IOD
         # domains (an odd last run split in halves). Under XQ, each CTA then
         # takes the n-tiles of its own domain (protocol.gemm_queue).
-        R1, R2 = loc_group1 * b_placed1, loc_group2 * b_placed2
+        if grouped_layout:
+            R1 = _grouped_run(b_placed1, loc_group1, tile_n)
+            R2 = _grouped_run(b_placed2, loc_group2, tile_n2)
+        else:
+            R1, R2 = loc_group1 * b_placed1, loc_group2 * b_placed2
         LOC = int(
             XQ
             and b_placed1
             and b_placed2
+            and R1 > 0
+            and R2 > 0
             and R1 % 2 == 0
             and R2 % 2 == 0
             and NT1 % R1 == 0
@@ -394,22 +412,39 @@ def make_megakernel(
     # slots on IOD-placed W1 / W2 claims its items by IOD domain
     # (protocol.gemm_queue, SLOC): a domain's CTAs take the n-tiles in its
     # runs of R alternating domains, then steal the other domain's.
-    R1S, R2S = loc_group1 * b_placed1, loc_group2 * b_placed2
-    # An odd count of W1 layout n-tiles: an expert's last one (X1 n-tiles)
-    # is on domain e % 2; the queue hands it to domain m % 2 for m-tile m.
-    X1S = b_placed1 if b_placed1 and (NT1 // b_placed1) % 2 else 0
-    SLOC = int(
-        not COMPACT
-        and b_placed1
-        and b_placed2
-        and R1S % 2 == 0
-        and R2S % 2 == 0
-        and NT1 > X1S
-        and (NT1 - X1S) % R1S == 0
-        and NT2 % R2S == 0
-        and (not X1S or EPR % 2 == 0)
-        and G % 8 == 0
-    )
+    GL = bool(grouped_layout)
+    if GL:
+        # Grouped iod_locality: 256x128 units, loc_group columns per run;
+        # b_placed is the reader backend code (1=Compact, 2=LOC1), not tile ratio.
+        R1S = _grouped_run(b_placed1, loc_group1, tile_n)
+        R2S = _grouped_run(b_placed2, loc_group2, tile_n2)
+        X1S = 0
+        _loc_shape_ok = (
+            R1S > 0
+            and R2S > 0
+            and R1S % 2 == 0
+            and R2S % 2 == 0
+            and NT1 % 2 == 0
+            and NT2 % 2 == 0
+        )
+        _cloc_epr_ok = True
+    else:
+        R1S, R2S = loc_group1 * b_placed1, loc_group2 * b_placed2
+        # An odd count of W1 layout n-tiles: an expert's last one (X1 n-tiles)
+        # is on domain e % 2; the queue hands it to domain m % 2 for m-tile m.
+        X1S = b_placed1 if b_placed1 and (NT1 // b_placed1) % 2 else 0
+        _loc_shape_ok = (
+            R1S > 0
+            and R2S > 0
+            and R1S % 2 == 0
+            and R2S % 2 == 0
+            and NT1 > X1S
+            and (NT1 - X1S) % R1S == 0
+            and NT2 % R2S == 0
+            and (not X1S or EPR % 2 == 0)
+        )
+        _cloc_epr_ok = not X1S or (EPR % 2 == 0 and st_kw["GM1"] % 2 == 0)
+    SLOC = int(not COMPACT and _loc_shape_ok and G % 8 == 0)
     # Early GEMM2 CTAs (see the docstring). Only the XQ queue has a GEMM2
     # head of its own; elsewhere it is off and stays out of the kernel name.
     G2E = int(g2_early)
@@ -422,23 +457,17 @@ def make_megakernel(
         G2E = 0
     # compact STREAM (not XQ) on IOD-placed W1 / W2 claims by IOD domain as
     # SLOC does, GEMM1 in its groups of GM1 m-tiles (protocol.gemm_queue,
-    # CLOC). Its CTAs past the producers' 8-CTA blocks take static items.
+    # CLOC). CTAs between the producers' 8-CTA blocks and the shared set take
+    # static items; producers and shared CTAs claim dynamically.
     CLOC = int(
         STREAM
         and not st_kw["XQ"]
-        and b_placed1
-        and b_placed2
         and not (ep4 and npes == 8 and int(max_tok_per_rank) >= 4096)
-        and not SE
         and not G2E
-        and R1S % 2 == 0
-        and R2S % 2 == 0
-        and NT1 > X1S
-        and (NT1 - X1S) % R1S == 0
-        and NT2 % R2S == 0
-        and (not X1S or (EPR % 2 == 0 and st_kw["GM1"] % 2 == 0))
+        and _loc_shape_ok
+        and _cloc_epr_ok
         and G % 8 == 0
-        and G // 8 > (st_kw["P"] + 8) // 8
+        and protocol.cloc_layout(G, st_kw["P"], SH_NCTA if SE else 0)[2] > 0
     )
     # Config selects this protocol collectively. A shared FFN keeps its
     # existing queue and close barrier; a placement miss on one rank is
@@ -451,6 +480,7 @@ def make_megakernel(
     IS_EP16 = EP4 and npes == 16
     if ep4 and (
         ep4 not in ("iod", "plain")
+        or (ep4 == "iod" and GL)
         or (npes, H, I, E, EPR, K, EPR_PAD)
         not in (
             (4, 5120, 2304, 384, 96, 6, 128),
@@ -507,6 +537,7 @@ def make_megakernel(
         raise ValueError("EP4 reservations exceed the unused slots send gates")
     PHASE = bool(
         EP4
+        and not GL
         and ep4_predecoded
         and b_placed1
         and b_placed2
@@ -620,6 +651,8 @@ def make_megakernel(
             ("xq", st_kw["XQ"] * st_kw["GMX"] if STREAM else 32, 32),
             ("xm", st_kw["XM"] if STREAM else 0, 0),
             ("bp", b_placed1 * 10 + b_placed2, 0),
+            ("gl", int(GL), 0),
+            ("lg", loc_group1 * 10 + loc_group2 if (b_placed1 or b_placed2) else 0, 0),
             ("lc", st_kw["LOC"] if STREAM else 0, 0),
             ("ds", DEFER_SC, 1),
             ("ep4", int(max_tok_per_rank) if EP4 else 0, 0),
@@ -822,7 +855,7 @@ def make_megakernel(
                 a_ready=ready1_holder if (COMPACT or EARLY) else None,
                 a_cache_modifier=0,
                 c_cache_modifier=SCOPE_DEV,
-                **_placed_kw(b_placed1, loc_group1),
+                **_placed_kw(b_placed1, loc_group1, GL),
                 ep4_phase=2 if PHASE and SPLIT else int(PHASE),
                 out_preshuffled=int(HALF),
                 **dict(common, tdm_b_th=TH1, mma_m_groups=mv1),
@@ -856,7 +889,7 @@ def make_megakernel(
                 defer_ep_wait=DEFER_SC,
                 ep4_handoff=HANDOFF,
                 ep4_phase=2 if PHASE and SPLIT else int(PHASE),
-                **_placed_kw(b_placed2, loc_group2),
+                **_placed_kw(b_placed2, loc_group2, GL),
                 **dict(
                     common,
                     lds_soa_load_interleave=int(lds_interleave2),
