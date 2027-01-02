@@ -6,7 +6,8 @@ Time the fused DiT block transition against two Triton calls where available.
 Use --rms-norm -G 9 -M 4144 -N 5376 for MiniMax-H3. --round-intermediate rounds the
 gated product before the residual add in both providers.
 Use --layer-scale --rms-norm -M 7710 -N 2048 for the H3 VAE. Compare with
-compiled PyTorch on an fp32 residual and an fp16 branch.
+compiled PyTorch on an fp32 residual and an fp16 branch. Add --out-dtype fp16
+to give the next projection an fp16 input while keeping the residual in fp32.
 """
 
 import functools
@@ -114,9 +115,15 @@ def _two_kernels_fn(residual, x, gate, shift, scale, indices, *, weight=None, ro
 _FNS = {"fused": _fused_fn, "two_kernels": _two_kernels_fn}
 
 
-def _layer_scale_fn(residual, x, gate, weight, *, rms_norm):
+def _layer_scale_fn(residual, x, gate, weight, *, rms_norm, out_dtype):
     return fused_indexed_gated_residual_layernorm_adaln(
-        residual, x, gate, weight=weight, rms_norm=rms_norm, eps=1e-5
+        residual,
+        x,
+        gate,
+        weight=weight,
+        rms_norm=rms_norm,
+        eps=1e-5,
+        out_dtype=out_dtype,
     )
 
 
@@ -130,14 +137,16 @@ def bench_fn_impl(bencher, M, N, provider, metric, args):
             if provider == "fused"
             else torch.compile(layer_scale_reference, fullgraph=True)
         )
-        call = functools.partial(fn, rms_norm=args.rms_norm)
+        out_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(args.out_dtype)
+        call = functools.partial(fn, rms_norm=args.rms_norm, out_dtype=out_dtype)
         # Count the branch, the residual and the two outputs.
         mem = (
             M
             * N
             * (
                 rot_bufs[0]["x"].element_size()
-                + 3 * rot_bufs[0]["residual"].element_size()
+                + 2 * rot_bufs[0]["residual"].element_size()
+                + (out_dtype or rot_bufs[0]["residual"].dtype).itemsize
             )
         )
     else:
@@ -189,6 +198,7 @@ def run_benchmark(args):
         plot_name=get_caller_name_no_ext()
         + ("_rms" if args.rms_norm else "")
         + ("_rounded" if args.round_intermediate else "")
+        + (f"_{args.out_dtype}" if args.out_dtype else "")
         + (
             "_layer_scale"
             if args.layer_scale
@@ -215,6 +225,11 @@ def parse_args():
         "--layer-scale",
         action="store_true",
         help="Use a channel gate, fp16 branch and fp32 residual",
+    )
+    parser.add_argument(
+        "--out-dtype",
+        choices=["fp16", "bf16"],
+        help="Normalized output dtype for --layer-scale (default: fp32)",
     )
     parser.add_argument("--rms-norm", action="store_true", help="Use weighted RMSNorm")
     parser.add_argument(
@@ -272,6 +287,8 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.out_dtype and not args.layer_scale:
+        raise SystemExit("--out-dtype requires --layer-scale")
     if args.layer_scale and (args.G != 1 or args.scattered or args.round_intermediate):
         raise SystemExit("--layer-scale uses one vector and the default rounding mode")
     if args.provider != "all" and args.provider not in _providers(

@@ -27,6 +27,7 @@ def fused_indexed_gated_residual_layernorm_adaln(
     h_out: torch.Tensor | None = None,
     round_intermediate: bool = False,
     rms_norm: bool = False,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gated residual add, normalization and table-indexed adaLN in one kernel.
 
@@ -59,20 +60,22 @@ def fused_indexed_gated_residual_layernorm_adaln(
     - weight: optional [N] gain for either norm
     - bias: optional [N] offset for LayerNorm only
     - rms_norm: use RMSNorm without mean subtraction instead of LayerNorm
-    - out: optional [M, N] destination of the modulated output
+    - out: optional [M, N] destination with the requested output dtype
+    - out_dtype: defaults to the residual dtype. With an fp32 residual, use
+      fp16 or bf16 to narrow only the normalized output at the final store.
     - h_out: optional [M, N] destination of the new residual stream; may be
       ``residual`` (in-place update)
     - round_intermediate: round the gated product to the residual dtype before
       the add and disable fused multiply-add.
 
-    h is rounded to the output dtype, as the unfused residual stream is, and the
+    h is rounded to the residual dtype, as the unfused residual stream is, and the
     normalization statistics are of the rounded values, in fp32.
 
     All operands are on one GPU and need unit stride along N; rows may be
     strided. The output buffers must have disjoint memory ranges.
 
     Returns:
-    - (out, h): both [M, N], same dtype as residual
+    - (out, h): both [M, N]. Only out uses out_dtype. h keeps the residual dtype.
     """
     _LOGGER.info(
         "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN: residual=%s table=%s idx=%s",
@@ -127,8 +130,15 @@ def fused_indexed_gated_residual_layernorm_adaln(
         # The kernel indexes these with the column offset alone.
         assert p is None or p.is_contiguous(), f"{name} must be contiguous"
     check_outputs = out is not None and h_out is not None
+    if out_dtype is None:
+        out_dtype = residual.dtype
+    assert out_dtype == residual.dtype or (
+        residual.dtype == torch.float32 and out_dtype in (torch.float16, torch.bfloat16)
+    ), f"unsupported output dtype {out_dtype} for {residual.dtype} residual"
     if out is None:
-        out = torch.empty_like(residual)
+        out = torch.empty_like(residual, dtype=out_dtype)
+    else:
+        assert out.dtype == out_dtype, f"out must be {out_dtype}"
     if h_out is None:
         h_out = torch.empty_like(residual)
     if residual.dtype == torch.float32:
@@ -136,7 +146,7 @@ def fused_indexed_gated_residual_layernorm_adaln(
     else:
         assert x.dtype == residual.dtype, f"x must be {residual.dtype}"
     outputs = [("out", out), ("h_out", h_out)]
-    for name, t in outputs + tables:
+    for name, t in [("h_out", h_out)] + tables:
         assert t.dtype == residual.dtype, f"{name} must be {residual.dtype}"
     operands = [("x", x)] + outputs + tables
     for name, t in outputs:
@@ -153,11 +163,10 @@ def fused_indexed_gated_residual_layernorm_adaln(
 
     if check_outputs:
         # Include the padding between rows in each destination's address range.
-        elem = residual.element_size()
         out_start = out.data_ptr()
         h_start = h_out.data_ptr()
-        out_end = out_start + ((M - 1) * out.stride(0) + N) * elem
-        h_end = h_start + ((M - 1) * h_out.stride(0) + N) * elem
+        out_end = out_start + ((M - 1) * out.stride(0) + N) * out.element_size()
+        h_end = h_start + ((M - 1) * h_out.stride(0) + N) * h_out.element_size()
         assert (
             out_end <= h_start or h_end <= out_start
         ), "out and h_out must not overlap"
