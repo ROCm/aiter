@@ -500,6 +500,7 @@ def moe_gemm_a4w4(
         )
         # launch gluon kernel
         _moe_gemm_a4w4_decode[(grid,)](
+            expt_block_pid_map,
             y_ptr,
             stride_y_m,
             stride_y_n,
@@ -527,7 +528,6 @@ def moe_gemm_a4w4(
             expt_hist,
             expt_token_offs_raw,
             expt_hist_sum,
-            expt_block_pid_map,
             grid_m,
             grid_n,
             apply_swiglu_matmul,
