@@ -630,8 +630,7 @@ def _device_info(index: int | None = None) -> tuple:
     """arch, CU count and name of the device ``index`` (default: the current
     one); the tuned combine table is keyed on the name. Also the partition
     count, when the tuned lookups use the rows of the full chip too. The
-    replay must use the same rows. The count is not cached with the rest,
-    because a dry run in this process has its own count."""
+    replay must use the same rows."""
     try:
         import torch
 

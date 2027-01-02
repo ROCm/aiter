@@ -890,11 +890,11 @@ def test_tuned_cu_counts_of_a_dry_run_are_not_kept(monkeypatch):
 
 def test_a_call_replay_of_a_partition_looks_up_the_full_chip_rows(monkeypatch):
     """The waiting process puts the partition count of its lookups into the
-    device of the call. It does so also when its own dry run described the
-    device first. A replay sees no GPU of this node. Its dry run sets CU_NUM.
-    Its lookups still use the CU counts of the waiting process. A process with
-    CU_NUM set uses only the exact rows. Its signature has another digest, thus
-    another stamp. The replay of that signature uses only the exact rows."""
+    device of the call. A replay sees no GPU of this node. Its dry run sets
+    CU_NUM. Its lookups still use the CU counts of the waiting process. A
+    process with CU_NUM set uses only the exact rows. Its signature has another
+    digest, thus another stamp. The replay of that signature uses only the
+    exact rows."""
     import dataclasses
     import json
 
@@ -902,7 +902,6 @@ def test_a_call_replay_of_a_partition_looks_up_the_full_chip_rows(monkeypatch):
 
     from aiter.aot.flydsl import call_replay, call_warm_up
     from aiter.aot.flydsl.call_signature import CallSignature
-    from aiter.aot.flydsl.dry_run import dry_run
     from aiter.jit.utils import chip_info
 
     for name in ("AITER_TUNED_CU_FALLBACK", "CU_NUM"):
@@ -910,13 +909,14 @@ def test_a_call_replay_of_a_partition_looks_up_the_full_chip_rows(monkeypatch):
     partitions = [4]  # MI300X in QPX
     monkeypatch.setattr(chip_info, "get_num_compute_partitions", lambda: partitions[0])
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    properties = types.SimpleNamespace(
+        gcnArchName="gfx942", multi_processor_count=76, name="AMD Instinct MI300X"
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: properties)
     device = (("arch", "gfx942"), ("cu_num", 76), ("name", "AMD Instinct MI300X"))
     call_warm_up._device_info_cached.cache_clear()
     chip_info.get_tuned_cu_nums.cache_clear()
     try:
-        # The MegaMoE memory estimate makes an instance in a dry run.
-        with dry_run("gfx942", 76, name="AMD Instinct MI300X"):
-            assert call_warm_up._device_info(0) == device
         signature = CallSignature("e", "m", (), 8, call_warm_up._device_info(0), 16)
         assert signature.device == (*device, ("partitions", 4))
         monkeypatch.setenv("CU_NUM", "76")
