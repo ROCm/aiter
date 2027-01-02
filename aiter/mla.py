@@ -2428,6 +2428,16 @@ def mla_v40_decode_fwd(
     )
 
     if use_hk:
+        # The reduce sizes its split tables by this: the most splits the decode gives a tile.
+        num_kv_splits = aiter.get_mla_decode_fwd_max_splits(
+            nhead,
+            max_seqlen_q,
+            q.dtype,
+            kv_buffer.dtype,
+            aiter.MlaVersion.V40,
+            q_rope.dtype,
+            kv_buffer_rope.dtype,
+        )
         aiter.hk_mla_v40_decode_fwd(
             q,
             q_rope,
@@ -2463,7 +2473,7 @@ def mla_v40_decode_fwd(
         reduce_final_map,
         reduce_partial_map,
         max_seqlen_q,
-        0,
+        num_kv_splits,
         o,
         final_lse,
     )
