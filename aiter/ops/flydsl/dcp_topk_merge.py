@@ -7,7 +7,7 @@ import functools
 
 import torch
 
-from .kernels.dcp_topk_merge import build_dcp_topk_merge_module
+from .kernels.dcp_topk_merge import _MAX_K_LOC, build_dcp_topk_merge_module
 from .kernels.tensor_shim import _run_compiled, wave_size_of
 
 
@@ -45,6 +45,10 @@ def _validate(
     if world_size <= 0 or n_cand % world_size:
         raise ValueError("gathered_scores.shape[1] must be divisible by world_size")
     k_loc = n_cand // world_size
+    # The select kernel packs whole-plane (above, equal) counts into one i32,
+    # with `above` in bits 16..30.
+    if k_loc >= _MAX_K_LOC:
+        raise ValueError(f"n_cand // world_size must be below {_MAX_K_LOC}")
     if not 0 <= dcp_rank < world_size:
         raise ValueError("dcp_rank out of range")
     if li_shape != (rows, k_loc) or li_dtype != torch.int32:
