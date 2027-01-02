@@ -30,12 +30,16 @@ def _load_vec(buf, offset, width: fx.Constexpr[int], dtype: fx.Constexpr):
 
 
 @flyc.jit
-def _store_vec(buf, offset, value, dtype: fx.Constexpr):
+def _store_vec(
+    buf, offset, value, dtype: fx.Constexpr, cache_modifier: fx.Constexpr[int] = 0
+):
     reg = fx.make_rmem_tensor(value.numel, dtype)
     reg.store(value)
     view = fx.make_view(fx.get_iter(buf) + offset, fx.make_layout(value.numel, 1))
     fx.copy_atom_call(
-        fx.make_copy_atom(fx.rocdl.BufferCopy(value.numel * dtype.width), dtype),
+        fx.make_copy_atom(
+            fx.rocdl.BufferCopy(value.numel * dtype.width, cache_modifier), dtype
+        ),
         reg,
         view,
     )
@@ -64,6 +68,7 @@ def create_gdn_decode_verify_kernel(
     KSPLIT: int = 16,
     BLOCK: int = 256,
     VITER: int = 1,
+    nontemporal_cache: bool = False,
 ):
     HV, Hg, V, TSTATIC = num_v_heads, num_k_heads, head_v_dim, tokens_per_seq
 
@@ -71,6 +76,15 @@ def create_gdn_decode_verify_kernel(
     VTILE = VLANES * VITER
     KLOCAL = KDIM // KSPLIT
     NHALF = KLOCAL // HALF
+    # Lane kpart owns the HALF-wide K chunks kpart*HALF + j*KSTRIDE, so the
+    # KSPLIT lanes of a row read one contiguous span per j instead of each
+    # lane reading its own block of KLOCAL. At KSPLIT 16 (one chunk per lane)
+    # the layout is unchanged.
+    KSTRIDE = KSPLIT * HALF
+    # The snapshots are not read back by this kernel; streaming them past the
+    # cache frees it for the state and inputs once the batch outgrows it.
+    # BufferCopy cache modifier 2 is the non-temporal (streaming) store.
+    CACHE_CM = 2 if nontemporal_cache else 0
     if KLOCAL % HALF or VLANES * KSPLIT != BLOCK or V % VTILE or VITER < 1:
         raise ValueError(
             f"bad geometry: KSPLIT={KSPLIT} BLOCK={BLOCK} VITER={VITER} V={V} -> "
@@ -122,7 +136,7 @@ def create_gdn_decode_verify_kernel(
 
         kpart = tid % KSPLIT
         vcol = vb + tid // KSPLIT
-        kbase = kpart * KLOCAL
+        kbase = kpart * HALF
         ih = hv // group
 
         bos = fx.Int64(cu[seq])
@@ -165,11 +179,11 @@ def create_gdn_decode_verify_kernel(
             voff = tok * v_token_stride + hv * V + vcol
             return (
                 [
-                    _load_vec(kb, koff + j * HALF, HALF, fx.BFloat16)
+                    _load_vec(kb, koff + j * KSTRIDE, HALF, fx.BFloat16)
                     for j in range(NHALF)
                 ],
                 [
-                    _load_vec(qb, qoff + j * HALF, HALF, fx.BFloat16)
+                    _load_vec(qb, qoff + j * KSTRIDE, HALF, fx.BFloat16)
                     for j in range(NHALF)
                 ],
                 _load_vec(ab, tok * a_token_stride + hv, 1, A_DT),
@@ -190,7 +204,7 @@ def create_gdn_decode_verify_kernel(
         h = [fx.Vector.filled(HALF, 0.0, fx.Float32) for _ in range(VITER * NHALF)]
         if slot >= 0:
             h = [
-                _load_vec(ss, sbase + i * VSTEP + j * HALF, HALF, fx.BFloat16).to(
+                _load_vec(ss, sbase + i * VSTEP + j * KSTRIDE, HALF, fx.BFloat16).to(
                     fx.Float32
                 )
                 for i in range(VITER)
@@ -272,9 +286,10 @@ def create_gdn_decode_verify_kernel(
                         for j in range_constexpr(NHALF):
                             _store_vec(
                                 cb,
-                                t * (HV * V * KDIM) + sbase + i * VSTEP + j * HALF,
+                                t * (HV * V * KDIM) + sbase + i * VSTEP + j * KSTRIDE,
                                 h[i * NHALF + j].to(fx.BFloat16),
                                 fx.BFloat16,
+                                CACHE_CM,
                             )
 
         # Keep compile-time and runtime branches separate for FlyDSL.
@@ -284,7 +299,7 @@ def create_gdn_decode_verify_kernel(
                     for j in range_constexpr(NHALF):
                         _store_vec(
                             ss,
-                            sbase + i * VSTEP + j * HALF,
+                            sbase + i * VSTEP + j * KSTRIDE,
                             h[i * NHALF + j].to(fx.BFloat16),
                             fx.BFloat16,
                         )
