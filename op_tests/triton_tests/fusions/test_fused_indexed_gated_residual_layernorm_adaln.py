@@ -136,6 +136,34 @@ def test_matches_unfused(M, N, G, runs, dtype):
     )
 
 
+@pytest.mark.parametrize(
+    "M,N",
+    [
+        (252, 1024),  # below the small-M bucket
+        (253, 513),  # first width after the narrowest bucket
+        (256, 1024),
+        (256, 1025),
+        (257, 2048),  # width-only fallback
+        (256, 3071),
+        (256, 3072),
+        (256, 3073),
+        (256, 4095),
+        (256, 4096),
+        (4096, 2047),  # narrower row
+        (4095, 2048),  # short sequence
+        (4096, 2048),  # first row count in the tuned bucket
+        (16384, 2048),  # last row count in the tuned bucket
+        (16385, 2048),  # width-only fallback
+        (4096, 2049),  # next width bucket
+    ],
+)
+@_requires_config
+def test_row_count_boundaries(M, N):
+    args = make(M, N, 9, torch.bfloat16, "cuda")
+    got = fused_indexed_gated_residual_layernorm_adaln(*args, round_intermediate=True)
+    check(got, reference(*args, round_intermediate=True))
+
+
 @pytest.mark.parametrize("has_weight", [False, True])
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("N", [1536, 5120, 12000])
@@ -366,17 +394,22 @@ def layer_scale_reference(residual, x, gate, weight, *, rms_norm):
 
 
 @pytest.mark.parametrize(
-    "N,dtype,rms_norm",
+    "M,N,dtype,rms_norm",
     [
-        (2048, torch.float16, True),
-        (383, torch.bfloat16, False),
-        (12000, torch.float16, True),
+        (17, 2048, torch.float16, True),
+        (4096, 2048, torch.float16, True),
+        (4096, 2048, torch.bfloat16, True),
+        (4096, 2048, torch.float32, True),
+        (4096, 2048, torch.float16, False),
+        (8193, 2048, torch.float16, True),  # Odd tail on gfx1151, long rows on gfx1201.
+        (17, 383, torch.bfloat16, False),
+        (17, 12000, torch.float16, True),
     ],
 )
 @_requires_config
-def test_layer_scale(N, dtype, rms_norm):
+def test_layer_scale(M, N, dtype, rms_norm):
     """H3 VAE, partial tiles with LayerNorm, and a row that spans several tiles."""
-    residual, x, gate, weight = make_layer_scale(17, N, dtype, "cuda")
+    residual, x, gate, weight = make_layer_scale(M, N, dtype, "cuda")
     want = layer_scale_reference(residual, x, gate, weight, rms_norm=rms_norm)
     got = fused_indexed_gated_residual_layernorm_adaln(
         residual, x, gate, weight=weight, eps=1e-5, rms_norm=rms_norm, h_out=residual

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+from bisect import bisect_right
+from itertools import product
+
 import triton
 import triton.language as tl
 
@@ -9,8 +12,10 @@ from aiter.ops.triton._triton_kernels.fusions.indexed_table import (
     _gather_indexed_rows,
     _load_block_indices,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.config_utils import (
+    get_config_cu_num,
     load_config_json,
     resolve_config_dir,
     select_leq_config,
@@ -34,14 +39,75 @@ _fused_indexed_gated_residual_layernorm_adaln_repr = make_kernel_repr(
 )
 
 
-def _get_config(N: int) -> dict:
-    """Launch config for rows of N elements: the first ``N_LEQ_<n>`` bucket that
-    holds N, else ``any``."""
+def _interval_starts(table: dict, axis: str) -> list[int]:
+    """A GEQ bound starts an interval. A LEQ bound ends one."""
+    starts = {0}
+    for key in table:
+        for part in key.split("."):
+            if part.startswith(f"{axis}_LEQ_"):
+                starts.add(int(part.rsplit("_", 1)[1]) + 1)
+            elif part.startswith(f"{axis}_GEQ_"):
+                starts.add(int(part.rsplit("_", 1)[1]))
+    return sorted(starts)
+
+
+_LUTS = {}
+_AXES = ("N", "M", "RESBITS", "LAYERSCALE", "RMS", "ROUND")
+
+
+def _build_lut():
+    """Resolve each interval once using the shared selector's precedence."""
     config_dir = resolve_config_dir(
         "fusions", "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN"
     )
-    table = load_config_json(f"{config_dir}/DEFAULT.json")
-    return select_leq_config(table, N)
+    path = f"{config_dir}/DEFAULT.json"
+    table = load_config_json(path, required=False)
+    if table is None:
+        raise FileNotFoundError(f"Required config file doesn't exist: {path}")
+    rows = _interval_starts(table, "M")
+    widths = _interval_starts(table, "N")
+    by_mode = any(len(_interval_starts(table, axis)) > 1 for axis in _AXES[2:])
+    flags = (False, True)
+    modes = (
+        product((16, 32), flags, flags, flags)
+        if by_mode
+        else [(16, False, False, False)]
+    )
+    lut = {}
+    for mode in modes:
+        values = dict(zip(_AXES[2:], mode))
+        lut[mode if by_mode else None] = [
+            [select_leq_config(table, axes=_AXES, M=m, N=n, **values) for n in widths]
+            for m in rows
+        ]
+    return path, table, rows, widths, by_mode, lut
+
+
+def _get_config(
+    M: int,
+    N: int,
+    residual_bits: int,
+    broadcast_gate: bool,
+    rms_norm: bool,
+    round_intermediate: bool,
+) -> dict:
+    """Select by width and row count, then by residual precision and mode.
+
+    LAYERSCALE, RMS and ROUND are boolean axes. Unqualified buckets match
+    both values, so a table can specialize just one mode at a given shape.
+    """
+    device = (arch_info.get_arch(), get_config_cu_num())
+    entry = _LUTS.get(device)
+    # Re-resolve the CU tree if the shared JSON loader was cleared.
+    if entry is None or load_config_json(entry[0], required=False) is not entry[1]:
+        entry = _LUTS[device] = _build_lut()
+    _, _, rows, widths, by_mode, lut = entry
+    mode = (
+        (residual_bits, broadcast_gate, rms_norm, round_intermediate)
+        if by_mode
+        else None
+    )
+    return lut[mode][bisect_right(rows, M) - 1][bisect_right(widths, N) - 1].copy()
 
 
 @triton.jit

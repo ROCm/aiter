@@ -162,7 +162,9 @@ def fused_indexed_gated_residual_layernorm_adaln(
             out_end <= h_start or h_end <= out_start
         ), "out and h_out must not overlap"
 
-    config = _get_config(N)
+    config = _get_config(
+        M, N, residual.element_size() * 8, broadcast_gate, rms_norm, round_intermediate
+    )
     # A row narrower than the tile shrinks it rather than mask most lanes off.
     BLOCK_N = min(config.pop("BLOCK_N"), triton.next_power_of_2(N))
     BLOCK_M = min(config.pop("BLOCK_M"), triton.next_power_of_2(M))
