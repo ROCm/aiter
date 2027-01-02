@@ -12,6 +12,8 @@ kernelName grammar (distinct `mxpsh` prefix, never collides with flydsl_bpreshuf
     flydsl_mxpsh_{tm}x{tn}x{tk}_{A}_{B}_{OUT}_w{wpe}_x{xcd}
 e.g. flydsl_mxpsh_64x128x128_F8_F8_B16_w0_x0   (a8w8)
      flydsl_mxpsh_64x128x256_F4_F4_B16_w2_x4   (a4w4)
+     flydsl_mxpsh_32x128x256_F8_F4_B16_w0_x0   (a8w4)
+     flydsl_mxpsh_32x128x256_F4_F8_B16_w0_x0   (a4w8)
 """
 
 from __future__ import annotations
@@ -27,6 +29,9 @@ _SHORT_DTYPE = {v: k for k, v in _DTYPE_SHORT.items()}
 
 # a/b operand combos the kernel supports (a4w4 / a6w4 / a8w8).
 _COMBOS = [("fp4", "fp4"), ("fp6", "fp4"), ("fp8", "fp8")]
+# Combos added later (a8w4, then a4w8), enumerated after the whole base catalog
+# so the existing kernel ids keep their numbers; a new combo goes at the end.
+_APPENDED_COMBOS = [("fp8", "fp4"), ("fp4", "fp8")]
 # Keep 16 last so adding the M=1-specialized blockscale tile does not renumber
 # existing kernel IDs recorded in tuned CSVs.
 _TILE_M = (32, 64, 96, 128, 256, 16)
@@ -359,7 +364,17 @@ def instance_valid(ki: kernelInstance) -> bool:
         ki.tile_m * arb
     ) % 4096 != 0:  # A coop load: n_coop = tile_m*arb//4096 must be integral
         return False
+    # The kernel splits the A tile over its threads, min(4, tile_n // 16) waves of
+    # 64, 16 bytes each: three waves (tile_n 48) need a multiple of 3072 bytes.
+    if (ki.tile_m * arb) % (_nw * 64 * 16) != 0:
+        return False
     return not estimated_lds_bytes(ki) > _max_lds_bytes()
+
+
+# gfx9's hipDeviceProp_t::maxGridSize: workgroups along x, and along y and z.
+_GRID_X_LIMIT = (1 << 31) - 1
+_GRID_YZ_LIMIT = 1 << 16
+_C_TILE_BYTES_LIMIT = 1 << 31
 
 
 def fits_shape(
@@ -384,7 +399,29 @@ def fits_shape(
 
     The scale blocks / layouts are the kernel's (see SCALE_LAYOUTS), always named
     by the caller. A row-layout operand's scale panel must fit LDS next to A."""
-    if K % 128 != 0:
+    if K % 128 != 0 or K <= 0 or N <= 0:
+        return False
+    # The launch grid (ceil(M / tile_m), N / tile_n, split_k) must fit the device's
+    # workgroup counts, past which the launch fails with hipErrorInvalidValue.
+    if (
+        -(-M // ki.tile_m) > _GRID_X_LIMIT
+        or N // ki.tile_n > _GRID_YZ_LIMIT
+        or ki.split_k > _GRID_YZ_LIMIT
+    ):
+        return False
+    # A workgroup's C rows (tile_m x N; fp32 split-K partials, else 2-byte) sit
+    # behind one buffer descriptor whose store offsets are 32-bit and relative to
+    # the row tile: keep a full row tile below 2 GiB (a ragged last one is smaller).
+    if ki.tile_m * N * (4 if ki.split_k > 1 else 2) >= _C_TILE_BYTES_LIMIT:
+        return False
+    # Row-layout and coarse scales are a8w8-only (the kernel's row panels and
+    # the wrapper's coarse check): every other combo reads mfma_tile 1x32.
+    if (ki.a_dtype, ki.b_dtype) != ("fp8", "fp8") and (
+        a_scale_layout,
+        b_scale_layout,
+        a_scale_block,
+        b_scale_block,
+    ) != ("mfma_tile", "mfma_tile", "1x32", "1x32"):
         return False
     row_row = (a_scale_layout, b_scale_layout) == ("row", "row")
     # An odd chunk count over one (tile_m 48: three 16-row chunks; tile_n 192:
@@ -458,10 +495,9 @@ def fits_shape(
     return True
 
 
-def _build_kernels_list():
-    out = {}
-    idx = 0
-    for a_dtype, b_dtype in _COMBOS:
+def _combo_instances(combos):
+    """The valid base-grid instances of each (a_dtype, b_dtype), in id order."""
+    for a_dtype, b_dtype in combos:
         for tm in _TILE_M:
             for tn in _TILE_N:
                 for tk in _TILE_K:
@@ -472,8 +508,15 @@ def _build_kernels_list():
                                     tm, tn, tk, a_dtype, b_dtype, "bf16", wpe, xcd, sk
                                 )
                                 if instance_valid(ki):
-                                    out[idx] = ki
-                                    idx += 1
+                                    yield ki
+
+
+def _build_kernels_list():
+    out = {}
+    idx = 0
+    for ki in _combo_instances(_COMBOS):
+        out[idx] = ki
+        idx += 1
     for tm in _TILE_K_512_TILE_M:
         for tn in _TILE_N:
             for wpe in _WAVES_PER_EU:
@@ -499,6 +542,9 @@ def _build_kernels_list():
                         if instance_valid(ki):
                             out[idx] = ki
                             idx += 1
+    for ki in _combo_instances(_APPENDED_COMBOS):
+        out[idx] = ki
+        idx += 1
     for i, ki in list(out.items()):
         if ki.split_k > 1 and (ki.a_dtype, ki.b_dtype) == ("fp8", "fp8"):
             out[KERNEL_ID_BASE_FSK + i] = replace(ki, fused_split_k=True)
@@ -834,6 +880,14 @@ MXFP8_ROW_SCALES_W128X128 = (
     ("a_scale_layout", "row"),
     ("b_scale_block", "128x128"),
     ("b_scale_layout", "row"),
+)
+# gemm_a8w4_mxfp8's / gemm_a4w8_mxfp8's gfx950 scales: shuffle_scale'd
+# ("mfma_tile") 1x32 on both operands, the only scales a non-a8w8 combo reads.
+A8W4_MFMA_TILE_SCALES = (
+    ("a_scale_block", "1x32"),
+    ("a_scale_layout", "mfma_tile"),
+    ("b_scale_block", "1x32"),
+    ("b_scale_layout", "mfma_tile"),
 )
 # gemm_a8w8_mxfp8_bpreshuffle's w_scale block -> its kernels' scales (the
 # x_scale block goes with it: 1x128 for 128x128, else 1x32).
