@@ -35,7 +35,7 @@ from aiter import logger
 from aiter.dist import ar_rms_quant
 from aiter.dist.parallel_state import in_the_same_node_as
 from aiter.dist.utils import env_flag
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_device
 from aiter.ops.sp_head_exchange import all_to_all as a2a_op
 from aiter.utility.dtypes import fp8
 
@@ -44,6 +44,7 @@ from .flydsl_backends import (
     FlyDSLPullAllReduceRMSNorm,
     all_ranks_agree,
     all_ranks_agree_on_plan,
+    plans_agree,
     preload_fly_engines,
 )
 from .rocm_version import get_rocm_version
@@ -1812,7 +1813,20 @@ class CustomAllreduce:
             return
 
         plan = self._fly_oneshot_plan()
-        if not all_ranks_agree_on_plan(plan, self.group, owner="FlyDSL one-shot"):
+        if self.world_size == 4:
+            # Piggyback on the existing CPU vote. A local opt-in must never send
+            # just some ranks into a Lamport spin loop. Keep the votes separate:
+            # a recipe mismatch must not change stock one-shot eligibility.
+            votes = [None] * self.world_size
+            dist.all_gather_object(votes, (plan, self._tp4_policy()), group=self.group)
+            plans, policies = zip(*votes)
+            capacity = policies[0][0]
+            self._tp4_fused = capacity > 0 and all(c == capacity for c, _ in policies)
+            self._tp4_plain = self._tp4_fused and all(plain for _, plain in policies)
+            agreed = plans_agree(plans, owner="FlyDSL one-shot")
+        else:
+            agreed = all_ranks_agree_on_plan(plan, self.group, owner="FlyDSL one-shot")
+        if not agreed:
             if isinstance(plan, str):
                 logger.debug("FlyDSL one-shot disabled: %s.", plan)
             return
@@ -3026,6 +3040,134 @@ class CustomAllreduce:
         ops.allreduce_add_lamport_gfx1250(
             self._ptr, _lamport_aligned(inp), _lamport_aligned(other), out
         )
+        return out
+
+    def _tp4_policy(self) -> tuple[int, bool]:
+        """Vote once on the worker recipe and inbox capacity before capture."""
+        if (
+            os.getenv("AITER_DSV41_PROFILE") != "tp4_c16"
+            or not self._is_gfx1250
+            or self.device.type != "cuda"
+            or self.device.index is None
+            or torch.version.hip is None
+            or self._lamport_ar_max_bytes <= 0
+        ):
+            return 0, False
+        try:
+            if get_gfx_runtime_device(self.device.index) != "gfx1250":
+                return 0, False
+        except (AttributeError, AssertionError, KeyError, RuntimeError, ValueError):
+            return 0, False
+        prefer_plain = os.getenv("AITER_PREFER_LAMPORT_PLAIN_AR") == "1"
+        return self._lamport_ar_max_bytes, prefer_plain
+
+    def _tp4_tensor(self, inp: torch.Tensor) -> bool:
+        return (
+            not self.disabled
+            and getattr(self, "_tp4_fused", False)
+            and self.world_size == 4
+            and inp.device == self.device
+            and inp.dtype == torch.bfloat16
+        )
+
+    def _lamport_1shot_cap_bytes(self) -> int:
+        return min(
+            _LAMPORT_AR_1SHOT_MAX_BYTES.get(
+                self.world_size, self._lamport_ar_max_bytes
+            ),
+            self._lamport_ar_max_bytes,
+        )
+
+    def should_lamport_ar_gather_reduce_add(
+        self,
+        grouped_out: torch.Tensor,
+        topids_to_rows: torch.Tensor,
+        gather_w: torch.Tensor,
+        other: torch.Tensor | None = None,
+    ) -> bool:
+        if not self._tp4_tensor(grouped_out):
+            return False
+        if (
+            grouped_out.dim() != 2
+            or topids_to_rows.dim() != 2
+            or topids_to_rows.device != self.device
+            or gather_w.device != self.device
+            or not grouped_out.is_contiguous()
+            or not topids_to_rows.is_contiguous()
+            or not gather_w.is_contiguous()
+            or topids_to_rows.dtype != torch.int32
+            or gather_w.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        ):
+            return False
+        rows, hidden = grouped_out.shape
+        tokens, topk = topids_to_rows.shape
+        if not (
+            0 < tokens <= 96
+            and topk == 6
+            and hidden == 5120
+            and tokens * topk <= rows <= 8192
+            and gather_w.shape == topids_to_rows.shape
+        ):
+            return False
+        nbytes = tokens * hidden * grouped_out.element_size()
+        if nbytes > min(self._lamport_1shot_cap_bytes(), 1 << 20):
+            return False
+        return not (
+            other is not None
+            and (
+                other.device != self.device
+                or other.dtype != grouped_out.dtype
+                or other.shape != (tokens, hidden)
+                or not other.is_contiguous()
+            )
+        )
+
+    def lamport_ar_gather_reduce_add(
+        self,
+        grouped_out: torch.Tensor,
+        topids_to_rows: torch.Tensor,
+        gather_w: torch.Tensor,
+        other: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not self.should_lamport_ar_gather_reduce_add(
+            grouped_out, topids_to_rows, gather_w, other
+        ):
+            raise ValueError("ineligible TP4 MoE gather all-reduce")
+        from aiter.ops.custom_all_reduce import (
+            _allreduce_gather_reduce_add_lamport_gfx1250,
+        )
+
+        tokens = topids_to_rows.shape[0]
+        hidden = grouped_out.shape[1]
+        out = torch.empty(
+            (tokens, hidden), dtype=grouped_out.dtype, device=grouped_out.device
+        )
+        aligned_grouped = _lamport_aligned(grouped_out)
+        gw_f32 = (
+            gather_w
+            if gather_w.dtype == torch.float32
+            else gather_w.to(torch.float32).contiguous()
+        )
+        if other is not None:
+            _allreduce_gather_reduce_add_lamport_gfx1250(
+                self._ptr,
+                aligned_grouped,
+                topids_to_rows,
+                gw_f32,
+                _lamport_aligned(other),
+                out,
+                True,
+            )
+        else:
+            _allreduce_gather_reduce_add_lamport_gfx1250(
+                self._ptr,
+                aligned_grouped,
+                topids_to_rows,
+                gw_f32,
+                out,
+                out,
+                False,
+            )
         return out
 
     def should_lamport_ar(self, inp: torch.Tensor, two_shot: bool = False) -> bool:

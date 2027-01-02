@@ -24,7 +24,13 @@ from packaging.version import Version, parse
 
 from .utils import torch_guard as _torch_guard
 from .utils.build_targets import base_gfx_arch
-from .utils.chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
+from .utils.chip_info import (
+    _detect_native,
+    get_cu_num,
+    get_gfx,
+    get_gfx_list,
+    get_gfx_runtime,
+)
 from .utils.cpp_extension import _jit_compile, executable_path, get_hip_version
 from .utils.file_baton import FileBaton
 from .utils.jit_cache import (
@@ -343,6 +349,28 @@ def model_config_files(tuned_file_name: str) -> list[str]:
         for p in model_config_dir.glob(f"*{tuned_file_name}*.csv")
         if (p.is_file() and "untuned" not in p.name)
     )
+
+
+# Flash serving workers set this before importing aiter. Operator-level caches
+# are process-local, so run different serving profiles in separate workers.
+_FLASH_TABLES = {
+    "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm": ("tp4_c16", "dep4"),
+    "bf16_tuned_gemm": ("dep4",),
+    "tuned_grouped_fmoe": ("dep4",),
+}
+
+
+def _flash_profile(name):
+    profile = os.getenv("AITER_DSV41_PROFILE")
+    if profile not in _FLASH_TABLES.get(name, ()) or _runtime_power_selection():
+        return None
+    try:
+        if get_gfx_runtime() == "gfx1250" and get_cu_num() == 256:
+            return profile
+    except (RuntimeError, KeyError, ValueError, OSError, AssertionError):
+        # Offline builds and ambiguous hardware must keep the stock tables.
+        pass
+    return None
 
 
 class AITER_CONFIG:
@@ -931,10 +959,15 @@ class AITER_CONFIG:
         return [k for k in keys if k in merge_df.columns] or None
 
     def update_config_files(
-        self, file_path: str, merge_name: str, env_name: str | None = None
+        self,
+        file_path: str,
+        merge_name: str,
+        env_name: str | None = None,
+        *,
+        profile=None,
     ):
         path_list = file_path.split(os.pathsep) if file_path else []
-        if len(path_list) <= 1:
+        if len(path_list) <= 1 and not profile:
             # Nothing to merge, but the lone CSV can still hold two rows with
             # the same shape key. The merge is the only other place this is
             # caught, so families that never grow a model_configs/ sibling
@@ -1028,6 +1061,23 @@ class AITER_CONFIG:
         from pathlib import Path
 
         config_path = Path(tempfile.gettempdir()) / "aiter_configs"
+        if profile:
+            # Isolate the merged CSV, lock and staging path from stock workers.
+            config_path /= f"dsv41_flash_{profile}"
+            # Overlay only after the normal merge: intentional replacements
+            # must never enter the collision handler that rewrites source CSVs.
+            path = (
+                Path(AITER_ROOT_DIR) / "aiter/configs/dsv41_flash" / f"{merge_name}.csv"
+            )
+            delta = pd.read_csv(path, dtype=str, keep_default_na=False)
+            delta = delta[delta.pop("profile").isin((profile, "both"))]
+            keys = self._shape_dedup_keys(merge_df, merge_name)
+            if not keys or delta.duplicated(keys).any():
+                raise ValueError(f"Missing or ambiguous Flash shape keys in {path}")
+            merge_df = pd.concat(
+                [merge_df, delta.reindex(columns=all_cols, fill_value="")]
+            )
+            merge_df = merge_df.drop_duplicates(keys, keep="last")
         if not config_path.exists():
             config_path.mkdir(parents=True, exist_ok=True)
         new_file_path = str(config_path / f"{merge_name}.csv")
@@ -1044,12 +1094,16 @@ class AITER_CONFIG:
     # Cache is keyed on (self, env_name, ...); this object is a
     # process-lifetime singleton, so the retained reference is not a leak.
     @functools.lru_cache(maxsize=64)  # noqa: B019
-    def get_config_file(self, env_name, default_file, tuned_file_name):
+    def _get_config_file(self, env_name, default_file, tuned_file_name, profile=None):
         config_env_file = (os.getenv(env_name) or "").strip()
-        # default_file = f"{AITER_ROOT_DIR}/aiter/configs/{tuned_file_name}.csv"
         if not config_env_file:
             op_tuned_file_list = model_config_files(tuned_file_name)
 
+            if profile:
+                tuned_files = os.pathsep.join([default_file, *op_tuned_file_list])
+                return self.update_config_files(
+                    tuned_files, tuned_file_name, env_name, profile=profile
+                )
             if not op_tuned_file_list:
                 # No per-model table to merge with, so the canonical CSV is used
                 # as-is -- still run the duplicate-shape check on it, otherwise
@@ -1093,6 +1147,24 @@ class AITER_CONFIG:
             )
             # print(f"get config file from environment ", config_file)
         return config_file
+
+    def get_config_file(self, env_name, default_file, tuned_file_name):
+        # An explicit model scope owns table selection, even in a Flash worker.
+        if (
+            tuned_file_name in _FLASH_TABLES
+            and self.model_key is None
+            and not os.getenv(env_name, "").strip()
+        ):
+            profile = _flash_profile(tuned_file_name)
+            if profile:
+                return self._get_config_file(
+                    env_name, default_file, tuned_file_name, profile
+                )
+        return self._get_config_file(env_name, default_file, tuned_file_name)
+
+    # Existing tuners and AOT replay use these on the public method.
+    get_config_file.cache_clear = _get_config_file.cache_clear
+    get_config_file.cache_info = _get_config_file.cache_info
 
 
 AITER_CONFIGS = AITER_CONFIG()
