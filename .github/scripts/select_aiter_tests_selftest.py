@@ -80,6 +80,37 @@ def main() -> int:
         if len(entries) != len(set(entries)):
             raise AssertionError(f"duplicate entries in {path}")
 
+    # Reference-only edits should add just their consumers to the baseline.
+    baseline, _ = selector.select_tests(all_tests, [], False)
+    for helper, consumers in (
+        (
+            "op_tests/msa_nvfp4_ref.py",
+            {
+                "op_tests/test_msa_block_select_nvfp4.py",
+                "op_tests/test_msa_block_select_decode_grid.py",
+            },
+        ),
+        (
+            "op_tests/triton_tests/utils/causal_conv1d_update_refs.py",
+            {"op_tests/test_flydsl_causal_conv1d_update.py"},
+        ),
+    ):
+        selected, _ = selector.select_tests(all_tests, [helper], False)
+        if set(selected) - set(baseline) != consumers:
+            raise AssertionError(f"unexpected reference consumers for {helper}")
+
+    gated = "op_tests/test_gated_rmsnorm_fp8_quant.py"
+    kernel = "csrc/kernels/gated_rmsnorm_quant_kernels.cu"
+    selected, reason = selector.select_tests(all_tests, [kernel], False)
+    if gated not in p1 or reason != "p0_plus_impacted_p1":
+        raise AssertionError("gated RMSNorm must be an impacted P1 test")
+    assert_contains(selected, gated)
+    assert_not_contains(baseline, gated)
+
+    selected, _ = selector.select_tests(all_tests, ["aiter/ops/quant.py"], False)
+    assert_contains(selected, "op_tests/test_moe_dp_share_expert.py")
+    assert_not_contains(selected, "tests/test_moev2_engine.py")
+
     new_test = "op_tests/test_unclassified_example.py"
     new_gemm = "op_tests/test_gemm_example.py"
     if selector.module_tests({new_test, new_gemm}, set()) != {new_test}:
@@ -92,6 +123,11 @@ def main() -> int:
         if full_only.intersection(selected) != {edited}:
             raise AssertionError("only the edited full-only test should be included")
     for path in (
+        ".gitmodules",
+        "3rdparty/composable_kernel",
+        "aiter/jit/optCompilerConfig.json",
+        ".github/scripts/aiter_wheel_build.sh",
+        ".github/scripts/aiter_wheel_build_deps.sh",
         "aiter/jit/core.py",
         "aiter/jit/utils/chip_info.py",
         "csrc/unknown.cu",

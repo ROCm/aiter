@@ -3,6 +3,23 @@
 # A test may match multiple modules. Unmatched tests run on every PR.
 # P0 and full_only.list take precedence over these module patterns.
 
+# Narrow dependencies that do not require the whole attention or MoE suite.
+[msa_nvfp4_ref]
+sources = ["op_tests/msa_nvfp4_ref.py"]
+tests = [
+  "op_tests/test_msa_block_select_nvfp4.py",
+  "op_tests/test_msa_block_select_decode_grid.py",
+]
+
+[causal_conv1d_update_refs]
+sources = ["op_tests/triton_tests/utils/causal_conv1d_update_refs.py"]
+tests = ["op_tests/test_flydsl_causal_conv1d_update.py"]
+
+# The shared expert calls get_hip_quant through fused_moe_dp_shared_expert.
+[shared_expert_quant]
+sources = ["aiter/ops/quant.py"]
+tests = ["op_tests/test_moe_dp_share_expert.py"]
+
 [attention]
 sources = [
   "aiter/configs/**/*mqa*",
