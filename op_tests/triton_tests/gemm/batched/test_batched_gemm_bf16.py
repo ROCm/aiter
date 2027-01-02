@@ -106,6 +106,25 @@ def test_batched_gemm_bf16_mla(m, n, k):
     test_batched_gemm_bf16("bf16", 16, m, n, k, False, "triton")
 
 
+@pytest.mark.parametrize("n, k, last_m", [(512, 128, 64), (128, 512, 256)])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_batched_gemm_bf16_mla_token_major(n, k, last_m, delta):
+    # Exercise both sides of the gfx1151 interleaved grid boundary.
+    x, weight, bias, y = generate_batched_gemm_a16w16_inputs(
+        16,
+        last_m + delta,
+        n,
+        k,
+        torch.bfloat16,
+        output=True,
+        token_major=True,
+        add_bias=False,
+    )
+    expected = run_torch(x, weight, bias)
+    actual = run_triton(x, weight, bias, y=y, backend="triton")
+    torch.testing.assert_close(actual, expected, atol=0.01, rtol=1e-2)
+
+
 @pytest.mark.parametrize(
     "dtype, b, m, n, k, output",
     [
