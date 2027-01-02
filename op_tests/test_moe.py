@@ -18,7 +18,7 @@ from aiter.fused_moe_bf16_asm import asm_moe, moe_sorting_ck
 from aiter.int4_utils import *
 from aiter.jit.utils.hip_runtime import load_hip_runtime
 from aiter.ops.shuffle import shuffle_weight
-from aiter.test_common import assertAllclose, checkAllclose, perftest
+from aiter.test_common import checkAllclose, perftest
 
 BLOCK_SIZE_M = 32
 
@@ -368,16 +368,22 @@ def launch_with_xnack_fault(quant_dtype, kernel):
         return out.clone(), (time.perf_counter() - start) * 1e6
 
     ref, _ = launch(num_valid_ids)  # its time includes loading the kernel
-    assert ref.any(), "the reference launch wrote nothing"
+    # No assert in this case: `python -O` would drop it, along with any call inside it.
+    if not ref.any():
+        raise RuntimeError("the reference launch wrote nothing")
     us = statistics.median(launch(num_valid_ids)[1] for _ in range(5))
 
     hip, page, base = load_hip_runtime(), mmap.PAGESIZE, ctypes.c_void_p()
     size = ctypes.c_size_t(2 * page)
-    assert hip.hipMallocManaged(ctypes.byref(base), size, 1) == 0
+    err = hip.hipMallocManaged(ctypes.byref(base), size, 1)
+    if err:
+        raise RuntimeError(f"hipMallocManaged returned {err}")
 
     def prefetch(addr, size, device):
         addr, size = ctypes.c_void_p(addr), ctypes.c_size_t(size)
-        assert hip.hipMemPrefetchAsync(addr, size, device, None) == 0
+        err = hip.hipMemPrefetchAsync(addr, size, device, None)
+        if err:
+            raise RuntimeError(f"hipMemPrefetchAsync returned {err}")
 
     data = (base.value + page - 4, False)
     pair = {"shape": (2,), "typestr": "<i4", "version": 3, "data": data}
@@ -390,13 +396,15 @@ def launch_with_xnack_fault(quant_dtype, kernel):
         got, fault_us = launch(pair)
         times.append(fault_us)
         msg = f"[xnack fault] launch {i}: {fault_us:.0f} us, {us:.0f} us without fault"
-        assertAllclose(ref, got, tol_err_ratio=0, msg=msg)
+        if checkAllclose(ref, got, tol_err_ratio=0, msg=f"{msg} ") > 0:
+            raise RuntimeError(f"wrong output: {msg}")
     # A served fault costs milliseconds; without one a launch takes about `us`.
     fault_us = statistics.median(times)
-    assert fault_us > 3 * us, (
-        f"no page fault was served, or too fast to tell: median {fault_us:.0f} us with "
-        f"the page on the host, {us:.0f} us without. The outputs are right but prove nothing"
-    )
+    if fault_us <= 3 * us:
+        raise RuntimeError(
+            f"no page fault was served, or too fast to tell: median {fault_us:.0f} us with "
+            f"the page on the host, {us:.0f} us without. The outputs are right but prove nothing"
+        )
 
 
 parser = argparse.ArgumentParser(
@@ -691,7 +699,8 @@ for test in args.test:
             cmd = [sys.executable, __file__, "-t", child]
             if subprocess.run(cmd, check=False, timeout=600).returncode:
                 failed.append(child)
-        assert not failed, f"failed with a page fault forced: {failed}"
+        if failed:
+            raise RuntimeError(f"failed with a page fault forced: {failed}")
 
     elif test in XNACK_FAULT:
         launch_with_xnack_fault(*XNACK_FAULT[test])
