@@ -18,10 +18,16 @@ Contract:
 * The kernel is persistent (one CTA per CU, CTAs and ranks spin on each other): it
   needs the whole GPU. Do not run it concurrently with other kernels (other streams,
   other processes, CU-masked / partitioned GPUs).
-* A wait that times out (2 s) sets a sticky bit and the launch's output is invalid.
-  ``error_flag()`` is that bit as a device tensor (copy it asynchronously, e.g. every N
-  steps); ``check_errors()`` synchronizes and raises; ``reset()`` (collective) restarts
-  the cross-rank state, which a timed-out launch leaves inconsistent.
+* A launch's waits on peer ranks give up ``wait_timeout_ms`` (2 s by default) after it
+  starts: a timeout sets the error word of every rank (nonzero; a rank may see it one
+  launch later) and the launch's output is invalid. While the word is set, launches skip
+  their waits on peers (their outputs are invalid too). The word is read when a launch
+  starts: a launch already running when it is set still waits on its peers, until their
+  data arrives or for up to ``wait_timeout_ms``. ``error_flag()`` is this rank's word
+  as a device tensor (copy it asynchronously, e.g. every N steps);
+  ``check_errors()`` synchronizes and raises. Only ``reset()`` clears it: a collective
+  that restarts the cross-rank state a timed-out launch leaves inconsistent, so call it
+  on every rank, e.g. when any rank's word is set (``prepare()`` gathers them).
 * The returned tensors (``out=None``, ar outputs, the fused tail's rows) are views of
   internal buffers, valid until the next forward of this instance; pass ``out=`` to keep
   the output.
@@ -106,6 +112,7 @@ all-reduce only (ar, from 64 tokens; fewer tokens all-reduce in one shot, bf16).
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import torch
@@ -119,13 +126,14 @@ from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy
 from .kernels.mega_moe_tp.common import device_key, tuned_rows
 from .kernels.mega_moe_tp.mega_moe_tp import (
     COMM_MODES,
+    WAIT_TIMEOUT_MS,
     LaunchCfg,
     MegaMoeTPEngine,
     MegaMoeTPLDSError,
 )
 from .kernels.mega_moe_tp.mega_moe_tp_config import DYN_MAX, PAD, ZQ
 
-# MegaMoeTP.error_flag(): a big-M wait timed out (the small engine's bits are below it)
+# MegaMoeTP.error_flag(): a big-M wait timed out (the small engine's codes are below it)
 ERR_BIGM = 32
 
 __all__ = [
@@ -218,6 +226,12 @@ class MegaMoeTPConfig:
     # max_local_tokens is an upper bound: without a big-M path, lowered to what the small
     # engine holds (MegaMoeTP.max_local_tokens) instead of raising
     fit_max_local: bool = False
+    # how long a launch's waits on peer ranks may take, in ms from the launch's start: it
+    # must cover how late a peer can reach the launch plus the launch's own run time; the
+    # same on every rank (checked at construction). The default, WAIT_TIMEOUT_MS, keeps the
+    # value of the previous fixed limit (then per wait, now counted from the launch's
+    # start); it is not a measured rank-to-rank delay.
+    wait_timeout_ms: int = WAIT_TIMEOUT_MS
 
 
 class MegaMoeTP:
@@ -343,6 +357,7 @@ class MegaMoeTP:
             "device": device,
             "fit_max_local": fit,
             "shared": shared,
+            "wait_timeout_ms": cfg.wait_timeout_ms,
         }
         self.engine = MegaMoeTPEngine(**kw)
         if big_ok and bmin != 0 and self.engine.mmax < small_max:
@@ -603,6 +618,7 @@ class MegaMoeTP:
                         else None
                     )
                 ),
+                wait_ticks=self.engine.wait_ticks,
             )
         return self._bigm
 
@@ -718,8 +734,8 @@ class MegaMoeTP:
         return self.bigm()._plan(m * self.cfg.world_size)
 
     def error_flag(self) -> torch.Tensor:
-        """Sticky watchdog bits (nonzero: a launch timed out) as a device tensor (no
-        sync): the small engine's, | ERR_BIGM for a big-M one."""
+        """The error word (nonzero: a wait, on any rank, timed out) as a device tensor (no
+        sync): the small engine's code, | ERR_BIGM for a big-M one."""
         e = self.engine.error_flag()
         if self.engine16 is not None:
             e = e | self.engine16.error_flag()
@@ -728,7 +744,8 @@ class MegaMoeTP:
         return e | (self._bigm.error_flag() * ERR_BIGM)
 
     def poll_errors(self) -> int:
-        """Nonzero if a wait inside the kernel gave up (a peer never arrived)."""
+        """Nonzero if a wait inside the kernel, on any rank, gave up (a peer never
+        arrived)."""
         e = self.engine.poll_errors()
         if not e and self.engine16 is not None:
             e = self.engine16.poll_errors()
@@ -737,23 +754,30 @@ class MegaMoeTP:
         return e
 
     def check_errors(self) -> None:
-        """Raise RuntimeError (and clear) if a wait gave up since the last check."""
+        """Raise one RuntimeError naming every kernel whose error word is set (a wait, on
+        any rank, gave up); the words stay set until reset()."""
+        msgs = []
         if self._bigm is not None and self._bigm.poll_errors():
-            self._bigm.clear_errors()
-            raise RuntimeError(
-                "MegaMoeTP: a big-M wait on a peer gave up (results invalid)"
+            msgs.append(
+                "MegaMoeTP: a big-M wait on a peer gave up (results invalid until reset())"
             )
-        for eng in self._engines():
-            eng.check_errors()
+        msgs += [m for m in (eng.error_message() for eng in self._engines()) if m]
+        if msgs:
+            raise RuntimeError("\n".join(msgs))
 
     def clear_errors(self) -> None:
-        for eng in self._engines():
-            eng.clear_errors()
-        if self._bigm is not None:
-            self._bigm.clear_errors()
+        """Deprecated: warns and clears nothing. Only reset() (collective) clears the
+        error words."""
+        warnings.warn(
+            "MegaMoeTP.clear_errors() is deprecated and clears nothing; only reset() "
+            "(collective) clears the error words",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
     def reset(self) -> None:
-        """Collective: restart the cross-rank state (after a timeout / desync)."""
+        """Collective: restart the cross-rank state and clear the error words (after a
+        timeout / desync)."""
         for eng in self._engines():
             eng.reset()
         if self._bigm is not None:

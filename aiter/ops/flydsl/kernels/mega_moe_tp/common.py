@@ -20,7 +20,6 @@ from .. import buffer_ops
 from ..mxfp4_gemm_common import _e8m0_from_amax, _fabs_f32
 
 MAX_TP = 8
-DEADLINE = 200_000_000
 AUX_SC1 = 16
 AUX_SYS = 1 | 16
 
@@ -393,8 +392,43 @@ def before(cur, target):
     return (cur - target) < i32(0)
 
 
-def alive(t0):
-    return (now() - t0) < fx.Int64(DEADLINE)
+def deadline_in(ticks):
+    """The deadline ``ticks`` (s_memrealtime) from now: a wait on this rank's own CTAs."""
+    return now() + fx.Int64(ticks)
+
+
+def entry_error(addr):
+    """The error word at kernel entry (wave-uniform). It sits in the rank's arena and
+    every rank's timeout writes it (post_error), so the load is system-scope."""
+    return uni(g_ld_sys(addr))
+
+
+def post_error(addrs, code, own=None, skip=None):
+    """Store the nonzero ``code`` into every rank's error word (``addrs``: each word as
+    mapped here), or with ``skip`` set (the word was set at entry) into this rank's
+    (``own``) only, then wait until the stores are done: what this lane writes later
+    lands after them."""
+    for addr in addrs:
+        g_st_sys(addr if skip is None else skip.select(own, addr), code)
+    wait_vm(0)
+
+
+def peer_deadline(skip, ticks):
+    """The launch's deadline for its waits on peer ranks, taken once at kernel entry:
+    ``ticks`` from now, or now if ``skip`` (the error word was set at entry: a wait
+    timed out on some rank, and the ranks are out of step until reset())."""
+    return uni64(now() + skip.select(fx.Int64(0), fx.Int64(ticks)))
+
+
+def local_deadline(a):
+    """The deadline of a wait on this rank's own CTAs for data that follows their waits
+    on peers: ``wait_ticks`` from now, or now in a launch that skips those waits (its
+    output is invalid anyway)."""
+    return a["skip"].select(a["wait_end"], deadline_in(a["wait_ticks"]))
+
+
+def before_end(end):
+    return (now() - end) < fx.Int64(0)
 
 
 @flyc.jit
@@ -413,10 +447,9 @@ def spin0(L, lane, off, target, nap=0):
 
 
 @flyc.jit
-def poll_sys_ge(addr, target, nap=2):
+def poll_sys_ge(addr, target, *, end, nap=2):
     cur = g_ld_sys(addr)
-    t0 = now()
-    while before(cur, target) & alive(t0):
+    while before(cur, target) & before_end(end):
         rocdl.s_sleep(nap)
         cur = g_ld_sys(addr)
     return cur
