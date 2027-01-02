@@ -88,9 +88,9 @@ KNOWN = (
     Intended(
         "a SiLU clamp (5.157)",
         _silu_clamp,
-        "the segments' caps decide which kernels clamp it (`Cap.clamps`: CK stage 1 "
-        "without split-K, FlyDSL, MXMOE, Opus, the per-token and 1x128 gfx942 whole "
-        "graphs), and a tuned row whose kernels cannot is discarded; legacy's own steps "
+        "the segments' caps decide which kernels clamp it (`Cap.clamps`: CK stage 1, "
+        "FlyDSL, MXMOE, Opus, the per-token and 1x128 gfx942 whole graphs), and a tuned "
+        "row whose kernels cannot is discarded; legacy's own steps "
         "(the 1-stage block_m on CK, its row discard and raise wording, the a16wmix "
         "reroute's log lines) are not ported",
     ),

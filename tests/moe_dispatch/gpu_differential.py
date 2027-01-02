@@ -321,8 +321,8 @@ _A8W8_BLOCKSCALE_DEFAULT = (
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": "pads"})
       for m in (16, 512)),
     (256, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", {"swiglu_limit": 3.0}),
-    # A SiLU clamp: CK stage 1 without split-K, also where the default is 1-stage ASM
-    # (op_tests' test_blockscale_swiglu_limit shape at m=1).
+    # A SiLU clamp: CK stage 1, also where the default is 1-stage ASM. Where its default
+    # splits (m=1, on gfx942 m=16 too), the clamp follows the reduction.
     (1, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 1.0}),
     (16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5}),
     (256, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", _REF_CLAMP),

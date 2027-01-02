@@ -5861,7 +5861,7 @@ def _clamped_case(case):
     elif case == "no_limit_row":
         limit = None
     elif case == "ksplit_env":
-        limit, main, env = None, None, {"AITER_KSPLIT": "4"}
+        limit, main, env = None, None, {"AITER_KSPLIT": "2"}
     elif case == "blockscale_heuristic":
         limit, main, token = None, None, 64
     elif case in ("flydsl_default", "flydsl_default_ep"):
@@ -5896,27 +5896,27 @@ _DISCARD_1STAGE = "its kernels cannot run silu clamped at 7; using default heuri
 
 
 @pytest.mark.parametrize(
-    "case, kernel, discarded",
+    "case, kernel, ksplit, discarded",
     [
-        ("limit_row", _CK_BLOCKSCALE[0], None),
-        ("split_limit_row", "", _DISCARD_SPLIT),
-        ("limit_row_ksplit_1", _CK_BLOCKSCALE[0], None),
-        ("no_limit_row", "", _DISCARD_1STAGE),
-        ("ksplit_env", "", None),
-        ("blockscale_heuristic", "", None),
-        ("flydsl_default", "impl__flydsl_gfx942__16_128_64_False:default:0", None),
-        ("flydsl_default_ep", None, None),
-        ("one_stage_heuristic", "", None),
-        ("per_tensor", "", None),
+        ("limit_row", _CK_BLOCKSCALE[0], 0, None),
+        ("split_limit_row", "", 4, _DISCARD_SPLIT),
+        ("limit_row_ksplit_1", _CK_BLOCKSCALE[0], 1, None),
+        ("no_limit_row", "", 4, _DISCARD_1STAGE),
+        ("ksplit_env", "", 2, None),
+        ("blockscale_heuristic", "", 0, None),
+        ("flydsl_default", "impl__flydsl_gfx942__16_128_64_False:default:0", 0, None),
+        ("flydsl_default_ep", None, 0, None),
+        ("one_stage_heuristic", "", 0, None),
+        ("per_tensor", "", 0, None),
     ],
 )
 def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
-    monkeypatch, case, kernel, discarded
+    monkeypatch, case, kernel, ksplit, discarded
 ):
-    """A SiLU clamp (7.0) on the a8w8 paths runs on CK stage 1 without split-K, which
-    the segments' caps say clamps it: its swiglu_limit table row, a row whose kernels
-    cannot clamp it discarded with a warning (split-K, ASM 1-stage), else the CK
-    default; CK hands the clamp to its kernel. Where CK cannot clamp (inter_dim not a
+    """A SiLU clamp (7.0) on the a8w8 paths runs on CK stage 1, which the segments'
+    caps say clamps it: its swiglu_limit table row, a row whose kernels cannot clamp it
+    discarded with a warning (split-K, ASM 1-stage), else the CK default, for 1x128 with
+    its split-K, clamped after the reduction. Where CK cannot clamp (inter_dim not a
     multiple of 128), a gfx942 per-token call runs the FlyDSL whole graph legacy runs
     there by default, and one under expert parallelism, which legacy runs on neither,
     is declined."""
@@ -5951,7 +5951,7 @@ def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
     assert stage1["fn"] == "fused_moe.ck_moe_stage1"
     assert stage1["kw"]["kernelName"] == kernel
     assert stage1["kw"]["swiglu_limit"] == 7.0
-    assert stage1["kw"]["splitk"] <= 1 and out["ksplit"] <= 1
+    assert stage1["kw"]["splitk"] == out["ksplit"] == ksplit
     assert not out.get("run_1stage")
 
 
@@ -7244,7 +7244,8 @@ def test_ck_param_space_lists_the_1x128_split_k_codegen_list(monkeypatch):
     assert split_k(blockscale(dtype=dtypes.fp16), "_F16") == space
     assert split_k(blockscale(ActivationType.Gelu)) == space
     assert split_k(blockscale(doweight=True)) == space
-    # The split-K post-activation does Silu and Gelu only, without the clamp.
+    # The split-K post-activation does Silu and Gelu only; under a clamp a named
+    # split-K kernel, as every candidate is, raises.
     assert not split_k(blockscale(ActivationType.GeluTanh))
     assert not split_k(blockscale(swiglu_limit=7.0))
     # 0 and inf are no clamp, as in legacy.

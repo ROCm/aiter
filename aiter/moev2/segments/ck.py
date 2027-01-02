@@ -18,6 +18,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_op import _ck_name_for_block
 
 from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
@@ -27,6 +28,14 @@ from ..problem import ScaleSpec, scale_spec
 from .base import FIXED_SWIGLU, RUNTIME_SILU, Cap, Params, RowRejection
 from .defaults import TUNE_BLOCK_MS, default_stage1_params, tunable
 from .stage import Stage1, Stage2
+
+
+def _silu_and_mul_limit(swiglu_limit):
+    # silu_and_mul takes a float32 limit, 0.0 = no clamp. Keep a positive limit
+    # from narrowing to 0 or inf, like the CK launcher does.
+    if not swiglu_limit:
+        return 0.0
+    return min(max(swiglu_limit, 2.0**-149), torch.finfo(dtypes.fp32).max)
 
 
 def ck_moe_stage1(
@@ -69,9 +78,20 @@ def ck_moe_stage1(
                 raise ValueError(
                     "Runtime SiLU clamp requires a non-split CK SiLU kernel"
                 )
-            splitk = 0
+            # A named kernel runs non-split and clamps in its epilogue. An unnamed
+            # per_1x128 split-K launch writes raw fp32 gate|up, clamped by
+            # silu_and_mul after the reduction below.
+            if kernelName:
+                splitk = 0
     token_num = hidden_states.shape[0]
-    is_splitk = quant_type == QuantType.per_1x128 and splitk > 1
+    # The kernel an unnamed launch runs at block_m 64 (pipeline v3) writes zeros under
+    # split-K (todo 5.67), so it runs unsplit. A name for another block launches unnamed.
+    kernelName = _ck_name_for_block(kernelName, block_m, quant_type)
+    is_splitk = (
+        quant_type == QuantType.per_1x128
+        and splitk > 1
+        and (bool(kernelName) or block_m != 64)
+    )
     if is_splitk:
         # CK kernel zeros this buffer via hipMemsetAsync when KBatch > 1
         sorted_size = min(token_num * topk * block_m, sorted_token_ids.shape[0])
@@ -99,12 +119,14 @@ def ck_moe_stage1(
         splitk if is_splitk else 0,
         use_non_temporal_load,
         out.dtype,
-        limit,
+        None if is_splitk else limit,
     )
     if is_splitk:
         valid_out = tmp_out[: token_num * topk, :]
         if activation == ActivationType.Silu:
-            aiter.silu_and_mul(out, valid_out.view(dtypes.fp32))
+            aiter.silu_and_mul(
+                out, valid_out.view(dtypes.fp32), _silu_and_mul_limit(limit)
+            )
         elif activation == ActivationType.Gelu:
             aiter.gelu_and_mul(out, valid_out.view(dtypes.fp32))
         else:
@@ -394,7 +416,8 @@ def ck_param_space(segment, p, stage):
         for nt in nts
     )
     # Split-K stage 1 applies the activation after the reduction, which
-    # `ck_moe_stage1` does for Silu and Gelu only, without the SiLU clamp.
+    # `ck_moe_stage1` does for Silu and Gelu only. Under a SiLU clamp it takes no
+    # named split-K kernel, and every candidate here is named.
     if not (
         blockscale
         and stage == 1
@@ -425,9 +448,10 @@ def _silu_clamp(p) -> float | None:
 
 
 def _silu_clamp_unsupported(p, kernel_name="", ksplit=0) -> str | None:
-    """Why CK stage 1 cannot clamp `p`'s SiLU with this kernel (the launcher's
-    heuristic for an empty name) and split, or None: the clamping instances are the
-    non-split `_silu_` ones, for `inter_dim % 128 == 0`."""
+    """Why CK stage 1 cannot clamp `p`'s SiLU with this tuned kernel and split, or
+    None: the clamping instances are the non-split `_silu_` ones, for
+    `inter_dim % 128 == 0`. Without a tuned row the 1x128 default may split
+    (`default_params`): `ck_moe_stage1` then clamps after the reduction."""
     if _silu_clamp(p) is None:
         return None
     if p.shape.inter_dim % 128:
@@ -529,10 +553,7 @@ class CkGemm1(Stage1):
     def default_params(self, p):
         if _silu_clamp_unsupported(p) is not None or _fp4_shape_unsupported(p):
             return None
-        params = default_stage1_params(p)
-        if _silu_clamp(p) is None:
-            return params
-        return params.replace(ksplit=0)
+        return default_stage1_params(p)
 
     def build(self, p, params):
         clamp = _silu_clamp(p)
