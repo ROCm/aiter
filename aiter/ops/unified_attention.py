@@ -4,12 +4,15 @@
 """Route unified attention between FlyDSL, Triton/Gluon and explicit HIP backends."""
 
 import functools
+import logging
 import math
 import os
 
 import torch
 
 from ..jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
+
+logger = logging.getLogger("aiter")
 
 # Causal packed-GQA calls (group 4/8/16) launch one workgroup per KV head and
 # compact q-block slot, with no KV split. Below this many workgroups per CU the
@@ -55,10 +58,10 @@ def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
 def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> bool:
     """Auto routing's occupancy rule, given the adapter's ``packed_bn64_workgroups``.
 
-    Non-causal calls have no Triton/Gluon path and always run FlyDSL; causal
-    decode follows AITER_UNIFIED_ATTN_PA_DECODE instead. The occupancy rule is
-    the D128 packed-BN64 rule; Muse D64 calls use the fp8_extend path and are
-    not gated by it.
+    Non-causal calls bypass this occupancy rule. Causal decode follows
+    AITER_UNIFIED_ATTN_PA_DECODE instead. The occupancy rule is the D128
+    packed-BN64 rule; Muse D64 calls use the fp8_extend path and are not
+    gated by it.
     """
     if not causal or max_seqlen_q == 1:
         return True
@@ -190,7 +193,7 @@ def unified_attention(
     AITER_UNIFIED_ATTN_PA_DECODE=1, and so do causal packed-GQA prefills launching
     fewer than two FlyDSL workgroups per CU; explicit ``"flydsl"`` raises RuntimeError when
     declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
-    supports causal attention only. Explicit ``backend="hip"`` runs the gfx1201
+    supports causal and non-causal attention. Explicit ``backend="hip"`` runs the gfx1201
     HIP paged prefill kernel for causal
     BF16 calls with head size 128, power-of-two pages >= 32, INT32 or INT64
     ``cu_seqlens_q``, INT32 ``seqused_k`` and ``block_table``, a positive finite
@@ -386,9 +389,9 @@ def unified_attention(
     # Auto causal decode goes to the Triton/Gluon kernel: paired A/B showed FlyDSL
     # pa_decode slower on 33/35 uniform cells (up to 1.98x), and no sync-free host
     # quantity separates the skew batches where it wins (max_seqlen_k, num_seqs and
-    # table width are identical to the uniform cells). Non-causal decode has no
-    # Triton path, so it stays on FlyDSL. backend="flydsl" or
-    # AITER_UNIFIED_ATTN_PA_DECODE=1 sends causal decode to FlyDSL as well.
+    # table width are identical to the uniform cells). Non-causal decode still
+    # tries FlyDSL first and falls back to Triton/Gluon if declined. backend="flydsl"
+    # or AITER_UNIFIED_ATTN_PA_DECODE=1 sends causal decode to FlyDSL as well.
     auto_decode_to_triton = (
         backend is None
         and max_seqlen_q == 1
@@ -487,12 +490,12 @@ def unified_attention(
             "semantics"
         )
 
-    # Explicit raise, not Triton's `assert causal`, which `python -O` strips and
-    # which would then apply causal masking to a non-causal call.
-    if not causal:
-        raise ValueError(
-            "FlyDSL declined this non-causal unified_attention call and the Triton "
-            "fallback only supports causal attention"
+    if unified_attention_flydsl is not None:
+        logger.debug(
+            "FlyDSL unified_attention declined (causal=%s, max_seqlen_q=%s); "
+            "falling back to Triton/Gluon",
+            causal,
+            max_seqlen_q,
         )
 
     from aiter.ops.triton.attention.unified_attention import (
