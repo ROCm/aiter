@@ -8,8 +8,9 @@ An `Entry` covers one class of problems, given by `match(...)`: set membership o
 fields. Its `Region`s split the class by `when(...)`: integer thresholds and set
 membership on named scalars, and named boolean predicates. `otherwise` is the part of the
 class no region covers. Each region lists structures best first; the first feasible one
-wins. A region can instead name what the legacy code runs there (`legacy=`), for a
-branch not ported yet: its problems are declined back to the legacy code.
+wins. A region, or an entry in place of `otherwise`, can instead name what the legacy
+code runs there (`legacy=`), for a branch not ported yet: its problems are declined
+back to the legacy code.
 
 `check_table` checks the table statically; `check_problems` and `dead_lists` check it
 over a set of problems (the dispatch snapshot key grid in CI).
@@ -31,6 +32,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
+from ..archs import GFX942, GFX950
 from ..problem import FrozenMap
 from ..segments.base import Segment
 from ..segments.ck_tile import (
@@ -41,7 +43,7 @@ from ..segments.ck_tile import (
     fp8_gate_up_unsupported,
 )
 from ..segments.defaults import BLOCK_SIZE_M
-from ..segments.whole_graph import flydsl_clamps_by_default
+from ..segments.flydsl_gfx942 import flydsl_clamps_by_default
 from . import overrides
 from .ops import Op
 
@@ -87,7 +89,7 @@ _BF, _FP, _I8 = dtypes.bf16, dtypes.fp16, dtypes.i8
 _F4, _I4 = dtypes.fp4x2, dtypes.i4x2
 FMOE_1STAGE_KEYS = {
     # activation, quant_type, out dtype, q_dtype_a, q_dtype_w, g1u1, doweight_stage1
-    "gfx942": frozenset({
+    GFX942: frozenset({
         (_S, _NO,    _BF, _BF, _BF, False, False),
         (_S, _NO,    _FP, _FP, _FP, False, False),
         (_G, _TOK,   _BF, _F8, _I4, True,  False),
@@ -100,7 +102,7 @@ FMOE_1STAGE_KEYS = {
         (_S, _TOK,   _BF, _I8, _I8, False, False),
         (_G, _TOK,   _BF, _I8, _I8, False, False),
     }),
-    "gfx950": frozenset({
+    GFX950: frozenset({
         (_S,  _1X32,  _BF, _F4, _F4, True,  False),
         (_V2, _1X32,  _BF, _BF, _F4, True,  False),
         (_SW, _1X32,  _BF, _F4, _F4, True,  False),
@@ -148,9 +150,11 @@ def _fmoe_1stage(p) -> bool:
 
 def _swiglu_other_clamp(p) -> bool:
     """A Swiglu clamp other than the 7.0 CK, CK-Tile and ASM build in (a finite limit,
-    or none: inf)."""
+    or none: inf), on g1u1 weights: a g1u0 key carries no clamp (legacy ignores the
+    limit there), and only on gfx1250 do these kernels run g1u0 Swiglu."""
     return (
         p.activation.kind == "swiglu"
+        and p.layout.g1u1
         and p.activation.swiglu_limit != SWIGLU_DEFAULT_LIMIT
     )
 
@@ -161,7 +165,7 @@ def _inter_dim_128(p) -> bool:
 
 def _blockscale_1stage_kernel(p) -> bool:
     """`fmoe_fp8_blockscale_g1u1` has a kernel for the problem (legacy's check)."""
-    xbf16 = p.arch == "gfx950" and overrides.xbf16()
+    xbf16 = p.arch == GFX950 and overrides.xbf16()
     s = p.shape
     has_kernel = aiter.fmoe_fp8_blockscale_g1u1_has_kernel(
         p.activation.activation.value, xbf16, BLOCK_SIZE_M, s.inter_dim, s.model_dim
@@ -195,6 +199,10 @@ def _mxmoe_fallback(p) -> bool:
     )
 
 
+def _doweight_stage1(p) -> bool:
+    return "doweight_stage1" in p.features
+
+
 def _padded(p) -> bool:
     """The hidden or intermediate dimension carries padding."""
     return bool(p.layout.hidden_pad or p.layout.intermediate_pad)
@@ -211,6 +219,7 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
+    "doweight_stage1": _doweight_stage1,
     "fp8_gate_up_unsupported": fp8_gate_up_unsupported,
     "flydsl_clamps_by_default": flydsl_clamps_by_default,
     "swiglu_other_clamp": _swiglu_other_clamp,
@@ -450,22 +459,28 @@ class Entry:
     match: Match
     regions: tuple = ()
     otherwise: tuple = ()  # structures for the rest of the class, best first
+    # Instead of `otherwise`: what the legacy code runs for the rest of the class (not
+    # ported); those problems are declined back to it.
+    legacy: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "regions", tuple(self.regions))
         object.__setattr__(self, "otherwise", _structures(self.otherwise))
+        if self.otherwise and self.legacy is not None:
+            raise ValueError(f"{self.name}: give either otherwise or legacy")
 
     def lists(self):
         """`(label, structures, legacy)` for every region, then `otherwise` if any."""
         for r in self.regions:
             yield f"{self.name}[{r.when}]", r.prefer, r.legacy
-        if self.otherwise:
-            yield f"{self.name}[otherwise]", self.otherwise, None
+        if self.otherwise or self.legacy is not None:
+            yield f"{self.name}[otherwise]", self.otherwise, self.legacy
 
     def region_for(self, p, tuned_row=False):
         """`(label, structures, legacy)` of the region `p` falls in.
 
-        `otherwise` when no region holds (empty structures if the entry has none).
+        `otherwise` when no region holds (empty structures if the entry has none, the
+        entry's `legacy` if it names one).
         `tuned_row`: a tuned row is kept although AITER_BYPASS_TUNE_CONFIG ignores it;
         an `untuned_only` region then passes the problem on to the region that holds
         with its predicate false.
@@ -481,7 +496,7 @@ class Entry:
         if hits:
             r = hits[0]
             return f"{self.name}[{r.when}]", r.prefer, r.legacy
-        return f"{self.name}[otherwise]", self.otherwise, None
+        return f"{self.name}[otherwise]", self.otherwise, self.legacy
 
 
 def _default_table():
@@ -570,7 +585,7 @@ def check_table(table, segments) -> list:
                 f"({a.match}) from ({b.match})"
             )
     for e in table:
-        if not e.regions and not e.otherwise:
+        if not e.regions and not e.otherwise and e.legacy is None:
             errors.append(f"{e.name}: no regions and no otherwise")
         for r in e.regions:
             if r.when.empty:
@@ -625,8 +640,10 @@ def check_problems(problems, paths, table=None):
             if not plans:
                 if len(entries) == 1:
                     regions = [r for r in entries[0].regions if r.when.holds(p)]
-                    if len(regions) == 1 and regions[0].legacy is not None:
-                        hits[entries[0].region_for(p)[0]] += 1
+                    if len(regions) <= 1:
+                        label, _, legacy = entries[0].region_for(p)
+                        if legacy is not None:
+                            hits[label] += 1
                 continue
             if len(entries) != 1:
                 names = [e.name for e in entries]

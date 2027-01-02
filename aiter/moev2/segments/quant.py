@@ -112,8 +112,12 @@ class QuantA1(Segment):
             c.topk,
             run.block_size_M,
             c["num_local_tokens"],
-            routing.weights,
+            # A token's activation row is shared by its top-k routes; with routing
+            # weights, zero-weight routes write zeros into that shared row, so the
+            # result would depend on which route writes last.
+            None if run.facts.deterministic else routing.weights,
             c.global_E,
+            is_a16w4_port(run),
         )
 
 
@@ -137,17 +141,36 @@ class QuantA1Transposed(QuantA1):
         )
 
 
-def _keeps_bf16(dtype, w1_dtype, q_dtype_a, activation, ksplit, is_shuffled):
+def is_a16w4_port(run) -> bool:
+    """The legacy `_is_a16w4_port`: stage 1 is the FlyDSL a16w4 port (bf16 activations
+    into MXFP4 weights), which reads the activations in bf16 and writes the bf16
+    intermediate stage 2 reads as it is, whatever the activation."""
+    return (
+        run.c.quant_type == QuantType.per_1x32
+        and run.dtype in (dtypes.bf16, dtypes.fp16)
+        and run.c["w1"].dtype == dtypes.fp4x2
+        and run.q_dtype_a == dtypes.bf16
+        and run.stage1_func is _flydsl_stage1_wrapper
+    )
+
+
+def _keeps_bf16(
+    dtype, w1_dtype, q_dtype_a, activation, ksplit, is_shuffled, a16w4_port
+):
     """The legacy condition under which the GEMM2 input is not quantized: bf16/fp16
-    activations into fp4 weights with Swiglu, SiTUv2 or Relu2, or any activations into
-    a split-K GEMM on preshuffled fp4 weights (both quantize inline)."""
+    activations into fp4 weights with Swiglu, SiTUv2 or Relu2 or on the a16w4 port, or
+    any activations into a split-K GEMM on preshuffled fp4 weights (both quantize
+    inline)."""
     return (
         dtype in [dtypes.bf16, dtypes.fp16]
         and w1_dtype == dtypes.fp4x2
         and (
             q_dtype_a in [dtypes.bf16, dtypes.fp16]
-            and activation
-            in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
+            and (
+                activation
+                in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
+                or a16w4_port
+            )
             or (ksplit > 1 and is_shuffled)
         )
     )
@@ -171,11 +194,13 @@ def quant_a1_mxfp4(
     num_local_tokens,
     sorted_weights,
     routing_num_experts,
+    a16w4_port,
 ):
     """`(a1, a1_scale)` for `per_1x32`: the legacy `fused_moe_2stages` branches, which
     quantize into (or sort the scales of) the sorted layout of the stage 1 kernel. Only
     for a stage 1 that reads quantized activations (legacy `prequant` after its MXMOE
     override): one that quantizes them itself covers `QUANT_A1`, so no `quant.a1` runs.
+    `a16w4_port`: stage 1 is the FlyDSL a16w4 port (`is_a16w4_port`).
     """
     token_num = hidden_states.shape[0]
     if (
@@ -191,6 +216,7 @@ def quant_a1_mxfp4(
                     ActivationType.Relu2,
                 )
                 or gate_mode == GateMode.INTERLEAVE
+                or a16w4_port
             )
             or (q_dtype_a in [dtypes.fp4x2] and metadata.ksplit > 1 and is_shuffled)
         )
@@ -274,11 +300,19 @@ def quant_inter_mxfp4(
     num_local_tokens,
     sorted_weights,
     routing_num_experts,
+    a16w4_port,
 ):
     """`(a2, a2_scale)` for `per_1x32` when stage 1 returned a plain intermediate: the
-    legacy `fused_moe_2stages` branches after the fused-output ones."""
+    legacy `fused_moe_2stages` branches after the fused-output ones (`a16w4_port`: as
+    `quant_a1_mxfp4` takes it)."""
     if _keeps_bf16(
-        dtype, w1_dtype, q_dtype_a, activation, metadata.ksplit, is_shuffled
+        dtype,
+        w1_dtype,
+        q_dtype_a,
+        activation,
+        metadata.ksplit,
+        is_shuffled,
+        a16w4_port,
     ):
         return a2, None
     if (
@@ -433,5 +467,6 @@ def inter_from_stage1(run, a1_scale):
             c["num_local_tokens"],
             routing.weights,
             c.global_E,
+            is_a16w4_port(run),
         )
     run.values["inter"] = (a2, a2_scale)

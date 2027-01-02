@@ -323,20 +323,95 @@ def test_build_declines_the_layout_stages_of_an_fp8_gemm2_input():
             assert any(res.plan is not None for res in built), s.name
 
 
-def test_build_resolves_a_whole_graph_config():
+def test_build_resolves_a_gfx942_flydsl_config():
+    """The tuner sees the gfx942 FlyDSL pipelines' stages: each pair of a stage-1 and
+    a stage-2 candidate builds as the plan of its config, and a pair that is no config
+    (another block_m, or no backend config) is refused."""
     from aiter.moev2.migration import a16w16
+    from aiter.moev2.segments.flydsl_gfx942 import config_of
 
     args = (16, 2048, 256, 64, 8, dtypes.bf16, dtypes.bf16, dtypes.bf16, QuantType.No)
     p = MoeProblem.from_legacy_key(
         *args, True, ActivationType.Silu, False, 0, 0, arch="gfx950", cu_num=256
     )
     found, _ = tc.structures(p, a16w16.SEGMENTS)
-    (s,) = [s for s in found if s.name == "impl.whole_graph"]
+    prefill = "flydsl942.sort | flydsl942.gemm1 | flydsl942.gemm2 | flydsl942.reduce"
+    decode = "flydsl942.sort_decode | flydsl942.gemm1_decode | flydsl942.gemm2_decode"
+    built = set()
+    for s in found:
+        if s.name not in (prefill, decode):
+            continue
+        for combo in s.combinations():
+            k1 = combo[s.structure[1].name].kernel
+            k2 = combo[s.structure[2].name].kernel
+            try:
+                config = config_of(k1, k2)
+            except ValueError:
+                config = None
+            if combo[s.structure[1].name].block_m != combo[s.structure[2].name].block_m:
+                config = None
+            res = resolver.build(p, s.structure, combo)
+            if config is None:
+                assert res.plan is None
+                continue
+            assert res.plan is not None, (s.name, combo, res.declined)
+            assert res.metadata.stage1.keywords["kernelName"] == k1
+            assert res.metadata.stage2.keywords["kernelName"] == k2
+            assert res.metadata.full_impl is None
+            built.add(config)
+    assert "64_128_128_True:default:0" in built and "16_16_16_False:default:0" in built
+    # A stage 1 and a stage 2 of two configs.
+    s = next(s for s in found if s.name == prefill)
+    gemm1 = s.structure[1].name
     combo = next(s.combinations())
-    res = resolver.build(p, s.structure, combo)
-    assert res.plan.segments[0].params["kernel"] == combo["impl.whole_graph"].kernel
-    assert res.metadata.full_impl is not None
-    assert (res.metadata.stage1, res.metadata.stage2) == (None, None)
+    mixed = {**combo, gemm1: combo[gemm1].replace(kernel=combo[gemm1].kernel + "_nt")}
+    assert resolver.build(p, s.structure, mixed).plan is None
+
+
+def test_build_resolves_a_gfx942_fp8_blockscale_config():
+    """The tuner sees the gfx942 FP8 block-scale pipeline's stages: GateUp's one
+    candidate with each of Down's two output modes builds as the plan of that config,
+    the one legacy's e2e tune times; a pair that is no config is refused."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w8_blockscale
+    from aiter.moev2.segments import flydsl_gfx942_blockscale as blockscale
+
+    with arch_sim.simulated_arch("gfx942_cu80") as (gfx, cu_num):
+        args = (256, 7168, 2048, 33, 10, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+        p = MoeProblem.from_legacy_key(
+            *args,
+            QuantType.per_1x128,
+            True,
+            ActivationType.Silu,
+            False,
+            0,
+            0,
+            is_shuffled=True,
+            arch=gfx,
+            cu_num=cu_num,
+        )
+        found, _ = tc.structures(p, a8w8_blockscale.SEGMENTS)
+        name = "flydsl942bs.sort | flydsl942bs.gemm1 | flydsl942bs.gemm2"
+        (s,) = [s for s in found if s.name == name]
+        built = set()
+        for combo in s.combinations():
+            k1 = combo["flydsl942bs.gemm1"].kernel
+            k2 = combo["flydsl942bs.gemm2"].kernel
+            res = resolver.build(p, s.structure, combo)
+            assert res.plan is not None, (combo, res.declined)
+            assert res.metadata.stage1.keywords["kernelName"] == k1
+            assert res.metadata.stage2.keywords["kernelName"] == k2
+            assert res.metadata.block_m == 256
+            built.add(blockscale.config_of(k1, k2))
+        assert built == {"atomic", "single_store"}
+        combo = next(s.combinations())
+        gemm2 = combo["flydsl942bs.gemm2"]
+        mixed = {
+            **combo,
+            "flydsl942bs.gemm2": gemm2.replace(kernel=gemm2.kernel + "_x"),
+        }
+        assert resolver.build(p, s.structure, mixed).plan is None
 
 
 def test_check_output_passes_on_the_error_ratio_or_the_cosine_distance():
@@ -669,9 +744,9 @@ def test_a_task_restarts_its_worker_when_the_device_is_gone(monkeypatch):
     assert tt.run(task).reason == "unsupported: no builder"
     monkeypatch.setattr(tt, "_inputs", lambda problem, seed: None)
     monkeypatch.setattr(tm, "measure", lambda *args, **kw: tm.Result("HIP error"))
-    monkeypatch.setattr(tt, "_device_usable", lambda: True)
+    monkeypatch.setattr(tt, "device_usable", lambda: True)
     assert tt.run(task).reason == "HIP error"
-    monkeypatch.setattr(tt, "_device_usable", lambda: False)
+    monkeypatch.setattr(tt, "device_usable", lambda: False)
     with pytest.raises(Restart) as raised:
         tt.run(task)
     assert raised.value.result.reason == "HIP error (device unusable)"
@@ -761,14 +836,14 @@ def test_rivals_give_a_result_per_plan_in_order(monkeypatch):
 
     monkeypatch.setattr(tt, "_inputs", lambda problem, seed: None)
     monkeypatch.setattr(tm, "interleaved", interleaved)
-    monkeypatch.setattr(tt, "_device_usable", lambda: True)
+    monkeypatch.setattr(tt, "device_usable", lambda: True)
     results = tt.run(rivals)
     assert [r.reason for r in results] == ["plan 0", "plan 1", "plan 2"]
     expected = [resolver.resolve(problem, segments).plan] + [
         tt.plan_of(problem, "a8w8_ptok", *p).plan for p in plans
     ]
     assert seen == {"plans": expected, "mode": "graph", "rounds": 2}
-    monkeypatch.setattr(tt, "_device_usable", lambda: False)
+    monkeypatch.setattr(tt, "device_usable", lambda: False)
     with pytest.raises(Restart) as raised:
         tt.run(rivals)
     assert [r.reason for r in raised.value.result] == [
@@ -1440,8 +1515,12 @@ def test_the_cli_tunes_fhmoe_keys_of_a_named_fhmoe_table(tmp_path, monkeypatch):
         assert {p.extras["tuned_table"] for p, _ in tuned_keys} == {
             fhmoe._fhmoe_config_file()
         }
-        # v2 reads the file named: its fp8-weight key is declared.
+        # v2 reads the file named: its fp8-weight key is declared, and its rows are
+        # read through AITER_MOEV2_TUNED_TABLE in replace mode.
         assert fhmoe._declares_mxfp8(6144, 256, 257, 9)
+        assert envs.tuned_table() == ((str(table.resolve()),), "replace")
+        assert envs.legacy_tuned_tables(fhmoe=True) == ()
+        assert all(tuned_table.lookup(p).cells for p, _ in tuned_keys)
         for named, error in (
             (tmp_path / "missing.csv", "no such file"),
             (table, "are both set"),
@@ -1453,9 +1532,14 @@ def test_the_cli_tunes_fhmoe_keys_of_a_named_fhmoe_table(tmp_path, monkeypatch):
             with pytest.raises(ValueError, match=error):
                 cli.use_fhmoe_table(str(named))
     finally:
-        # `use_fhmoe_table` sets it outside monkeypatch.
-        os.environ.pop("AITER_CONFIG_FHMOE", None)
         monkeypatch.undo()
+        # `use_fhmoe_table` sets them outside monkeypatch.
+        for name in (
+            "AITER_CONFIG_FHMOE",
+            envs.AITER_MOEV2_TUNED_TABLE,
+            envs.AITER_MOEV2_TUNED_TABLE_MODE,
+        ):
+            os.environ.pop(name, None)
         AITER_CONFIGS.get_config_file.cache_clear()
         tuned.clear_cache()
 
@@ -1569,6 +1653,399 @@ def test_the_cli_writes_winners_logs_every_structure_and_resumes(tmp_path, monke
     other.write_text("token,path\n")
     with pytest.raises(ValueError, match="other columns than a v2 plan file"):
         cli.main([str(keys), "-o", str(other), "--devices", "0"])
+
+
+# A legacy tuned row of `_ptok()`, with the CK kernels a shipped gfx950 row names.
+_PTOK_ROW = dict(
+    gfx="gfx950",
+    cu_num="256",
+    **dict(
+        zip(
+            convert.KEY_FIELDS,
+            ("64", "4096", "1024", "32", "4", "ActivationType.Silu", "torch.bfloat16")
+            + ("torch.float8_e4m3fn", "torch.float8_e4m3fn", "QuantType.per_Token")
+            + ("1", "0"),
+        )
+    ),
+    block_m="32",
+    ksplit="0",
+    us1="20.0",
+    kernelName1="moe_ck2stages_gemm1_256x32x64x256_1x4_TypeCast_v1_Nswizzle0_Quant2_"
+    "MulRoutedWeight0_silu_F8_F8_B16",
+    err1="0.0%",
+    us2="10.0",
+    kernelName2="moe_ck2stages_gemm2_256x32x128x256_1x4_TypeCast_v1_Nswizzle0_Quant2_"
+    "MulRoutedWeight1_F8_F8_B16",
+    err2="0.0%",
+    us="30.0",
+    run_1stage="0",
+    _tag="",
+)
+
+
+def _legacy_table(path, changes, columns=()):
+    """A legacy tuned table at `path`: a row per dict of `changes` to `_PTOK_ROW`."""
+    import csv
+
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, [*_PTOK_ROW, *columns])
+        writer.writeheader()
+        writer.writerows({**_PTOK_ROW, **c} for c in changes)
+    return path
+
+
+def test_run_config_reads_each_key_of_the_tables_once(tmp_path):
+    """`--run-config` times each key of this GPU's rows once, in table order; a later
+    row of a key is reported unused, the rows it does not time are reported with the
+    reason, the rows of another GPU counted, the replaced rows left out."""
+    import csv
+
+    from aiter.moev2.dispatch import tuned_plans
+    from aiter.moev2.tuning import cli, search
+    from aiter.moev2.tuning import run_config as rc
+
+    legacy = _legacy_table(
+        tmp_path / "legacy.csv",
+        [
+            {},
+            {"kernelName1": "other"},
+            {"gfx": "gfx942", "cu_num": "304"},
+            {"_tag": "flydsl_fallback"},
+            {"act_type": "ActivationType.Nothing"},
+            {"gfx": "", "cu_num": "", "token": "128", "us": ""},
+        ],
+    )
+    winner = search.tune(_ptok(256), "a8w8_ptok", _FakeMeasure())[0]
+    keys = tuned_plans.key_values(_ptok(256))
+    plan_row = cli._plan_row(keys, "a8w8_ptok", winner)
+    collective = dict(zip(tuned_plans.PARALLEL_COLUMNS, ("8", "ar", "True", "mi355x")))
+    plans = tmp_path / "plans.csv"
+    with open(plans, "w", newline="") as f:
+        writer = csv.DictWriter(f, tuned_plans.COLUMNS)
+        writer.writeheader()
+        writer.writerow(plan_row)
+        writer.writerow({**plan_row, "path": "other"})
+        writer.writerow({**plan_row, **collective, "path": "comm_fused"})
+    fhmoe = _legacy_table(
+        tmp_path / "fhmoe.csv",
+        [dict.fromkeys(("shared_expert_id", "hidden_pad", "intermediate_pad"), "0")],
+        columns=("shared_expert_id", "hidden_pad", "intermediate_pad", "gate_mode"),
+    )
+    lines = []
+    rows = rc.read_rows([legacy, plans, fhmoe], "gfx950", 256, log=lines.append)
+    assert lines == ["skipped 1 rows of another gfx or CU count"]
+    assert [(r.label, r.status) for r in rows] == [
+        (f"{legacy}:2", None),
+        (f"{legacy}:3", rc.UNUSED),
+        (f"{legacy}:6", rc.ERROR),
+        (f"{legacy}:7", None),
+        (f"{plans}:2", None),
+        (f"{plans}:4", rc.ERROR),
+        (f"{fhmoe}:2", rc.ERROR),
+    ]
+    timed = [r for r in rows if r.status is None]
+    assert [r.problem for r in timed] == [_ptok(), _ptok(128), _ptok(256)]
+    assert [r.table_us for r in timed] == [30.0, None, winner.e2e.median_us]
+    assert [r.keys for r in timed] == [
+        tuned_plans.key_values(p) for p in (_ptok(), _ptok(128), _ptok(256))
+    ]
+    assert all(r.tuned for r in timed)
+    assert rows[1].reason == f"the row of {legacy}:2 of this key is read first"
+    assert rows[2].reason.startswith("the key is not read: ")
+    assert rows[2].keys[7] == "ActivationType.Nothing"
+    assert rows[5].reason == (
+        "a TP row (path comm_fused): --run-config does not time collectives"
+    )
+    assert rows[6].reason.startswith("an FHMoE row")
+    untuned = rc.read_rows([legacy], "gfx950", 256, False, 5.0, log=lines.append)
+    assert not any(r.tuned for r in untuned)
+    clamped = rc.with_swiglu_limit(_ptok(), 5.0)
+    assert clamped.activation.swiglu_limit == 5.0
+    assert untuned[0].problem == clamped
+
+
+def test_run_config_reports_each_row_with_its_status():
+    from aiter.moev2.dispatch import tuned_plans
+    from aiter.moev2.tuning import measure as tm
+    from aiter.moev2.tuning import run_config as rc
+    from aiter.moev2.tuning.pool import Failed
+
+    keys = tuned_plans.key_values(_ptok())
+    row = rc.Row("t.csv:2", keys, _ptok(), 30.0, True)
+    timing = tm.Timing(31.5, 0.02, 50, "graph")
+    ran = rc.Measured("a8w8_ptok", "the plan", "exact", True, "", timing, 0.01, 1e-3)
+    assert rc.status(row, ran) == (rc.OK, "")
+    unused = dataclasses.replace(ran, used=False, lookup="none")
+    assert rc.status(row, unused) == (
+        rc.UNUSED,
+        "dispatch runs the plan, not the row (none)",
+    )
+    assert rc.status(dataclasses.replace(row, tuned=False), unused) == (rc.OK, "")
+    for reason, expected in (
+        ("copy 1, graph: mismatch: error ratio 0.5 > 0.1, cos", rc.MISMATCH),
+        ("non-finite output", rc.MISMATCH),
+        ("all-zero output", rc.MISMATCH),
+        ("declined: a8w8_ptok: no", rc.ERROR),
+        ("unsupported: no input builder for g1u0", rc.ERROR),
+        ("RuntimeError: HIP error", rc.ERROR),
+    ):
+        assert rc.status(row, dataclasses.replace(ran, reason=reason)) == (
+            expected,
+            reason,
+        )
+    lost = Failed("worker died (exit code 9)")
+    assert rc.status(row, lost) == (rc.ERROR, lost.reason)
+    skipped = rc.Row("t.csv:3", keys, status=rc.UNUSED, reason="read first")
+    assert rc.status(skipped, None) == (rc.UNUSED, "read first")
+
+    line = rc.report_row(row, ran)
+    assert list(line) == list(rc.REPORT_COLUMNS)
+    assert {c: line[c] for c in tuned_plans.KEY_COLUMNS} == dict(
+        zip(tuned_plans.KEY_COLUMNS, keys)
+    )
+    assert line == {
+        **line,
+        "table_row": "t.csv:2",
+        "path": "a8w8_ptok",
+        "plan": "the plan",
+        "lookup": "exact",
+        "table_us": "30.000",
+        "e2e_us": "31.500",
+        "mode": "graph",
+        "cov": "0.0200",
+        "err_ratio": "0.01",
+        "cos_dist": "0.001",
+        "status": rc.OK,
+        "reason": "",
+    }
+    failed = rc.report_row(row, lost)
+    assert (failed["e2e_us"], failed["plan"], failed["status"]) == ("", "", rc.ERROR)
+    text = rc.summary([line, failed, rc.report_row(skipped, None)])
+    assert "3 rows: 1 error, 1 ok, 1 unused" in text
+    assert "plan (a8w8_ptok, row exact): the plan" in text
+    assert "reason: worker died (exit code 9)" in text
+    columns = ("gfx", "cu_num", *convert.KEY_FIELDS)
+    values = dict(zip(tuned_plans.KEY_COLUMNS, keys))
+    assert text[-3:] == [
+        ",".join(columns),
+        ",".join(values[c] for c in columns),
+        ",".join(values[c] for c in columns),
+    ]
+    tuned_again = dict(zip(columns, text[-1].split(",")))
+    assert convert.problem_of(tuned_again, "gfx950", 256) == _ptok()
+
+
+def test_run_config_reads_the_named_tables_alone(tmp_path, monkeypatch):
+    import csv
+    import os
+
+    from aiter.moev2 import envs
+    from aiter.moev2.dispatch import resolver as res
+    from aiter.moev2.dispatch import tuned_plans
+    from aiter.moev2.tuning import cli, search
+    from aiter.moev2.tuning import run_config as rc
+
+    _use_tables(monkeypatch)
+    assert rc.lookup(_ptok()) == "none"
+    _, plain = rc.dispatched(_ptok())
+    assert plain.plan.source == "default"
+    asm_gelu = {
+        "token": "256",
+        "act_type": "ActivationType.Gelu",
+        "kernelName1": "_ZN5aiter45fmoe_bf16_pertokenFp8_g1u1_vs_silu_1tg_32x256E",
+        "kernelName2": "",
+        "run_1stage": "1",
+    }
+    table = _legacy_table(tmp_path / "t.csv", [{}, {"token": "32768"}, asm_gelu])
+    with rc.replace_tables([str(table)]):
+        assert envs.tuned_table() == ((os.path.abspath(table),), "replace")
+        assert rc.lookup(_ptok()) == "exact"
+        assert rc.lookup(_ptok(128)) == "none"
+        assert rc.lookup(_ptok(131072)) == "at M=32768"
+        assert rc.lookup(_ptok(256)) == "activation-agnostic at M=256"
+        path, resolution = rc.dispatched(_ptok())
+        assert path == "a8w8_ptok" and resolution.plan.source == "tuned"
+        kernels = {str(c.params.get("kernel")) for c in resolution.plan.segments}
+        assert {_PTOK_ROW["kernelName1"], _PTOK_ROW["kernelName2"]} <= kernels
+    assert envs.AITER_MOEV2_TUNED_TABLE not in os.environ
+    assert envs.tuned_table() == ((), None)
+    assert rc.dispatched(_ptok())[1].plan == plain.plan
+    winner = search.tune(_ptok(), "a8w8_ptok", _FakeMeasure())[0]
+    plans = tmp_path / "plans.csv"
+    with open(plans, "w", newline="") as f:
+        writer = csv.DictWriter(f, tuned_plans.COLUMNS)
+        writer.writeheader()
+        keys = tuned_plans.key_values(_ptok())
+        writer.writerow(cli._plan_row(keys, "a8w8_ptok", winner))
+    with rc.replace_tables([str(plans)]):
+        assert rc.lookup(_ptok()) == "tuner row"
+        assert rc.dispatched(_ptok())[1].plan.source == "tuned"
+
+    missing = rc.replace_tables([str(table), str(tmp_path / "missing.csv")])
+    with pytest.raises(rc.TableError, match="missing.csv: no such file"), missing:
+        pass
+    monkeypatch.setenv("AITER_CONFIG_FMOE", str(tmp_path / "other.csv"))
+    named = rc.replace_tables([str(table)])
+    with pytest.raises(rc.TableError, match="AITER_CONFIG_FMOE set"), named:
+        pass
+    assert envs.AITER_MOEV2_TUNED_TABLE not in os.environ
+    monkeypatch.delenv("AITER_CONFIG_FMOE")
+    _use_tables(monkeypatch, [table], mode="replace")
+    named = rc.replace_tables([str(table)])
+    with pytest.raises(rc.TableError, match="are both set"), named:
+        pass
+    _use_tables(monkeypatch)
+
+    monkeypatch.setattr(rc, "paths_taking", lambda problem: [])
+    assert rc.dispatched(_ptok()) == (None, "no registered path takes the key")
+    monkeypatch.setattr(rc, "paths_taking", lambda problem: ["a8w8_ptok", "a4w4"])
+    monkeypatch.setattr(
+        res, "resolve", lambda p, segments: res.Resolution(None, declined="no")
+    )
+    assert rc.dispatched(_ptok()) == (None, "declined: a8w8_ptok: no; a4w4: no")
+
+
+def test_run_config_counts_a_row_used_only_where_its_call_runs_it(
+    tmp_path, monkeypatch
+):
+    """A named table's row is used only where the call runs the row's plan: not where
+    the call's own facts resolve another plan (`executed`), nor where dispatch reads
+    another row of the key (a clamped call's swiglu_limit row, `reads_row`)."""
+    from types import SimpleNamespace
+
+    from aiter.moev2 import api
+    from aiter.moev2.dispatch import tuned_table
+    from aiter.moev2.tuning import run_config as rc
+
+    _use_tables(monkeypatch)
+    table = _legacy_table(tmp_path / "t.csv", [{}])
+    with rc.replace_tables([str(table)]):
+        key = rc.dispatched(_ptok())
+        assert key[1].plan.source == "tuned" and rc.reads_row(_ptok())
+        assert rc.uses_row(_ptok(), key, key)
+        default = rc.dispatched(_ptok(128))
+        assert default[1].plan.source == "default"
+        assert not rc.uses_row(_ptok(), key, default)
+        assert not rc.uses_row(_ptok(), key, (key[0], None))
+        assert not rc.uses_row(_ptok(), key, ("a4w4", key[1]))
+        clamped = rc.with_swiglu_limit(_ptok(), 5.0)
+        assert tuned_table.limit_tag(clamped) and rc.reads_row(clamped)
+        limit_row = tuned_table.Found(cells=dict(_PTOK_ROW), tier=64, exact=True)
+        monkeypatch.setattr(tuned_table, "limit_lookup", lambda problem: limit_row)
+        assert not rc.reads_row(clamped)
+        assert rc.reads_row(_ptok())
+
+    seen = []
+    declines = SimpleNamespace(name="p1", resolve=lambda call: seen.append(call))
+    runs = SimpleNamespace(name="p2", resolve=lambda call: "resolution")
+    unresolved = SimpleNamespace(name="p0", resolve=None)
+    call = {"hidden_states": 1, "w1": 2, "w2": 3, "topk_weight": 4, "topk_ids": 5}
+    monkeypatch.setattr(
+        api, "claiming_paths", lambda call: iter([(declines, call), (runs, call)])
+    )
+    assert rc.executed(call) == ("p2", "resolution")
+    assert seen[0]["activation"] == ActivationType.Silu and seen[0]["w1"] == 2
+    monkeypatch.setattr(api, "claiming_paths", lambda call: iter([(declines, call)]))
+    assert rc.executed(call) == (None, None)
+    monkeypatch.setattr(api, "claiming_paths", lambda call: iter([(unresolved, call)]))
+    assert rc.executed(call) == ("p0", None)
+
+
+def test_run_config_workers_report_failures_and_restart_on_a_lost_device(
+    monkeypatch,
+):
+    from aiter.moev2.tuning import inputs as tin
+    from aiter.moev2.tuning import run_config as rc
+    from aiter.moev2.tuning.pool import Restart
+
+    def unsupported(measured, task):
+        measured.path = "a8w8_ptok"
+        raise tin.Unsupported("no input builder for g1u0")
+
+    def crash(measured, task):
+        raise RuntimeError("HIP error")
+
+    monkeypatch.setattr(rc, "device_usable", lambda: True)
+    monkeypatch.setattr(rc, "_measure", unsupported)
+    got = rc.run(rc.Timed(_ptok()))
+    assert got.path == "a8w8_ptok"
+    assert got.reason == "unsupported: no input builder for g1u0"
+    monkeypatch.setattr(rc, "_measure", crash)
+    assert rc.run(rc.Timed(_ptok())).reason == "RuntimeError: HIP error"
+    monkeypatch.setattr(rc, "device_usable", lambda: False)
+    with pytest.raises(Restart) as raised:
+        rc.run(rc.Timed(_ptok()))
+    assert raised.value.result.reason == "RuntimeError: HIP error (device unusable)"
+    monkeypatch.setattr(rc, "_measure", lambda measured, task: None)
+    assert rc.run(rc.Timed(_ptok())).ok
+
+
+def test_the_cli_runs_config_in_workers_and_writes_its_report(
+    tmp_path, monkeypatch, capsys
+):
+    import csv
+    import os
+
+    from aiter.jit.utils import chip_info
+    from aiter.moev2 import envs
+    from aiter.moev2.tuning import cli
+    from aiter.moev2.tuning import measure as tm
+    from aiter.moev2.tuning import run_config as rc
+
+    seen = []
+
+    class NoPool:
+        def __init__(self, handler, devices, timeout):
+            assert handler is rc.run and devices == ["1"] and timeout == 60.0
+            self.table = os.environ.get(envs.AITER_MOEV2_TUNED_TABLE)
+            self.mode = os.environ.get(envs.AITER_MOEV2_TUNED_TABLE_MODE)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def map(self, tasks):
+            seen.append((self.table, self.mode, tasks))
+            timing = tm.Timing(31.5, 0.02, 50, "eager")
+            for i, _ in enumerate(tasks):
+                yield i, rc.Measured("a8w8_ptok", "p", "exact", True, "", timing)
+
+    monkeypatch.setattr(rc, "Pool", NoPool)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    _use_tables(monkeypatch)
+    table = _legacy_table(tmp_path / "t.csv", [{}, {"kernelName1": "other"}])
+    report = tmp_path / "out" / "report.csv"
+    argv = ["-o", str(report), "--devices", "1", "--timeout", "60"]
+    argv += ["--mode", "eager", "--iters", "7", "--err-ratio", "0.2"]
+    assert cli.main(["--run-config", str(table), *argv]) == 1
+    timed = rc.Timed(_ptok(), "eager", 7, 3, 0, 0.2, tm.COS_TOL)
+    assert seen == [(os.path.abspath(table), "replace", [timed])]
+    assert envs.AITER_MOEV2_TUNED_TABLE not in os.environ
+    with open(report, newline="") as f:
+        reader = csv.DictReader(f)
+        lines = list(reader)
+    assert reader.fieldnames == list(rc.REPORT_COLUMNS)
+    assert [(r["status"], r["e2e_us"]) for r in lines] == [
+        (rc.OK, "31.500"),
+        (rc.UNUSED, ""),
+    ]
+    assert "2 rows: 1 ok, 1 unused" in capsys.readouterr().out
+    # Without a table: the input's keys, with the tables dispatch reads.
+    one = _legacy_table(tmp_path / "one.csv", [{}])
+    assert cli.main([str(one), "--run-config", *argv]) == 0
+    assert seen[-1] == (None, None, [timed])
+    for wrong in (
+        [str(one), "--run-config", str(table)],
+        ["--run-config"],
+        ["--run-config", str(table), "--comm-fused"],
+        ["--run-config", str(tmp_path / "missing.csv")],
+        [str(one)],
+    ):
+        with pytest.raises(SystemExit):
+            cli.main(wrong)
 
 
 def test_a_plan_file_row_cut_short_raises_naming_its_line():

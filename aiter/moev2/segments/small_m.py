@@ -29,6 +29,7 @@ from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import normalize_swiglu_limit
 
 from .. import hooks
+from ..archs import GFX1201
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec, scale_spec
@@ -68,8 +69,10 @@ def small_m_inputs(call) -> bool:
     or the prologue's `executor.Call`) on the kernel: gfx1201, an unquantized bf16 g1u1
     SiLU call without a clamp, of the kernel's shapes and exact token counts, int32 ids
     and fp32 weights, every tensor on one CUDA device, weights unshuffled or in the
-    (16, 16) layout, and none of the arguments the kernel does not take."""
-    if get_gfx_runtime() != "gfx1201":
+    (16, 16) layout, and none of the arguments the kernel does not take. Without a clamp
+    is a `swiglu_limit` of None, 0 or inf: legacy checks the limit
+    `_normalize_moe_dispatch_contract` normalized for SiLU (0 and inf to None)."""
+    if get_gfx_runtime() != GFX1201:
         return False
     hidden_states, w1, w2 = call["hidden_states"], call["w1"], call["w2"]
     topk_ids, topk_weight = call["topk_ids"], call["topk_weight"]
@@ -126,13 +129,14 @@ class SmallMBf16(Segment):
     covers = (Op.SORT, Op.REDUCE)
     reach = "ahead"
     ahead_of_dispatch = True
+    skips_presort_warning = True
 
     @property
     def capabilities(self):
         bf16 = frozenset({scale_spec(QuantType.No, dtypes.bf16)})
         return (
             Cap(
-                arch=frozenset({"gfx1201"}),
+                arch=frozenset({GFX1201}),
                 act_in=bf16,
                 w1=bf16,
                 w2=bf16,

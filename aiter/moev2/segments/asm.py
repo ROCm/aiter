@@ -30,6 +30,7 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.moe_limits import normalize_swiglu_limit
 
 from .. import hooks
+from ..archs import GFX942, GFX950, GFX1250_FAMILY
 from ..dispatch import kernel_names
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
@@ -44,6 +45,7 @@ from .ck import (
     ck_module_builds,
     int8_per_tensor_caps,
     int8_per_token_caps,
+    with_gfx1250,
 )
 from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_stage1_params, tunable
 from .flydsl import _get_flydsl_moe_kernels
@@ -451,13 +453,22 @@ class AsmStage1(Stage1):
         # The kernel tables (`get_cfg` in asm_moe_2stage.cu): fp8 with or without
         # doweight, int8 without; per-tensor runs as per-token; g1u1 only. `asm_stage1`
         # clamps a SiLU only after a split-K reduction, and `build` passes no ksplit.
+        # On gfx1250 legacy's int8 branch runs it too (`with_gfx1250`), g1u0 included
+        # (which those g1u1 tables do not hold, todo 5.3), and Swiglu unclamped for it.
+        from .mxfp4 import gfx1250_unclamped_swiglu
+
         int8 = tuple(
             replace(cap, features=cap.features - {"doweight_stage1"})
-            for cap in int8_per_tensor_caps() + int8_per_token_caps()
+            for cap in with_gfx1250(int8_per_tensor_caps() + int8_per_token_caps())
         )
         caps = a8w8_per_tensor_caps() + a8w8_per_token_caps() + int8
-        return tuple(
-            replace(cap, g1u1=frozenset({True}), clamps=FIXED_SWIGLU) for cap in caps
+        return gfx1250_unclamped_swiglu(
+            replace(
+                cap,
+                g1u1=cap.g1u1 if cap.arch <= set(GFX1250_FAMILY) else frozenset({True}),
+                clamps=FIXED_SWIGLU,
+            )
+            for cap in caps
         )
 
     def reads(self, p):
@@ -543,21 +554,23 @@ class AsmStage1Blockscale(AsmStage1):
 # default: legacy's tuner times these kernel tables and legacy dispatch runs the row
 # without the dict. Same key layout; `_F8` stands for the arch's fp8. The gfx942 MXFP8
 # x MXFP4 SiTUv2 kernel (`pertokenMXfp4Fp8_g1u1_novs_situv2`) reads w1 relaid for it.
+# The gfx950 MXFP4 Gelu rows are SiLU rows legacy retargets (`_retarget_asm_activation`).
 _S, _G, _SITU = ActivationType.Silu, ActivationType.Gelu, ActivationType.Situv2
 _TOK, _1X128, _1X32 = QuantType.per_Token, QuantType.per_1x128, QuantType.per_1x32
 _F8 = "fp8"
 _BF, _I8, _FP4 = dtypes.bf16, dtypes.i8, dtypes.fp4x2
 FMOE_1STAGE_TUNED_KEYS = {
-    "gfx942": frozenset({
+    GFX942: frozenset({
         (_G, _1X128, _BF, _F8, _F8, True, False),
         (_S, _TOK,   _BF, _F8, _F8, True, True),
         (_G, _TOK,   _BF, _F8, _F8, True, True),
         (_SITU, _1X32, _BF, _F8, _FP4, True, False),
     }),
-    "gfx950": frozenset({
+    GFX950: frozenset({
         (_G,    _TOK,  _BF, _F8, _F8,  True, True),
         (_S,    _TOK,  _BF, _I8, _I8,  True, False),
         (_G,    _TOK,  _BF, _I8, _I8,  True, False),
+        (_G,    _1X32, _BF, _FP4, _FP4, True, False),
         (_SITU, _1X32, _BF, _FP4, _FP4, True, False),
     }),
 }
@@ -581,7 +594,7 @@ def fmoe_1stage_caps():
     padding off per-1x32 (the kernels get `intermediate_pad`, the padded weights are
     zero)."""
     caps = []
-    for arch in ("gfx942", "gfx950"):
+    for arch in (GFX942, GFX950):
         for key in sorted(fmoe_1stage_formats(arch), key=str):
             activation, quant_type, out_dtype, q_dtype_a, q_dtype_w, g1u1, doweight = (
                 key
@@ -623,6 +636,28 @@ class AsmFmoe1Stage(Segment):
     def owns(self, kernel) -> bool:
         return super().owns(kernel) and kernel.stage is None
 
+    def declines_row(self, p, row):
+        """A row of another activation whose twin kernel (`_retarget_asm_activation`,
+        as dispatch retargets it) the arch does not ship: legacy runs the twin's name,
+        and `fmoe_g1u1` raises at launch ("not find kernel"), or, where the swap names
+        none, its heuristic kernel, which ignores the row's sort mode. Under
+        AITER_BYPASS_TUNE_CONFIG legacy runs no tuned row."""
+        from aiter.jit.core import AITER_ASM_DIR
+
+        from ..dispatch import overrides
+
+        name = row.get("kernelName1", "")
+        retargeted = _retarget_asm_activation(name, p.activation.activation)
+        if retargeted == name or overrides.bypass_tuned():
+            return None
+        act = _FMOE_ACT_DIRS.get(p.activation.activation, "")
+        if retargeted in _shipped_fmoe_kernels(AITER_ASM_DIR, p.arch, act):
+            return None
+        twin = f"kernel {retargeted}" if retargeted else "twin (the swap names none)"
+        return (
+            f"no segment runs 1-stage {name} for {act}: {p.arch} ships no {act} {twin}"
+        )
+
     def reads(self, p):
         # The plain sort, the FLAT pass-through for FLAT rows, or the post-reduction
         # sort for post-reduction rows.
@@ -645,7 +680,7 @@ class AsmFmoe1Stage(Segment):
 
         xbf16 = (
             p.quant_type == QuantType.per_1x128
-            and p.arch == "gfx950"
+            and p.arch == GFX950
             and overrides.xbf16()
         )
         return Params(
@@ -669,8 +704,8 @@ class AsmFmoe1Stage(Segment):
 
     def check_call(self, run):
         assert AsmMoeMode(run.metadata.flat).requires_host_sort or get_gfx() in (
-            "gfx942",
-            "gfx950",
+            GFX942,
+            GFX950,
         ), f"FLAT fmoe asm kernels are gfx942/gfx950-only; refusing to launch on {get_gfx()}. "
 
     def execute(self, run, params):
@@ -734,6 +769,10 @@ class AsmFmoe1Stage(Segment):
             # (`resolver._situv2_asm_row`).
             if p.activation.activation == ActivationType.Situv2 and p.any_shuffled:
                 return ()
+            # Only SiLU rows retargeted to their Gelu twins reach the Gelu format
+            # (`FMOE_1STAGE_TUNED_KEYS`); legacy's tuner times no Gelu kernel here.
+            if p.activation.activation == ActivationType.Gelu:
+                return ()
             fp4_x = p.act_in.dtype == dtypes.fp4x2
             bf16_x = p.in_dtype != dtypes.fp4x2
             post_reduce_fits = (
@@ -775,6 +814,14 @@ def _fmoe_1stage_fits(p, quant):
     )
 
 
+_FMOE_ACT_DIRS = {
+    ActivationType.Silu: "silu",
+    ActivationType.Gelu: "gelu",
+    ActivationType.Situv2: "situv2",
+    ActivationType.Swiglu: "swiglu_oai",
+}
+
+
 def _fmoe_1stage_table(p, quant) -> str:
     """The path of the 1-stage kernel table with quant part `quant` (`pertokenFp8`, ...)
     for `p`, named as legacy's `gen_1stage_asm_task` names it, by output dtype as
@@ -782,12 +829,7 @@ def _fmoe_1stage_table(p, quant) -> str:
     maps to no directory, have their per-1x32 tables."""
     from aiter.jit.core import AITER_ASM_DIR
 
-    act = {
-        ActivationType.Silu: "silu",
-        ActivationType.Gelu: "gelu",
-        ActivationType.Situv2: "situv2",
-        ActivationType.Swiglu: "swiglu_oai",
-    }.get(p.activation.activation, "")
+    act = _FMOE_ACT_DIRS.get(p.activation.activation, "")
     up = 1 if p.is_g1u1 else 0
     tkw1 = "_tkw1" if "doweight_stage1" in p.features else ""
     out = "fp16" if p.out_dtype == dtypes.fp16 else "bf16"
@@ -812,3 +854,18 @@ def _fmoe_1stage_kernels(path):
             )
             for row in csv.DictReader(f)
         )
+
+
+@functools.cache
+def _shipped_fmoe_kernels(asm_dir, arch, act) -> frozenset:
+    """The kernel names of the 1-stage tables `<asm_dir>/<arch>/fmoe/<act>/*.csv`: the
+    cfg maps `asm_fmoe.cu` finds a named 1-stage kernel in."""
+    directory = os.path.join(asm_dir, arch, "fmoe", act)
+    if not os.path.isdir(directory):
+        return frozenset()
+    names = set()
+    for table in sorted(os.listdir(directory)):
+        if table.endswith(".csv"):
+            with open(os.path.join(directory, table), newline="") as f:
+                names.update(row["knl_name"] for row in csv.DictReader(f))
+    return frozenset(names)

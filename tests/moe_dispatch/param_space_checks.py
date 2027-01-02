@@ -32,8 +32,9 @@ gets the gfx950 keys (where its kernels run) and filters them itself
 filters widened for every FHMoE contract (decided in 5.1i), checked per snapshot
 FHMoE call (the problem with its shared expert) and on synthetic gfx950 calls: legacy's
 candidates, where its contract matches, must be in the widened rules, and v2 lists
-exactly those. The whole-graph configs (`whole_graph`, tags `("impl", kernel, block_m,
-False)`) are `FmoeTuner.e2e_tune`'s, on gfx942 and gfx950, where its kernels run.
+exactly those. The gfx942 FlyDSL pipelines' configs (`flydsl942`) are
+`FmoeTuner.e2e_tune`'s, on gfx942 and gfx950, where its kernels run, each config tagged
+as the two stage kernels v2 names it by (`flydsl_gfx942.kernels_of`).
 
     python tests/moe_dispatch/param_space_checks.py --check [--arch gfx950]
 """
@@ -192,7 +193,7 @@ def legacy_tunes(info, family):
 
     if family in ("mxmoe", "fhmoe"):
         return info[0] == "gfx950"
-    if family == "whole_graph":
+    if family == "flydsl942":
         return info[0] in ("gfx942", "gfx950")
     if not info[12]:
         return False
@@ -647,7 +648,7 @@ def _legacy_e2e(tuner, info, call):
     import torch
 
     from aiter import ActivationType, QuantType
-    from aiter.fused_moe_registry import make_fused_moe_impl_kernel_name
+    from aiter.moev2.segments.flydsl_gfx942 import kernels_of
     from aiter.ops.flydsl.fused_moe_gfx942 import (
         _ACTIVATION_STR,
         _QUANT_TYPE_STR,
@@ -699,8 +700,9 @@ def _legacy_e2e(tuner, info, call):
             or (q_type == QuantType.per_1x128 and act == ActivationType.Swiglu)
         ):
             continue
-        name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config_string)
-        out.add(("impl", name, config.BLOCK_M, False))
+        kernel1, kernel2 = kernels_of(config)
+        out.add(("stage1", kernel1, config.BLOCK_M, False))
+        out.add(("stage2", kernel2, config.BLOCK_M, False))
     return out
 
 
@@ -791,9 +793,9 @@ def _families():
         ck,
         ck_tile,
         flydsl_fhmoe,
+        flydsl_gfx942,
         mxfp4,
         opus,
-        whole_graph,
     )
 
     fhmoe = (
@@ -849,7 +851,10 @@ def _families():
                 mxfp4.MxmoeGemm2(),
             ),
         ),
-        "whole_graph": Family(_legacy_e2e, (whole_graph.WholeGraph(),)),
+        "flydsl942": Family(
+            _legacy_e2e,
+            tuple(s for s in flydsl_gfx942.SEGMENTS if s.prefixes),
+        ),
         "fhmoe": Family(_legacy_fhmoe, fhmoe, fhmoe=True),
     }
 
@@ -868,8 +873,6 @@ def _candidate(segment, params):
     from aiter.moev2.dispatch.ops import Op
 
     kernel, block_m = params["kernel"], params["block_m"]
-    if segment.name == "impl.whole_graph":
-        return "impl", kernel, block_m, False
     if segment.covers[0] <= Op.GEMM1 and segment.covers[1] >= Op.GEMM2:
         stage = "asm_1stage_xbf16" if params.get("xbf16") else "asm_1stage"
         return stage, kernel, block_m, int(params.get("flat", 0))
@@ -931,7 +934,8 @@ def known_difference(family, info, raised):
         return None
     if gfx == "gfx1201":
         return Known(
-            "gfx1201: kernels that do not run there (CK, int8, per_1x32; 1b.2)"
+            "gfx1201: kernels that do not run there (CK but bf16/fp16 and fp8 1x128, "
+            "int8, per_1x32; 1b.2)"
         )
     if family == "flydsl" and _is_a8w4_g942(info) and info[13]:
         return Known(
@@ -965,10 +969,21 @@ def known_difference(family, info, raised):
             "a16w4/a16wi4 with doweight_stage1: the a16w-mix stages never apply the "
             "routing weights (todo 5.70)"
         )
-    if family == "cktile" and q_a == aiter.dtypes.bf16 and info[13]:
+    if (
+        family == "flydsl"
+        and gfx == "gfx942"
+        and _activation(info) == "silu"
+        and q_a == aiter.dtypes.bf16
+        and q_w == aiter.dtypes.fp4x2
+    ):
         return Known(
-            "a16w4 with doweight_stage1: CK-Tile faults on the routing weights legacy "
-            "passes as a null pointer (todo 5.5)"
+            "a16w4 SiLU on gfx942: dispatch discards the FlyDSL a16w4 row, whose SiLU "
+            "route is gfx950's (#9336)"
+        )
+    if family == "cktile" and info[13]:
+        return Known(
+            "doweight_stage1: CK-Tile faults on the routing weights legacy passes as a "
+            "null pointer (todo 5.5, 5.162)"
         )
     if family == "asm":
         if q_type == QuantType.per_1x32 and q_a in fp8 and q_w in fp8:

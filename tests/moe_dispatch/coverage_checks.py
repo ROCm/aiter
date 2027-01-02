@@ -41,7 +41,7 @@ from collections import Counter, defaultdict
 _HERE = pathlib.Path(__file__).resolve().parent
 
 # The tuned rows: the key of each row (its own shape and combination, `base` variant).
-_ROW_SECTIONS = {"tuned": False, "fhmoe": True}
+_ROW_SECTIONS = {"tuned": False, "fhmoe": True, "limit": False}
 
 
 def _legacy_runs(golden, key, fhmoe):

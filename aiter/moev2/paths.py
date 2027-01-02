@@ -52,6 +52,7 @@ PLANNED = (
     "a16w4",
     "a16wi4",
     "mxfp8",
+    "nvfp4",
     "fhmoe",
     "comm_fused",
     "grouped_gfx1250",
@@ -80,8 +81,21 @@ DECLINED = _Declined()
 # "mega_gfx1250" at the top of `MegaMoEGfx1250.forward`, with `mega` (the instance) and
 # its arguments by name; "mega_v2" at the top of `MegaMoEV2.forward`, with `mega`, `x`
 # (`x_bf16`) and the other arguments by name; "mega_tp" at the top of `MegaMoeTP.forward`,
-# with `mtp` (the instance), `x` (`x_local`) and the other arguments by name.
-ENTRIES = ("api", "op", "fhmoe", "comm_fused", "mega_gfx1250", "mega_v2", "mega_tp")
+# with `mtp` (the instance), `x` (`x_local`) and the other arguments by name; "stage2"
+# at the top of `fused_moe_prepare_stage2`, with the `fused_moe_` arguments it passes on
+# and its `config_shape` (`segments.staged.staged_call`), taken by the paths with a
+# `staged` run.
+ENTRIES = (
+    "api",
+    "op",
+    "fhmoe",
+    "comm_fused",
+    "mega_gfx1250",
+    "mega_v2",
+    "mega_tp",
+    "stage2",
+)
+STAGED = "stage2"
 
 
 # `Path.tuned_tables` values.
@@ -118,10 +132,13 @@ class Path:
     the engine does not run.
     `tuned_tables`: the legacy tuned tables that the legacy code reads, and v2 reads
     converted, for the calls the path takes: `FMOE` (`AITER_CONFIG_FMOE` and the tables
-    read with it), `FHMOE` (`AITER_CONFIG_FHMOE`), None (none: `_unless_handed_back`
-    neither hands its calls back nor raises over a tuned table), or a
-    function giving one of them for a call (a path whose calls read either, or some
-    none).
+    read with it), `FHMOE` (`AITER_CONFIG_FHMOE`), None (none: `_checked_tables`
+    raises over no tuned table for its calls), or a function giving one of them for a
+    call (a path whose calls read either, or some none).
+    `staged(call, capture)`: for a path of the entry "op", its run of the calls of the
+    entry "stage2" (`fused_moe_prepare_stage2`'s, as `fused_moe_` calls with their
+    `config_shape`), which `claims`, `why_not` and `tuned_tables` judge as they judge
+    the other calls; None for a path that takes none of them.
     """
 
     name: str
@@ -137,10 +154,13 @@ class Path:
     takes: Callable[[object], bool] | None = None
     resolve: Callable[[Mapping], object] | None = None
     tuned_tables: str | Callable[[Mapping], str] | None = FMOE
+    staged: Callable[[Mapping, bool], object] | None = None
 
     def __post_init__(self):
         if self.entry not in ENTRIES:
             raise ValueError(f"unknown entry {self.entry!r}; known: {ENTRIES}")
+        if self.staged is not None and self.entry != "op":
+            raise ValueError(f"path {self.name!r}: a staged run needs the entry 'op'")
         if not callable(self.tuned_tables) and self.tuned_tables not in (
             FMOE,
             FHMOE,
@@ -170,6 +190,7 @@ _BUILTIN_MODULES: tuple = (
     "aiter.moev2.migration.a16wi4",
     "aiter.moev2.migration.a8w4",
     "aiter.moev2.migration.mxfp8",
+    "aiter.moev2.migration.nvfp4",
     "aiter.moev2.migration.fhmoe",
     "aiter.moev2.migration.comm_fused",
     "aiter.moev2.migration.grouped_gfx1250",
@@ -265,7 +286,7 @@ def active() -> tuple:
     selected = _select()
     with _lock:
         if generation == _generation:
-            _active_entries = frozenset(p.entry for p in selected)
+            _active_entries = _entries_of(selected)
             _active = selected
     _announce(selected)
     return selected
@@ -349,10 +370,9 @@ def route_to_v2(call: dict, entry: str = "api"):
     """The active path at `entry` that claims this call, or None for the legacy code.
 
     Cached per call signature (`call_cache`), which it leaves in `call` for the path's
-    `run`. While a converted shipped table v2 would read is stale, a claimed call goes
-    to the legacy code (warned once); it raises while a legacy tuned-table variable the
-    legacy code reads for the call is set (`envs.legacy_tuned_tables`), which v2 does not
-    read, or a power table v2 would read has no current v2 copy (`_unless_handed_back`).
+    `run`. For a claimed call it raises while a legacy tuned-table variable the legacy
+    code reads for the call is set (`envs.legacy_tuned_tables`), which v2 does not read,
+    or a converted table or power table v2 would read is stale (`_checked_tables`).
     """
     if entry not in _entries(active()):
         return None
@@ -375,24 +395,33 @@ def route_to_v2(call: dict, entry: str = "api"):
 def _entries(selected) -> frozenset:
     if selected is _active and _active_entries is not None:
         return _active_entries
-    return frozenset(p.entry for p in selected)
+    return _entries_of(selected)
+
+
+def _entries_of(selected) -> frozenset:
+    return frozenset(e for e in ENTRIES if any(_serves(p, e) for p in selected))
+
+
+def _serves(path, entry) -> bool:
+    """Whether `path` takes calls at `entry`: its own, and "stage2" for a path of "op"
+    with a `staged` run."""
+    if path.entry == entry:
+        return True
+    return entry == STAGED and path.entry == "op" and path.staged is not None
 
 
 def _route(call, entry):
     by_default = envs.moev2_selection() == "default"
     for path in active():
-        if path.entry != entry or not path.claims(call):
+        if not _serves(path, entry) or not path.claims(call):
             continue
         gate = path.graduated_claims
         if by_default and gate is not None and not gate(call):
             continue
-        return _unless_handed_back(path, call)
+        return _checked_tables(path, call)
     if overrides.explain():
         _explain_unclaimed(call, entry, by_default)
     return None
-
-
-_warned_stale = set()
 
 
 def _reads_limit_table(path, call, tables) -> bool:
@@ -425,16 +454,13 @@ def _reads_limit_table(path, call, tables) -> bool:
 _SIDE_TABLES = ("AITER_CONFIG_FMOE_STAGE2_FP8", envs.LEGACY_SWIGLU_LIMIT_TABLE)
 
 
-def _unless_handed_back(path, call=None):
-    """`path`, or None where the legacy code takes the call back: for a call that reads
-    tuned tables (`Path.tuned_tables`, the call's), a converted shipped tuned table v2
-    would read is stale (warned once for each); raises instead while
-    `AITER_MOEV2_TUNED_TABLE` is set, which the legacy code does not read. Raises for a
-    legacy tuned-table variable the legacy code reads for the call (`envs.
-    legacy_tuned_tables`; for a call that reads the swiglu_limit table,
-    `_reads_limit_table`, its variable too), which v2 does not read, and under
-    AITER_SELECT=power for a power table without a current v2 copy (naming the command
-    that converts it)."""
+def _checked_tables(path, call=None):
+    """`path`, after checking the tuned tables a call reads (`Path.tuned_tables`, the
+    call's): raises for a legacy tuned-table variable the legacy code reads for the call
+    (`envs.legacy_tuned_tables`; for a call that reads the swiglu_limit table,
+    `_reads_limit_table`, its variable too), which v2 does not read, and for a stale
+    converted shipped table v2 would read, or under AITER_SELECT=power a power table
+    without a current v2 copy (naming the command that regenerates it)."""
     tables = path.tuned_tables
     if callable(tables):
         tables = tables(call)
@@ -473,24 +499,9 @@ def _unless_handed_back(path, call=None):
     if power_stale:
         raise ValueError(tuned_table.power_stale_message(power_stale))
     stale = tuned_table.stale(swiglu_limit=limited, fhmoe=fhmoe)
-    if not stale:
-        return path
-    if envs.tuned_table_files():
-        raise ValueError(
-            f"{tuned_table._stale_message(stale)}. {envs.AITER_MOEV2_TUNED_TABLE} is "
-            "set, which the legacy code that takes these calls back does not read: "
-            "regenerate the tables or unset it"
-        )
-    with _lock:
-        warn = stale not in _warned_stale
-        _warned_stale.add(stale)
-    if warn:
-        logger.warning(
-            "[fused_moe] the calls aiter.moev2 takes run on the legacy code until its "
-            "converted tuned tables are regenerated: %s",
-            tuned_table._stale_message(stale),
-        )
-    return None
+    if stale:
+        raise ValueError(tuned_table.stale_message(stale))
+    return path
 
 
 def _explain_unclaimed(call, entry, by_default=False):
@@ -499,7 +510,7 @@ def _explain_unclaimed(call, entry, by_default=False):
     if torch.compiler.is_compiling():
         return
     for path in active():
-        if path.entry != entry or path.why_not is None:
+        if not _serves(path, entry) or path.why_not is None:
             continue
         # Explaining must not break the call it explains.
         try:
@@ -532,6 +543,5 @@ def reload():
         _active_entries = None
         _generation += 1
         _announced = None
-        _warned_stale.clear()
         _explained.clear()
         call_cache.clear()

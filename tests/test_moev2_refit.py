@@ -33,7 +33,12 @@ CK = tuple(ranking_table.CK_2STAGE.split(" | "))
 ASM1 = tuple(ranking_table.ASM_1STAGE.split(" | "))
 ASM2 = ("sort", "quant.a1", "asm.stage1", "quant.inter", "ck.gemm2")
 FLAT = ("sort.flat", "asm.fmoe_1stage")
-WHOLE = (ranking_table.WHOLE_GRAPH,)
+# The gfx942 FlyDSL pipelines' structures, feasible on the formats of their caps.
+GFX942 = (
+    tuple(ranking_table.GFX942_PREFILL.split(" | ")),
+    ("flydsl942.sort", "flydsl942.gemm1", "flydsl942.gemm2_atomic"),
+    tuple(ranking_table.GFX942_DECODE.split(" | ")),
+)
 ABOVE_16 = (
     "fp8_per_token[not flydsl_clamps_by_default, fmoe_1stage, m>16, "
     "not swiglu_other_clamp]"
@@ -197,12 +202,15 @@ def test_a_legacy_region_s_keys_are_left_out():
 
 def test_cuts_and_moving_one():
     entry = next(e for e in ranking_table.RANKING if e.name == "fp8_per_token")
-    assert rr.cuts(entry) == [("m", 17)]
+    # 257: the gfx942 FlyDSL default configs' prefill pipeline, past 256 tokens.
+    assert rr.cuts(entry) == [("m", 17), ("m", 257)]
     table = rr.moved(ranking_table.RANKING, "fp8_per_token", "m", 17, 9)
     moved = next(e for e in table if e.name == "fp8_per_token")
     assert [r.when.domains.get("m") for r in moved.regions] == [
-        None,
-        None,
+        ranking.Domain(lo=257),
+        ranking.Domain(hi=257),
+        ranking.Domain(lo=257),
+        ranking.Domain(hi=257),
         ranking.Domain(lo=9),
         ranking.Domain(hi=9),
     ]
@@ -395,7 +403,7 @@ def test_measure_key_times_each_default_plan_and_takes_the_winner(monkeypatch):
         return [
             (
                 Result(e2e=Timing(10.0 + i, 0.0, 1, "graph"))
-                if t.structure not in (FLAT, WHOLE)
+                if t.structure not in (FLAT, *GFX942)
                 else Result("declined: no default")
             )
             for i, t in enumerate(tasks)
@@ -404,12 +412,12 @@ def test_measure_key_times_each_default_plan_and_takes_the_winner(monkeypatch):
     win = Outcome(ASM2, {}, Timing(7.0, 0.0, 1, "graph"), rank=1)
     monkeypatch.setattr(rr, "tune", lambda *a, **k: [win, Outcome(CK, rank=2)])
     key = rr.measure_key("k", p, "a8w8_ptok", evaluate, rr.Settings(), None)
-    assert [t.structure for t in seen] == [CK, ASM2, ASM1, FLAT, WHOLE]
+    assert [t.structure for t in seen] == [CK, ASM2, ASM1, FLAT, *GFX942]
     assert all(t.candidates is None and t.path == "a8w8_ptok" for t in seen)
     assert key.default_us == {CK: 10.0, ASM2: 11.0, ASM1: 12.0}
     assert key.default_why == {
         FLAT: "declined: no default",
-        WHOLE: "declined: no default",
+        **dict.fromkeys(GFX942, "declined: no default"),
     }
     assert (key.tuned, key.tuned_us, key.fastest_us) == (ASM2, 7.0, 7.0)
     monkeypatch.setattr(rr, "tune", lambda *a, **k: [Outcome((), reason="declined")])

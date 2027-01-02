@@ -20,6 +20,7 @@ import torch
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .. import paths
+from ..archs import GFX950
 from ..dispatch.plan import MoePlan, SegmentChoice
 from ..engine import BucketPlan, MoeWeights, PlanSource, _canonical, _weights_signature
 from ..segments.mega_moe_v2 import (
@@ -34,7 +35,7 @@ NAME = "mega_moe_v2"
 
 def _supported_device() -> bool:
     """MegaMoEV2's GEMMs use CDNA4 MFMA_Scale: gfx950 only."""
-    return get_gfx_runtime() == "gfx950"
+    return get_gfx_runtime() == GFX950
 
 
 def claims(call) -> bool:

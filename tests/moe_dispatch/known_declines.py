@@ -47,11 +47,13 @@ def _g1u0_outside_fmoe_1stage(problem):
 
 
 def _no_1stage_kernel_for(problem):
+    from aiter.moev2.segments.asm import AsmFmoe1Stage
+
     return bool(
         problem.features & {"bias1", "bias2"}
         or _padded(problem)
         or problem.extras.get("exclude_mxmoe")
-        or problem.activation.kind == "gelu"
+        or (problem.activation.kind == "gelu" and not AsmFmoe1Stage().accepts(problem))
     )
 
 
@@ -140,8 +142,20 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
+        "a16w4 SiLU on CK-Tile split-K (#9336)",
+        frozenset({"a16w4"}),
+        r"CK-Tile split-K SiLU on MXFP4 activations is not ported$",
+        lambda p: True,
+        "off the FlyDSL a16w4 route (an expert mask, doweight_stage1, a shape those "
+        "kernels do not take), legacy quantizes SiLU's bf16 activations to MXFP4 for "
+        "separated gate/up and hands them to CK-Tile split-K, which has no instance "
+        "for them and raises at launch (gfx950 GPU probe: 'Unsupported scales/output "
+        "dtype!', one token with an expert mask): a legacy bug",
+        triage="legacy bug",
+    ),
+    Known(
         "CK 2-stage, padding ignored (1e.2, 5.10)",
-        frozenset({"a4w4", "a8w4", "mxfp8"}),
+        frozenset({"a4w4", "a8w4", "mxfp8", "a16w4"}),
         r"CK 2-stage, padding ignored is not ported$",
         _padded,
         "legacy runs CK, which takes no padding, on padded weights (a legacy bug)",
@@ -193,9 +207,25 @@ KNOWN = (
         frozenset({"a4w4", "a16w4", "a8w4", "a8w8_ptok", "a8w8_blockscale"}),
         r"^no segment runs 1-stage ",
         _no_1stage_kernel_for,
-        "legacy runs the row without the call's bias or padding, or retargets it to a "
-        "Gelu kernel that may not exist (a legacy bug); under AITER_BYPASS_TUNE_CONFIG "
-        "legacy runs 2-stage, and v2 still declines the row first",
+        "legacy runs the row without the call's bias or padding, or, for a Gelu call "
+        "in a format `asm.fmoe_1stage` does not take (a16w4: bf16 activations into "
+        "MXFP4), a SiTUv2 row whose name the tag swap drops or a SwiGLU OAI row it "
+        "leaves as is, and `fmoe_g1u1` raises at launch ('No suitable kernel found', "
+        "'not find kernel'; gfx950 GPU probe): a legacy bug; under "
+        "AITER_BYPASS_TUNE_CONFIG legacy runs 2-stage, and v2 still declines the row "
+        "first",
+        triage="legacy bug",
+    ),
+    Known(
+        "1-stage rows retargeted to a kernel the arch does not ship (5.101)",
+        frozenset({"a4w4", "a16w4", "a8w4", "a8w8_ptok", "a8w8_blockscale", "a16w16"}),
+        r"^no segment runs 1-stage \S+ for \w+: \w+ ships no \w+ (kernel|twin) ",
+        lambda p: True,
+        "legacy retargets a tuned 1-stage row of another activation by swapping the "
+        "activation tag of its kernel name; where the arch ships no kernel of the "
+        "swapped name, `fmoe_g1u1` raises at launch, after the dispatch the snapshot "
+        "records ('not find kernel', or 'No suitable kernel found' where the swap "
+        "names none and its heuristic finds none; gfx950 GPU probes): a legacy bug",
         triage="legacy bug",
     ),
     Known(
@@ -217,18 +247,19 @@ KNOWN = (
         _silu_clamp,
         "the clamped CK SiLU instances need inter_dim % 128 == 0; legacy skips its "
         "raise for per_1x128 and runs CK block-scale stage 1 without the clamp (it "
-        "ignores the limit). The gfx942 per-token FlyDSL whole graph legacy runs by "
-        "default is ranked (`whole_graph.flydsl_clamps_by_default`)",
+        "ignores the limit). The gfx942 per-token FlyDSL pipelines legacy runs by "
+        "default are ranked (`flydsl_gfx942.flydsl_clamps_by_default`)",
         triage="legacy bug",
     ),
     Known(
         "a per-token SiLU clamp the default whole graph cannot run (5.161)",
         frozenset({"a8w8_ptok"}),
-        r"^ranking fp8_per_token\[flydsl_clamps_by_default\]: impl\.whole_graph: "
-        r"no default params",
+        r"^ranking fp8_per_token\[flydsl_clamps_by_default, m(<=|>)256\]: "
+        r"flydsl942\.gemm1(_decode)?, flydsl942\.gemm2(_decode)?: no default params",
         _silu_clamp,
         "the gfx942 FlyDSL whole graph legacy runs for a per-token SiLU clamp CK stage "
-        "1 cannot apply takes the token count's default config, unchecked: its kernels "
+        "1 cannot apply (the pipelines of `flydsl_gfx942`) takes the token count's "
+        "default config, unchecked: its kernels "
         "tile model_dim by 256 (and the decode ones inter_dim by 64), and the backend "
         "runs only the config's block size and a bf16 output; elsewhere it raises at "
         "launch (a legacy bug)",
@@ -237,8 +268,9 @@ KNOWN = (
     Known(
         "an MXFP4/MXFP8 clamp off the FlyDSL layouts (5.157)",
         frozenset({"a4w4", "a16w4", "a8w4", "mxfp8"}),
-        r"^ranking (a4w4|a8w4|mxfp8|a16w4_swiglu|a8w4_swiglu)\[[^]]*\]: (flydsl\.gemm1, "
-        r"flydsl\.gemm2: no default params|no listed structure is feasible)",
+        r"^ranking (a4w4|a8w4|mxfp8|a16w4_swiglu|a16w4_silu|a8w4_swiglu)\[[^]]*\]: "
+        r"(flydsl\.gemm1, flydsl\.gemm2: no default params|no listed structure is "
+        r"feasible)",
         _clamp_ck_skips,
         "CK and CK-Tile apply no per_1x32 SiLU clamp and Swiglu at 7.0 only; the FlyDSL "
         "kernels that apply the others need preshuffled weights, no doweight_stage1, "
@@ -252,13 +284,14 @@ KNOWN = (
     Known(
         "an 8-bit Swiglu clamp other than 7.0 (5.157)",
         frozenset({"a8w8_pt", "a8w8_ptok", "a8w8_blockscale"}),
-        r"(^no feasible plan$|: impl\.whole_graph: no default params)",
+        r"(^no feasible plan$|: flydsl942\.gemm1(_decode)?, flydsl942\.gemm2(_decode)?: "
+        r"no default params)",
         _swiglu_clamp_not_7,
         "CK and ASM apply Swiglu at 7.0 only, and legacy runs them for any limit (a "
-        "legacy bug). The FlyDSL whole graph the ranking lists for it applies another "
-        "clamp on gfx942 only, for fnuz weights and activations in its layouts and the "
-        "shapes its default config runs (`whole_graph.flydsl_applies_swiglu`); no "
-        "untuned kernel does elsewhere",
+        "legacy bug). The gfx942 FlyDSL pipelines the ranking lists for it apply "
+        "another clamp on gfx942 only, for fnuz weights and activations in their "
+        "layouts and the shapes their default config runs "
+        "(`flydsl_gfx942.flydsl_applies_swiglu`); no untuned kernel does elsewhere",
         triage="legacy bug",
         clamp_only=True,
     ),
@@ -325,6 +358,20 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
+        "a4w4 and a8w4 on CK-Tile with doweight_stage1 (5.5, 5.162)",
+        frozenset({"a4w4", "a8w4"}),
+        rf"({_NO_PLAN_OR_ROW}|^ranking a4w4(\[[^]]*cktile_split_k"
+        r"|_swiglu\[[^]]*, doweight_stage1)\]: )",
+        lambda p: "doweight_stage1" in p.features and p.arch == "gfx950",
+        "legacy runs CK-Tile (its split-K default for MXFP4 activations, or a tuned "
+        "`cktile_a8w4_*` stage), whose stage 2 multiplies by the routing weights legacy "
+        "leaves to stage 1 and passes as a null pointer (gfx950 GPU probe: a memory "
+        "fault for a4w4 Silu and Swiglu on the default, and for a8w4 Swiglu on the "
+        "gptoss rows with a FlyDSL or CK-Tile stage 1; each runs without "
+        "doweight_stage1)",
+        triage="legacy bug",
+    ),
+    Known(
         "a16wi4 with doweight_stage1 (5.70, 5.103)",
         frozenset({"a16wi4"}),
         _NO_PLAN_OR_ROW,
@@ -333,16 +380,6 @@ KNOWN = (
         "weights (stage 1 takes none, stage 2 gets none with doweight_stage1); GPU "
         "probe: all zeros, or 2 to 7 times off the call without doweight_stage1",
         triage="legacy bug",
-    ),
-    Known(
-        "gfx942 a8w4 on prequantized fp8 activations",
-        frozenset({"a8w4"}),
-        r"^no segments run ",
-        lambda p: p.arch == "gfx942" and "a1_scale" in p.features,
-        "legacy runs its tuned `_g942` rows on fp8 activations the caller quantized "
-        "(with their a1_scale); the `_g942` segments take no caller scales (not "
-        "ported; whether the `_g942` stage 1 reads the scale is not probed yet)",
-        triage="pending",
     ),
     Known(
         "gfx942 a8w4 with a stage-1 bias",

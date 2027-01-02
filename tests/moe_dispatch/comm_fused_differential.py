@@ -7,8 +7,8 @@
 
 Each case runs the DeepSeek-V4 TP8 shape of op_tests/multigpu_tests/test_comm_fused_moe.py
 (its fixtures and runner sets) with AITER_MOEV2=off twice and AITER_MOEV2=comm_fused
-once, on every rank: v2 must run the call (or decline it where legacy's a8w4 path
-would not run either), launch the same kernels on bitwise-equal inputs (the stage 2
+once, on every rank: v2 must run the call (or decline it where no local path takes the
+padded call), launch the same kernels on bitwise-equal inputs (the stage 2
 compared as the ordinary launch the runner replaces), use the runner of the same bucket,
 return the same output up to the noise between the two legacy runs, and log the same
 dispatch lines. The engine cases run `CommFusedTemplate` through `MoeEngine` against
@@ -50,7 +50,18 @@ CASES = {
     "ar M=40 (no runner)": ("ar", 40, "shared", {}),
     "ar M=3000 window, padded": ("ar", 3000, "shared", {}),
     "ar M=4096 window": ("ar", 4096, "shared", {}),
-    "ar M=3, default bf16 bound (a16w4)": ("ar", 3, "shared", {"bound": None}),
+    "ar M=3, default bf16 bound (a16w4)": (
+        "ar",
+        3,
+        "shared",
+        {"bound": None, "v2": True},
+    ),
+    "rs M=4096 window, bf16 (a16w4)": (
+        "rs",
+        4096,
+        "shared",
+        {"bound": 8192, "v2": True},
+    ),
     "rs M=64 direct": ("rs", 64, "shared", {}),
     "rs M=64 direct, separate stream": ("rs", 64, "stream", {}),
     "rs M=64 direct graph": ("rs", 64, "graph", {}),
@@ -450,7 +461,8 @@ def run_case(session, name):
             return f"{name}: legacy {ref}; v2 {out}"
         return None if session.rank else f"both raise {ref[:200]}"
     ran = [r for r in results if r is not paths.DECLINED]
-    expect_v2 = bound is not None
+    # "v2": the case keys as bf16 (below the bound), which path a16w4 takes.
+    expect_v2 = opts.get("v2", bound is not None)
     expected_runs = (2 if graph else 1) if expect_v2 else 0  # graph: warm-up, capture
     if len(ran) != expected_runs:
         return f"{name}: v2 ran {len(ran)} times ({len(results)} offered), expected {expected_runs}"

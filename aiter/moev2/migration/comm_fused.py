@@ -3,11 +3,22 @@
 """Path `comm_fused`: `CommFusedMoeRuntime.run` (`aiter.ops.comm_fused_moe_runtime`).
 
 Claims the runtime calls whose `fused_moe` arguments, padded to the runner's token
-bucket, the a8w4 path claims and whose bucket has a legacy comm_fused row in v2's tuned
-table with the runtime's runner (`tuned_table.comm_lookup`). Runs them as the runtime
-does, without `_fused_moe_impl` or `_stage2_override`: the padded call goes through the
-a8w4 plan of that row's cells with the stage 2 replaced by `comm_fused.stage2_rs` over
-the runtime's runner set. Any other call, and a padded call the a8w4 path declines, goes
+bucket, the a8w4 path or another local path claims (`LOCAL_PATHS`), on any runner. A
+Direct runner (one with a stage 2 destination) launches the call's own stage 2 into its
+partial and reduce-scatters that. The Mega and Window runners are a8w4's stage 2: they
+read the ordinary stage 2's arguments as an MXFP8 intermediate into MXFP4 w2
+(`comm_fused_moe_host._stage2_args`), so for the other formats they raise (a bf16
+intermediate has no `a2_scale`) or read the operands in another format, as they do
+for the runtime. Runs them as the runtime does,
+without `_fused_moe_impl` or `_stage2_override`: the padded call goes through the
+claiming path's plan with the stage 2 replaced by `comm_fused.stage2_rs` over the
+runtime's runner set. For a8w4 the plan is that of the cells of the bucket's legacy
+comm_fused row in v2's tuned table when the row has the runtime's runner
+(`tuned_table.comm_lookup`), else the padded call's own (its tuned row or the default),
+as `_fused_moe_impl` resolves it for the runtime: a runner set built otherwise, a
+runner other than the row's, a bucket whose padded call keys at another token count.
+Any other call, a padded call its path declines, and one whose key resolves to a
+whole-graph plan (legacy looks its row up again for the staged call and raises) go
 back to the legacy runtime, before any collective.
 
 `CommFusedTemplate` serves the tuned table's comm_fused rows to `MoeEngine`, whose
@@ -24,7 +35,7 @@ import torch
 
 from aiter import ActivationType, QuantType
 
-from .. import api, envs, paths
+from .. import api, paths
 from ..dispatch import resolver, tuned_plans, tuned_table
 from ..dispatch.plan import SegmentChoice
 from ..engine import (
@@ -39,11 +50,33 @@ from ..execute import executor
 from ..policy import quant_remap
 from ..segments import comm_fused as stage2_rs
 from ..segments.base import Params
-from . import a8w4
+from . import (
+    a4w4,
+    a8w4,
+    a8w8_blockscale,
+    a8w8_pt,
+    a8w8_ptok,
+    a16w4,
+    a16w16,
+    a16wi4,
+    mxfp8,
+)
 from .local import call_facts, with_stage2
 
 NAME = "comm_fused"
 logger = logging.getLogger("aiter")
+# The local paths of the `fused_moe_` calls the runtime runs besides a8w4's: their
+# formats are disjoint, so at most one claims a call.
+LOCAL_PATHS = (
+    a8w8_pt,
+    a16w16,
+    a8w8_ptok,
+    a8w8_blockscale,
+    a4w4,
+    a16w4,
+    a16wi4,
+    mxfp8,
+)
 
 # `CommFusedMoeRuntime.run` keyword arguments besides the `fused_moe` ones.
 RUN_ARGS = (
@@ -101,6 +134,14 @@ def _padded_rows(runners, call):
     return bucket if bucket >= rows else None
 
 
+def _local_path(op):
+    """The local path whose plan of the padded call `op` the runtime runs, or None:
+    a8w4's, else the one of `LOCAL_PATHS` that claims `op`, on any runner."""
+    if a8w4.claims(op):
+        return a8w4
+    return next((path for path in LOCAL_PATHS if path.claims(op)), None)
+
+
 def claims(call) -> bool:
     fused_moe_call = _api_call(call["moe_args"])
     if fused_moe_call is None:
@@ -113,11 +154,7 @@ def claims(call) -> bool:
         (bucket, topk_ids.shape[1]), dtype=topk_ids.dtype, device="meta"
     )
     op = api.op_call(fused_moe_call)
-    if op is None or not a8w4.claims(op):
-        return False
-    if envs.legacy_tuned_tables() or tuned_table.stale():
-        return True  # `paths.route_to_v2` hands it back without reading v2's table
-    return _runtime_cells(call["runtime"].runners, bucket, op) is not None
+    return op is not None and _local_path(op) is not None
 
 
 def _local_problem(op):
@@ -129,8 +166,8 @@ def _local_problem(op):
 
 def _runtime_cells(runners, bucket, op):
     """The cells of v2's legacy comm_fused row of the call `op` padded to `bucket`
-    when the row's runner is the runtime's at `bucket`, else None (the runtime pairs
-    its runner with its own table's row)."""
+    when the row's runner is the runtime's at `bucket`, else None (the padded call's
+    own plan, which the runtime pairs with its runner)."""
     from aiter.ops.flydsl.comm_fused_moe_host import get_gpu_model
 
     shape = getattr(runners, "shape", None)
@@ -165,21 +202,27 @@ def _adopted(runners):
     return entry[1]
 
 
-def run_padded(segment, padded, fused, cells):
-    """Run a call `prepare_call` padded through the a8w4 plan of `cells` (a legacy
-    comm_fused row's) with `segment` as its stage 2, or DECLINED (before the reuse
-    wait) when the a8w4 path declines it."""
+def run_padded(segment, padded, fused, cells, local=None):
+    """Run a call `prepare_call` padded through the plan of `local` (a
+    `LocalDispatch`; None: a8w4's) of `cells` (a legacy comm_fused row's; None: the
+    padded call's own) with `segment` as its stage 2, or DECLINED (before the reuse
+    wait, nothing logged) when the path declines it or resolves it to a whole-graph
+    plan, which legacy looks up again for the staged call before it raises."""
+    local = a8w4.LOCAL if local is None else local
     op = api.op_call(padded)
-    if a8w4.LOCAL.resolve_call(op, cells=cells) is None:
+    resolution = local.peek_call(op, cells=cells)
+    if resolution is None or resolver.legacy_whole_graph(
+        resolution.plan, resolution.metadata
+    ):
         return paths.DECLINED
     stage2_rs.wait_for_reuse(fused)
     op["comm_fused"] = fused
     choice = SegmentChoice(
         segment, Params(runner=stage2_rs.runner_label(fused.runner.config))
     )
-    out = a8w4.LOCAL.run(op, stage2=choice, cells=cells)
+    out = local.run(op, stage2=choice, cells=cells)
     if out is paths.DECLINED:
-        raise RuntimeError(f"{NAME}: the a8w4 path resolved this call, then declined")
+        raise RuntimeError(f"{NAME}: the local path resolved this call, then declined")
     return stage2_rs.finish(fused, out)
 
 
@@ -211,10 +254,12 @@ def run(call):
     padded, fused = stage2_rs.prepare_call(
         runners, _api_call(call["moe_args"]), **{k: call[k] for k in RUN_ARGS}
     )
-    cells = _runtime_cells(runners, fused.bucket, api.op_call(padded))
-    if cells is None:
+    op = api.op_call(padded)
+    path = _local_path(op)
+    if path is None:
         return paths.DECLINED
-    return run_padded(_adopted(runners), padded, fused, cells)
+    cells = _runtime_cells(runners, fused.bucket, op) if path is a8w4 else None
+    return run_padded(_adopted(runners), padded, fused, cells, path.LOCAL)
 
 
 # AITER_MOEV2=comm_fused until the TP8 differential passes.
@@ -462,7 +507,12 @@ class CommFusedTemplate(LocalTemplate):
         """The `fused_moe` call padded to `bucket`; NotImplementedError where the a8w4
         path does not claim it."""
         op = api.op_call(self._meta_call(bucket))
-        reason = "not a fused_moe_ call" if op is None else a8w4.why_not(op)
+        if op is None:
+            reason = "not a fused_moe_ call"
+        elif op["deterministic"]:
+            reason = "deterministic=True"
+        else:
+            reason = a8w4.why_not(op)
         if reason is not None:
             raise NotImplementedError(
                 f"{NAME}: the a8w4 path does not claim the {bucket}-token call: "

@@ -6,8 +6,10 @@ Converts the legacy tables (`convert.shipped_sources`: the default table's files
 as their merge by `convert.merged_tables`, with the rows FlyDSL rows replaced, and the
 FHMoE table; `convert.stage2_fp8_sources`, the AITER_FLYDSL_STAGE2_FP8=1 table's files,
 read as their merge; `convert.swiglu_limit_sources`, the swiglu_limit table's files,
-read as their merge one limit at a time) on every simulated arch (`arch_sim.ARCHS` and
-`arch_sim.TABLE_ONLY_ARCHS`)
+read as their merge one limit at a time; and each model's overlay of those tables,
+`model_configs/models/<key>/`, read as that table's files, which legacy lays over its
+tables once `AITER_CONFIGS.set_model_key` names the model) on every simulated arch
+(`arch_sim.ARCHS` and `arch_sim.TABLE_ONLY_ARCHS`)
 into v2 plan-file rows (`convert.convert_table`): one file per legacy file at the same
 path under `aiter/configs/moev2/`, each arch's rows in table order, the archs in the
 order the file first has them. `sources.csv` there records each legacy file's sha256.
@@ -59,13 +61,15 @@ def _limit_tags(files) -> list:
     return sorted(tags)
 
 
-def convert(main, fhmoe, base, fp8=(), limit=()):
+def convert(main, fhmoe, base, fp8=(), limit=(), models=()):
     """`(files, skipped)`: `{path under base: text}` of the converted tables of the
     legacy files `main` (read as their merge, with the rows FlyDSL rows replaced as
     `tuned_plans.REPLACED_MODE` rows), `fhmoe`, `fp8` (the AITER_FLYDSL_STAGE2_FP8=1
     files, read as their merge) and `limit` (the swiglu_limit files, read as their merge
-    one limit tag at a time, each with its replaced rows; paths under `base`), and
-    `{legacy file: [(key, reason)]}`."""
+    one limit tag at a time, each with its replaced rows; paths under `base`), and of
+    each model's overlay files in `models` (`tuned_table.model_sources`: its main,
+    FHMoE, stage-2 FP8 and swiglu_limit files, each read as those tables' files, the
+    FHMoE files one at a time), and `{legacy file: [(key, reason)]}`."""
     from aiter.moev2.dispatch import convert, tuned, tuned_plans
     from moe_dispatch import arch_sim
 
@@ -78,16 +82,24 @@ def convert(main, fhmoe, base, fp8=(), limit=()):
             tables.setdefault(pathlib.Path(name), []).append((table, held, dedicated))
 
     fallback = tuned.FLYDSL_FALLBACK_TAG
-    add(convert.merged_tables(main), convert.merged_tables(main, fallback))
-    fhmoe_rows = tuned.read_table(str(fhmoe), tuned.index_columns(True), True)
-    add({str(fhmoe): fhmoe_rows}, dedicated=fhmoe)
-    if fp8:
-        add(convert.merged_tables(fp8))
-    for tag in _limit_tags(limit) if limit else ():
-        add(
-            convert.merged_tables(limit, tag, by_tag=True),
-            convert.merged_tables(limit, f"{tag};{fallback}", by_tag=True),
-        )
+
+    def add_tables(main, fhmoe, fp8, limit):
+        if main:
+            add(convert.merged_tables(main), convert.merged_tables(main, fallback))
+        for name in fhmoe:
+            rows = tuned.read_table(str(name), tuned.index_columns(True), True)
+            add({str(name): rows}, dedicated=name)
+        if fp8:
+            add(convert.merged_tables(fp8))
+        for tag in _limit_tags(limit) if limit else ():
+            add(
+                convert.merged_tables(limit, tag, by_tag=True),
+                convert.merged_tables(limit, f"{tag};{fallback}", by_tag=True),
+            )
+
+    add_tables(main, [fhmoe], fp8, limit)
+    for overlay in models:
+        add_tables(*overlay)
     simulated = {**arch_sim.ARCHS, **arch_sim.TABLE_ONLY_ARCHS}
     archs = {v: k for k, v in simulated.items()}
     order = {}
@@ -140,18 +152,22 @@ def convert(main, fhmoe, base, fp8=(), limit=()):
 
 
 def convert_all():
-    """`(files, skipped)` of the shipped tables (`convert`), with `sources.csv`."""
+    """`(files, skipped)` of the shipped tables (`convert`), every model's overlay
+    tables among them, with `sources.csv`."""
     from aiter.moev2.dispatch import convert as v2_convert
+    from aiter.moev2.dispatch import tuned_table
 
     main, fhmoe = v2_convert.shipped_sources()
     fp8 = v2_convert.stage2_fp8_sources()
     limit = v2_convert.swiglu_limit_sources()
-    files, skipped = convert(main, fhmoe, v2_convert.CONFIGS, fp8, limit)
+    models = [tuned_table.model_sources(key) for key in tuned_table.model_keys()]
+    files, skipped = convert(main, fhmoe, v2_convert.CONFIGS, fp8, limit, models)
+    overlays = [p for overlay in models for files_of in overlay for p in files_of]
     sources = [
         {"source": name, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
         for name, source in (
             (p.relative_to(v2_convert.CONFIGS).as_posix(), p)
-            for p in (*main, fhmoe, *fp8, *limit)
+            for p in (*main, fhmoe, *fp8, *limit, *overlays)
         )
     ]
     files[v2_convert.SOURCES] = _csv(("source", "sha256"), sources)
@@ -161,13 +177,17 @@ def convert_all():
 def convert_frozen(inputs) -> dict:
     """`{name: text}`: the converted copies (`snapshot.FROZEN_CONVERTED` names) of the
     snapshot's frozen legacy tables, which are in the directory `inputs`."""
+    from aiter.moev2.dispatch import convert as v2_convert
     from moe_dispatch import snapshot
 
     main = inputs / snapshot.FROZEN_TABLES["fmoe"]
     fhmoe = inputs / snapshot.FROZEN_TABLES["fhmoe"]
-    files, _ = convert([main], fhmoe, inputs)
+    limit = inputs / snapshot.FROZEN_TABLES["swiglu_limit"]
+    files, _ = convert([main], fhmoe, inputs, limit=[limit])
+    # A table without rows converts to no file.
+    empty = _csv(v2_convert.CONVERTED_COLUMNS, [])
     return {
-        snapshot.FROZEN_CONVERTED[k]: files[snapshot.FROZEN_TABLES[k]]
+        snapshot.FROZEN_CONVERTED[k]: files.get(snapshot.FROZEN_TABLES[k], empty)
         for k in snapshot.FROZEN_TABLES
     }
 

@@ -19,7 +19,6 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     _fused_moe_impl,
-    _stage2_override_kind,
     fused_moe,
     fused_moe_prepare_stage2,
     fused_moe_run_stage2,
@@ -29,6 +28,9 @@ from aiter.fused_moe import (
     supports_stage2_overrides,
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.moev2 import paths as moev2_paths
+from aiter.moev2.segments import staged as moev2_staged
+from aiter.moev2.segments.staged import _stage2_override_kind
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import checkAllclose
 from aiter.utility import fp4_utils
@@ -590,7 +592,8 @@ def pin_m3_rows(monkeypatch, tmp_path):
     """``pin((token, block_m, GEMM1, GEMM2), ...)`` makes those the only tuned
     rows, for the M3.1 shape and the same with half the intermediate (TP2's),
     or for ``shape`` at ``experts`` and ``inters`` (default its own). Each call
-    replaces the previous one's rows."""
+    replaces the previous one's rows: in the table aiter.moev2 reads where
+    AITER_MOEV2 runs these calls on it, else in the legacy one."""
     import aiter.fused_moe as fm
 
     calls = 0
@@ -633,7 +636,11 @@ def pin_m3_rows(monkeypatch, tmp_path):
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
-        monkeypatch.setenv("AITER_CONFIG_FMOE", str(path))
+        if moev2_paths.any_active("stage2"):
+            monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE", str(path))
+            monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE_MODE", "replace")
+        else:
+            monkeypatch.setenv("AITER_CONFIG_FMOE", str(path))
         monkeypatch.setattr(fm, "cfg_2stages", None)
         fm.AITER_CONFIGS.get_config_file.cache_clear()
         fm.get_2stage_cfgs.cache_clear()
@@ -765,12 +772,13 @@ def test_mxmoe_v2_overrides_follow_the_aux_sort_rule(monkeypatch):
     """The refusal is the aux sort's own rule (``_aux_uses_opus``), not a block
     size: a sort block it sent to the fused sort, whose order varies between
     prepares, would take no overrides at BM 128 too."""
-    import aiter.fused_moe as fm
     from aiter.moev2.segments.mxmoe import _make_mxfp4_metadata
 
     metadata = _make_mxfp4_metadata(M3_G1, M3_G2, "separated", 0)
     assert supports_stage2_overrides(metadata)
-    monkeypatch.setattr(fm, "_aux_uses_opus", lambda output_aux, block_size: False)
+    monkeypatch.setattr(
+        moev2_staged, "_aux_uses_opus", lambda output_aux, block_size: False
+    )
     assert not supports_stage2_overrides(metadata)
 
 

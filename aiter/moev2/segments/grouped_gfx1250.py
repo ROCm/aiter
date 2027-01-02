@@ -6,7 +6,9 @@ the gather-reduce), legacy's `grouped_gemm_gfx1250_a8w4`.
 It runs interleaved (GUGU) g1u1 MXFP4 weights with fp4 or fp8 activations. Its tile
 table (`tuned_grouped_fmoe.csv`, `AITER_CONFIG_GROUPED_FMOE`) and the `AITER_TDM_*`
 tile overrides are read inside the launch, as in legacy; no `tuned_fmoe.csv` row names
-it. `GROUPED`: the local call, output the routed result (`routed_out`). `GROUPED_P2P`:
+it. `GROUPED`: the local call, output the routed result (`routed_out`; with a stage-2
+scatter GEMM2 writes the peers' combine slots, and the output is a placeholder, as in
+legacy). `GROUPED_P2P`:
 between the `MegaMoEGfx1250` dispatch and combine (`comm_gfx1250`), it reads the
 dispatched tokens and leaves its rows where the combine takes them: scattered into the
 peers' slots (`p2p_scatter`, the fused combine) or in this rank's staging rows
@@ -24,6 +26,7 @@ from aiter.ops.flydsl.moe_common import (
     GateMode,
 )
 
+from ..archs import GFX1250, GFX1250_FAMILY
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
@@ -31,9 +34,6 @@ from .base import RUNTIME_CLAMPS, Cap, Segment
 from .mxfp4 import mxfp4, mxfp8
 
 ACTIVATIONS = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
-# gfx1250-strict (MI450 A0) runs the same function: its fp4-activation calls run as
-# a8w4 inside it.
-GFX1250 = ("gfx1250", "gfx1250-strict")
 # The weight dtypes it reads as MXFP4: ATOM's loader keeps the packed bytes as uint8.
 WEIGHT_DTYPES = (dtypes.fp4x2, dtypes.u8)
 
@@ -62,6 +62,24 @@ def dispatch_context():
     return _grouped()._flydsl_dispatch_context()
 
 
+def stage2_scatter(call):
+    """The `Stage2ScatterContext` `fused_moe_` builds from its `ep_*` arguments (`call`
+    maps them by name), or None without `ep_source_token_map`."""
+    if call["ep_source_token_map"] is None:
+        return None
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+
+    return Stage2ScatterContext(
+        arena_handle=call["ep_arena_handle"],
+        combine_input_offset=call["ep_combine_input_offset"],
+        slot_stride_bytes=call["ep_slot_stride_bytes"],
+        max_tokens_per_rank=call["ep_max_tokens_per_rank"],
+        world_size=call["ep_world_size"],
+        source_token_map=call["ep_source_token_map"],
+        combine_quant_bits=int(call["ep_combine_quant"]),
+    )
+
+
 def enabled() -> bool:
     """`grouped_gemm_gfx1250_a8w4`'s switches: AITER_USE_GROUPED_GEMM (on by default on
     a gfx1250 device) and the AITER_DISABLE_GROUPED_A8W4 kill switch."""
@@ -81,8 +99,8 @@ def arch_named() -> bool:
         for k in ("GPU_ARCHS", "TARGET_ARCH", "AITER_GPU_ARCHS")
     )
     return (
-        get_gfx_runtime() in GFX1250
-        or "gfx1250" in gfx_env
+        get_gfx_runtime() in GFX1250_FAMILY
+        or GFX1250 in gfx_env
         or os.environ.get("AITER_FORCE_GFX1250", "0") in _grouped()._TRUTHY_ENV
     )
 
@@ -116,12 +134,13 @@ class GroupedGfx1250(Segment):
             "num_local_tokens",
             "act_scales",
             "a1_scale",
+            "scatter",
         }
         if self.p2p:
-            features = (features - {"doweight_stage1"}) | {"scatter"}
+            features -= {"doweight_stage1"}
         return (
             Cap(
-                arch=frozenset(GFX1250),
+                arch=frozenset(GFX1250_FAMILY),
                 act_in=frozenset({mxfp4(), mxfp8()}),
                 w1=frozenset({mxfp4()}),
                 w2=frozenset({mxfp4()}),

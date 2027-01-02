@@ -33,6 +33,12 @@ the shared add (`--add-shared`, else the row's), keyed also on this GPU's model.
 `--tp`. Runners start from the comm_fused winners of the key in the input tables and
 `--seeds-from` at token counts within `--seed-span` times M, plus their families'
 defaults; `--runner-axis FAMILY:FIELD=V1,V2` adds configs.
+
+`--run-config TABLE ...` tunes nothing: it times each row of the tables (v2 plan files
+or legacy tuned CSVs, read alone as `AITER_MOEV2_TUNED_TABLE` in replace mode) through
+v2 dispatch, checks its output against the torch reference and reports it
+(`run_config`; `-o`: the report as a CSV); without a table, the keys of the input CSVs
+with the tables dispatch reads.
 """
 
 import argparse
@@ -50,7 +56,7 @@ import torch
 
 from ..dispatch import tuned_plans
 from ..dispatch.convert import paths_taking, problem_of
-from . import collective, comm_search
+from . import collective, comm_search, measure, run_config
 from . import task as tuning_task
 from .candidates import Filters
 from .group import Group
@@ -73,9 +79,9 @@ LOG_COLUMNS = tuned_plans.KEY_COLUMNS + (
 
 def use_fhmoe_table(path):
     """Have this process and the workers it starts read the FHMoE table `path`: legacy
-    through AITER_CONFIG_FHMOE, and v2 that file in place of its converted copy
-    (`tuned_table._live`). Raises `ValueError` for a missing file, or while
-    AITER_MOEV2_TUNED_TABLE is set (v2 reads the one or the other)."""
+    through AITER_CONFIG_FHMOE, and v2 through AITER_MOEV2_TUNED_TABLE naming the same
+    file in replace mode (`envs.legacy_variable_set`). Raises `ValueError` for a missing
+    file, or while AITER_MOEV2_TUNED_TABLE is set already."""
     from aiter.jit.core import AITER_CONFIGS
 
     from .. import envs
@@ -88,8 +94,11 @@ def use_fhmoe_table(path):
             f"--fhmoe-table and {envs.AITER_MOEV2_TUNED_TABLE} are both set: unset one"
         )
     os.environ["AITER_CONFIG_FHMOE"] = os.path.abspath(path)
+    os.environ[envs.AITER_MOEV2_TUNED_TABLE] = os.path.abspath(path)
+    os.environ[envs.AITER_MOEV2_TUNED_TABLE_MODE] = "replace"
     # Legacy caches a config file per variable name, not value.
     AITER_CONFIGS.get_config_file.cache_clear()
+    envs.reload()
     tuned.clear_cache()
 
 
@@ -378,7 +387,9 @@ def main(argv=None):
     )
     parser.add_argument("inputs", nargs="*", help="keys, legacy untuned CSV format")
     parser.add_argument("--keys-from", nargs="*", default=[], help="tuned CSVs")
-    parser.add_argument("-o", "--output", required=True, help="the v2 plan file")
+    parser.add_argument(
+        "-o", "--output", help="the v2 plan file (with --run-config: the report CSV)"
+    )
     parser.add_argument("--log-file", help="default: OUTPUT with the suffix .log.csv")
     parser.add_argument("--fhmoe", action="store_true", help="the keys are FHMoE's")
     parser.add_argument("--fhmoe-table", help="default: the shipped tuned_fhmoe.csv")
@@ -415,14 +426,34 @@ def main(argv=None):
         metavar="FAMILY:FIELD=V1,V2",
         help="runner configs to try: each value of FIELD on each runner of FAMILY",
     )
+    run = parser.add_argument_group(
+        "run-config",
+        "--run-config times the rows of the tables named (each key once) through v2 "
+        "dispatch reading them alone, and reports each; without a table, the keys of "
+        "the input CSVs with the tables dispatch reads",
+    )
+    run.add_argument("--run-config", nargs="*", metavar="TABLE")
+    run.add_argument(
+        "--mode", choices=("graph", "eager"), help="default: the key's deployment mode"
+    )
+    run.add_argument("--err-ratio", type=float, default=measure.ERR_RATIO)
+    run.add_argument("--cos-tol", type=float, default=measure.COS_TOL)
+    run.add_argument("--swiglu-limit", type=float, help="the calls' swiglu_limit")
     defaults = comm_search.CommSettings()
     for field, value in vars(defaults).items():
         parser.add_argument(
             f"--{field.replace('_', '-')}", type=type(value), default=value
         )
     args = parser.parse_args(argv)
-    if not args.inputs and not args.keys_from:
+    if args.run_config:
+        if args.inputs or args.keys_from:
+            parser.error("--run-config with tables times their rows: no input CSVs")
+    elif not args.inputs and not args.keys_from:
         parser.error("no keys: give input CSVs or --keys-from")
+    if args.run_config is not None and (args.comm_fused or args.fhmoe):
+        parser.error("--run-config times local calls without a shared expert")
+    if args.run_config is None and not args.output:
+        parser.error("the plan file -o/--output is required")
 
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
@@ -438,6 +469,11 @@ def main(argv=None):
         if args.devices
         else default_devices()
     )
+    if args.run_config is not None:
+        try:
+            return run_config.main(args, arch, cu_num, devices, log)
+        except run_config.TableError as error:
+            parser.error(str(error))
     if args.log_file is None:
         args.log_file = str(pathlib.Path(args.output).with_suffix("")) + ".log.csv"
     if os.path.realpath(args.log_file) == os.path.realpath(args.output):

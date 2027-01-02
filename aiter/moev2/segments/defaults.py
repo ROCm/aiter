@@ -16,6 +16,7 @@ import os
 from aiter import QuantType, dtypes
 from aiter.jit.utils.chip_info import get_cu_num, is_mi308x
 
+from ..archs import GFX942, GFX950
 from .base import Params
 
 BLOCK_SIZE_M = 32
@@ -29,9 +30,9 @@ def tunable(p) -> bool:
     weights), which only FlyDSL lists (the `_g942` stage 1)."""
     return p.is_g1u1 and (
         p.quant_type != QuantType.per_1x32
-        or p.arch == "gfx950"
+        or p.arch == GFX950
         or (
-            p.arch == "gfx942"
+            p.arch == GFX942
             and p.act_in.dtype == dtypes.fp8
             and p.w1.dtype == dtypes.fp4x2
         )

@@ -1342,7 +1342,9 @@ def test_runtime_calls_run_the_cells_of_the_comm_row_with_their_runner(
     assert comm_fused._runtime_cells(no_model, m, m) is None
 
 
-def test_runtime_calls_at_a_tuner_comm_row_go_to_legacy(tmp_path, monkeypatch):
+def test_runtime_calls_at_a_tuner_comm_row_run_their_own_plan(tmp_path, monkeypatch):
+    # The tuner row pairs its plan with its own runner; the runtime's runner runs the
+    # padded call's own plan, as `_fused_moe_impl` resolves it (no cells).
     from types import SimpleNamespace
 
     from aiter.moev2 import envs
@@ -1408,7 +1410,9 @@ def test_a_user_s_local_row_leaves_the_comm_bucket_s_plan(tmp_path, monkeypatch)
     )
     peek_key = a8w4.LOCAL._peek_key
     monkeypatch.setattr(
-        a8w4.LOCAL, "_peek_key", lambda *a: peeked.append(a[-1]) or peek_key(*a)
+        a8w4.LOCAL,
+        "_peek_key",
+        lambda *a, **k: peeked.append(a[-1]) or peek_key(*a, **k),
     )
     tuned.clear_cache()
     a8w4.LOCAL.run(op, cells=cells)

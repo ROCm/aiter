@@ -2,7 +2,7 @@
 # Copyright (c) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from flydsl.utils import env
@@ -803,24 +803,84 @@ def _fused_gateup_output(hidden_states: torch.Tensor, problem: _Problem):
     )
 
 
-def _run_prefill(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    topk_weight: torch.Tensor,
-    topk_ids: torch.Tensor,
-    quant_type: QuantType,
-    w1_scale: Any,
-    w2_scale: Any,
-    expert_mask: Any,
-    num_local_tokens: Any,
-    moe_sorting_dispatch_policy: int,
-    config: Config,
-    problem: _Problem,
-    activation_str: str,
-    swiglu_limit: float | None,
-    doweight_stage1: bool = False,
-):
+class Routing(NamedTuple):
+    """The routing a pipeline's sort writes: the sorted routes, the output buffer
+    (zeroed where the Down adds into it) and, for the prefill sort, each route's
+    sorted row (``loc_ids``, which the routing sum reads)."""
+
+    sorted_ids: torch.Tensor
+    sorted_weights: torch.Tensor
+    sorted_expert_ids: torch.Tensor
+    num_valid_ids: torch.Tensor
+    out: torch.Tensor
+    loc_ids: torch.Tensor | None = None
+
+
+class PrefillInter(NamedTuple):
+    """The prefill Gate/Up's output as the Down reads it, and the int32 row count
+    the block-scale pipeline's quant kernels and routing sum read (None: none).
+    `gate_up`: the Gate/Up's input, its scale and its output, which live until the
+    pipeline returns, so the call's later buffers take other memory."""
+
+    values: torch.Tensor
+    scale: Any
+    block_count: torch.Tensor | None
+    gate_up: tuple = ()
+
+
+class Batch1Inter(NamedTuple):
+    """The batch-1 Gate/Up's output, the output buffer it may have cleared, and the
+    row-count slot both kernels read."""
+
+    values: torch.Tensor
+    out: torch.Tensor
+    count: torch.Tensor
+
+
+@dataclass(frozen=True)
+class PreparedCall:
+    """A call ``prepare`` checked and converted: what its pipeline's stages launch
+    from (int32 ids, fp32 routing weights, the clamp's compile key)."""
+
+    hidden_states: torch.Tensor
+    w1: torch.Tensor
+    w2: torch.Tensor
+    topk_weight: torch.Tensor
+    topk_ids: torch.Tensor
+    quant_type: QuantType
+    w1_scale: Any
+    w2_scale: Any
+    expert_mask: Any
+    num_local_tokens: Any
+    moe_sorting_dispatch_policy: int
+    config: Config
+    problem: _Problem
+    activation_str: str
+    swiglu_limit: float | None
+    doweight_stage1: bool
+
+    @property
+    def pipeline(self) -> str:
+        """The pipeline that runs the call: "prefill", "batch1" (one token, or the
+        direct configs) or "decode" (2 to 256 tokens); raises past 256 tokens on a
+        config without the prefill pipeline."""
+        if self.config.use_prefill:
+            return PREFILL
+        if self.problem.batch == 1 or self.config.use_batch1_algorithm:
+            return BATCH1
+        if 2 <= self.problem.batch <= 256:
+            return DECODE
+        raise RuntimeError(f"Unsupported batch-size {self.problem.batch}")
+
+
+PREFILL, DECODE, BATCH1 = "prefill", "decode", "batch1"
+
+
+def prefill_sort(call: PreparedCall) -> Routing:
+    """The prefill pipeline's sort: the routes in BLOCK_M blocks, each route's
+    sorted row, and the output buffer, which the sort zeroes for the atomic Down."""
+    config, problem, hidden_states = call.config, call.problem, call.hidden_states
+    num_local_tokens = call.num_local_tokens
     # The atomic Down adds every route into the output, which the sort
     # zeroes, as CK's stage 2 does; otherwise sorted_sum writes every row.
     atomic_output = config.down_path == "atomic"
@@ -843,15 +903,15 @@ def _run_prefill(
         _,
         loc_ids,
     ) = moe_sorting(
-        topk_ids,
-        topk_weight,
+        call.topk_ids,
+        call.topk_weight,
         problem.experts,
         problem.model_dim,
         hidden_states.dtype,
         config.BLOCK_M,
-        expert_mask,
+        call.expert_mask,
         num_local_tokens,
-        moe_sorting_dispatch_policy,
+        call.moe_sorting_dispatch_policy,
         # sorted_sum writes every output row, so only the atomic Down
         # needs the sort to clear the output.
         accumulate=atomic_output,
@@ -867,6 +927,17 @@ def _run_prefill(
             )
             moe_buf.masked_fill_(padding_rows, 0)
         cur_out = moe_buf
+    return Routing(
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, cur_out, loc_ids
+    )
+
+
+def prefill_gate_up(call: PreparedCall, routing: Routing) -> PrefillInter:
+    """The prefill pipeline's activation quant, Gate/Up and intermediate quant (in
+    the 16-row block-scale Gate/Up's own epilogue; none for BF16 weights)."""
+    config, problem, hidden_states = call.config, call.problem, call.hidden_states
+    quant_type, num_local_tokens = call.quant_type, call.num_local_tokens
+    w1, w2 = call.w1, call.w2
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
@@ -900,7 +971,7 @@ def _run_prefill(
     else:
         # The BF16 kernels read no activation scale either.
         gateup_in = hidden_states
-        a_scale = w1_scale
+        a_scale = call.w1_scale
 
     # The 16-row block-scale Gate/Up quantizes its own output for the Down.
     fuse_quant = quant_type == QuantType.per_1x128 and config.BLOCK_M == 16
@@ -926,24 +997,24 @@ def _run_prefill(
         alg="prefill_1x4",
         E=problem.experts,
         act_quant_type_str=act_quant_type_str,
-        activation_str=activation_str,
-        swiglu_limit=swiglu_limit,
-        mul_routed_weight=doweight_stage1,
+        activation_str=call.activation_str,
+        swiglu_limit=call.swiglu_limit,
+        mul_routed_weight=call.doweight_stage1,
         fuse_quant=fuse_quant,
         weight_nt=config.weight_nt,
     )
-    task_num = int(sorted_expert_ids.shape[0])
+    task_num = int(routing.sorted_expert_ids.shape[0])
     launch_compiled(
         gateup_kernel,
         stream,
         gateup_in,
         w1,
         gemm1_out,
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        w1_scale,
+        routing.sorted_ids,
+        routing.sorted_weights,
+        routing.sorted_expert_ids,
+        routing.num_valid_ids,
+        call.w1_scale,
         a_scale,
         problem.batch,
         task_num,
@@ -975,17 +1046,33 @@ def _run_prefill(
         )
     else:
         down_in = gemm1_out
-        down_in_scale = w2_scale
+        down_in_scale = call.w2_scale
+    return PrefillInter(
+        down_in, down_in_scale, block_count, (gateup_in, a_scale, gemm1_out)
+    )
 
+
+def prefill_down(
+    call: PreparedCall, routing: Routing, inter: PrefillInter
+) -> torch.Tensor:
+    """The prefill pipeline's Down: a row per sorted route (default and specialized
+    Down paths), or, for the atomic Down, every route added into the output the sort
+    zeroed, which it returns."""
+    config, problem, hidden_states = call.config, call.problem, call.hidden_states
+    w2 = call.w2
+    atomic_output = config.down_path == "atomic"
+    weight_dtype_str = "bf16" if call.w1.dtype == torch.bfloat16 else "fp8"
+    stream = current_stream_arg()
+    task_num = int(routing.sorted_expert_ids.shape[0])
     output_row_size = (
         problem.model_dim
         + config.down_output_padding_bytes // hidden_states.element_size()
     )
     gemm2_out = (
-        cur_out
+        routing.out
         if atomic_output
         else torch.empty(
-            [sorted_expert_ids.shape[0] * config.BLOCK_M, output_row_size],
+            [routing.sorted_expert_ids.shape[0] * config.BLOCK_M, output_row_size],
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
@@ -1001,7 +1088,7 @@ def _run_prefill(
         stage="down",
         alg="prefill_1x4",
         E=problem.experts,
-        act_quant_type_str=act_quant_type_str,
+        act_quant_type_str=problem.quant_type,
         down_path="default" if atomic_output else config.down_path,
         down_output_padding_bytes=config.down_output_padding_bytes,
         down_n_split=_down_n_split(config, problem),
@@ -1013,16 +1100,17 @@ def _run_prefill(
         wide_output_offsets=atomic_output
         and problem.batch * problem.model_dim >= _WIDE_OUTPUT_ELEMENTS,
     )
+    sorted_weights = routing.sorted_weights
     down_args = (
-        down_in,
+        inter.values,
         w2,
         gemm2_out,
-        sorted_ids,
-        _unit_weights(sorted_weights) if doweight_stage1 else sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        w2_scale,
-        down_in_scale,
+        routing.sorted_ids,
+        _unit_weights(sorted_weights) if call.doweight_stage1 else sorted_weights,
+        routing.sorted_expert_ids,
+        routing.num_valid_ids,
+        call.w2_scale,
+        inter.scale,
         problem.batch,
         task_num,
     )
@@ -1034,7 +1122,7 @@ def _run_prefill(
         # The split policy and its buffer capacities must use the same CU count.
         cu_count = get_cu_num()
         full_tasks, tail_tasks, counts = allocate_task_buffers(
-            sorted_expert_ids, problem.experts, cu_count
+            routing.sorted_expert_ids, problem.experts, cu_count
         )
         launch_compiled(
             down_kernel,
@@ -1049,48 +1137,65 @@ def _run_prefill(
         )
     else:
         launch_compiled(down_kernel, stream, *down_args)
+    return gemm2_out
 
-    if atomic_output:
-        return cur_out
+
+def prefill_reduce(
+    call: PreparedCall,
+    routing: Routing,
+    rows: torch.Tensor,
+    block_count: torch.Tensor | None,
+) -> torch.Tensor:
+    """The prefill pipeline's routing sum: each token's routes from ``rows`` (the
+    Down's, a row per sorted route) into the output."""
+    config, problem = call.config, call.problem
     sorted_sum(
         problem.topk,
         problem.model_dim,
         config.down_output_padding_bytes,
         _sum_parts(config, problem),
         block_count is not None,
-    )(loc_ids, gemm2_out, cur_out, problem.batch, stream, block_count)
-    return cur_out
+    )(
+        routing.loc_ids,
+        rows,
+        routing.out,
+        problem.batch,
+        current_stream_arg(),
+        block_count,
+    )
+    return routing.out
 
 
-def _run_batch1(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    topk_weight: torch.Tensor,
-    topk_ids: torch.Tensor,
-    w1_scale: Any,
-    w2_scale: Any,
-    config: Config,
-    problem: _Problem,
-    activation_str: str,
-    swiglu_limit: float | None,
-    num_local_tokens: torch.Tensor | None = None,
-    doweight_stage1: bool = False,
-):
+def _run_prefill(call: PreparedCall) -> torch.Tensor:
+    routing = prefill_sort(call)
+    inter = prefill_gate_up(call, routing)
+    rows = prefill_down(call, routing, inter)
+    if call.config.down_path == "atomic":
+        return rows
+    return prefill_reduce(call, routing, rows, inter.block_count)
+
+
+def batch1_gate_up(call: PreparedCall) -> Batch1Inter:
+    """The batch-1 pipeline's Gate/Up: it reads the routes unsorted and, where the
+    output row matches its input row, clears the output the Down adds into."""
+    problem, hidden_states = call.problem, call.hidden_states
+    num_local_tokens = call.num_local_tokens
     # No sort reads the count here: both kernels take it and skip the rows at
     # and past it, as they skip caller-marked (-1) pad rows.
     has_num_local_tokens = num_local_tokens is not None
     if has_num_local_tokens and num_local_tokens.dtype != torch.int32:
         num_local_tokens = num_local_tokens.to(torch.int32)
     # Without a count the kernels never read this slot.
-    count_arg = num_local_tokens if has_num_local_tokens else topk_ids
+    count_arg = num_local_tokens if has_num_local_tokens else call.topk_ids
     gemm1_out = _gateup_output(hidden_states, problem)
     # Gate/Up zeroes the output itself when the output row matches its input row,
     # unless it takes the routing weights in that argument (doweight_stage1).
-    fused_down_clear = problem.model_dim == problem.hidden_dim and not doweight_stage1
+    fused_down_clear = (
+        problem.model_dim == problem.hidden_dim and not call.doweight_stage1
+    )
     allocate_output = torch.empty if fused_down_clear else torch.zeros
     # sk: the block-scaled Down adds the routes into the output with atomics.
-    splitk_down = config.batch1_splitk_down
+    splitk_down = call.config.batch1_splitk_down
     if problem.quant_type == "per_1x128" and not splitk_down:
         # The block-scaled Down stores every output row; it adds to nothing.
         fused_down_clear = False
@@ -1101,10 +1206,7 @@ def _run_batch1(
         device=hidden_states.device,
     )
     route_count = problem.batch * problem.topk
-    weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
-    # The block-scaled kernels compare each id with the expert count and skip
-    # a route at or past it, as the sorted paths' moe_sorting drops it.
-    experts = problem.experts if problem.quant_type == "per_1x128" else None
+    weight_dtype_str = "bf16" if call.w1.dtype == torch.bfloat16 else "fp8"
     gateup_kernel = _get_compiled_kernel.lazy(
         N=problem.gateup_dim,
         K=problem.hidden_dim,
@@ -1115,13 +1217,13 @@ def _run_batch1(
         BLOCK_TILE_SIZE_N=32,
         stage="gateup",
         alg="batch1",
-        E=experts,
-        activation_str=activation_str,
-        swiglu_limit=swiglu_limit,
+        E=_batch1_experts(problem),
+        activation_str=call.activation_str,
+        swiglu_limit=call.swiglu_limit,
         fused_down_clear=fused_down_clear,
         has_num_local_tokens=has_num_local_tokens,
-        mul_routed_weight=doweight_stage1,
-        weight_nt=config.weight_nt,
+        mul_routed_weight=call.doweight_stage1,
+        weight_nt=call.config.weight_nt,
         inter_valid=problem.inter_valid,
     )
     stream = current_stream_arg()
@@ -1129,15 +1231,28 @@ def _run_batch1(
         gateup_kernel,
         stream,
         hidden_states,
-        w1,
+        call.w1,
         gemm1_out,
-        topk_ids,
-        topk_weight if doweight_stage1 else cur_out,
-        w1_scale,
+        call.topk_ids,
+        call.topk_weight if call.doweight_stage1 else cur_out,
+        call.w1_scale,
         count_arg,
         route_count,
     )
+    return Batch1Inter(gemm1_out, cur_out, count_arg)
 
+
+def _batch1_experts(problem: _Problem) -> int | None:
+    """The block-scaled kernels compare each id with the expert count and skip a
+    route at or past it, as the sorted paths' moe_sorting drops it."""
+    return problem.experts if problem.quant_type == "per_1x128" else None
+
+
+def batch1_down(call: PreparedCall, inter: Batch1Inter) -> torch.Tensor:
+    """The batch-1 pipeline's Down: each route into the output."""
+    problem = call.problem
+    splitk_down = call.config.batch1_splitk_down
+    weight_dtype_str = "bf16" if call.w1.dtype == torch.bfloat16 else "fp8"
     down_kernel = _get_compiled_kernel.lazy(
         N=problem.model_dim,
         K=problem.inter_dim,
@@ -1148,63 +1263,67 @@ def _run_batch1(
         BLOCK_TILE_SIZE_N=64,
         stage="down",
         alg="batch1",
-        E=experts,
-        has_num_local_tokens=has_num_local_tokens,
+        E=_batch1_experts(problem),
+        has_num_local_tokens=call.num_local_tokens is not None,
         batch1_splitk_down=splitk_down,
         # The one-wave-per-route Down keeps the default policy.
-        weight_nt=config.weight_nt and splitk_down,
+        weight_nt=call.config.weight_nt and splitk_down,
         inter_valid=problem.inter_valid,
     )
+    topk_weight = call.topk_weight
     launch_compiled(
         down_kernel,
-        stream,
-        gemm1_out,
-        w2,
-        cur_out,
-        topk_ids,
-        _unit_weights(topk_weight) if doweight_stage1 else topk_weight,
-        w2_scale,
-        count_arg,
-        route_count,
+        current_stream_arg(),
+        inter.values,
+        call.w2,
+        inter.out,
+        call.topk_ids,
+        _unit_weights(topk_weight) if call.doweight_stage1 else topk_weight,
+        call.w2_scale,
+        inter.count,
+        problem.batch * problem.topk,
     )
-    return cur_out
+    return inter.out
 
 
-def _run_decode(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    topk_weight: torch.Tensor,
-    topk_ids: torch.Tensor,
-    w1_scale: Any,
-    w2_scale: Any,
-    expert_mask: Any,
-    num_local_tokens: Any,
-    moe_sorting_dispatch_policy: int,
-    config: Config,
-    problem: _Problem,
-    activation_str: str,
-    swiglu_limit: float | None,
-    doweight_stage1: bool = False,
-):
+def _run_batch1(call: PreparedCall) -> torch.Tensor:
+    return batch1_down(call, batch1_gate_up(call))
+
+
+def decode_sort(call: PreparedCall) -> Routing:
+    """The decode pipeline's sort: the routes in BLOCK_M blocks, into a zeroed
+    output the Down adds into."""
+    problem = call.problem
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, cur_out = moe_sorting(
-        topk_ids,
-        topk_weight,
+        call.topk_ids,
+        call.topk_weight,
         problem.experts,
         problem.model_dim,
-        hidden_states.dtype,
-        config.BLOCK_M,
-        expert_mask,
-        num_local_tokens,
-        moe_sorting_dispatch_policy,
+        call.hidden_states.dtype,
+        call.config.BLOCK_M,
+        call.expert_mask,
+        call.num_local_tokens,
+        call.moe_sorting_dispatch_policy,
     )
-    grid = int(sorted_expert_ids.shape[0])
+    return Routing(
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, cur_out
+    )
+
+
+def _decode_grid(problem: _Problem, routing: Routing) -> int:
+    grid = int(routing.sorted_expert_ids.shape[0])
     if problem.batch * problem.topk <= problem.experts:
         grid = problem.batch * problem.topk
+    return grid
 
+
+def decode_gate_up(call: PreparedCall, routing: Routing) -> torch.Tensor:
+    """The decode pipeline's split-K Gate/Up, on the BF16 activations."""
+    config, problem, hidden_states = call.config, call.problem, call.hidden_states
+    grid = _decode_grid(problem, routing)
     block_n = _gateup_block_n(config)
     gemm1_out = _gateup_output(hidden_states, problem)
-    weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
+    weight_dtype_str = "bf16" if call.w1.dtype == torch.bfloat16 else "fp8"
     gateup_kernel = _get_compiled_kernel.lazy(
         N=problem.gateup_dim,
         K=problem.hidden_dim,
@@ -1216,9 +1335,9 @@ def _run_decode(
         stage="gateup",
         alg="splitk",
         E=problem.experts,
-        activation_str=activation_str,
-        swiglu_limit=swiglu_limit,
-        mul_routed_weight=doweight_stage1,
+        activation_str=call.activation_str,
+        swiglu_limit=call.swiglu_limit,
+        mul_routed_weight=call.doweight_stage1,
         inter_valid=problem.inter_valid,
     )
     stream = current_stream_arg()
@@ -1226,17 +1345,26 @@ def _run_decode(
         gateup_kernel,
         stream,
         hidden_states,
-        w1,
+        call.w1,
         gemm1_out,
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        w1_scale,
+        routing.sorted_ids,
+        routing.sorted_weights,
+        routing.sorted_expert_ids,
+        routing.num_valid_ids,
+        call.w1_scale,
         problem.batch,
         grid,
     )
+    return gemm1_out
 
+
+def decode_down(
+    call: PreparedCall, routing: Routing, gemm1_out: torch.Tensor
+) -> torch.Tensor:
+    """The decode pipeline's split-K Down: each route added into the output the sort
+    zeroed, which it returns."""
+    config, problem = call.config, call.problem
+    weight_dtype_str = "bf16" if call.w1.dtype == torch.bfloat16 else "fp8"
     down_kernel = _get_compiled_kernel.lazy(
         N=problem.model_dim,
         K=problem.inter_dim,
@@ -1244,27 +1372,33 @@ def _run_decode(
         quant_type_str=problem.quant_type,
         TOPK=problem.topk,
         BLOCK_TILE_SIZE_M=config.BLOCK_M,
-        BLOCK_TILE_SIZE_N=block_n,
+        BLOCK_TILE_SIZE_N=_gateup_block_n(config),
         stage="down",
         alg="splitk",
         E=problem.experts,
         inter_valid=problem.inter_valid,
     )
+    sorted_weights = routing.sorted_weights
     launch_compiled(
         down_kernel,
-        stream,
+        current_stream_arg(),
         gemm1_out,
-        w2,
-        cur_out,
-        sorted_ids,
-        _unit_weights(sorted_weights) if doweight_stage1 else sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        w2_scale,
+        call.w2,
+        routing.out,
+        routing.sorted_ids,
+        _unit_weights(sorted_weights) if call.doweight_stage1 else sorted_weights,
+        routing.sorted_expert_ids,
+        routing.num_valid_ids,
+        call.w2_scale,
         problem.batch,
-        grid,
+        _decode_grid(problem, routing),
     )
-    return cur_out
+    return routing.out
+
+
+def _run_decode(call: PreparedCall) -> torch.Tensor:
+    routing = decode_sort(call)
+    return decode_down(call, routing, decode_gate_up(call, routing))
 
 
 def _kernel_swiglu_limit(activation_str: str, swiglu_limit):
@@ -1285,7 +1419,7 @@ def _kernel_swiglu_limit(activation_str: str, swiglu_limit):
     return normalize_swiglu_limit(swiglu_limit)
 
 
-def run_flydsl_moe_gfx942(
+def prepare(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -1302,7 +1436,9 @@ def run_flydsl_moe_gfx942(
     swiglu_limit: float | None = None,
     doweight_stage1: bool = False,
     intermediate_pad: int = 0,
-) -> torch.Tensor:
+) -> PreparedCall:
+    """``run_flydsl_moe_gfx942``'s checks of a call, which raise for what its
+    pipelines do not run, and the call as they launch it."""
     # doweight_stage1: Gate/Up scales each route's gate and up by its routing
     # weight before the activation, as the CK stage 1 does, and Down applies none.
     # num_local_tokens: rows at and past it (CUDA-graph padding) run no route
@@ -1399,91 +1535,119 @@ def run_flydsl_moe_gfx942(
         if not config.use_prefill and activation_str == "swiglu":
             # The block-scaled batch-1 kernels have no SwiGLU; their SiLU clamps.
             raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
-    if config.use_prefill:
-        return _run_prefill(
+    return PreparedCall(
+        hidden_states,
+        w1,
+        w2,
+        topk_weight,
+        topk_ids,
+        quant_type,
+        w1_scale,
+        w2_scale,
+        expert_mask,
+        num_local_tokens,
+        moe_sorting_dispatch_policy,
+        config,
+        problem,
+        activation_str,
+        swiglu_limit,
+        doweight_stage1,
+    )
+
+
+def run_prepared(call: PreparedCall) -> torch.Tensor:
+    """Run a prepared call on its pipeline."""
+    pipeline = call.pipeline
+    if pipeline == PREFILL:
+        return _run_prefill(call)
+    if pipeline == BATCH1:
+        return _run_batch1(call)
+    return _run_decode(call)
+
+
+def run_flydsl_moe_gfx942(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    activation: ActivationType,
+    quant_type: QuantType,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    expert_mask: Any,
+    num_local_tokens: Any,
+    moe_sorting_dispatch_policy: int,
+    config_string: str,
+    swiglu_limit: float | None = None,
+    doweight_stage1: bool = False,
+    intermediate_pad: int = 0,
+) -> torch.Tensor:
+    return run_prepared(
+        prepare(
             hidden_states,
             w1,
             w2,
             topk_weight,
             topk_ids,
+            activation,
             quant_type,
             w1_scale,
             w2_scale,
             expert_mask,
             num_local_tokens,
             moe_sorting_dispatch_policy,
-            config,
-            problem,
-            activation_str,
+            config_string,
             swiglu_limit,
             doweight_stage1,
+            intermediate_pad,
         )
-    if problem.batch == 1 or config.use_batch1_algorithm:
-        return _run_batch1(
-            hidden_states,
-            w1,
-            w2,
-            topk_weight,
-            topk_ids,
-            w1_scale,
-            w2_scale,
-            config,
-            problem,
-            activation_str,
-            swiglu_limit,
-            num_local_tokens,
-            doweight_stage1,
-        )
-    if 2 <= problem.batch <= 256:
-        return _run_decode(
-            hidden_states,
-            w1,
-            w2,
-            topk_weight,
-            topk_ids,
-            w1_scale,
-            w2_scale,
-            expert_mask,
-            num_local_tokens,
-            moe_sorting_dispatch_policy,
-            config,
-            problem,
-            activation_str,
-            swiglu_limit,
-            doweight_stage1,
-        )
-    raise RuntimeError(f"Unsupported batch-size {problem.batch}")
+    )
 
 
-def run_flydsl_moe_gfx942_impl(
-    request: FusedMoeRequest,
-    config_string: str,
-) -> torch.Tensor:
-    config = _parse_config(config_string)
-    if not (
-        getattr(request.w1, "is_shuffled", False)
-        and getattr(request.w2, "is_shuffled", False)
-    ):
+def check_request(
+    config: Config,
+    *,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    bias1: Any,
+    bias2: Any,
+    a1_scale: Any,
+    a2_scale: Any,
+    hidden_pad: int,
+    gate_mode: Any,
+    dtype: torch.dtype | None,
+    hidden_states: torch.Tensor,
+    quant_type: QuantType,
+    block_size_m: int | None,
+    ksplit: int,
+    q_dtype_a: torch.dtype | None,
+    q_dtype_w: torch.dtype | None,
+) -> None:
+    """Raise for what of a ``fused_moe`` call the backend does not run, before
+    ``prepare`` checks the rest (``run_flydsl_moe_gfx942_impl``'s checks of its
+    request)."""
+    if not (getattr(w1, "is_shuffled", False) and getattr(w2, "is_shuffled", False)):
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend requires preshuffled weights"
         )
-    if request.bias1 is not None or request.bias2 is not None:
+    if bias1 is not None or bias2 is not None:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support per-expert bias"
         )
-    if request.a1_scale is not None or request.a2_scale is not None:
+    if a1_scale is not None or a2_scale is not None:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support prequantized activations"
         )
-    if request.hidden_pad:
+    if hidden_pad:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support hidden padding"
         )
-    if request.gate_mode not in (None, "separated"):
+    if gate_mode not in (None, "separated"):
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend only supports separated gate weights"
         )
-    if request.dtype not in (None, request.hidden_states.dtype):
+    if dtype not in (None, hidden_states.dtype):
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support output dtype conversion"
         )
@@ -1492,26 +1656,51 @@ def run_flydsl_moe_gfx942_impl(
     # sorted pipeline sizes its own sort, both kernels and the routing sum from
     # the config and reads no caller buffer laid out by it. A caller's
     # block_size_M (the block_m such a row had on CK) therefore changes nothing.
-    internal_row_block = request.quant_type == QuantType.per_1x128
-    if request.block_size_m not in (None, config.BLOCK_M) and not internal_row_block:
+    internal_row_block = quant_type == QuantType.per_1x128
+    if block_size_m not in (None, config.BLOCK_M) and not internal_row_block:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support overriding block_size_m"
         )
-    if request.ksplit != 0:
+    if ksplit != 0:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support split-K"
         )
     quant_dtype = (
-        torch.bfloat16 if request.w1.dtype == torch.bfloat16 else torch.float8_e4m3fnuz
+        torch.bfloat16 if w1.dtype == torch.bfloat16 else torch.float8_e4m3fnuz
     )
-    if request.q_dtype_a not in (None, quant_dtype):
+    if q_dtype_a not in (None, quant_dtype):
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph activation dtype must match the weight mode"
         )
-    if request.q_dtype_w not in (None, quant_dtype):
+    if q_dtype_w not in (None, quant_dtype):
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph weight dtype must match the weight mode"
         )
+
+
+def run_flydsl_moe_gfx942_impl(
+    request: FusedMoeRequest,
+    config_string: str,
+) -> torch.Tensor:
+    config = _parse_config(config_string)
+    check_request(
+        config,
+        w1=request.w1,
+        w2=request.w2,
+        bias1=request.bias1,
+        bias2=request.bias2,
+        a1_scale=request.a1_scale,
+        a2_scale=request.a2_scale,
+        hidden_pad=request.hidden_pad,
+        gate_mode=request.gate_mode,
+        dtype=request.dtype,
+        hidden_states=request.hidden_states,
+        quant_type=request.quant_type,
+        block_size_m=request.block_size_m,
+        ksplit=request.ksplit,
+        q_dtype_a=request.q_dtype_a,
+        q_dtype_w=request.q_dtype_w,
+    )
     return run_flydsl_moe_gfx942(
         request.hidden_states,
         request.w1,

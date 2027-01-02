@@ -9,8 +9,10 @@ with it only to convert it (`convert`, and `tuned_table` for a legacy table in
 Every cache in v2 dispatch that depends on tuned tables, environment variables or the
 arch is declared with `@cached` (the default-parameter helpers in `segments/defaults.py`
 are cleared by name), so `clear_cache()` resets all of them at once; tests call it after
-changing AITER_MOEV2_TUNED_TABLE or patching the arch, and legacy's
-`get_2stage_cfgs.cache_clear` calls it. It does not re-read the shipped converted tables
+changing AITER_MOEV2_TUNED_TABLE or patching the arch, legacy's
+`get_2stage_cfgs.cache_clear` calls it, and so does `AITER_CONFIGS.set_model_key` (a
+cache clearer: the model's overlay changes the tables v2 reads, `tuned_table.model_key`).
+It does not re-read the shipped converted tables
 (`tuned_table._shipped`), read once per process: a table rewritten (by a tuner, say)
 reaches v2 in the next process, once reconverted.
 
@@ -25,6 +27,7 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 import functools
 
 from aiter import logger
+from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import gfx_from_cu_num
 from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
 
@@ -53,6 +56,9 @@ def clear_cache():
     for helper in (defaults.get_block_size_M, defaults.use_nt, defaults.get_ksplit):
         helper.cache_clear()
     envs.reload()
+
+
+AITER_CONFIGS.register_cache_clearer("aiter.moev2", clear_cache)
 
 
 _ACT_TYPE_DISABLED_KEY = "__ignore__"

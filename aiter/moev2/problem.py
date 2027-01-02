@@ -224,6 +224,10 @@ class CallFacts:
       per-1x128 fused decode sort reads (`segments.sort.fused_decode_fp8_inputs`).
     - `bf16_small_m`: legacy runs the call on gfx1201's bf16 small-M kernel ahead of
       its dispatch (`segments.small_m.small_m_inputs`; exact token counts).
+    - `deterministic`: `(pipeline, tile)`, the pipeline legacy runs a
+      `deterministic=True` call on ahead of its dispatch and what the exact token
+      count picks for it; `()` for the other calls
+      (`segments.deterministic.call_pipeline`).
     """
 
     out_over_4gib: bool = False
@@ -235,6 +239,7 @@ class CallFacts:
     unsorted_routes: bool = False
     decode_inputs_fp8: bool = False
     bf16_small_m: bool = False
+    deterministic: tuple = ()
 
 
 # The values of `MoeProblem.features` (the kinds of problem field: `MoeProblem`).
@@ -285,12 +290,15 @@ class MoeProblem:
     `exclude_mxmoe`: legacy's internal switches that keep a lookup off the tuned
     inline-sort or MXMOE rows (`exclude_mxmoe` only on per_1x32 keys: legacy reads it
     checking an MXMOE row, which no other key has). From legacy's other key arguments
-    (`config_file`, `block_size_M`, `_disable_inline_sort`, `_exclude_mxmoe`). With or
-    without one the MoE computes the same thing; what changes is which table, block
-    size or kernels are used. A segment that did not know an extra would silently
-    disobey it, so matching is closed by name as well: a segment must list every extra
-    the problem sets (`Cap.extras`) and honor its value; `block_size_M`, which every
-    segment takes at launch, is listed for all (`segments.base.LAUNCH_EXTRAS`).
+    (`config_file`, `block_size_M`, `_disable_inline_sort`, `_exclude_mxmoe`). `staged`:
+    the lookup legacy makes again for a `fused_moe_prepare_stage2` call whose key
+    resolves to a whole graph (`_staged_2stage_cfgs`, which it marks with a context
+    variable, not a key argument). With or without one the MoE computes the same thing;
+    what changes is which table, block size or kernels are used. A segment that did not
+    know an extra would silently disobey it, so matching is closed by name as well: a
+    segment must list every extra the problem sets (`Cap.extras`) and honor its value;
+    `block_size_M` and `staged`, which every segment takes at launch, are listed for all
+    (`segments.base.LAUNCH_EXTRAS`).
 
     Call facts (`call`, `CallFacts`): what this call's tensors or the environment
     allow, which legacy reads on every call after its cached lookup. The exact output

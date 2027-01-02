@@ -27,6 +27,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
+from ..archs import GFX950
 from ..dispatch import kernel_names
 from ..dispatch.ops import Op
 from ..problem import scale_spec
@@ -82,7 +83,7 @@ def _validate_fhmoe_contract(
     E = w1.shape[0]
     model_dim = w2.shape[1]
     inter_dim = w2.shape[2] * (model_dim // w1.shape[-1])
-    if get_gfx_runtime() != "gfx950":
+    if get_gfx_runtime() != GFX950:
         raise NotImplementedError(
             "Heterogeneous MXFP4/FP8 and MXFP8/FP8 experts currently require gfx950"
         )

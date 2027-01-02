@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.moev2 import hooks as moev2_hooks
 from aiter.ops.flydsl.herd_topk import (
     _run_finalize,
     herd_finalize_candidates,
@@ -407,13 +408,16 @@ def test_herd_topk_is_only_for_gfx1250(monkeypatch, gfx, tokens, experts, topk):
         )
 
     if gfx != "gfx1250":
-        # Reject before candidate finalize or grouped MoE, at any expert count.
+        # Reject before candidate finalize or grouped MoE, at any expert count. Only
+        # the legacy code reads the patched arch.
         herd = importlib.import_module("aiter.ops.flydsl.herd_topk")
         finalize_calls = []
         monkeypatch.setattr(
             herd, "herd_finalize_candidates", lambda *args: finalize_calls.append(args)
         )
-        with pytest.raises(ValueError, match="herd_topk is supported only on gfx1250"):
+        with moev2_hooks.legacy_only(), pytest.raises(
+            ValueError, match="herd_topk is supported only on gfx1250"
+        ):
             run()
         assert not calls and not finalize_calls
         return

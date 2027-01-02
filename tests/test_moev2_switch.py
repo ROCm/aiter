@@ -490,6 +490,7 @@ def test_builtin_paths():
         mega_moe_tp,
         mega_moe_v2,
         mxfp8,
+        nvfp4,
     )
 
     local = (
@@ -502,6 +503,7 @@ def test_builtin_paths():
         a16wi4,
         a8w4,
         mxfp8,
+        nvfp4,
         fhmoe,
     )
     modules = local + (

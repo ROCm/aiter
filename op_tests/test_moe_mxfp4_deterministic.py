@@ -36,6 +36,7 @@ gfx942 the GPU-time sweep only with --bench):
 """
 
 import argparse
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -53,6 +54,7 @@ import torch.profiler as tpf
 
 import aiter
 import aiter.fused_moe as fused_moe_module
+import aiter.moev2.segments.deterministic as deterministic_module
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     fused_moe,
@@ -62,6 +64,7 @@ from aiter.fused_moe import (
     torch_moe_stage2,
 )
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.moev2 import hooks as moev2_hooks
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT, normalize_swiglu_limit
@@ -583,7 +586,8 @@ def _leave_nan_in_freed_memory(elements):
 def _use_two_stage_launch(monkeypatch, stage1_name=None):
     """Run bf16 deterministic calls on the generic two-stage path. stage1_name maps
     a call's tile height to another stage-1 kernel, or to None to keep the pinned
-    one. Returns the list the calls' tile heights are added to."""
+    one. Returns the list the calls' tile heights are added to. Only the legacy code
+    reads the patched metadata: the calls run in `moev2_hooks.legacy_only`."""
     metadata = fused_moe_module._deterministic_bf16_metadata
     used = []
 
@@ -751,9 +755,10 @@ def test_bf16_batch_check_finds_batch_dependence(monkeypatch):
     kw2 = "flydsl_moe1_abf16_wbf16_bf16_t64x32x128_bnt0_kw2"
     _use_two_stage_launch(monkeypatch, lambda block_m: kw2 if block_m == 64 else None)
     p = _bf16_problem(_M, *_BF16_SHAPE)
-    out = _bf16_run(p, slice(None), True)
-    _check_accuracy(p, out, ActivationType.Silu, None)
-    found = _bf16_mismatches(p, out, True)
+    with moev2_hooks.legacy_only():
+        out = _bf16_run(p, slice(None), True)
+        _check_accuracy(p, out, ActivationType.Silu, None)
+        found = _bf16_mismatches(p, out, True)
     assert found["repeat"] == [], "the control does not repeat"
     assert found["batch"], "the batch check missed a batch-dependent kernel choice"
 
@@ -800,7 +805,8 @@ def test_bf16_direct_launch_matches_two_stage(monkeypatch, limit):
     direct_launchers = launched[:]
     launched.clear()
     used = _use_two_stage_launch(monkeypatch)
-    generic = results()
+    with moev2_hooks.legacy_only():
+        generic = results()
     assert len(used) == len(generic)
     # Three launches a call. A launcher of its own would compile the kernel again.
     assert len(launched) == 3 * len(generic)
@@ -882,18 +888,21 @@ def test_bf16_out_of_range_experts_are_dropped(monkeypatch, two_stage):
     """The sort leaves out expert ids of E and above, so their routes are never
     written: they must give the bits of a dropped route (-1), whatever the memory
     the call is given held before."""
+    pinned = contextlib.nullcontext()
     if two_stage:
         _use_two_stage_launch(monkeypatch)
+        pinned = moev2_hooks.legacy_only()
     model_dim, _, E, topk = _BF16_SHAPE
-    for M in (1, 64, 300):
-        p = _bf16_problem(M, *_BF16_SHAPE)
-        p["topk_ids"][0, 3] = -1
-        want = _bf16_bits(_bf16_run(p, slice(None), True), M, model_dim).clone()
-        for expert in (E, 2 * E, 2**31 - 1):
-            p["topk_ids"][0, 3] = expert
-            _leave_nan_in_freed_memory(8 * M * topk * model_dim)
-            got = _bf16_bits(_bf16_run(p, slice(None), True), M, model_dim)
-            assert torch.equal(got, want), f"{M} tokens, expert id {expert}"
+    with pinned:
+        for M in (1, 64, 300):
+            p = _bf16_problem(M, *_BF16_SHAPE)
+            p["topk_ids"][0, 3] = -1
+            want = _bf16_bits(_bf16_run(p, slice(None), True), M, model_dim).clone()
+            for expert in (E, 2 * E, 2**31 - 1):
+                p["topk_ids"][0, 3] = expert
+                _leave_nan_in_freed_memory(8 * M * topk * model_dim)
+                got = _bf16_bits(_bf16_run(p, slice(None), True), M, model_dim)
+                assert torch.equal(got, want), f"{M} tokens, expert id {expert}"
 
 
 @_BF16_SKIP
@@ -1031,6 +1040,7 @@ def test_bf16_rejects_unsupported(monkeypatch):
     q = _bf16_problem(8, 192, inter_dim, E, 2)
     rejects("hidden size 192", inp=q["inp"], w1=q["w1"], w2=q["w2"])
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(deterministic_module, "get_gfx_runtime", lambda: "gfx950")
     rejects("gfx942 only")
 
 
@@ -1048,7 +1058,7 @@ def test_bf16_shape_check():
 
     def check(**changed):
         tensors = {k: torch.empty(v) for k, v in {**shapes, **changed}.items()}
-        fused_moe_module._check_deterministic_bf16_shapes(
+        deterministic_module._check_deterministic_bf16_shapes(
             **tensors, model_dim=model_dim, inter_dim=inter_dim
         )
 
@@ -1071,9 +1081,10 @@ def test_bf16_guard_limits(monkeypatch):
     and each expert's w1 under 2**32 (32-bit offsets), weights in the (16, 16)
     layout unpadded, every tensor on the current GPU, and one int32 local count."""
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(deterministic_module, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     cpu, gpu = torch.device("cpu"), torch.device("cuda", 0)
-    check = fused_moe_module._check_deterministic_bf16_supported
+    check = deterministic_module._check_deterministic_bf16_supported
     weight = types.SimpleNamespace(
         is_shuffled=True,
         aiter_shuffle_layout=(16, 16),
@@ -1677,7 +1688,7 @@ def test_fp8_checks_fail_on_one_dependence(monkeypatch):
 def fp8_no_tuned_rows(monkeypatch):
     """The default finds no tuned row and runs what its heuristics choose for
     the shape, so a test of the default does not change with the tuned
-    tables."""
+    tables. On the legacy code, whose tables these are."""
     empty = ({}, {})
 
     class NoTable(dict):
@@ -1689,7 +1700,8 @@ def fp8_no_tuned_rows(monkeypatch):
     monkeypatch.setattr(fused_moe_module, "cfg_2stages_by_limit_tag", NoTable())
     monkeypatch.setattr(fused_moe_module, "cfg_2stages_stage2_fp8", empty)
     fused_moe_module.get_2stage_cfgs.cache_clear()
-    yield
+    with moev2_hooks.legacy_only():
+        yield
     # Before monkeypatch puts the tables back.
     fused_moe_module.get_2stage_cfgs.cache_clear()
 
@@ -1813,7 +1825,8 @@ def _fp8_stress_rows(p):
 
 def _fp8_run_on_tile(monkeypatch, block_m):
     """Make the mode try one tile height only, whatever the token count, and
-    return the list that receives the config of every call from then on."""
+    return the list that receives the config of every call from then on. Only
+    the legacy code records it: the calls run in `moev2_hooks.legacy_only`."""
     ran = []
     metadata = fused_moe_module._deterministic_fp8_metadata
 
@@ -1823,7 +1836,7 @@ def _fp8_run_on_tile(monkeypatch, block_m):
         return result
 
     monkeypatch.setattr(
-        fused_moe_module, "_deterministic_fp8_tile_order", lambda *args: (block_m,)
+        deterministic_module, "_deterministic_fp8_tile_order", lambda *args: (block_m,)
     )
     monkeypatch.setattr(fused_moe_module, "_deterministic_fp8_metadata", recorded)
     return ran
@@ -1853,7 +1866,7 @@ def test_fp8_deterministic_tiles_same_bits(
     result is close to the reference."""
     shape = (model_dim, inter_dim, E, topk)
     assert tuple(
-        fused_moe_module._deterministic_fp8_tiles(*shape, _fp8_q_type(quant))
+        deterministic_module._deterministic_fp8_tiles(*shape, _fp8_q_type(quant))
     ) == (tiles), "the tiles that run this shape changed"
     p = _fp8_rows(_fp8_problem(quant, *shape), slice(None))
     _fp8_stress_rows(p)
@@ -1866,7 +1879,7 @@ def test_fp8_deterministic_tiles_same_bits(
     order = torch.randperm(_M, generator=torch.Generator().manual_seed(1))[:777]
     order = order.to(_CUDA)
     for block_m in tiles:
-        with monkeypatch.context() as patch:
+        with monkeypatch.context() as patch, moev2_hooks.legacy_only():
             ran = _fp8_run_on_tile(patch, block_m)
             assert _fp8_same_bits(
                 _fp8_run(p, slice(None), True, **kw), out
@@ -1911,7 +1924,7 @@ def test_fp8_deterministic_tile_schedule():
     for quant, shape, expected in schedule:
         for tokens, block_m in expected.items():
             where = f"{quant} {shape}, {tokens} tokens"
-            config = fused_moe_module._deterministic_fp8_config(
+            config = deterministic_module._deterministic_fp8_config(
                 tokens, *shape, _fp8_q_type(quant)
             )
             assert (
@@ -1943,7 +1956,7 @@ def test_fp8_deterministic_single_tile_shapes(
     bits alone and in every prefix, and stays close to the reference."""
     p = _fp8_problem(quant, model_dim, inter_dim, E, topk)
     assert tuple(
-        fused_moe_module._deterministic_fp8_tiles(
+        deterministic_module._deterministic_fp8_tiles(
             model_dim, inter_dim, E, topk, _fp8_q_type(quant)
         )
     ) == (tiles)
@@ -2064,8 +2077,11 @@ def test_fp8_deterministic_runs_one_pipeline(quant, monkeypatch):
         raise AssertionError("the tuned dispatch was consulted")
 
     monkeypatch.setattr(fused_moe_module, "get_2stage_cfgs", no_tuned_dispatch)
-    # The default does consult it, so the patch bites.
-    with pytest.raises(AssertionError, match="tuned dispatch"):
+    # The default does consult it, so the patch bites (on the legacy code, which
+    # reads it).
+    with moev2_hooks.legacy_only(), pytest.raises(
+        AssertionError, match="tuned dispatch"
+    ):
         _fp8_run(p, slice(0, 8), False)
 
     # A profile can miss kernels of a call: the first profile of a process has
@@ -2115,7 +2131,8 @@ def test_fp8_default_does_not_reach_deterministic_code(quant, monkeypatch):
         "_deterministic_fp8_max_tokens",
         "_deterministic_fp8_unreadable_shuffle",
     ):
-        monkeypatch.setattr(fused_moe_module, name, unreachable)
+        monkeypatch.setattr(deterministic_module, name, unreachable)
+    monkeypatch.setattr(fused_moe_module, "_deterministic_fp8_metadata", unreachable)
     for token, limit in itertools.product((1, 17, 64, 600), (0.0, 7.0)):
         out = _fp8_run(p, slice(0, token), False, swiglu_limit=limit)
         err = _fp8_row_err(_fp8_reference(p, swiglu_limit=limit), out)
@@ -2215,7 +2232,7 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
         (r"block_size_M=32 \(the token count picks", {"block_size_M": 32}),
         (r"block_size_M=64 \(the token count picks", {"block_size_M": 64}),
     )
-    assert fused_moe_module._deterministic_fp8_config(
+    assert deterministic_module._deterministic_fp8_config(
         8, 1024, 256, E, topk, QuantType.per_Token
     ).startswith("16_")
     for match, kw in cases:
@@ -2306,7 +2323,7 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
     )
     for block_m, model_dim, inter_dim, experts, routes, quant, tokens in most:
         assert (
-            fused_moe_module._deterministic_fp8_max_tokens(
+            deterministic_module._deterministic_fp8_max_tokens(
                 block_m, model_dim, inter_dim, experts, routes, _fp8_q_type(quant)
             )
             == tokens
@@ -2315,7 +2332,7 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
     # in chunks of 8192 tokens. One token more is refused, before anything is
     # allocated for the call.
     wide = _fp8_problem("per_Token", 1024, 4096, 8, 8)
-    cap = fused_moe_module._deterministic_fp8_max_tokens(
+    cap = deterministic_module._deterministic_fp8_max_tokens(
         16, 1024, 4096, 8, 8, QuantType.per_Token
     )
     assert cap == 65534
@@ -2345,6 +2362,7 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
     del tall
 
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(deterministic_module, "get_gfx_runtime", lambda: "gfx950")
     with pytest.raises(NotImplementedError, match=r"FP8 weights on .* \(gfx942 only"):
         call()
 

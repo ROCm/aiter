@@ -17,6 +17,7 @@ from dataclasses import dataclass, fields
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .. import paths
+from ..archs import GFX950
 from ..dispatch.plan import MoePlan, SegmentChoice
 from ..engine import (
     BucketPlan,
@@ -38,7 +39,7 @@ TAIL_BF16 = "tail_bf16"
 
 
 def _supported_device() -> bool:
-    return get_gfx_runtime() == "gfx950"
+    return get_gfx_runtime() == GFX950
 
 
 def claims(call) -> bool:

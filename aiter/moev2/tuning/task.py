@@ -95,7 +95,7 @@ def resolution(task):
     return plan_of(task.problem, task.path, task.structure, task.candidates)
 
 
-def _device_usable() -> bool:
+def device_usable() -> bool:
     try:
         torch.cuda.synchronize()
         torch.zeros(1, device="cuda").add_(1).item()
@@ -136,7 +136,7 @@ def run(task):
                     e2e=task.e2e,
                 )
             ]
-    if not all(r.ok for r in results) and not _device_usable():
+    if not all(r.ok for r in results) and not device_usable():
         results = [
             r if r.ok else measure.Result(f"{r.reason}{DEVICE_UNUSABLE}")
             for r in results

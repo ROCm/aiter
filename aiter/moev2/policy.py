@@ -24,6 +24,8 @@ from aiter.ops.flydsl.moe_common import (
 )
 from aiter.utility import dtypes
 
+from .archs import GFX950, GFX1250_FAMILY
+
 _SWIGLU_MXFP4_BF16_BOUND = int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))
 quant_remap = {QuantType.per_128x128: QuantType.per_1x128}
 
@@ -115,14 +117,14 @@ def resolve_activation_dtype(
         elif activation == ActivationType.Relu2:
             q_dtype_a = dtypes.bf16
         elif activation == ActivationType.Swiglu or gate_mode == GateMode.INTERLEAVE:
-            if gfx != "gfx950" or gate_up_interleave is False:
+            if gfx != GFX950 or gate_up_interleave is False:
                 q_dtype_a = dtypes.bf16
             else:
                 q_dtype_a = _bound_split(M, bf16_fp8_bound, dtypes.bf16, dtypes.fp8)
         else:
             q_dtype_a = dtypes.fp4x2
 
-    if gfx in ("gfx1250", "gfx1250-strict"):
+    if gfx in GFX1250_FAMILY:
         if os.environ.get("AITER_FORCE_A8W4", "0") in ("1"):
             q_dtype_a = dtypes.fp8
         else:

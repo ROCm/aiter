@@ -28,6 +28,7 @@ import torch
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
+from ..archs import GFX950
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
@@ -240,7 +241,7 @@ class MegaMoEV2Segment(Segment):
     covers = (Op.COMM_IN, Op.COMM_OUT)
     capabilities = (
         Cap(
-            arch=frozenset({"gfx950"}),
+            arch=frozenset({GFX950}),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
             out_dtype=frozenset({dtypes.bf16}),

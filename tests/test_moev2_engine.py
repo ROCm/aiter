@@ -885,12 +885,14 @@ def test_local_template_resolves_every_bucket(gfx950):
     assert (layout.shuffle, layout.gate_mode) == ("none", "separated")
 
 
-def test_the_engine_reads_legacys_table_while_its_variable_is_set(
+def test_the_engine_raises_while_legacys_table_variable_is_set(
     gfx950, tmp_path, monkeypatch
 ):
-    """With no legacy code to hand its calls back to, the engine reads the file the
-    legacy code reads (`tuned_table._live`) instead of failing."""
+    """The engine raises as `route_to_v2` does while a legacy table variable is set
+    (`tuned_table._check_readable`), and reads the file once AITER_MOEV2_TUNED_TABLE
+    names it too in replace mode."""
     from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2 import envs
     from aiter.moev2.dispatch import tuned
 
     def prepared():
@@ -905,12 +907,16 @@ def test_the_engine_reads_legacys_table_while_its_variable_is_set(
     named.write_bytes(pathlib.Path(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE).read_bytes())
     monkeypatch.setenv("AITER_CONFIG_FMOE", str(named))
     try:
-        legacy_explained, legacy_digests = prepared()
+        with pytest.raises(ValueError, match="AITER_CONFIG_FMOE set: .*=replace"):
+            prepared()
+        monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, str(named))
+        monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "replace")
+        shared_explained, shared_digests = prepared()
     finally:
-        monkeypatch.delenv("AITER_CONFIG_FMOE")
+        monkeypatch.undo()
         AITER_CONFIGS.get_config_file.cache_clear()
         tuned.clear_cache()
-    assert legacy_explained == explained and legacy_digests != digests
+    assert shared_explained == explained and shared_digests != digests
 
 
 def test_local_template_resolves_as_the_path_dispatches(gfx950):

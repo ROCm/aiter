@@ -34,6 +34,7 @@ import torch
 
 from aiter import dtypes
 
+from ..archs import GFX950
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
@@ -96,7 +97,7 @@ class MegaMoeTPSmall(_MegaMoeTPSegment):
     name = "mega_moe_tp.small"
     capabilities = (
         Cap(
-            arch=frozenset({"gfx950"}),
+            arch=frozenset({GFX950}),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
             out_dtype=frozenset({dtypes.bf16}),
@@ -192,7 +193,7 @@ class MegaMoeTPBigM(_MegaMoeTPSegment):
     name = "mega_moe_tp.bigm"
     capabilities = (
         Cap(
-            arch=frozenset({"gfx950"}),
+            arch=frozenset({GFX950}),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
             out_dtype=frozenset({dtypes.bf16}),

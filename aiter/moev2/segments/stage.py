@@ -34,7 +34,7 @@ from .flydsl import (
     _normalize_bias_for_kernel,
     _validate_flydsl_route_output_nbytes,
 )
-from .quant import inter_from_stage1
+from .quant import inter_from_stage1, is_a16w4_port
 from .sort import call_params
 
 
@@ -156,7 +156,7 @@ class Stage1(Segment):
 
     def _execute_mxfp4(self, run):
         c = run.c
-        metadata, q_dtype_a = run.metadata, run.q_dtype_a
+        metadata = run.metadata
         w1 = c["w1"]
         dtype, topk, inter_dim = run.dtype, c.topk, c.inter_dim
         activation_args = _activation_args(c)
@@ -168,15 +168,9 @@ class Stage1(Segment):
             a1, a1_scale = run.values["tokens"]
         # The a16w4 and gfx942 a8w4 FlyDSL stage 1 and the fused-quant stage 1 kernels
         # allocate their own output.
-        is_a16w4_port = (
-            dtype in (dtypes.bf16, dtypes.fp16)
-            and w1.dtype == dtypes.fp4x2
-            and q_dtype_a == dtypes.bf16
-            and run.stage1_func is _flydsl_stage1_wrapper
-        )
         a2 = (
             None
-            if is_a16w4_port
+            if is_a16w4_port(run)
             or _is_a8w4_gfx942_stage1(metadata.stage1)
             or metadata.fuse_quant
             else torch.empty(

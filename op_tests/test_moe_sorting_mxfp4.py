@@ -32,6 +32,8 @@ from aiter.fused_moe import (
     moe_sorting,
 )
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.moev2 import hooks as moev2_hooks
+from aiter.moev2.segments import sort as moev2_sort
 from aiter.ops.quant import (
     fused_dynamic_mx_quant_moe_sort_hip,
     fused_dynamic_mx_quant_moe_sort_hip_bounded,
@@ -953,9 +955,10 @@ def _check_fused_gate():
 
 
 def _check_fused_gate_uses_runtime_arch():
-    """Runtime dispatch must ignore a potentially different build target."""
+    """Runtime dispatch must ignore a potentially different build target. The gate
+    reads the arch in aiter.moev2.segments.sort, which aiter.moev2 shares."""
     hidden, topk_ids, topk_weights = _make_fused_inputs(8, 512, 10)
-    original = fused_moe.get_gfx_runtime
+    original = moev2_sort.get_gfx_runtime
     for arch in ("gfx942", None):
 
         def detect(_arch=arch):
@@ -963,7 +966,7 @@ def _check_fused_gate_uses_runtime_arch():
                 raise RuntimeError("runtime architecture unavailable")
             return _arch
 
-        fused_moe.get_gfx_runtime = detect
+        moev2_sort.get_gfx_runtime = detect
         try:
             assert not _is_fused_decode_sort_quant_enabled(
                 hidden,
@@ -973,11 +976,12 @@ def _check_fused_gate_uses_runtime_arch():
                 **_FUSED_GATE_KWARGS,
             )
         finally:
-            fused_moe.get_gfx_runtime = original
+            moev2_sort.get_gfx_runtime = original
 
 
 def _check_fused_disable_toggle():
-    """The internal base-vs-head hook forces the generic path when set."""
+    """The internal base-vs-head hook forces the generic path when set, as does
+    aiter.moev2's (`hooks.disable_fused_decode_sort_quant`)."""
     hidden, topk_ids, topk_weights = _make_fused_inputs(8, 512, 10)
     assert _is_fused_decode_sort_quant_enabled(
         hidden, topk_ids, topk_weights, global_experts=512, **_FUSED_GATE_KWARGS
@@ -989,6 +993,10 @@ def _check_fused_disable_toggle():
         )
     finally:
         fused_moe._fused_decode_sort_quant_disabled = False
+    with moev2_hooks.disable_fused_decode_sort_quant():
+        assert not _is_fused_decode_sort_quant_enabled(
+            hidden, topk_ids, topk_weights, global_experts=512, **_FUSED_GATE_KWARGS
+        )
 
 
 def _check_fused_num_local_tokens(experts, topk, block_size, tokens=16, valid=5):
@@ -1138,7 +1146,7 @@ def _check_fused_moe_inline_sort_pad_rows(tokens=32, valid=29):
     """fused_moe on Kimi-K3's tuned inline-sort row with pad rows routed to -1
     and num_local_tokens, with row-strided activations as a merged projection
     produces: the tuned row is kept, real rows match contiguous input and pad
-    rows come out zero."""
+    rows come out zero. On the legacy code, whose inline-sort check it records."""
     from aiter.ops.shuffle import shuffle_weight
     from aiter.utility import fp4_utils
 
@@ -1215,19 +1223,20 @@ def _check_fused_moe_inline_sort_pad_rows(tokens=32, valid=29):
                 num_local_tokens=nlt,
             )
 
-        out = run(pad_ids, tokens, count)
-        ref = run(topk_ids, valid)
-        contiguous = run(pad_ids, tokens, count, standard_rows(x))
-        materialized = run(pad_ids, tokens, count, inner_strided)
-        materialized_ref = run(pad_ids, tokens, count, standard_rows(inner_strided))
-        misaligned_out = run(pad_ids, tokens, count, misaligned)
-        misaligned_ref = run(pad_ids, tokens, count, standard_rows(misaligned))
-        graph = None
-        if tokens == 32:
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                graph_out = run(pad_ids, tokens, count)
-            graph.replay()
+        with moev2_hooks.legacy_only():
+            out = run(pad_ids, tokens, count)
+            ref = run(topk_ids, valid)
+            contiguous = run(pad_ids, tokens, count, standard_rows(x))
+            materialized = run(pad_ids, tokens, count, inner_strided)
+            materialized_ref = run(pad_ids, tokens, count, standard_rows(inner_strided))
+            misaligned_out = run(pad_ids, tokens, count, misaligned)
+            misaligned_ref = run(pad_ids, tokens, count, standard_rows(misaligned))
+            graph = None
+            if tokens == 32:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    graph_out = run(pad_ids, tokens, count)
+                graph.replay()
     finally:
         fused_moe._mxfp4_inline_sort_unsupported = unsupported
         for k, v in saved.items():

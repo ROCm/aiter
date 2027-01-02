@@ -352,7 +352,9 @@ def _check_unwind(ctx):
 
 
 def _check_zero_copy(ctx):
-    """With mori's combine, fused_moe writes its rows straight into comb_inp."""
+    """With mori's combine, fused_moe writes its rows straight into comb_inp. On the
+    legacy code: the moev2 path runs the forward without the nested fused_moe."""
+    from aiter.moev2 import hooks as moev2_hooks
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as mm
 
     mega = ctx.build(combine="mori")
@@ -367,7 +369,8 @@ def _check_zero_copy(ctx):
 
     mm.fused_moe = spy
     try:
-        ctx.layer(mega)
+        with moev2_hooks.legacy_only():
+            ctx.layer(mega)
         torch.cuda.synchronize()
         staging = mega._arena.local_ptr("comb_inp")
         assert seen["output"] is not None

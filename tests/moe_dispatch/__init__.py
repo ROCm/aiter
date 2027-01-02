@@ -13,6 +13,6 @@ Golden snapshots (golden/*.jsonl.gz, one per simulated arch) record legacy dispa
 After an intended change to it, regenerate them with
 `python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
 the PR.
-`snapshot.py --refresh-inputs` re-freezes the tuned tables they read (golden/inputs/);
-do that in a PR of its own.
+`snapshot.py --refresh-inputs` re-freezes the tuned tables they read (golden/inputs/:
+the main, FHMoE and swiglu_limit tables); do that in a PR of its own.
 """

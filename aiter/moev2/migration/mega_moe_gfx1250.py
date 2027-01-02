@@ -33,6 +33,7 @@ from aiter import ActivationType, dtypes, presorted_moe
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .. import api, paths
+from ..archs import GFX1250_FAMILY
 from ..dispatch.plan import MoePlan, SegmentChoice
 from ..engine import (
     BucketPlan,
@@ -54,28 +55,14 @@ from ..segments.comm_gfx1250 import (
     stage_classes,
     weight_shapes,
 )
-from ..segments.grouped_gfx1250 import GFX1250, GROUPED_P2P, WEIGHT_DTYPES
+from ..segments.grouped_gfx1250 import (
+    GROUPED_P2P,
+    WEIGHT_DTYPES,
+    stage2_scatter,
+)
 from . import local
 
 NAME = "mega_moe_gfx1250"
-
-
-def _nested_scatter(op):
-    """The scatter context `_fused_moe_impl` gets: `fused_moe_` rebuilds it from the
-    `ep_*` fields `fused_moe` passes."""
-    if op["ep_source_token_map"] is None:
-        return None
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-
-    return Stage2ScatterContext(
-        arena_handle=op["ep_arena_handle"],
-        combine_input_offset=op["ep_combine_input_offset"],
-        slot_stride_bytes=op["ep_slot_stride_bytes"],
-        max_tokens_per_rank=op["ep_max_tokens_per_rank"],
-        world_size=op["ep_world_size"],
-        source_token_map=op["ep_source_token_map"],
-        combine_quant_bits=int(op["ep_combine_quant"]),
-    )
 
 
 def _op_float(value):
@@ -151,7 +138,7 @@ def grouped_unsupported(dispatch: CommDispatchGfx1250, call) -> str | None:
 
 
 def _supported_device() -> bool:
-    return get_gfx_runtime() in GFX1250
+    return get_gfx_runtime() in GFX1250_FAMILY
 
 
 def claims(call) -> bool:
@@ -205,7 +192,7 @@ def forward(
     out = GROUPED_P2P.launch(
         c,
         local.activation_dtype(op),
-        stage2_scatter=_nested_scatter(op),
+        stage2_scatter=stage2_scatter(op),
         dispatch_context=target.dispatch_context,
     )
     if out is None:

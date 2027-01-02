@@ -25,11 +25,12 @@ import torch
 
 from aiter import dtypes
 
+from ..archs import GFX1250_FAMILY
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
 from .base import Cap, MemoryNeed, Params, Segment
-from .grouped_gfx1250 import GFX1250, STAGED
+from .grouped_gfx1250 import STAGED
 from .mxfp4 import mxfp4, mxfp8
 
 # The dispatch wire's formats, by `dispatch_wire`.
@@ -145,7 +146,7 @@ class CommDispatchGfx1250(Segment):
     covers = (Op.COMM_IN, Op.COMM_IN)
     capabilities = (
         Cap(
-            arch=frozenset(GFX1250),
+            arch=frozenset(GFX1250_FAMILY),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
             gate_mode=frozenset({"interleave"}),
@@ -345,7 +346,7 @@ class CommCombineGfx1250(Segment):
     covers = (Op.REDUCE, Op.COMM_OUT)
     capabilities = (
         Cap(
-            arch=frozenset(GFX1250),
+            arch=frozenset(GFX1250_FAMILY),
             out_dtype=frozenset({dtypes.bf16}),
             features=frozenset({"scatter"}),
             parallel=True,

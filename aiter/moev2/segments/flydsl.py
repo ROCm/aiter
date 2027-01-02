@@ -39,6 +39,8 @@ from csrc.opus_moe.opus_moe_common import (
     opus_a8w4_stage1_output_cols_per_tile,
 )
 
+from ..archs import GFX950
+
 
 @functools.lru_cache(maxsize=1)
 def _get_flydsl_moe_kernels():
@@ -1000,7 +1002,7 @@ def _fp8_gate_up_unsupported(
     MXFP8 module does not compile, and CK-Tile builds no fp8-activation split-K. Tuned
     MXMOE rows, which read either layout, still run them."""
     return (
-        arch == "gfx950"
+        arch == GFX950
         and q_type == QuantType.per_1x32
         and q_dtype_a == dtypes.fp8
         and q_dtype_w in (dtypes.fp4x2, dtypes.fp8)
@@ -1067,7 +1069,7 @@ def _a16w4_flydsl_row_takes_bias(
     would run the row without it.
     """
     return (
-        gfx == "gfx950"
+        gfx == GFX950
         and fully_shuffled
         and out_dtype == dtypes.bf16
         and not doweight_stage1

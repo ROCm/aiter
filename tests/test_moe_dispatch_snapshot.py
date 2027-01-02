@@ -67,6 +67,70 @@ def test_snapshot_files_depend_on_their_content_only(tmp_path):
     ).read_bytes()
 
 
+# Prints what each side reads from the swiglu_limit table in the snapshot harness:
+# legacy's table file, v2's limit tags and the sha256 of the files they come from, and
+# the limit keys of gfx950.
+_LIMIT_TABLES = """
+import json, sys
+
+sys.path[:0] = sys.argv[1:3]
+from moe_dispatch import snapshot
+
+snapshot._setup()
+from aiter.jit.core import AITER_CONFIGS
+from aiter.moev2.dispatch import tuned_table
+from moe_dispatch import arch_sim
+
+legacy = AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE
+with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+    labels = [k.label() for k in snapshot.dispatch_keys(gfx, cu_num)]
+    tags = sorted(tuned_table._default_limit())
+print(json.dumps({
+    "legacy": legacy,
+    "legacy_text": open(legacy).read(),
+    "tags": tags,
+    "v2_sha256": tuned_table._shipped_limit()[1],
+    "limit_keys": [label for label in labels if label.startswith("limit|")],
+}))
+"""
+
+
+def test_both_sides_read_the_frozen_swiglu_limit_table():
+    """Legacy reads the swiglu_limit table by default, for a SiLU limit: the harness
+    gives legacy its frozen copy and v2 that copy's conversion, and the key grid has a
+    key per row of it."""
+    import csv
+    import hashlib
+    import io
+    import json
+
+    from moe_dispatch import snapshot
+
+    result = subprocess.run(
+        [sys.executable, "-c", _LIMIT_TABLES, str(_REPO / "tests"), str(_REPO)],
+        cwd=_REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=900,
+    )
+    read = json.loads(result.stdout.splitlines()[-1])
+    frozen = snapshot.read_input(snapshot.FROZEN_TABLES["swiglu_limit"]).decode()
+    converted = snapshot.read_input(snapshot.FROZEN_CONVERTED["swiglu_limit"])
+    assert pathlib.Path(read["legacy"]).name == snapshot.FROZEN_TABLES["swiglu_limit"]
+    assert read["legacy_text"] == frozen
+    assert read["v2_sha256"] == hashlib.sha256(converted).hexdigest()
+    rows = list(csv.DictReader(io.StringIO(frozen)))
+    tags = {r["_tag"] for r in rows if not r["_tag"].endswith(";flydsl_fallback")}
+    assert read["tags"] == sorted(tags)
+    gfx950 = [r for r in rows if r["gfx"] == "gfx950" and r["_tag"] in tags]
+    assert gfx950 and len(set(read["limit_keys"])) == len(gfx950)
+    limits = {r["_tag"].removeprefix("swiglu_limit=") for r in gfx950}
+    assert {
+        label.split("|limit=")[1].split("|")[0] for label in read["limit_keys"]
+    } == limits
+
+
 def test_legacy_dispatch_matches_golden_snapshot():
     result = subprocess.run(
         [sys.executable, str(_SNAPSHOT), "--check"],
