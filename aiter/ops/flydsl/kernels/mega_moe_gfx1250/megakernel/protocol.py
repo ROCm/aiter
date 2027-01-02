@@ -320,7 +320,6 @@ def start(kc):
     launch's counters."""
     COMPACT, EARLY, EPR_CH, EPR_PAD = kc.COMPACT, kc.EARLY, kc.EPR_CH, kc.EPR_PAD
     G, STREAM, addr_ctl = kc.G, kc.STREAM, kc.addr_ctl
-    SLOC = bool(kc.SLOC)
     bc, bid, is_t0, lane, rsrc_actl = kc.bc, kc.bid, kc.is_t0, kc.lane, kc.rsrc_actl
     rsrc_ctl, wave = kc.rsrc_ctl, kc.wave
 
@@ -402,10 +401,10 @@ def start(kc):
                     fx.Int32(CTL_XQ) + other * fx.Int32(XQ_PAR) + lane * fx.Int32(32),
                     cache_modifier=SCOPE_DEV,
                 )
-        # Every STREAM kernel, not only LOC ones: an instance mixes them (a
-        # layer whose weights stayed unplaced), and the next LOC launch of
-        # this parity claims from the head. Slots by domain (SLOC) too.
-        if const_expr(STREAM or SLOC):  # noqa: SIM102 - preserve DSL staging
+        # Every STREAM or slots kernel, not only LOC/SLOC ones: an instance
+        # mixes placed and unplaced layers, and the next LOC/SLOC launch of
+        # this parity claims from the head.
+        if const_expr(STREAM or not COMPACT):  # noqa: SIM102 - preserve DSL staging
             if lane == fx.Int32(0):
                 buffer_store(
                     fx.Int32(0),
@@ -838,6 +837,36 @@ def _xcc_order(w, n_mt, nt, queue, paired):
     return m, fx.Int32((col < fx.Int32(8)).select(regular, tail))
 
 
+def cloc_layout(workers: int, producers: int, shared_ctas: int) -> tuple[int, int, int]:
+    """(KB, KT, GD): leading producer 8-CTA blocks, trailing shared 8-CTA
+    blocks, and static items per IOD domain for compact STREAM CLOC."""
+    kb = (int(producers) + 8) // 8
+    kt = int(shared_ctas) // 8
+    return kb, kt, 4 * (int(workers) // 8 - kb - kt)
+
+
+def _domain_n_tile(d, k, R, NT, i32, sel):
+    """The k-th n-tile of domain d over NT even n-tiles in runs of R.
+
+    Runs of R alternate domains; an odd last full run plus any partial tail
+    splits evenly between domain 0 and domain 1, matching both
+    ``mega_iod_locality`` and ``iod_locality.column_domains``.
+    """
+    full = NT // R
+    tail0 = (full - 1) * R if full % 2 else full * R
+    tail = NT - tail0
+    run = d + i32(2) * (k // i32(R))
+    n = run * i32(R) + k % i32(R)
+    if tail:
+        half_full = tail0 // 2
+        n = sel(
+            k < i32(half_full),
+            n,
+            i32(tail0) + d * i32(tail // 2) + k - i32(half_full),
+        )
+    return n
+
+
 @device_fn
 def gemm_queue(kc, n_mt):
     """3./4. the GEMM1 then GEMM2 items; returns (this CTA's GEMM2 units,
@@ -1172,13 +1201,15 @@ def gemm_queue(kc, n_mt):
         return i
 
     XQ = bool(STREAM and kc.XQ)
+    CLOC = bool(kc.CLOC) and STREAM and not XQ
     q_head = fx.Int32(CTL_QHEAD * 4) + par * fx.Int32(128)
     # Shared experts on a CTA set (megakernel.shared, SH_CTAS): the top
     # SH_CTAS CTAs run them first and take no static item -- the claims
     # start past the other CTAs' and a shared CTA joins with one. The XCC
-    # queues have no static items; SLOC's stay by rank.
+    # queues have no static items; SLOC's stay by rank; CLOC reserves them
+    # out of its per-domain static blocks below.
     NSH = int(kc.SH_CTAS) if kc.SE else 0
-    SHQ = bool(NSH) and not XQ and not (kc.SLOC and not STREAM)
+    SHQ = bool(NSH) and not XQ and not CLOC and not (kc.SLOC and not STREAM)
     if const_expr(SHQ):
         SQ = SQ - NSH
     if const_expr(SPLIT):
@@ -1237,22 +1268,11 @@ def gemm_queue(kc, n_mt):
             U1 = ((n_mt + fx.Int32(NXCC - 1) - xcc) // fx.Int32(NXCC)) * fx.Int32(NT1)
             U = U1 + n_mt * fx.Int32(NT2)
 
-        def loc_n(d, k, R, NRUN):
+        def loc_n(d, k, R, NT):
             """The k-th n-tile of domain d."""
-            run = d + fx.Int32(2) * (k // fx.Int32(R))
-            n = run * fx.Int32(R) + k % fx.Int32(R)
-            if const_expr(NRUN % 2):
-                full = (NRUN // 2) * R
-                n = fx.Int32(
-                    (k < fx.Int32(full)).select(
-                        n,
-                        fx.Int32((NRUN - 1) * R)
-                        + d * fx.Int32(R // 2)
-                        + k
-                        - fx.Int32(full),
-                    )
-                )
-            return n
+            return _domain_n_tile(
+                d, k, R, NT, fx.Int32, lambda c, a, b: fx.Int32(c.select(a, b))
+            )
 
         def order_x(w):
             if const_expr(XM):
@@ -1269,7 +1289,7 @@ def gemm_queue(kc, n_mt):
                     dom,
                     (x_real & fx.Int32(3)) * fx.Int32(NTX) + kx,
                     kc.R1,
-                    NT1 // kc.R1,
+                    NT1,
                 )
                 return base + r - kx * gsz, nx_
             return base + r - kx * gsz, xcc + kx * fx.Int32(NXCC)
@@ -1291,7 +1311,6 @@ def gemm_queue(kc, n_mt):
         rocdl.s_barrier_signal(-1)
         rocdl.s_barrier_wait(-1)
         u = _uniform(comm_ops.load_i32_lds(bc_next))
-    CLOC = bool(getattr(kc, "CLOC", 0)) and STREAM and not XQ
     if const_expr(STREAM and not XQ and not CLOC):
         u = fx.Int32((bid == fx.Int32(0)).select(fx.Int32(0), bid - fx.Int32(P)))
         if const_expr(SPLIT):
@@ -1351,8 +1370,8 @@ def gemm_queue(kc, n_mt):
     # STREAM's groups of GM1 m-tiles (n fastest outside, m inside), a
     # group's domain n-tiles first, then the last X1S of its m-tiles of
     # parity d. GM1 is even, so a full group has GM1 NT1 / 2 items on either
-    # domain. Static items go to the CTAs past the 8-CTA blocks that hold
-    # CTA 0 or a producer; those claim their first.
+    # domain. Static items go to the CTAs between the 8-CTA blocks holding
+    # CTA 0 or a producer and the top NSH shared CTAs; those claim their first.
     SLOC = bool(kc.SLOC) and not STREAM and not XQ
     DQ = SLOC or CLOC
     X1S = int(getattr(kc, "X1S", 0)) if DQ else 0
@@ -1367,8 +1386,7 @@ def gemm_queue(kc, n_mt):
         s_np = n_mt >> fx.Int32(1)
         s_odd = n_mt & fx.Int32(1)
         if const_expr(CLOC):
-            KB = (P + 8) // 8
-            GD = 4 * (G // 8 - KB)
+            KB, _, GD = cloc_layout(G, P, NSH)
             s_rank = s_rank - fx.Int32(4 * KB)
             GMC = int(kc.GM1)
             HG = GMC * NT1 // 2
@@ -1409,8 +1427,9 @@ def gemm_queue(kc, n_mt):
         U = s_LL0 + s_LL1
         u = fx.Int32((s_rank < s_ll(s_dom)).select(s_off(s_dom) + s_rank, U))
         if const_expr(CLOC):
-            u = fx.Int32((bid >= fx.Int32(8 * KB)).select(u, U))
-            if bid < fx.Int32(8 * KB):
+            is_dyn = (bid < fx.Int32(8 * KB)) | (bid >= fx.Int32(G - NSH))
+            u = fx.Int32(is_dyn.select(U, u))
+            if is_dyn:
                 if is_t0:
                     c_w = fx.Int32(GD) + _buffer_atomic_add_ret(
                         rsrc_ctl, s_own, 1, SCOPE_DEV
@@ -1430,23 +1449,10 @@ def gemm_queue(kc, n_mt):
                 rocdl.s_barrier_wait(-1)
                 u = _uniform(comm_ops.load_i32_lds(bc_next))
 
-    def s_loc_n(d, k, R, NRUN):
-        # The k-th n-tile of domain d: runs of R alternating domains, an odd
-        # last run split in halves (mega_iod_locality's domain groups).
-        run = d + fx.Int32(2) * (k // fx.Int32(R))
-        n = run * fx.Int32(R) + k % fx.Int32(R)
-        if const_expr(NRUN % 2):
-            full = (NRUN // 2) * R
-            n = fx.Int32(
-                (k < fx.Int32(full)).select(
-                    n,
-                    fx.Int32((NRUN - 1) * R)
-                    + d * fx.Int32(R // 2)
-                    + k
-                    - fx.Int32(full),
-                )
-            )
-        return n
+    def s_loc_n(d, k, R, NT):
+        return _domain_n_tile(
+            d, k, R, NT, fx.Int32, lambda c, a, b: fx.Int32(c.select(a, b))
+        )
 
     n2_done = fx.Int32(0)
     n_items = fx.Int32(0)
@@ -1480,14 +1486,14 @@ def gemm_queue(kc, n_mt):
                 )
                 c_n1 = fx.Int32(
                     c_sure.select(
-                        s_loc_n(s_d, c_nk, R1S, (NT1 - X1S) // R1S),
+                        s_loc_n(s_d, c_nk, R1S, NT1 - X1S),
                         fx.Int32(NT1 - X1S) + c_x - c_j * fx.Int32(max(X1S, 1)),
                     )
                 )
                 c_i2, c_k2 = order(
                     fx.Int32(s_g1.select(fx.Int32(0), s_w - s_L1)), NT2 // 2, kc.GM2
                 )
-                c_n2 = s_loc_n(s_d, c_k2, R2S, NT2 // R2S)
+                c_n2 = s_loc_n(s_d, c_k2, R2S, NT2)
                 ue = fx.Int32(s_g1.select(fx.Int32(0), U1))
             elif const_expr(not X1S):
                 s_v = fx.Int32(s_g1.select(s_w, s_w - s_L1))
@@ -1496,8 +1502,8 @@ def gemm_queue(kc, n_mt):
                 s_k = s_v - s_m * s_nt
                 ue = fx.Int32(
                     s_g1.select(
-                        s_m * fx.Int32(NT1) + s_loc_n(s_d, s_k, R1S, NT1 // R1S),
-                        U1 + s_m * fx.Int32(NT2) + s_loc_n(s_d, s_k, R2S, NT2 // R2S),
+                        s_m * fx.Int32(NT1) + s_loc_n(s_d, s_k, R1S, NT1),
+                        U1 + s_m * fx.Int32(NT2) + s_loc_n(s_d, s_k, R2S, NT2),
                     )
                 )
             else:
@@ -1520,7 +1526,7 @@ def gemm_queue(kc, n_mt):
                             s_d,
                             s_r - s_mq * fx.Int32(H1),
                             R1S,
-                            (NT1 - X1S) // R1S,
+                            NT1 - X1S,
                         ),
                         fx.Int32(NT1 - X1S) + s_r - s_hn,
                     )
@@ -1531,7 +1537,7 @@ def gemm_queue(kc, n_mt):
                 ue = fx.Int32(
                     s_g1.select(
                         s_m1 * fx.Int32(NT1) + s_n1,
-                        U1 + s_m2 * fx.Int32(NT2) + s_loc_n(s_d, s_k2, R2S, NT2 // R2S),
+                        U1 + s_m2 * fx.Int32(NT2) + s_loc_n(s_d, s_k2, R2S, NT2),
                     )
                 )
             s_steal = fx.Int32((s_d != s_dom).select(fx.Int32(1), fx.Int32(0)))
@@ -1700,7 +1706,7 @@ def gemm_queue(kc, n_mt):
                 i, n = _xcc_order(v, n_mt, NT2, band_x, paired)
             elif const_expr(XQ and kc.LOC):
                 i, kk = order(v, NT2D, kc.GM2)
-                n = loc_n(dom, kk, kc.R2, NT2 // kc.R2)
+                n = loc_n(dom, kk, kc.R2, NT2)
             elif const_expr(CLOC):
                 i, n = c_i2, c_n2
             else:
