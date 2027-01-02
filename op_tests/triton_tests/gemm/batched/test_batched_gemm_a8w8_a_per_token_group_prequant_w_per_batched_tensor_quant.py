@@ -226,19 +226,37 @@ def test_batched_gemm_a8w8_prequant_transpose_bm_in(b, m, n, k, transpose_bm, ba
 REPEATS = 100
 
 
+def run_torch_prequant(x, weight, w_scale, group_size=128):
+    """fp32 reference of the kernel's math for x (B, M, K) and weight (B, N, K): x is quantized to FP8
+    per token and group of group_size along K (scale = group amax / FP8 max) and dequantized, then
+    multiplied by the dequantized weight. Returns (B, M, N)."""
+    fp8_max = torch.finfo(e4m3_type).max
+    k = x.shape[-1]
+    k_pad = triton.cdiv(k, group_size) * group_size
+    xg = torch.nn.functional.pad(x.float(), (0, k_pad - k)).unflatten(
+        -1, (-1, group_size)
+    )
+    scale = xg.abs().amax(-1, keepdim=True).clamp_min(1e-10) / fp8_max
+    xq = (xg * (1.0 / scale)).clamp(-fp8_max, fp8_max).to(e4m3_type).float() * scale
+    return torch.bmm(xq.flatten(-2)[..., :k], weight.float().transpose(1, 2)) * w_scale
+
+
 # The MLA absorb BMMs of a 16-head-per-rank model (kv_lora_rank 512, qk_nope_head_dim 192), as the Triton path serves them
 # on gfx950: "w_kc" is N=512, K=192 (the q_nope slice of a [M, 16, 256] tensor, transpose_bm_in) and "w_vc" is N=256,
 # K=512 (the attention output, transpose_bm). Each program owns its output tile, K is not split and nothing is
 # accumulated across programs, so the kernel must give the same bits on every call with the same inputs. Rows past
 # 512 (kc) or 1024 (vc) pick the 64x256, 4-warp config from the gfx950 json; with num_stages 2 the Triton 3.9
 # pipeliner lowers its weight-tile load to an async direct-to-LDS copy with a masked tail, and the output differed
-# from call to call (16-row x 1-column fragments).
+# from call to call (16-row x 1-column fragments). The first call is checked against an fp32 reference, so a wrong
+# result that repeats also fails, and the repeats are compared bit for bit (int16 views: +0 and -0 differ). M=2048 (kc)
+# and M=4096 (vc) are multiples of the 64-row tile (the EVEN_MN variant); the others are not.
 @pytest.mark.parametrize(
     "kind, m",
     [
         ("w_kc", 1000),
         ("w_kc", 2048),
         ("w_kc", 4097),
+        ("w_vc", 4096),
         ("w_vc", 4097),
         ("w_vc", 20001),
     ],
@@ -283,11 +301,21 @@ def test_batched_gemm_a8w8_prequant_repeat_bitwise(kind, m):
         )
 
     call()
-    ref = y.clone()
+    first = y.clone()
+    assert torch.isfinite(
+        first
+    ).all(), f"{kind} M={m}: the first call left non-finite outputs"
+    triton.testing.assert_close(
+        run_torch_prequant(x.transpose(0, 1), weight, w_scale, group_size),
+        first if kind == "w_kc" else first.transpose(0, 1),
+        atol=0.1,
+        rtol=0.1,
+    )
+    first_bits = first.view(torch.int16)
     differing = 0
     for _ in range(REPEATS):
         call()
-        differing += int(not torch.equal(y, ref))
+        differing += int(not torch.equal(y.view(torch.int16), first_bits))
     assert differing == 0, (
         f"{kind} M={m}: {differing} of {REPEATS} repeated calls with identical inputs "
         "differ bitwise from the first call"
