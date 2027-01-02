@@ -259,4 +259,5 @@ def _get_config(
     # Use the same tuning portal as the unfused gemm_a16w16 — the extra
     # MXFP8 quant is assumed not to shift the optimal config.
     config, is_tunned = get_gemm_config("GEMM-A16W16", M, N, K)
+    config.pop("LOAD_B_NK", None)  # a mode of gemm_a16w16 only
     return compute_splitk_params(config, K), is_tunned

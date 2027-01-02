@@ -37,7 +37,7 @@ from aiter import dtypes
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
-from .base import Cap, MemoryNeed, Params, Segment
+from .base import RUNTIME_CLAMPS, Cap, MemoryNeed, Params, Segment
 from .mxfp4 import mxfp4
 
 
@@ -104,6 +104,7 @@ class MegaMoeTPSmall(_MegaMoeTPSegment):
             shared=True,
             parallel=True,
             tail=True,
+            clamps=RUNTIME_CLAMPS,
         ),
     )
     structure_params = frozenset({"comm_mode", "comm_dtype", "capacity"})
@@ -199,6 +200,7 @@ class MegaMoeTPBigM(_MegaMoeTPSegment):
             shared=True,
             parallel=True,
             tail=True,
+            clamps=RUNTIME_CLAMPS,
         ),
     )
     structure_params = frozenset({"comm_mode", "comm_dtype", "threshold", "capacity"})

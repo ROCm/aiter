@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import functools
 import json
+import os
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4_preshuffle,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.config_utils import resolve_config_dir
 from aiter.ops.triton.utils.types import str_to_torch_dtype
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
@@ -27,10 +29,10 @@ DEVICE_ARCH = arch_info.get_arch()
 
 # Mirrors the arch gate in gemm_afp4wfp4_(): archs with software-emulated FP4
 # run only the unshuffled Triton path.
-UNSHUFFLED_TRITON_ONLY = arch_info.is_sw_emulated_fp4_avail()
+UNSHUFFLED_TRITON_ONLY = arch_info.is_sw_emulated_afp4wfp4_avail()
 
 pytestmark = pytest.mark.skipif(
-    not arch_info.is_any_fp4_avail(),
+    not (arch_info.is_fp4_avail() or UNSHUFFLED_TRITON_ONLY),
     reason="MXFP4 not supported on this architecture",
 )
 
@@ -205,6 +207,10 @@ def test_gemm_afp4_wfp4(
 
     if UNSHUFFLED_TRITON_ONLY and (impl != "triton" or shuffle_weight_scales):
         pytest.skip(f"Only the unshuffled Triton path is supported on {DEVICE_ARCH}.")
+    if UNSHUFFLED_TRITON_ONLY and not os.path.exists(
+        os.path.join(resolve_config_dir("gemm", "GEMM-AFP4WFP4"), "DEFAULT.json")
+    ):
+        pytest.skip(f"No GEMM-AFP4WFP4 config for {DEVICE_ARCH}.")
 
     if shuffle_weight_scales:
         if N % 32 > 0:

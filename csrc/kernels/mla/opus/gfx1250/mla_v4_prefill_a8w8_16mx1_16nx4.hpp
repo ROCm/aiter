@@ -5,6 +5,7 @@
 
 #include <opus/opus.hpp>
 #include "mla_v4_prefill_traits.h"
+#include "mla_prefill_flush_lds.hpp"
 #include <cstdint>
 #include <bit>
 
@@ -440,6 +441,7 @@ __device__ __attribute__((always_inline)) void attention(
     qk(0);
     softmax();
     publish(0);
+    s_wait_kmcnt_for(row_ids);
 
     // QK of tile t + 1 under the exchange barrier, then PV of tile t, then the softmax and V of tile t + 1.
     for (int t = 0; t + 1 < num_kv_tiles; ++t) {
@@ -456,6 +458,7 @@ __device__ __attribute__((always_inline)) void attention(
         softmax();
         __builtin_amdgcn_s_barrier_wait(-1);
         publish(t + 1);
+        s_wait_kmcnt_for(row_ids);  // before row_ids' SGPRs are reused
     }
     read_xchg(num_kv_tiles - 1);
     settle();
@@ -560,6 +563,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v4_prefill_a8w8_16mx1_16
             });
         });
         s_wait_dscnt(0_I);
+        flush_lds();
         __builtin_amdgcn_s_barrier();
         using po_window = tdm<float, seq<T::PO_ROW_LDS_ELEMS, T::QO_ROWS_PER_WAVE>>;
         make_tdm<po_window>((u32_t)reinterpret_cast<uintptr_t>(smem + q_row0 * T::PO_ROW_LDS_BYTES),
@@ -578,6 +582,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v4_prefill_a8w8_16mx1_16
         store<T::VEC_O>(s_o, cast<D_OUT>(slice(v_o, number<dt.value * ACC_PER_TILE>{}, number<(dt.value + 1) * ACC_PER_TILE>{})), off);
     });
     s_wait_dscnt(0_I);
+    flush_lds();
     __builtin_amdgcn_s_barrier();
 
     using o_window = tdm<D_OUT, seq<T::O_ROW_LDS_ELEMS, T::QO_ROWS_PER_WAVE>>;

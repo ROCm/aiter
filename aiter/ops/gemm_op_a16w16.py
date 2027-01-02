@@ -26,6 +26,18 @@ def _gemm_a16w16_asm(
 ) -> None: ...
 
 
+@compile_ops("module_gemm_a16w16_asm", ffi_type="ctypes")
+def gemm_a16w16_asm_has_kernel(
+    arch: str, N: int, bpreshuffle: bool, add_bias: bool
+) -> int:
+    """1 when `gemm_a16w16_asm` without a kernelName finds a kernel for N on
+    ``arch`` (``get_gfx_runtime()``; the device's when empty), else 0. 0 for
+    every shape when this module was built without that arch in GPU_ARCHS (its
+    kernel table then holds no row for it). The arch comes from the caller
+    because the tuned-config lookup also runs in AOT replays, which hide the
+    GPUs: asking the device there aborts the process."""
+
+
 # Semaphore workspace shape for ASM SplitK kernels.
 # The kernel indexes into a flat array of size rows*cols; candidates whose
 # grid (gdx*gdy) exceeds this limit must be skipped to avoid out-of-bounds writes.
@@ -68,6 +80,12 @@ def gemm_a16w16_asm(
     kernelName: str | None = None,
     bpreshuffle: bool = False,
 ):
+    """out = A @ B.T (+ bias when given), written into out.
+
+    out is [M, N] with unit column stride and a row stride >= N (any row stride when M == 1), so it
+    may be a column slice of a wider row-major tensor. Its base address and its row stride in bytes
+    must be multiples of 4 (split-K reduces a bf16 out with 32-bit atomics). Other layouts raise.
+    """
     if splitK is None or splitK > 1:
         sema = get_semaphore_workspace(out.device)
     else:

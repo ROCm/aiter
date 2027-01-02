@@ -87,7 +87,7 @@ def _sparse_mla_fwd_kernel(
             other=0.0,
         )
 
-        scores = tl.dot(q, tl.trans(kv)) * scale
+        scores = tl.dot(q, tl.trans(kv), input_precision="ieee") * scale
         scores = tl.where(head_mask[:, None] & valid[None, :], scores, float("-inf"))
 
         m_block = tl.max(scores, axis=1)
@@ -99,7 +99,7 @@ def _sparse_mla_fwd_kernel(
         p = tl.where(head_mask[:, None] & valid[None, :], p, 0.0)
         l_new = l_i * alpha + tl.sum(p, axis=1)
 
-        acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv)
+        acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv, input_precision="ieee")
         m_i = m_new
         l_i = l_new
 
@@ -137,6 +137,7 @@ def _sparse_mla_fwd_kernel(
 # =====================================================================
 # Grid: (N, num_hg). One CTA per (token, head-group).
 # Reads pre-computed delta. Stores P and dP to buffers for kernel 2.
+# Each query writes its own d_sink row, so no atomics; _bwd_sum_d_sink_kernel adds the rows.
 
 
 _bwd_dq_store_dp_kernel_repr = make_kernel_repr(
@@ -166,6 +167,7 @@ def _bwd_dq_store_dp_kernel(
     idx_stride_t: tl.int64,
     lse_stride_t: tl.int64,
     delta_stride_t: tl.int64,
+    d_sink_stride_t: tl.int64,
     dq_stride_t: tl.int64,
     dq_stride_h: tl.int64,
     p_stride_t: tl.int64,
@@ -229,21 +231,21 @@ def _bwd_dq_store_dp_kernel(
             other=0.0,
         )
 
-        scores = tl.dot(q, tl.trans(kv))
+        scores = tl.dot(q, tl.trans(kv), input_precision="ieee")
         p = tl.exp2(scores * scale_log2e - lse_log2[:, None])
         p = tl.where(h_mask[:, None] & valid[None, :], p, 0.0)
 
-        dp_val = tl.dot(do, tl.trans(kv))
+        dp_val = tl.dot(do, tl.trans(kv), input_precision="ieee")
         dp = p * (dp_val - delta[:, None]) * scale
         dp = tl.where(h_mask[:, None] & valid[None, :], dp, 0.0)
 
-        acc_dq += tl.dot(dp.to(kv.dtype), kv)
+        acc_dq += tl.dot(dp.to(kv.dtype), kv, input_precision="ieee")
 
-        # Store P and dP for kernel 2
+        # Store P and dP for kernel 2, in the dtype of its dots
         p_base = tok_idx * p_stride_t + h_offsets[:, None] * p_stride_h + k_pos[None, :]
         p_mask = h_mask[:, None] & in_range[None, :]
-        tl.store(p_buf_ptr + p_base, p.to(tl.bfloat16), mask=p_mask)
-        tl.store(dp_buf_ptr + p_base, dp.to(tl.bfloat16), mask=p_mask)
+        tl.store(p_buf_ptr + p_base, p.to(p_buf_ptr.dtype.element_ty), mask=p_mask)
+        tl.store(dp_buf_ptr + p_base, dp.to(dp_buf_ptr.dtype.element_ty), mask=p_mask)
 
     tl.store(
         dq_ptr
@@ -258,7 +260,30 @@ def _bwd_dq_store_dp_kernel(
         sink = tl.load(attn_sink_ptr + h_offsets, mask=h_mask, other=0.0).to(tl.float32)
         d_sink_val = -delta * tl.exp(sink - lse)
         d_sink_val = tl.where(h_mask, d_sink_val, 0.0)
-        tl.atomic_add(d_sink_ptr + h_offsets, d_sink_val, mask=h_mask)
+        tl.store(
+            d_sink_ptr + tok_idx * d_sink_stride_t + h_offsets, d_sink_val, mask=h_mask
+        )
+
+
+@triton.jit(repr=make_kernel_repr("_bwd_sum_d_sink_kernel", ["BLOCK_N"]))
+def _bwd_sum_d_sink_kernel(
+    rows_ptr,
+    d_sink_ptr,
+    rows_stride_t: tl.int64,
+    num_tokens: tl.int32,
+    BLOCK_N: tl.constexpr,
+):
+    """d_sink[h] = sum of rows[:, h]. One program per head adds the blocks in order."""
+    head = tl.program_id(0)
+    acc = tl.zeros((), dtype=tl.float32)
+    for start in tl.range(0, num_tokens, BLOCK_N):
+        tok = start + tl.arange(0, BLOCK_N)
+        acc += tl.sum(
+            tl.load(
+                rows_ptr + tok * rows_stride_t + head, mask=tok < num_tokens, other=0.0
+            )
+        )
+    tl.store(d_sink_ptr + head, acc)
 
 
 # =====================================================================
@@ -338,7 +363,9 @@ def _bwd_dkv_interm_kernel(
             dp = tl.load(dp_buf_ptr + p_base, mask=p_mask, other=0.0)
 
             # interm += dP^T @ Q + P^T @ dO  [BLOCK_K, BLOCK_D]
-            acc_interm += tl.dot(tl.trans(dp), q) + tl.dot(tl.trans(p), do)
+            acc_interm += tl.dot(tl.trans(dp), q, input_precision="ieee") + tl.dot(
+                tl.trans(p), do, input_precision="ieee"
+            )
 
         interm_base = (
             tok_idx * interm_stride_t
@@ -381,8 +408,13 @@ def _bwd_dkv_gather_kernel(
 
     start = tl.load(inv_ptr_ptr + kv_idx)
     end = tl.load(inv_ptr_ptr + kv_idx + 1)
+    # No query of this chunk uses the row. dkv starts from zero.
+    if start >= end:
+        return
 
-    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    # Add to the sum of the earlier query chunks
+    dkv_row = dkv_ptr + kv_idx * dkv_stride_n + d_offsets
+    acc = tl.load(dkv_row, mask=d_mask, other=0.0)
 
     for g_start in tl.range(0, end - start, BLOCK_G):
         g_offsets = tl.arange(0, BLOCK_G)
@@ -401,4 +433,4 @@ def _bwd_dkv_gather_kernel(
         ).to(tl.float32)
         acc += tl.sum(rows, axis=0)
 
-    tl.store(dkv_ptr + kv_idx * dkv_stride_n + d_offsets, acc, mask=d_mask)
+    tl.store(dkv_row, acc, mask=d_mask)
