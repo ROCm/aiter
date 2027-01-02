@@ -2,10 +2,12 @@
 import pytest
 import torch
 
+import aiter.ops.triton.attention.fp8_mqa_logits as fp8_mqa_logits_module
 from aiter.ops.triton.attention.fp8_mqa_logits import fp8_mqa_logits
 from aiter.ops.triton.utils.types import get_fp8_dtypes
 
 e5m2_type, e4m3_type = get_fp8_dtypes()
+arch = fp8_mqa_logits_module.arch
 fp8_info = torch.finfo(e4m3_type)
 fp8_max = fp8_info.max
 
@@ -380,3 +382,125 @@ def test_fp8_mqa_logits_packed_empty_rows(rows):
         is packed
     )
     assert torch.isnan(packed).all()
+
+
+@pytest.mark.skipif(arch != "gfx950", reason="deterministic=True is gfx950 only")
+@pytest.mark.parametrize("s_k", [8192, 32768])
+@pytest.mark.parametrize("num_heads", [16, 32, 64])
+@pytest.mark.parametrize("gluon", [True, False])
+@torch.inference_mode()
+def test_fp8_mqa_logits_deterministic_rows(s_k, num_heads, gluon, monkeypatch):
+    """With deterministic=True, a row's logits are bitwise the same whichever
+    rows share the call. The full call has 8,192 rows. Thus it crosses every
+    seq_len threshold of the default configuration."""
+    if not gluon:
+        monkeypatch.setattr(fp8_mqa_logits_module, "_gluon_fp8_mqa_logits_kernel", None)
+    torch.manual_seed(0)
+    s_q, head_dim = 8192, 128
+    q = torch.randn(s_q, num_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(s_k, head_dim, device="cuda", dtype=torch.bfloat16)
+    kv_fp8, scales = per_custom_dims_cast_to_fp8(kv, (0,), False)
+    weights = torch.randn(s_q, num_heads, device="cuda", dtype=torch.float32)
+    q_fp8 = q.to(e4m3_type)
+    ks = torch.zeros(s_q, dtype=torch.int, device="cuda")
+    ke = torch.full((s_q,), s_k, dtype=torch.int, device="cuda")
+
+    def call(rows, deterministic=True):
+        return fp8_mqa_logits(
+            q_fp8[rows].contiguous(),
+            kv_fp8,
+            scales,
+            weights[rows].contiguous(),
+            ks[rows],
+            ke[rows],
+            True,
+            deterministic=deterministic,
+        )
+
+    full = call(slice(None))
+    assert torch.equal(call(slice(None)), full), "differs from run to run"
+    for start, n in [
+        (0, 1),
+        (5, 1),
+        (0, 2),
+        (3, 7),
+        (0, 64),
+        (1, 255),
+        (0, 1023),
+        (100, 1500),
+        (0, 2048),
+        (2048, 4096),
+        (4095, 4097),
+        (7, 8185),
+    ]:
+        rows = slice(start, start + n)
+        assert torch.equal(call(rows), full[rows]), f"rows [{start}, {start + n})"
+    default = call(slice(None), deterministic=False)
+    check_logits(full, default, check_mask=True, tol=1e-6)
+    # Check against the reference in row blocks, as the 2 GiB test does: the
+    # whole reference would hold several 64 GiB fp32 tensors at 64 heads.
+    kv_ref = kv_fp8.to(torch.float32) * scales.reshape(-1, 1)
+    ROWS_PER_CHECK = 128
+    for a in range(0, s_q, ROWS_PER_CHECK):
+        b = min(a + ROWS_PER_CHECK, s_q)
+        ref, _ = ref_fp8_mqa_logits(
+            q=q_fp8[a:b].to(torch.float32),
+            kv=kv_ref,
+            weights=weights[a:b],
+            cu_seqlen_ks=ks[a:b],
+            cu_seqlen_ke=ke[a:b],
+        )
+        check_logits(full[a:b], ref, where=f"rows {a}:{b}: ", check_mask=True, tol=1e-4)
+
+
+@pytest.mark.skipif(arch != "gfx950", reason="deterministic=True is gfx950 only")
+@pytest.mark.parametrize("s_q, s_k", [(1, 131072), (64, 65536), (1024, 98304)])
+@pytest.mark.parametrize("num_heads", [32, 64])
+@torch.inference_mode()
+def test_fp8_mqa_logits_deterministic_long_kv(s_q, s_k, num_heads):
+    """Long KV ranges with few rows, where deterministic mode splits the keys
+    between workgroups: the logits match the reference, and a row's bits do not
+    depend on how many rows share the call (causal rows)."""
+    torch.manual_seed(0)
+    q = torch.randn(s_q, num_heads, 128, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(s_k, 128, device="cuda", dtype=torch.bfloat16)
+    kv_fp8, scales = per_custom_dims_cast_to_fp8(kv, (0,), False)
+    weights = torch.randn(s_q, num_heads, device="cuda", dtype=torch.float32)
+    q_fp8 = q.to(e4m3_type)
+    ks = torch.zeros(s_q, dtype=torch.int, device="cuda")
+    ke = torch.arange(s_q, dtype=torch.int, device="cuda") + (s_k - s_q + 1)
+
+    def call(rows):
+        return fp8_mqa_logits(
+            q_fp8[rows].contiguous(),
+            kv_fp8,
+            scales,
+            weights[rows].contiguous(),
+            ks[rows],
+            ke[rows],
+            True,
+            deterministic=True,
+        )
+
+    full = call(slice(None))
+    kv_ref = kv_fp8.to(torch.float32) * scales.reshape(-1, 1)
+    ROWS_PER_CHECK = 128
+    for a in range(0, s_q, ROWS_PER_CHECK):
+        b = min(a + ROWS_PER_CHECK, s_q)
+        ref, _ = ref_fp8_mqa_logits(
+            q=q_fp8[a:b].to(torch.float32),
+            kv=kv_ref,
+            weights=weights[a:b],
+            cu_seqlen_ks=ks[a:b],
+            cu_seqlen_ke=ke[a:b],
+        )
+        check_logits(full[a:b], ref, where=f"rows {a}:{b}: ", check_mask=True, tol=1e-4)
+    assert torch.equal(call(slice(None)), full), "differs from run to run"
+    for start, n in [
+        (0, 1),
+        (s_q - 1, 1),
+        (0, min(7, s_q)),
+        (s_q // 2, s_q - s_q // 2),
+    ]:
+        rows = slice(start, start + n)
+        assert torch.equal(call(rows), full[rows]), f"rows [{start}, {start + n})"
