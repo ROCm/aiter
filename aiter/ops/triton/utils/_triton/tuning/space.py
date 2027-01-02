@@ -270,6 +270,7 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
     keys, buckets, default_path = load_defaults(spec, backend, cu_num)
     defaults = default_values(spec, backend, shape["M"], keys, buckets, cu_num)
     values, pinned = candidate_values(spec, backend, keys, defaults, default_path)
+    tune_single_k_step = spec.single_k_step_key in keys
 
     def shape_filtered(allow_oversized_tiles):
         return {
@@ -287,7 +288,7 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
         for combination in itertools.product(*candidate_lists.values()):
             config = dict(zip(keys, combination))
             if should_skip_generic(
-                shape, config, backend, tune_single_k_step=spec.tune_single_k_step
+                shape, config, backend, tune_single_k_step=tune_single_k_step
             ):
                 skipped["generic rules"] += 1
                 continue
