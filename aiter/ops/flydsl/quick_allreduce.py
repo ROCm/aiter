@@ -1191,6 +1191,7 @@ class FlyQuickAllReduceRMSNorm:
         low_latency: bool | None = None,
         handshake: str | None = None,
         tuning: MeshKnobs | str | None = None,
+        enable_gated_residual: bool = False,
     ):
         check_world_size(world_size)
         if handshake is not None and handshake not in HANDSHAKES:
@@ -1239,6 +1240,7 @@ class FlyQuickAllReduceRMSNorm:
                 arch=arch,
                 min_bytes=min_bytes,
                 max_bytes=max_bytes,
+                enable_gated_residual=enable_gated_residual,
             )
             return
         if grid_cap is not None and int(grid_cap) < 1:
@@ -1357,6 +1359,7 @@ class FlyQuickAllReduceRMSNorm:
         arch,
         min_bytes,
         max_bytes,
+        enable_gated_residual=False,
     ):
         """A schedule that reads registered inputs in place: it keeps its own
         engine (``pull_allreduce_rmsnorm``) behind this class's methods. Its
@@ -1405,6 +1408,7 @@ class FlyQuickAllReduceRMSNorm:
                     world_size=int(world_size), link=link, arch=arch
                 )
             },
+            enable_gated_residual=enable_gated_residual,
         )
         self.device = self._registered_engine.device
 
@@ -1439,6 +1443,23 @@ class FlyQuickAllReduceRMSNorm:
             return not mxfp8
         return bool(gemma_norm) and eng.accepts(
             inp, residual_in, weight, out, residual_out, mxfp8=mxfp8
+        )
+
+    def accepts_gated_residual(self, x, residual, alpha, beta, w2) -> bool:
+        """Whether ``allreduce_gated_residual_rmsnorm`` would serve this call
+        now. Never raises."""
+        eng = self._registered_engine
+        if eng is None:
+            return False
+        return eng.accepts_gated_residual(x, residual, alpha, beta, w2)
+
+    def allreduce_gated_residual_rmsnorm(
+        self, x, residual, alpha, beta, w2, eps1, eps2, *, stream=None
+    ):
+        """``(out_residual, out_norm)`` of the gated-residual epilogue; only
+        call when ``accepts_gated_residual`` said yes."""
+        return self._registered_engine.allreduce_gated_residual_rmsnorm(
+            x, residual, alpha, beta, w2, eps1, eps2, stream=stream
         )
 
     # -- engine construction -------------------------------------------------
@@ -2187,7 +2208,7 @@ class FlyQuickAllReduceRMSNorm:
         hidden = int(hidden)
         if self._registered_engine is not None:
             rows = max(1, int(nbytes) // (2 * hidden))
-            return f"pull:{self._registered_engine.tier_name(rows)}"
+            return f"pull:{self._registered_engine.tier_name(rows, hidden)}"
         num_tiles = max(1, -(-int(nbytes) // self._tile_bytes(hidden)))
         eng, spec = self._by_cfg[self._pick_cfg(hidden, int(nbytes), num_tiles, mxfp4)]
         grid_x = self._grid_x(num_tiles, spec["super_tile"], eng.grid)

@@ -22,6 +22,15 @@ kernels and the numerics follow amd-kernels' ``StagedArNormComm`` registered tie
 (``allreduce_add_rmsnorm/staged_host.py`` and ``host.py``): the residual output equals AITER's two-stage fp32 rank sum
 bit for bit except a rare fp32 summation-order difference, and the norm output matches ``gemma_add_rmsnorm`` (Triton's
 ``tl.sum`` order).
+
+The optional hidden-8192 ladder is the gated-residual epilogue variant
+(``accepts_gated_residual`` / ``allreduce_gated_residual_rmsnorm``): the same
+all-reduce of bf16 rows of 8192 followed by the weightless RMSNorm, the fp32
+gate ``alpha * residual + beta * y`` and its weighted RMSNorm. It is built and
+agreed at construction only when the caller opts in
+(``enable_gated_residual``; the backend reads it from
+``AITER_FLY_AR_PULL_GATED_RESIDUAL``), from the engine's one setup, buffer,
+counts and preload.
 """
 
 from __future__ import annotations
@@ -43,12 +52,15 @@ from .comm_collectives_host_shared import (
     _cuda_index,
     _validate_ipc_process_group,
     check_launch_outside_capture,
+    check_resident_grid,
     launcher_loaded,
+    load_launcher,
     preload_launcher,
     require_arch,
 )
 from .ipc_heap import IpcHeap
 from .kernels.comm import quick_allreduce_pull as K
+from .kernels.comm import quick_allreduce_pull_gated_residual as KG
 from .kernels.tensor_shim import _run_compiled
 
 logger = logging.getLogger("aiter")
@@ -56,8 +68,14 @@ logger = logging.getLogger("aiter")
 WORLD = K.WORLD
 HIDDEN = K.H
 ROW_BYTES = 2 * HIDDEN
+GATED_HIDDEN = KG.GATED_H
+GATED_ROW_BYTES = 2 * GATED_HIDDEN
 #: Rows the flag tables of the kernels hold: the physical bound, whatever the policy window says.
 MAX_ROWS = K.MAX_ROWS
+GATED_MAX_ROWS = KG.GATED_MAX_ROWS
+#: The gated-residual region follows the hidden-6144 layout in the one per-rank buffer.
+GATED_BUF_OFF = K.BUF_BYTES
+GATED_CNT_OFF = 3 * MAX_ROWS
 #: Captured calls the address table holds.
 MAX_ENTRIES = 1 << 15
 
@@ -81,6 +99,11 @@ def _pull_kernel(device: int, wave: bool, mxfp8: bool = False):
 @functools.cache
 def _stream_kernel(device: int, rpw: int, hoist: bool, mxfp8: bool = False):
     return K.make_stream_pull_kernel(rpw, hoist, mxfp8)
+
+
+@functools.cache
+def _gated_kernel(device: int, rpw: int):
+    return KG.make_gated_residual_pull_kernel(rpw)
 
 
 def rung_name(rung: policy.FusedPullRung) -> str:
@@ -133,32 +156,49 @@ class PullAllReduceRMSNorm:
 
     *window* (``policy.Window``, payload bytes) is where the engine serves and *ladders* maps a hidden width to its
     ``policy.FusedPullRung`` ladder, both from the fused policy (``allreduce_policy``): this class has no thresholds of
-    its own, only the physical bound ``MAX_ROWS`` of the kernels' flag tables.
+    its own, only the physical bounds of the kernels' flag tables. With *enable_gated_residual* the hidden-8192
+    gated-residual epilogue ladder is served too.
 
     Construction is a collective (IPC handle exchange of one flag buffer per rank). ``capture()`` wraps every graph
-    capture on every rank. ``accepts`` says whether a call is served; ``allreduce_rmsnorm`` raises when it is not.
+    capture on every rank. ``accepts`` says whether a Gemma call is served, ``accepts_gated_residual`` whether a
+    gated-residual call is; the matching ``allreduce_*`` methods raise when it is not.
     """
 
     def __init__(
-        self, *, group, device, rank: int, world_size: int, window, ladders: dict
+        self,
+        *,
+        group,
+        device,
+        rank: int,
+        world_size: int,
+        window,
+        ladders: dict,
+        enable_gated_residual: bool = False,
     ):
         if window is None or window.is_empty:
             raise ValueError("the pull window is empty: nothing to serve")
-        # The kernels are built for one width; a ladder for another one has nothing to run on.
+        # The kernels are built per width; a ladder for another one has nothing to run on.
+        wanted = (HIDDEN, GATED_HIDDEN) if enable_gated_residual else (HIDDEN,)
         self._ladders = {
-            int(h): tuple(r) for h, r in ladders.items() if int(h) == HIDDEN
+            int(h): tuple(r) for h, r in ladders.items() if int(h) in wanted
         }
-        if not self._ladders:
-            raise ValueError(f"no pull ladder for hidden={HIDDEN}")
+        for hidden in wanted:
+            if hidden not in self._ladders:
+                raise ValueError(f"no pull ladder for hidden={hidden}")
         self.window = window
         self.max_rows = min(MAX_ROWS, window.inclusive_range()[1] // ROW_BYTES)
-        # The MXFP8 output's switch: every rank must serve it alike (the
-        # caller clears it on every rank unless all of them built its kernels,
-        # `mxfp8_loaded`).
+        self._gated_max_rows = min(
+            GATED_MAX_ROWS, window.inclusive_range()[1] // GATED_ROW_BYTES
+        )
+        # The gated-residual epilogue's switch: every rank must serve it alike
+        # (the caller clears it on every rank unless all of them built its
+        # kernels, `gated_residual_loaded`).
+        self.gated_residual_enabled = bool(enable_gated_residual)
         self.mxfp8_enabled = True
         self._preloaded = ()
-        for ladder in self._ladders.values():
-            self._check_ladder(ladder)
+        self._gated_preloaded = ()
+        for hidden, ladder in self._ladders.items():
+            self._check_ladder(ladder, hidden)
         if int(world_size) != WORLD:
             raise ValueError(f"the pull schedule is TP{WORLD} only, got TP{world_size}")
         _validate_ipc_process_group(
@@ -173,6 +213,7 @@ class PullAllReduceRMSNorm:
         self.rank = int(rank)
         self.world_size = WORLD
         self._buf = None
+        self._buf_bytes = K.BUF_BYTES + (KG.GATED_BYTES if enable_gated_residual else 0)
         self._peer_bases: list[int | None] = [None] * WORLD
         self._bufs: list[int] = []
         self._registry = None
@@ -185,7 +226,7 @@ class PullAllReduceRMSNorm:
         error = None
         try:
             with torch.cuda.device(self._device_index):
-                self._buf = IpcHeap.alloc_uncached(K.BUF_BYTES)
+                self._buf = IpcHeap.alloc_uncached(self._buf_bytes)
                 mine = IpcHeap.get_mem_handle_bytes(self._buf)
                 self._registry = _IpcRegistry()
         except Exception as e:  # noqa: BLE001
@@ -207,9 +248,13 @@ class PullAllReduceRMSNorm:
                         self._peer_bases[r] = IpcHeap.open_mem_handle(bytes(handles[r]))
                         self._bufs.append(self._peer_bases[r])
                 with torch.cuda.device(self._device_index):
-                    # the call counts (ack, pull, stream domains) and the table are written by this rank only
+                    # the call counts (ack, pull, stream, gated-residual domains) and the table are written by
+                    # this rank only
                     self._counts = torch.zeros(
-                        3 * K.MAX_ROWS, dtype=torch.int32, device=self.device
+                        3 * K.MAX_ROWS
+                        + (GATED_MAX_ROWS if enable_gated_residual else 0),
+                        dtype=torch.int32,
+                        device=self.device,
                     )
                     self._table = torch.zeros(
                         (MAX_ENTRIES, WORLD), dtype=torch.int64, device=self.device
@@ -223,18 +268,20 @@ class PullAllReduceRMSNorm:
             self.close()
             raise error or RuntimeError("a peer rank failed to set up the pull engine")
 
-    def _check_ladder(self, ladder) -> None:
+    def _check_ladder(self, ladder, hidden: int = HIDDEN) -> None:
         """Refuse a ladder that runs a kernel on rows it is not known to survive:
         the one-row-per-workgroup kernels hang when their grid cannot be
-        resident (``policy.PULL_KERNEL_MAX_ROWS``), and a hang inside a graph
+        resident (``policy.pull_rung_max_rows``), and a hang inside a graph
         replay cannot be recovered."""
-        first = max(1, -(-self.window.min // ROW_BYTES))
+        row_bytes = 2 * int(hidden)
+        max_rows = self.max_rows if int(hidden) == HIDDEN else self._gated_max_rows
+        first = max(1, -(-self.window.min // row_bytes))
         for i, rung in enumerate(ladder):
-            lo = max(first, -(-rung.min_bytes // ROW_BYTES))
-            hi = self.max_rows
+            lo = max(first, -(-rung.min_bytes // row_bytes))
+            hi = max_rows
             if i + 1 < len(ladder):
-                hi = min(hi, -(-ladder[i + 1].min_bytes // ROW_BYTES) - 1)
-            cap = policy.PULL_KERNEL_MAX_ROWS[rung.kernel]
+                hi = min(hi, -(-ladder[i + 1].min_bytes // row_bytes) - 1)
+            cap = policy.pull_rung_max_rows(rung)
             if lo <= hi and hi > cap:
                 raise ValueError(
                     f"pull ladder: the {rung.kernel} kernel serves rows {lo}..{hi} "
@@ -302,15 +349,18 @@ class PullAllReduceRMSNorm:
 
     # -- selection -----------------------------------------------------------
 
-    def rung(self, rows: int) -> policy.FusedPullRung:
-        """The rung of the ladder that runs *rows* rows."""
-        return policy.select_rung(self._ladders[HIDDEN], rows * ROW_BYTES)
+    def rung(self, rows: int, hidden: int = HIDDEN) -> policy.FusedPullRung:
+        """The rung of the ladder that runs *rows* rows of *hidden*."""
+        return policy.select_rung(self._ladders[int(hidden)], rows * (2 * int(hidden)))
 
-    def tier_name(self, rows: int) -> str:
-        return rung_name(self.rung(rows))
+    def tier_name(self, rows: int, hidden: int = HIDDEN) -> str:
+        return rung_name(self.rung(rows, hidden))
 
     def supports_hidden(self, hidden: int) -> bool:
-        return int(hidden) in self._ladders
+        hidden = int(hidden)
+        if hidden == GATED_HIDDEN and not self.gated_residual_enabled:
+            return False
+        return hidden in self._ladders
 
     def accepts(
         self, inp, residual_in, weight, out=None, residual_out=None, mxfp8=False
@@ -415,8 +465,8 @@ class PullAllReduceRMSNorm:
 
     # -- launch --------------------------------------------------------------
 
-    def _launcher(self, rows: int, mxfp8: bool = False):
-        key = self.rung(rows).cfg
+    def _launcher(self, rows: int, mxfp8: bool = False, hidden: int = HIDDEN):
+        key = self.rung(rows, hidden).cfg
         if key[0] == "oneshot":
             return _oneshot_kernel(self._device_index, mxfp8), K.ACK_OFF, 0
         if key[0] == "pull":
@@ -425,11 +475,13 @@ class PullAllReduceRMSNorm:
                 K.PULL_OFF,
                 K.MAX_ROWS,
             )
-        return (
-            _stream_kernel(self._device_index, key[1], key[2], mxfp8),
-            K.STREAM_OFF,
-            2 * K.MAX_ROWS,
-        )
+        if key[0] == "stream":
+            return (
+                _stream_kernel(self._device_index, key[1], key[2], mxfp8),
+                K.STREAM_OFF,
+                2 * K.MAX_ROWS,
+            )
+        return _gated_kernel(self._device_index, key[1]), GATED_BUF_OFF, GATED_CNT_OFF
 
     def _args(self, bufoff, cntoff, rows, ptrs, res_stride, eps, stream, scale=0):
         x, res_in, w, out, res_out = ptrs
@@ -450,6 +502,25 @@ class PullAllReduceRMSNorm:
             stream,
         )
 
+    def _gated_args(self, bufoff, cntoff, rows, x_row_ptr, ptrs, eps1, eps2, stream):
+        residual_a, alpha_a, beta_a, w2_a, out_res_a, out_norm_a = ptrs
+        return (
+            Int32(int(rows)),
+            Int32(self.rank),
+            Int64(x_row_ptr),
+            *(Int64(b + bufoff) for b in self._bufs),
+            Int64(residual_a),
+            Int64(alpha_a),
+            Int64(beta_a),
+            Int64(w2_a),
+            Int64(out_res_a),
+            Int64(out_norm_a),
+            Int64(self._counts.data_ptr() + cntoff * 4),
+            Int32(_f32_bits(float(eps1))),
+            Int32(_f32_bits(float(eps2))),
+            stream,
+        )
+
     def mxfp8_loaded(self) -> bool:
         """Whether the MXFP8 variant of every kernel ``preload`` loaded is
         loaded too (the rungs its window and payload range reach; ``accepts``
@@ -458,34 +529,50 @@ class PullAllReduceRMSNorm:
             launcher_loaded(self._launcher(rows, True)[0]) for rows in self._preloaded
         )
 
+    def gated_residual_loaded(self) -> bool:
+        """Whether the gated-residual epilogue kernels ``preload`` loaded are
+        loaded too. Local, no collective."""
+        return bool(self._gated_preloaded) and all(
+            launcher_loaded(self._launcher(rows, False, GATED_HIDDEN)[0])
+            for rows in self._gated_preloaded
+        )
+
     def preload(
         self, hidden: int = HIDDEN, *, payload_range=None, mxfp8: bool = False
     ) -> None:
         """JIT-compile every tier kernel and load it onto the device without launching (graph capture cannot
-        compile); ``mxfp8``: their MXFP8-output variants too. Local to the rank; no collective.
+        compile); ``mxfp8``: their MXFP8-output variants too. Hidden 8192 builds the gated-residual epilogue.
+        Local to the rank; no collective.
         """
+        hidden = int(hidden)
         if not self.supports_hidden(hidden):
-            raise ValueError(f"the pull schedule serves hidden={HIDDEN}, got {hidden}")
-        lo_rows, hi_rows = 1, self.max_rows
+            served = ", ".join(map(str, sorted(self._ladders)))
+            raise ValueError(f"the pull schedule serves hidden={served}, got {hidden}")
+        row_bytes = 2 * hidden
+        max_rows = self.max_rows if hidden == HIDDEN else self._gated_max_rows
+        lo_rows, hi_rows = 1, max_rows
         if payload_range is not None:
-            lo_rows = max(1, -(-int(payload_range[0]) // ROW_BYTES))
-            hi_rows = min(self.max_rows, int(payload_range[1]) // ROW_BYTES)
-        # One row per kernel the ladder can pick inside [lo_rows, hi_rows]: the first row of each rung that the
-        # window and the range leave.
-        ladder = self._ladders[HIDDEN]
+            lo_rows = max(1, -(-int(payload_range[0]) // row_bytes))
+            hi_rows = min(max_rows, int(payload_range[1]) // row_bytes)
+        # One row per kernel the ladder can pick inside [lo_rows, hi_rows]: the first row (and last) of each rung
+        # that the window and the range leave.
+        ladder = self._ladders[hidden]
         seen = {}
         for i, rung in enumerate(ladder):
-            first = max(lo_rows, -(-rung.min_bytes // ROW_BYTES))
+            first = max(lo_rows, -(-rung.min_bytes // row_bytes))
             last = hi_rows
             if i + 1 < len(ladder):
-                last = min(last, -(-ladder[i + 1].min_bytes // ROW_BYTES) - 1)
+                last = min(last, -(-ladder[i + 1].min_bytes // row_bytes) - 1)
             if first <= last:
-                seen.setdefault(rung.cfg, first)
-        # the first row of each reachable rung (`mxfp8_loaded`)
-        self._preloaded = tuple(seen.values())
+                seen.setdefault(rung.cfg, (first, last))
         with torch.cuda.device(self._device_index):
+            if hidden == GATED_HIDDEN:
+                self._preload_gated_residual(seen)
+                return
+            # the first row of each reachable rung (`mxfp8_loaded`)
+            self._preloaded = tuple(first for first, _ in seen.values())
             for variant in (False, True)[: 1 + bool(mxfp8)]:
-                for rows in seen.values():
+                for rows in self._preloaded:
                     launch, bufoff, cntoff = self._launcher(rows, variant)
                     args = self._args(
                         bufoff, cntoff, rows, (0,) * 5, HIDDEN, 0.0,
@@ -506,6 +593,41 @@ class PullAllReduceRMSNorm:
                             exc_info=True,
                         )
                         break
+
+    def _preload_gated_residual(self, seen) -> None:
+        """Build the gated-residual epilogue kernels of ``seen``
+        (``cfg -> (first, last)`` rows) and check their grids. A failed build
+        or residency check leaves the epilogue unloaded
+        (``gated_residual_loaded`` is False), never the hidden-6144 kernels."""
+        self._gated_preloaded = ()
+        cu_count = int(
+            torch.cuda.get_device_properties(self._device_index).multi_processor_count
+        )
+        stream = Stream(torch.cuda.current_stream(self._device_index))
+        rows = []
+        for cfg, (first, last) in seen.items():
+            launch, bufoff, cntoff = self._launcher(first, False, GATED_HIDDEN)
+            args = self._gated_args(
+                bufoff, cntoff, first, 0, (0,) * 6, 1e-6, 1e-5, stream
+            )
+            try:
+                compiled = load_launcher(launch, *args)
+                check_resident_grid(
+                    launch,
+                    compiled,
+                    grid=KG.gated_grid(last, cfg[1]),
+                    cu_count=cu_count,
+                    owner="PullAllReduceRMSNorm",
+                )
+            except Exception:
+                logger.warning(
+                    "PullAllReduceRMSNorm: gated-residual epilogue "
+                    "disabled, its kernels failed to build",
+                    exc_info=True,
+                )
+                return
+            rows.append(first)
+        self._gated_preloaded = tuple(rows)
 
     def allreduce_rmsnorm(
         self, inp, residual_in, weight, eps, *, out=None, residual_out=None, stream=None
@@ -542,56 +664,145 @@ class PullAllReduceRMSNorm:
         )
         return codes, scales, residual_out
 
+    def accepts_gated_residual(self, x, residual, alpha, beta, w2) -> bool:
+        """Whether ``allreduce_gated_residual_rmsnorm`` serves this call:
+        registered graph capture, bf16 ``x`` and ``w2``, fp32 ``residual``,
+        ``alpha`` and ``beta``, rows in the hidden-8192 gated-residual ladder's
+        window, contiguous and 16-byte aligned. Never raises."""
+        if not (self._capturing and torch.cuda.is_current_stream_capturing()):
+            return False
+        if len(self._inputs) >= MAX_ENTRIES:
+            return False
+        if not self.gated_residual_enabled:
+            return False
+        tensors = (x, residual, alpha, beta, w2)
+        if not all(isinstance(t, torch.Tensor) for t in tensors):
+            return False
+        if x.dim() != 2 or x.shape[1] != GATED_HIDDEN:
+            return False
+        rows = int(x.shape[0])
+        if not 0 < rows <= self._gated_max_rows:
+            return False
+        if not self.window.contains(rows * GATED_ROW_BYTES):
+            return False
+        if not (
+            x.dtype is torch.bfloat16
+            and residual.dtype is torch.float32
+            and alpha.dtype is torch.float32
+            and beta.dtype is torch.float32
+            and w2.dtype is torch.bfloat16
+        ):
+            return False
+        for t in tensors:
+            if t.device.index != self._device_index:
+                return False
+            if not t.is_contiguous() or t.data_ptr() % 16:
+                return False
+        if (
+            tuple(residual.shape) != (rows, GATED_HIDDEN)
+            or tuple(alpha.shape) != (GATED_HIDDEN,)
+            or tuple(beta.shape) != (GATED_HIDDEN,)
+            or tuple(w2.shape) != (GATED_HIDDEN,)
+        ):
+            return False
+        return launcher_loaded(self._launcher(rows, False, GATED_HIDDEN)[0])
+
+    def allreduce_gated_residual_rmsnorm(
+        self, x, residual, alpha, beta, w2, eps1, eps2, *, stream=None
+    ):
+        """``(out_residual, out_norm)``: TP4 all-reduce of bf16 *x*, its
+        weightless RMSNorm, the fp32 gate ``alpha * residual + beta * y`` and
+        its weighted RMSNorm; only inside a registered graph capture
+        (``accepts_gated_residual``)."""
+        if not self.accepts_gated_residual(x, residual, alpha, beta, w2):
+            raise ValueError(
+                f"PullAllReduceRMSNorm serves gated-residual bf16 "
+                f"[1..{self._gated_max_rows}, {GATED_HIDDEN}] calls recorded "
+                "inside capture() on a graph capture"
+            )
+        out_residual = torch.empty_like(residual)
+        out_norm = torch.empty_like(x)
+        rows = int(x.shape[0])
+        ptrs = (
+            residual.data_ptr(),
+            alpha.data_ptr(),
+            beta.data_ptr(),
+            w2.data_ptr(),
+            out_residual.data_ptr(),
+            out_norm.data_ptr(),
+        )
+        self._launch_compiled(
+            rows,
+            False,
+            GATED_HIDDEN,
+            lambda bufoff, cntoff, stream: self._gated_args(
+                bufoff, cntoff, rows, self._row(x), ptrs, eps1, eps2, stream
+            ),
+            stream=stream,
+        )
+        return out_residual, out_norm
+
     def _launch(
         self, inp, residual_in, weight, eps, out, residual_out, stream, scales=None
     ):
         rows = inp.shape[0]
-        launch, bufoff, cntoff = self._launcher(rows, scales is not None)
+        self._launch_compiled(
+            rows,
+            scales is not None,
+            HIDDEN,
+            lambda bufoff, cntoff, stream: self._args(
+                bufoff,
+                cntoff,
+                rows,
+                (
+                    self._row(inp),
+                    residual_in.data_ptr(),
+                    weight.data_ptr(),
+                    out.data_ptr(),
+                    residual_out.data_ptr(),
+                ),
+                residual_in.stride(0),
+                eps,
+                stream,
+                0 if scales is None else scales.data_ptr(),
+            ),
+            stream=stream,
+        )
+
+    def _launch_compiled(self, rows, mxfp8, hidden, build_args, stream=None):
+        """Shared launch tail of both entries: pick the launcher of *rows*,
+        refuse one that would JIT inside capture, normalise *stream*, build its
+        arguments with ``build_args(bufoff, cntoff, stream)`` and run it."""
+        launch, bufoff, cntoff = self._launcher(rows, mxfp8, hidden)
         check_launch_outside_capture(launch, owner="PullAllReduceRMSNorm")
         if stream is None:
             stream = Stream(torch.cuda.current_stream(self._device_index))
         elif not isinstance(stream, Stream):
             stream = Stream(stream)
-        args = self._args(
-            bufoff,
-            cntoff,
-            rows,
-            (
-                self._row(inp),
-                residual_in.data_ptr(),
-                weight.data_ptr(),
-                out.data_ptr(),
-                residual_out.data_ptr(),
-            ),
-            residual_in.stride(0),
-            eps,
-            stream,
-            0 if scales is None else scales.data_ptr(),
-        )
+        args = build_args(bufoff, cntoff, stream)
         self._launched = True
         with torch.cuda.device(self._device_index):
             _run_compiled(launch, *args)
 
     @property
     def buf_bytes(self) -> int:
-        return K.BUF_BYTES
+        return self._buf_bytes
 
     def close(self):
-        if getattr(self, "_launched", False):
+        if self._launched:
             torch.cuda.synchronize(self._device_index)
             self._launched = False
-        for i, base in enumerate(getattr(self, "_peer_bases", [])):
+        for i, base in enumerate(self._peer_bases):
             if base is not None:
                 try:
                     IpcHeap.close_mem_handle(int(base))
                 except RuntimeError:
                     pass
                 self._peer_bases[i] = None
-        registry = getattr(self, "_registry", None)
-        if registry is not None:
-            registry.close()
+        if self._registry is not None:
+            self._registry.close()
             self._registry = None
-        if getattr(self, "_buf", None):
+        if self._buf:
             try:
                 IpcHeap.free_device_mem(self._buf)
             except RuntimeError:

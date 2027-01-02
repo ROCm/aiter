@@ -585,19 +585,36 @@ class FusedTwoShotRung:
 
 
 #: The kernels of the pull schedule, in payload order: the one-shot with read
-#: acks, the one-row-per-workgroup pull and the streamed pull.
-PULL_KERNELS = ("oneshot", "pull", "stream")
+#: acks, the one-row-per-workgroup pull, the streamed pull and the
+#: gated-residual epilogue of hidden 8192.
+PULL_KERNELS = ("oneshot", "pull", "stream", "gated_residual")
 
 #: The most rows of a payload each pull kernel has been run on and found exact
 #: (MI355X, TP4, hidden 6144). The one-row-per-workgroup kernels spin on their
 #: peers' flags, so every workgroup of a launch has to be resident: they hang a
 #: step above 640 rows (768 rows timed out on the pull kernel, 1024 on the
 #: one-row grid too). The one-shot's flag table holds 32 rows; 16 are checked.
-#: The streamed kernel is bounded by the kernels' flag tables (1024 rows).
-PULL_KERNEL_MAX_ROWS = {"oneshot": 16, "pull": 640, "stream": 1024}
+#: The streamed kernel is bounded by the kernels' flag tables (1024 rows). The
+#: gated-residual epilogue has its own table below.
+PULL_KERNEL_MAX_ROWS = {
+    "oneshot": 16,
+    "pull": 640,
+    "stream": 1024,
+}
 
 #: Rows per workgroup of the streamed pull kernel.
 PULL_STREAM_ROWS_PER_WG = (2, 4)
+
+#: Rows per workgroup of the gated-residual pull epilogue (hidden 8192) and the
+#: most rows each is known to run: one row per workgroup to 192, two to 512.
+PULL_GATED_RESIDUAL_MAX_ROWS = {1: 192, 2: 512}
+
+
+def pull_rung_max_rows(rung) -> int:
+    """The most rows the kernel of *rung* is known to run."""
+    if rung.kernel == "gated_residual":
+        return PULL_GATED_RESIDUAL_MAX_ROWS[rung.rows_per_wg]
+    return PULL_KERNEL_MAX_ROWS[rung.kernel]
 
 
 @dataclass(frozen=True)
@@ -608,7 +625,9 @@ class FusedPullRung:
     ``kernel`` picks the schedule. ``wave`` (``kernel="pull"``) hands the
     reduced row over per wave instead of per workgroup. ``rows_per_wg`` and
     ``hoist`` (``kernel="stream"``) are the rows one workgroup streams and
-    whether it keeps the weight in registers.
+    whether it keeps the weight in registers; ``rows_per_wg`` (``kernel=
+    "gated_residual"``) is the one or two rows per workgroup of the hidden-8192
+    gated-residual epilogue.
     """
 
     min_bytes: int
@@ -625,7 +644,9 @@ class FusedPullRung:
             return ("oneshot",)
         if self.kernel == "pull":
             return ("pull", self.wave)
-        return ("stream", self.rows_per_wg, self.hoist)
+        if self.kernel == "stream":
+            return ("stream", self.rows_per_wg, self.hoist)
+        return ("gated_residual", self.rows_per_wg)
 
 
 def select_rung(ladder, nbytes: int):
@@ -1871,8 +1892,19 @@ def _check_pull_rung(rung: FusedPullRung, where: str) -> None:
         raise ValueError(f"{where}.wave: only a pull rung hands off per wave")
     if rung.kernel == "stream":
         _check_in(rung.rows_per_wg, PULL_STREAM_ROWS_PER_WG, f"{where}.rows_per_wg")
+    elif rung.kernel == "gated_residual":
+        _check_in(
+            rung.rows_per_wg,
+            tuple(PULL_GATED_RESIDUAL_MAX_ROWS),
+            f"{where}.rows_per_wg",
+        )
+        if not rung.hoist:
+            raise ValueError(f"{where}: hoist is for a stream rung")
     elif rung.rows_per_wg or not rung.hoist:
-        raise ValueError(f"{where}: rows_per_wg and hoist are for a stream rung")
+        raise ValueError(
+            f"{where}: rows_per_wg is for a stream rung or gated_residual rung; "
+            "hoist is for a stream rung"
+        )
 
 
 def _check_in_str(value, legal, where: str) -> None:

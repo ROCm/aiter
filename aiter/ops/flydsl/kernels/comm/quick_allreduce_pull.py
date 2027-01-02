@@ -22,6 +22,8 @@ Each kernel also has an MXFP8 variant (``mxfp8=True``): instead of the bf16 norm
 ``per_1x32_mx_quant_hip`` of the bf16 row (``quant_utils.emit_mxfp8_quant_bf16_words``; the four lanes of a quad hold
 a group). The residual output is the same. Every kernel takes the scale address (``arg_s``; unused in bf16 mode).
 
+The gated-residual epilogue on rows of 8192 is ``quick_allreduce_pull_gated_residual``.
+
 The algorithm, the flag protocols, the thresholds and the arithmetic come from amd-kernels
 (``amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm``: ``ar_add_rmsnorm_oneshot_pull_ack``,
 ``ar_add_rmsnorm_pull``, ``ar_add_rmsnorm_stream_pull``, ``common`` and ``add_rmsnorm/common``), re-expressed on
@@ -56,6 +58,10 @@ ROWB = H * 2
 SYS = 0x11  # sc0 | sc1: system-coherent loads, write-through stores
 MAX_ROWS = 1024  # rows of the flag tables (the call-count arrays are int32[MAX_ROWS])
 MAX_Q = MAX_ROWS // WORLD
+
+#: Slots of the per-block float scratch ``_Shared.part``: 12 waves (padded to 16)
+#: for hidden 6144 and two 8-wave reduction regions for the hidden-8192 epilogue.
+PART_SIZE = 16
 
 # kernel arguments preloaded into SGPRs (as Triton does), not s_load'ed first
 PRELOAD_HINTS = {
@@ -132,38 +138,36 @@ def sel4(p, a0, a1, a2, a3):
 
 # streamed domain: ARR (b, s) on the reducer = the puller on rank s has started; RED (b) on a puller = published
 @flyc.jit
-def _arrive(b0, b1, b2, b3, c, me, b, e, puller):
+def _arrive(b0, b1, b2, b3, c, me, b, e, puller, line=STREAM_LINE):
     """A puller's lane 0 stores e into ARR (b, me) on the reducer c."""
     if puller & (fx.thread_idx.x == 0):
-        _flag_store(sel4(c, b0, b1, b2, b3) + fx.Int64((b * STREAM_LINE + me) * 4), e)
+        _flag_store(sel4(c, b0, b1, b2, b3) + fx.Int64((b * line + me) * 4), e)
 
 
 @flyc.jit
-def _wait_pullers(mine, me, b, e, reducer):
+def _wait_pullers(mine, me, b, e, reducer, line=STREAM_LINE):
     """The reducer's lanes 0-2 spin until ARR (b, s) of the 3 pullers reach e, then the barrier. A poll waits for the
     wave's outstanding vector loads (vmcnt): issue none before it."""
     lane = fx.thread_idx.x
     if reducer & (lane < WORLD - 1):
-        _spin(mine + fx.Int64((b * STREAM_LINE + (me + 1 + lane) % WORLD) * 4), e)
+        _spin(mine + fx.Int64((b * line + (me + 1 + lane) % WORLD) * 4), e)
     fx.gpu.barrier()
 
 
 @flyc.jit
-def _publish(b0, b1, b2, b3, me, b, e, reducer):
+def _publish(b0, b1, b2, b3, me, b, e, reducer, line=STREAM_LINE, red_off=STREAM_RED):
     """The reducer's lanes 0-2 store e into RED (b) on the 3 pullers."""
     lane = fx.thread_idx.x
     if reducer & (lane < WORLD - 1):
         p = (me + 1 + lane) % WORLD
-        _flag_store(
-            sel4(p, b0, b1, b2, b3) + fx.Int64((STREAM_RED + b * STREAM_LINE) * 4), e
-        )
+        _flag_store(sel4(p, b0, b1, b2, b3) + fx.Int64((red_off + b * line) * 4), e)
 
 
 @flyc.jit
-def _wait_reduced(mine, b, e):
+def _wait_reduced(mine, b, e, line=STREAM_LINE, red_off=STREAM_RED):
     """A puller's lane 0 spins until RED (b) reaches e; then the barrier."""
     if fx.thread_idx.x == 0:
-        _spin(mine + fx.Int64((STREAM_RED + b * STREAM_LINE) * 4), e)
+        _spin(mine + fx.Int64((red_off + b * line) * 4), e)
     fx.gpu.barrier()
 
 
@@ -395,15 +399,45 @@ def _xcd_grid(m):
     return (m + 7) // 8 * 8
 
 
-def _row_loader(off):
-    def row(base, cm, m):
-        rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
-        return Vec(
-            buffer_ops.buffer_load(
-                rs, off, vec_width=4, dtype=fx.Int32, mask=m, cache_modifier=cm
-            )
-        )
+def _row_loader(off, row_bytes=ROWB, packs=1):
+    """Load/store a thread's ``packs`` 16 B packs at int32 offset ``off`` of a
+    ``row_bytes`` row; packs past the first sit ``row_bytes // 8`` int32 apart.
+    ``row(base, cm, m)`` returns one ``Vec`` for ``packs=1`` or the list
+    otherwise; ``row.store(values, base, cm, m)`` is the inverse."""
+    stride = row_bytes // 8
 
+    def row(base, cm, m):
+        rs = buffer_ops.create_buffer_resource_from_addr(
+            base, num_records_bytes=row_bytes
+        )
+        vals = [
+            Vec(
+                buffer_ops.buffer_load(
+                    rs,
+                    off + h * stride,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                    mask=m,
+                    cache_modifier=cm,
+                )
+            )
+            for h in range_constexpr(packs)
+        ]
+        return vals[0] if const_expr(packs == 1) else vals
+
+    def store(vals, base, cm, m):
+        rs = buffer_ops.create_buffer_resource_from_addr(
+            base, num_records_bytes=row_bytes
+        )
+        if const_expr(packs == 1):
+            buffer_ops.buffer_store(vals, rs, off, mask=m, cache_modifier=cm)
+            return
+        for h in range_constexpr(packs):
+            buffer_ops.buffer_store(
+                vals[h], rs, off + h * stride, mask=m, cache_modifier=cm
+            )
+
+    row.store = store
     return row
 
 
@@ -460,7 +494,7 @@ def _store_normed(out, arg_out, arg_s, rw, tx, mask, mxfp8):
 
 @fx.struct
 class _Shared:
-    part: fx.Array[fx.Float32, 16]
+    part: fx.Array[fx.Float32, PART_SIZE]
 
 
 def _make_launch(kernel, name, grid):

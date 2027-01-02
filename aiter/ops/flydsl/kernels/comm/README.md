@@ -17,6 +17,7 @@ node.
 | `quick_allreduce_rmsnorm.py` | The residual-add + RMSNorm epilogues of the mesh and the ring. |
 | `quick_allreduce_codec.py` | The INT4, INT5, INT6 and FP16 wire codecs. The mesh and the ring use them. |
 | `quick_allreduce_pull.py` | The exact bf16 **pull** kernels of the fused Gemma all-reduce + RMSNorm on graph-registered inputs. |
+| `quick_allreduce_pull_gated_residual.py` | The gated-residual epilogue of the pull all-reduce on rows of hidden 8192 (weightless RMSNorm, fp32 gate `alpha * residual + beta * y`, weighted RMSNorm); opt-in. |
 | `transport.py` | Tile geometry, the inbox cache policy, and the peer store and load primitives. All three kernels use them. |
 | `quick_allreduce_lamport.py` | The Lamport handshake's receive (poll and spin), re-arm and post-push release, which the mesh, the ring and the hierarchical kernel share. Each kernel keeps its own buffer count and re-arm timing. |
 | `quick_allreduce_fusions.py` | The parts every fused epilogue shares: the RMSNorm arithmetic, the row-to-workgroup geometry, the per-wave reductions and the `RowIO` HBM row access. |
@@ -406,7 +407,11 @@ inbox, ladder or super-tile.
   257-512 streamed with the weight hoisted (2 rows per workgroup), 513-1024
   streamed at 4 rows per workgroup. The one-row kernels hang above about 640
   rows (every workgroup has to be resident), so the engine refuses a ladder
-  that reaches them there (`PULL_KERNEL_MAX_ROWS`). The measurements behind the
+  that reaches them there (`PULL_KERNEL_MAX_ROWS`). The hidden-8192 ladder is
+  the gated-residual epilogue; it is built and served only when every rank sets
+  `AITER_FLY_AR_PULL_GATED_RESIDUAL=1` (opt-in), and every rung's row bound is
+  checked through `pull_rung_max_rows` (1-192 rows one row per workgroup,
+  193-512 two). The measurements behind the
   rungs are in `docs/flydsl_pull_ar_m31.md`
   (`op_tests/multigpu_tests/bench_fused_ar_rms_gemma.py` reproduces them).
 * `CustomAllreduce` builds it when `AITER_FLY_AR=1`, and

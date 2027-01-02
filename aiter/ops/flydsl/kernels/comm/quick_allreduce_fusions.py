@@ -653,6 +653,21 @@ def block_reduce_add(values, *, tid, block: int, lds=None):
     return totals
 
 
+class LdsWindow:
+    """``base[offset + i]``: one region's set of per-wave LDS partials, in
+    the indexing ``block_reduce_add`` uses."""
+
+    def __init__(self, base, offset):
+        self.base = base
+        self.offset = offset
+
+    def __getitem__(self, i):
+        return self.base[self.offset + i]
+
+    def __setitem__(self, i, value):
+        self.base[self.offset + i] = value
+
+
 # -- RMSNorm ------------------------------------------------------------------
 
 

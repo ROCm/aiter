@@ -295,6 +295,13 @@
               {"min_bytes": 3158016, "kernel": "stream", "rows_per_wg": 2},
               {"min_bytes": 6303744, "kernel": "stream", "rows_per_wg": 4}
             ]
+          },
+          "8192": {
+            "_comment": "Gated-residual epilogue (weightless RMSNorm, fp32 alpha * residual + beta * y, weighted RMSNorm) of rows of 8192 bf16 (16384 B): one row per workgroup 1-192, two 193-512.",
+            "rungs": [
+              {"min_bytes": 0, "kernel": "gated_residual", "rows_per_wg": 1},
+              {"min_bytes": 3162112, "kernel": "gated_residual", "rows_per_wg": 2}
+            ]
           }
         }
       }

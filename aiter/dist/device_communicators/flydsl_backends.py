@@ -799,6 +799,9 @@ PULL_ENV = "AITER_FLY_AR_PULL"
 PULL_MXFP8_ENV = "AITER_FLY_AR_PULL_MXFP8"
 
 
+PULL_GATED_RESIDUAL_ENV = "AITER_FLY_AR_PULL_GATED_RESIDUAL"
+
+
 def pull_mxfp8_enabled() -> bool:
     """Whether the pull engine also builds its MXFP8-output kernels (opt-in,
     ``AITER_FLY_AR_PULL_MXFP8=1``: twice the cold JIT builds at startup). Off,
@@ -808,6 +811,15 @@ def pull_mxfp8_enabled() -> bool:
     return os.environ.get(PULL_MXFP8_ENV, "").strip() == "1"
 
 
+def pull_gated_residual_enabled() -> bool:
+    """Whether the pull engine also builds and serves its hidden-8192
+    gated-residual epilogue (opt-in, ``AITER_FLY_AR_PULL_GATED_RESIDUAL=1``).
+    Off, no caller builds or routes it."""
+    import os
+
+    return os.environ.get(PULL_GATED_RESIDUAL_ENV, "").strip() == "1"
+
+
 def agree_pull_mxfp8(engine, group) -> None:
     """The MXFP8 output only where every rank built its kernels (collective)."""
     pull = engine._registered_engine
@@ -815,10 +827,25 @@ def agree_pull_mxfp8(engine, group) -> None:
         pull.mxfp8_enabled = all_ranks_agree(pull.mxfp8_loaded(), group)
 
 
-def _pull_digest(*, link: str, arch: str, window, ladders) -> int:
+def agree_pull_gated_residual(engine, group) -> None:
+    """The gated-residual epilogue only where every rank built its kernels
+    (collective)."""
+    pull = engine._registered_engine
+    if pull is not None:
+        pull.gated_residual_enabled = all_ranks_agree(
+            pull.gated_residual_loaded(), group
+        )
+
+
+def _pull_digest(
+    *, link: str, arch: str, window, ladders, gated_residual: bool = False
+) -> int:
     """A number that is equal on two ranks exactly when they would build the
-    same pull engine: same payload window, same rungs at every width."""
-    return _digest((_flydsl_version(), "pull", link, arch, window, ladders))
+    same pull engine: same payload window, same rungs at every width and the
+    same gated-residual opt-in."""
+    return _digest(
+        (_flydsl_version(), "pull", link, arch, window, ladders, gated_residual)
+    )
 
 
 def pull_enabled() -> bool:
@@ -843,10 +870,13 @@ class FlyDSLPullAllReduceRMSNorm:
     fused policy gives a ``pull`` window and ladder (gfx950 xGMI TP4, hidden
     6144).
 
-    It serves only ``gemma_norm`` calls recorded inside a graph capture that is
-    wrapped in :meth:`capture`: the schedule reads the ranks' inputs in place,
-    so the capture has to register them. Every other call is declined and the
-    caller's next backend serves it.
+    It serves only ``gemma_norm`` calls and (when
+    ``AITER_FLY_AR_PULL_GATED_RESIDUAL=1``) the gated-residual epilogue of
+    rows of 8192, recorded inside a graph capture that is wrapped in
+    :meth:`capture`:
+    the schedule reads the ranks' inputs in place, so the capture has to
+    register them. Every other call is declined and the caller's next backend
+    serves it.
 
     Every rank votes before anything is built, builds and compiles in the same
     order, and agrees afterwards; a rank that cannot build disables the path on
@@ -854,7 +884,11 @@ class FlyDSLPullAllReduceRMSNorm:
     """
 
     def __init__(
-        self, group: ProcessGroup, device: torch.device, *, serve: bool = True
+        self,
+        group: ProcessGroup,
+        device: torch.device,
+        *,
+        serve: bool = True,
     ):
         self.disabled = True
         self._engine = None
@@ -862,6 +896,7 @@ class FlyDSLPullAllReduceRMSNorm:
         self._tag = "FlyDSL pull AR+Gemma RMSNorm"
         link = None
         digest = _POLICY_DECLINED
+        gated_residual = pull_gated_residual_enabled()
         world_size = dist.get_world_size(group=group)
         if not _FLY_IMPORT_OK:
             logger.debug("%s disabled: flydsl is not importable.", self._tag)
@@ -897,7 +932,11 @@ class FlyDSLPullAllReduceRMSNorm:
                     else:
                         self._hiddens = tuple(sorted(ladders))
                         digest = _pull_digest(
-                            link=link, arch=arch, window=window, ladders=ladders
+                            link=link,
+                            arch=arch,
+                            window=window,
+                            ladders=ladders,
+                            gated_residual=gated_residual,
                         )
                 except fly_policy.NoPolicyError as e:
                     logger.debug("%s disabled: %s", self._tag, e)
@@ -916,6 +955,7 @@ class FlyDSLPullAllReduceRMSNorm:
                 world_size=world_size,
                 algorithm="pull",
                 link=link,
+                enable_gated_residual=gated_residual,
             )
         except Exception:
             logger.warning(
@@ -944,6 +984,9 @@ class FlyDSLPullAllReduceRMSNorm:
                 engine.close()
             return
         agree_pull_mxfp8(engine, group)
+        if gated_residual:
+            agree_pull_gated_residual(engine, group)
+            self._hiddens = tuple(h for h in self._hiddens if engine.supports_hidden(h))
         self._engine = engine
         self.disabled = False
         logger.info(
@@ -979,6 +1022,26 @@ class FlyDSLPullAllReduceRMSNorm:
         """``(codes, scales, residual_out)``: the MXFP8 output. Only call when the
         predicate said yes."""
         return self._engine.allreduce_rmsnorm_mxfp8(inp, residual, weight, eps)
+
+    def should_fly_pull_gated_residual_rmsnorm(
+        self, x, residual, alpha, beta, w2
+    ) -> bool:
+        """Whether the gated-residual epilogue serves this call: TP4
+        all-reduce of bf16 *x*, its weightless RMSNorm, the fp32 gate
+        ``alpha * residual + beta * y`` and its weighted RMSNorm. Never
+        raises."""
+        if self.disabled:
+            return False
+        return self._engine.accepts_gated_residual(x, residual, alpha, beta, w2)
+
+    def fly_pull_gated_residual_rmsnorm(
+        self, x, residual, alpha, beta, w2, eps1, eps2, *, stream=None
+    ):
+        """``(out_residual, out_norm)`` of the gated-residual epilogue. Only
+        call when the predicate said yes."""
+        return self._engine.allreduce_gated_residual_rmsnorm(
+            x, residual, alpha, beta, w2, eps1, eps2, stream=stream
+        )
 
     def fly_pull_rms(self, inp, residual, weight, eps):
         """``(out, residual_out)``. Only call when the predicate said yes."""

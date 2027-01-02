@@ -1479,12 +1479,15 @@ class CustomAllreduce:
                 pool grows past it when AITER_CUSTOM_{AR,AG,RS}_MAX_SIZE asks
                 for more; on gfx9 it is the pool size. See
                 _resolve_custom_sizes.
+            enable_register_for_capturing: whether graph capture may register
+                the captured inputs in place.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device, and all communicators in this group
         are in the same node.
         """
         self._IS_CAPTURING = False
         self.disabled = True
+        self._fly_pull = None
         # Whether all_reduce may take the lamport kernels (_initLamport).
         self.lamport_enabled = False
         self._register_for_capturing = False
@@ -1708,7 +1711,6 @@ class CustomAllreduce:
         self._init_fly_oneshot()
         self._fly_rms = None
         self._init_fly_rms()
-        self._fly_pull = None
         self._init_fly_pull()
 
         # Rows a source the gfx1250 DCP merge takes, 0 where it does not run
@@ -1772,7 +1774,7 @@ class CustomAllreduce:
         """Whether the pull Gemma fused AR+RMSNorm serves this call (``mxfp8``:
         with its group-32 MXFP8 output): only inside a graph capture entered
         through ``capture()``. Never raises."""
-        if getattr(self, "_fly_pull", None) is None:
+        if self._fly_pull is None:
             return False
         return self._fly_pull.should_fly_pull_rms(inp, residual_inp, weight, mxfp8)
 
@@ -1797,6 +1799,44 @@ class CustomAllreduce:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``(out, residual_out)`` of the pull Gemma fused AR+RMSNorm."""
         return self._fly_pull.fly_pull_rms(inp, residual_inp, weight, eps)
+
+    def should_fly_pull_gated_residual_rmsnorm(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        w2: torch.Tensor,
+    ) -> bool:
+        """Whether the pull engine's gated-residual epilogue serves this call
+        (TP4 all-reduce of bf16 *x*, its weightless RMSNorm, the fp32 gate
+        ``alpha * residual + beta * y`` and its weighted RMSNorm): only inside
+        a graph capture entered through ``capture()``. Never raises."""
+        if self._fly_pull is None:
+            return False
+        return self._fly_pull.should_fly_pull_gated_residual_rmsnorm(
+            x, residual, alpha, beta, w2
+        )
+
+    def fly_pull_gated_residual_rmsnorm(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        w2: torch.Tensor,
+        eps1: float,
+        eps2: float,
+        *,
+        stream=None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(out_residual, out_norm)``: TP4 all-reduce of the bf16 branch *x*,
+        its weightless RMSNorm, the fp32 gate ``alpha * residual + beta * y``
+        and its weighted RMSNorm on the registered pull engine: fp32
+        ``out_residual`` and bf16 ``out_norm``."""
+        return self._fly_pull.fly_pull_gated_residual_rmsnorm(
+            x, residual, alpha, beta, w2, eps1, eps2, stream=stream
+        )
 
     def _init_fly_oneshot(self):
         """Build the FlyDSL exact one-shot that fronts small plain all-reduces,
