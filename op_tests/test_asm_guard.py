@@ -3,10 +3,11 @@
 """Checks the auto-detected stepping and the gfx1250 B0-only asm gate.
 
 The detected-stepping checks read THIS machine through rocminfo -- nothing is
-faked there -- so the A0 branch is only exercised when the test runs on a
-gfx1250 A0 board.
+faked there -- so they see an A0 only on a gfx1250 A0 board. What an A0 gets is
+checked on made-up nodes, in test_a0_opt_in_opens_the_asm_gate_only.
 """
 
+import importlib.util
 import re
 from pathlib import Path
 
@@ -51,21 +52,74 @@ def test_stepping_is_plausible(detected):
 
 
 def test_gate_follows_detected_stepping(detected):
-    arch, rev = detected
-    expected = arch not in ("gfx1250", "gfx1250-strict") or (
-        arch == "gfx1250" and rev >= 1
+    arch, _ = detected
+    visible = {arch}.union(name for name, _ in chip_info._hip_visible_gpus())
+    expected = "gfx1250-strict" not in visible and (
+        "gfx1250" not in visible or get_asic_revision("gfx1250") >= 1
     )
     assert asm_guard.is_gfx1250_asm_supported() is expected
 
 
 def test_strict_target_is_always_rejected(monkeypatch):
+    monkeypatch.setattr(asm_guard, "_hip_visible_gpus", list)
     monkeypatch.setattr(asm_guard, "get_gfx_runtime", lambda: "gfx1250-strict")
     monkeypatch.setattr(
         asm_guard,
         "get_asic_revision",
-        lambda: pytest.fail("strict target must not depend on stepping probing"),
+        lambda arch: pytest.fail("strict target must not depend on stepping probing"),
     )
     assert asm_guard._probe_stepping_ok() is False
+
+
+def test_no_stepping_is_read_without_a_visible_gfx1250(monkeypatch):
+    # rocminfo lists hidden GPUs as well, and its exit preempts every queue of the node.
+    monkeypatch.setattr(asm_guard, "_hip_visible_gpus", lambda: [("gfx950", 256)])
+    monkeypatch.setattr(
+        asm_guard, "get_asic_revision", lambda arch: pytest.fail("rocminfo started")
+    )
+    assert asm_guard._probe_stepping_ok() is True
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize(
+    "agents,is_a0",
+    [
+        ([("gfx1250-strict", 0)], True),
+        ([("gfx1250", 0)], True),
+        ([("gfx1250", 1)], False),
+        # Both steppings in one node, a B0 as device 0.
+        ([("gfx1250", 1), ("gfx1250-strict", 0)], True),
+        ([("gfx1250", 1), ("gfx1250", 0)], True),
+        # Another arch as device 0, whose own stepping says nothing.
+        ([("gfx950", 1), ("gfx1250", 0)], True),
+        ([("gfx950", 0), ("gfx1250", 1)], False),
+    ],
+)
+def test_a0_opt_in_opens_the_asm_gate_only(monkeypatch, agents, is_a0, allowed):
+    # Both answers are fixed at import: load the module again on such a node.
+    monkeypatch.setattr(
+        chip_info, "_hip_visible_gpus", lambda: [(name, 256) for name, _ in agents]
+    )
+    for tool in ("_rocminfo_gpu_agents", "_hipinfo_gpu_agents"):
+        monkeypatch.setattr(chip_info, tool, lambda: agents)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: agents[0][0])
+    # Without its cache, which holds the stepping of this machine.
+    monkeypatch.setattr(
+        chip_info, "get_asic_revision", chip_info.get_asic_revision.__wrapped__
+    )
+    monkeypatch.setenv("AITER_GFX1250_A0_ALLOW_ASM", str(int(allowed)))
+    spec = importlib.util.spec_from_file_location(
+        f"{asm_guard.__name__}_again", asm_guard.__file__
+    )
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    assert guard.is_gfx1250_a0() is is_a0
+    assert guard.is_gfx1250_asm_supported() is (allowed or not is_a0)
+    if allowed or not is_a0:
+        guard.require_gfx1250_asm("some_asm_op")
+    else:
+        with pytest.raises(RuntimeError, match="a GPU of this node is an MI450 A0"):
+            guard.require_gfx1250_asm("some_asm_op")
 
 
 def test_aot_replay_of_gfx1250_fails_closed_without_a_device(monkeypatch):

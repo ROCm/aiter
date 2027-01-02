@@ -28,7 +28,7 @@ from .kernels.mla_reduce import (
     plan_splitk_capture_safe,
     should_use_persistent_launch,
 )
-from .kernels.tensor_shim import _run_compiled, ptr_arg
+from .kernels.tensor_shim import _run_compiled, on_device, ptr_arg
 
 __all__ = [
     "flydsl_mla_reduce_v1",
@@ -377,32 +377,33 @@ def flydsl_mla_reduce_v1(
                 sk_slots, sk_K, Dv, final_output.device.index
             )
             fx_stream = fx.Stream(stream)
-            _run_compiled(
-                launch_partial,
-                _pointer_arg(partial_output, torch.float32),
-                _pointer_arg(partial_lse, torch.float32),
-                _pointer_arg(reduce_indptr, torch.int32),
-                _pointer_arg(reduce_partial_map, torch.int32),
-                _pointer_arg(sk_acc, torch.float32),
-                _pointer_arg(sk_ml, torch.float32),
-                int(partial_output.size(0)),
-                sk_slots * sk_K,
-                fx_stream,
-            )
-            _run_compiled(
-                launch_combine,
-                _pointer_arg(reduce_indptr, torch.int32),
-                _pointer_arg(reduce_final_map, torch.int32),
-                _pointer_arg(sk_acc, torch.float32),
-                _pointer_arg(sk_ml, torch.float32),
-                _pointer_arg(final_output, final_output.dtype),
-                _pointer_arg(final_lse, torch.float32),
-                int(final_output.stride(-3)),
-                int(final_output.stride(-2)),
-                int(final_output.size(0)),
-                sk_slots,
-                fx_stream,
-            )
+            with on_device(final_output.device):
+                _run_compiled(
+                    launch_partial,
+                    _pointer_arg(partial_output, torch.float32),
+                    _pointer_arg(partial_lse, torch.float32),
+                    _pointer_arg(reduce_indptr, torch.int32),
+                    _pointer_arg(reduce_partial_map, torch.int32),
+                    _pointer_arg(sk_acc, torch.float32),
+                    _pointer_arg(sk_ml, torch.float32),
+                    int(partial_output.size(0)),
+                    sk_slots * sk_K,
+                    fx_stream,
+                )
+                _run_compiled(
+                    launch_combine,
+                    _pointer_arg(reduce_indptr, torch.int32),
+                    _pointer_arg(reduce_final_map, torch.int32),
+                    _pointer_arg(sk_acc, torch.float32),
+                    _pointer_arg(sk_ml, torch.float32),
+                    _pointer_arg(final_output, final_output.dtype),
+                    _pointer_arg(final_lse, torch.float32),
+                    int(final_output.stride(-3)),
+                    int(final_output.stride(-2)),
+                    int(final_output.size(0)),
+                    sk_slots,
+                    fx_stream,
+                )
             return
 
     # Tier.ALL: one kernel with a device-side per-tile tier branch (always correct).
@@ -440,21 +441,22 @@ def flydsl_mla_reduce_v1(
         low_direct_pmap_thr=low_direct_pmap_thr,
     )
 
-    _run_compiled(
-        kernel,
-        _pointer_arg(partial_output, torch.float32),
-        _pointer_arg(partial_lse, torch.float32),
-        _pointer_arg(reduce_indptr, torch.int32),
-        _pointer_arg(reduce_partial_map, torch.int32),
-        _pointer_arg(reduce_final_map, torch.int32),
-        _pointer_arg(final_output, final_output.dtype),
-        _pointer_arg(final_lse, torch.float32),
-        int(final_output.stride(-3)),
-        int(final_output.stride(-2)),
-        int(num_cu),
-        int(num_reduce_tile),
-        int(max_seqlen_q),
-        int(partial_output.size(0)),
-        int(final_output.size(0)),
-        fx.Stream(stream),
-    )
+    with on_device(final_output.device):
+        _run_compiled(
+            kernel,
+            _pointer_arg(partial_output, torch.float32),
+            _pointer_arg(partial_lse, torch.float32),
+            _pointer_arg(reduce_indptr, torch.int32),
+            _pointer_arg(reduce_partial_map, torch.int32),
+            _pointer_arg(reduce_final_map, torch.int32),
+            _pointer_arg(final_output, final_output.dtype),
+            _pointer_arg(final_lse, torch.float32),
+            int(final_output.stride(-3)),
+            int(final_output.stride(-2)),
+            int(num_cu),
+            int(num_reduce_tile),
+            int(max_seqlen_q),
+            int(partial_output.size(0)),
+            int(final_output.size(0)),
+            fx.Stream(stream),
+        )

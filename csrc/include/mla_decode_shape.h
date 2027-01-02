@@ -27,6 +27,10 @@ struct MlaPlannerFlags
 {
     bool enable_experimental;
     bool flydsl_ps1;
+    // False on an MI450 A0, whichever arch it reports. is_gfx1250_a0() in
+    // aiter/jit/utils/asm_guard.py answers it once per process, for the host's plan and for the
+    // planner on the device: both have to cut a query alike.
+    bool gfx1250_b0;
 };
 
 struct MlaDecodeHeadPlan
@@ -56,6 +60,21 @@ classify(const bool natively_supported, const int32_t qk_batch_ratio, const bool
         return MlaHeadPlan::Folded;
     }
     return natively_supported ? MlaHeadPlan::Native : MlaHeadPlan::AcceptedNonNative;
+}
+
+// Whether the FlyDSL PS1 kernels take a 32- or 64-head query of this length. Past 128 head-rows
+// the planner cuts it into several qo tiles of at most 128 / num_heads rows (mla_v12_num_qo_tiles),
+// one per work item, which is what the kernels' wave layout holds (mla_common.planner_q_tile_rows),
+// up to their MAX_TILED_SEQLEN_Q. An MI450 A0 has not run such a query and keeps to one tile, with
+// or without AITER_GFX1250_A0_ALLOW_ASM; it reports gfx1250-strict, or gfx1250 with asicRevision 0.
+inline bool flydsl_ps1_takes_query(const std::string_view arch_id,
+                                   const int32_t num_heads,
+                                   const int32_t max_seqlen_qo,
+                                   const MlaPlannerFlags flags)
+{
+    const bool several_tiles = (arch_id == "gfx1250") && flags.gfx1250_b0 && (max_seqlen_qo <= 8);
+    return ((num_heads == 32) || (num_heads == 64)) &&
+           ((num_heads * max_seqlen_qo <= 128) || several_tiles);
 }
 
 } // namespace aiter_mla_decode_shape_detail
@@ -159,8 +178,8 @@ inline MlaDecodeHeadPlan mla_decode_head_plan_v1_2(const std::string_view arch_i
         ((num_heads == 96) ||
          (((num_heads == 32) || (num_heads == 64) || (num_heads == 128)) &&
           (max_seqlen_qo == 1)) ||
-         (((num_heads == 32) || (num_heads == 64)) && (max_seqlen_qo <= 4) &&
-          (num_heads * max_seqlen_qo <= 128)));
+         aiter_mla_decode_shape_detail::flydsl_ps1_takes_query(
+             arch_id, num_heads, max_seqlen_qo, flags));
 
     // gfx942 native QH64 FP8 only supports page_size=64; otherwise fold to QH16.
     const bool natively_supported =
@@ -274,13 +293,18 @@ inline MlaBackendId mla_decode_backend(const std::string_view arch_id,
     // FP8 Q/KV with per-tensor scales, or BF16 Q/KV (no scales read).
     const bool ps1_is_fp8     = q_is_fp8 && kv_is_fp8 && has_scales;
     const bool ps1_is_bf16    = q_is_bf16 && kv_is_bf16;
+    // 32 and 64 heads. A folded plan (fast_mode=False) never holds a query of several qo tiles.
+    const bool ps1_takes_query =
+        aiter_mla_decode_shape_detail::flydsl_ps1_takes_query(
+            arch_id, num_heads, max_seqlen_qo, flags) &&
+        ((kernel_num_heads == num_heads) || (num_heads * max_seqlen_qo <= 128));
     const bool use_flydsl_ps1 =
         flags.flydsl_ps1 && ((arch_id == "gfx1250" || arch_id == "gfx1250-strict")) && (page_size == 1) &&
         (ps1_is_fp8 || ps1_is_bf16) &&
         ((num_heads == 16) || (num_heads == 32) || (num_heads == 64) || (num_heads == 96) ||
          (num_heads == 128)) &&
-        ((num_heads == 96) || (max_seqlen_qo == 1) ||
-         ((num_heads <= 64) && (max_seqlen_qo <= 4) && (num_heads * max_seqlen_qo <= 128))) &&
+        ((num_heads == 96) || (max_seqlen_qo == 1) || ((num_heads == 16) && (max_seqlen_qo <= 4)) ||
+         ps1_takes_query) &&
         ((cp_world_size == 1) || cp_round_robin) && !intra_batch_mode;
     if(use_flydsl_ps1)
     {

@@ -1750,7 +1750,13 @@ def _mla_decode_fwd_native(
         use_ps1_asm = head_plan.backend == _MlaBackendId.PS1_FP8_ASM
         use_flydsl_ps1 = use_ps1_asm or head_plan.backend == _MlaBackendId.FLYDSL_PS1
         if use_flydsl_ps1:
-            pass
+            # They read a work item's batch as a whole request, not as 16 of its heads.
+            if head_plan.qk_batch_ratio != 1:
+                raise ValueError(
+                    f"fast_mode=False folds {nhead} heads {head_plan.qk_batch_ratio}x, "
+                    "and the FlyDSL PS1 kernels read no folded plan: plan and decode "
+                    "with fast_mode=True"
+                )
         elif head_plan.plan in (
             _MlaHeadPlanKind.NATIVE,
             _MlaHeadPlanKind.ACCEPTED_NON_NATIVE,

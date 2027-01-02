@@ -1919,9 +1919,18 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 
     const int total_q   = q->size(0);
     const int num_heads = q->size(1);
-    auto require_i32 = [](const aiter_tensor_t* t, const char* name) {
+    // The kernel gets bare addresses, so every tensor must be on the query's device.
+    // mla_decode_stage1_asm_fwd (gfx942, gfx950, gfx1250), mla_prefill_asm_fwd (gfx942,
+    // gfx950) and mla_prefill_ps_asm_fwd (gfx950) do not check it: a caller there may pass
+    // pinned host memory, which a GPU can read.
+    auto require_on_q_device = [q](const aiter_tensor_t* t, const char* name) {
+        AITER_CHECK(t->device_id == q->device_id,
+                    "mla_ps1_fp8_asm_fwd: ", name, " must be on the query's device");
+    };
+    auto require_i32 = [&](const aiter_tensor_t* t, const char* name) {
         AITER_CHECK(t != nullptr && t->dtype() == AITER_DTYPE_i32 && t->is_contiguous(),
                     "mla_ps1_fp8_asm_fwd: ", name, " must be a contiguous int32 tensor");
+        require_on_q_device(t, name);
     };
     AITER_CHECK(q->dim() == 3 && q->size(2) == 576 && q->dtype() == AITER_DTYPE_fp8 &&
                     q->is_contiguous(),
@@ -1943,6 +1952,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     AITER_CHECK(q_scale != nullptr && kv_scale != nullptr &&
                     q_scale->dtype() == AITER_DTYPE_fp32 && kv_scale->dtype() == AITER_DTYPE_fp32,
                 __func__, ": q_scale and kv_scale must be fp32 scalar tensors");
+    require_on_q_device(split_data, "split_data");
+    require_on_q_device(split_lse, "split_lse");
+    require_on_q_device(final_output, "final_output");
+    if(final_lse != nullptr)
+        require_on_q_device(final_lse, "final_lse");
+    require_on_q_device(kv_buffer, "kv_buffer");
+    require_on_q_device(q_scale, "q_scale");
+    require_on_q_device(kv_scale, "kv_scale");
     require_i32(kv_page_indices, "kv_page_indices");
     require_i32(work_indptr, "work_indptr");
     require_i32(work_info_set, "work_info_set");

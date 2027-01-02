@@ -56,6 +56,8 @@ from .mla_common import (
     _unhoisted,
     _wait_scalars,
     _xor16_f32,
+    causal_attention_end,
+    query_is_tiled,
     wave_layout,
 )
 
@@ -260,6 +262,7 @@ def launch_mla_pagesize1_bf16_bf16(
     q_tile_rows, head_groups, groups_per_wave, m_waves, dv_waves = wave_layout(
         num_q_heads, max_seqlen_q
     )
+    tiled_query = query_is_tiled(q_tile_rows, max_seqlen_q)
     G = groups_per_wave
     compute_waves = m_waves * dv_waves
     all_waves_compute = compute_waves == NUM_WAVES
@@ -1209,7 +1212,6 @@ def launch_mla_pagesize1_bf16_bf16(
             work_q_len = qo_end - qo_start
             valid_q_pos = q_pos < work_q_len
             safe_q_pos = valid_q_pos.select(q_pos, fx.Int32(0))
-            qpos_from_last = work_q_len - fx.Int32(1) - safe_q_pos
             attention_end = kv_end
             if const_expr(cp_round_robin):
                 batch = work_field(work_info, 0)
@@ -1239,11 +1241,16 @@ def launch_mla_pagesize1_bf16_bf16(
                 cut_end = local_kv_begin + visible
                 attention_end = (cut_end < kv_end).select(cut_end, kv_end)
             elif const_expr(causal):
-                causal_offset = qpos_from_last - kv_offset
-                causal_offset = (causal_offset > fx.Int32(0)).select(
-                    causal_offset, fx.Int32(0)
+                attention_end = causal_attention_end(
+                    qo_indptr,
+                    work_field(work_info, 0),
+                    qo_start,
+                    qo_end,
+                    safe_q_pos,
+                    kv_end,
+                    kv_offset,
+                    tiled_query,
                 )
-                attention_end = kv_end - causal_offset
 
             has_tokens = kv_start < kv_end
             remaining_tokens = kv_end - kv_start

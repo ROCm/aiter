@@ -35,7 +35,8 @@ void get_mla_metadata_v1(const aiter_tensor_t& seqlens_qo_indptr,
                          const std::optional<int64_t> dtype_q_nope  = std::nullopt,
                          const std::optional<int64_t> dtype_q_rope  = std::nullopt,
                          const std::optional<int64_t> dtype_kv_nope = std::nullopt,
-                         const std::optional<int64_t> dtype_kv_rope = std::nullopt);
+                         const std::optional<int64_t> dtype_kv_rope = std::nullopt,
+                         const bool gfx1250_b0                      = false);
 
 std::tuple<std::string,
            bool,
@@ -66,7 +67,8 @@ get_mla_decode_head_plan_v1(const int64_t num_heads_k,
                             const bool cp_round_robin,
                             const bool has_scales,
                             const bool use_opus,
-                            const bool use_ps1_asm);
+                            const bool use_ps1_asm,
+                            const bool gfx1250_b0 = false);
 
 int64_t mla_metadata_cluster_multiplier_v1(const std::string& arch,
                                            const int64_t enable_experimental,

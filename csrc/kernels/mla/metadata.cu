@@ -66,7 +66,8 @@ void get_mla_metadata_v1(
     const std::optional<int64_t>      dtype_q_nope,
     const std::optional<int64_t>      dtype_q_rope,
     const std::optional<int64_t>      dtype_kv_nope,
-    const std::optional<int64_t>      dtype_kv_rope)
+    const std::optional<int64_t>      dtype_kv_rope,
+    const bool                        gfx1250_b0)
 {
     const HipDeviceGuard device_guard(seqlens_kv_indptr.device_id);
 
@@ -120,6 +121,7 @@ void get_mla_metadata_v1(
             kv_rope_dtype,
             is_cp_round_robin,
             mla_version_enum,
+            gfx1250_b0,
             work_metadata_ptrs,
             work_info_set,
             work_indptr,
@@ -199,7 +201,8 @@ get_mla_decode_head_plan_v1(const int64_t num_heads_k,
                             const bool cp_round_robin,
                             const bool has_scales,
                             const bool use_opus,
-                            const bool use_ps1_asm)
+                            const bool use_ps1_asm,
+                            const bool gfx1250_b0)
 {
     if(num_heads_k < 1 || num_heads_per_head_k < 1)
     {
@@ -216,7 +219,8 @@ get_mla_decode_head_plan_v1(const int64_t num_heads_k,
     const std::string arch_id = arch.empty() ? get_gpu_arch() : arch;
     const MlaPlannerFlags flags{
         enable_experimental < 0 ? env_flag("AITER_ENABLE_EXPERIMENTAL") : enable_experimental != 0,
-        flydsl_ps1 < 0 ? env_flag("AITER_MLA_DECODE_PS1_FLYDSL") : flydsl_ps1 != 0};
+        flydsl_ps1 < 0 ? env_flag("AITER_MLA_DECODE_PS1_FLYDSL") : flydsl_ps1 != 0,
+        gfx1250_b0};
     const AiterDtype q_dtype  = static_cast<AiterDtype>(dtype_q_nope);
     const AiterDtype kv_dtype = static_cast<AiterDtype>(dtype_kv_nope);
 

@@ -31,7 +31,11 @@ from csrc.cpp_itfs.pa.pa_v1 import paged_attention_v1 as paged_attention_v1_core
 from csrc.cpp_itfs.torch_utils import direct_register_custom_op
 
 from ..jit.core import _atoi_flag, compile_ops, env_flag_atoi, is_experimental_enabled
-from ..jit.utils.asm_guard import is_gfx1250_asm_supported, require_gfx1250_asm
+from ..jit.utils.asm_guard import (
+    is_gfx1250_a0,
+    is_gfx1250_asm_supported,
+    require_gfx1250_asm,
+)
 from ..jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from ..plugin import route as _route
 from .opus.mla import (  # noqa: F401
@@ -3666,6 +3670,7 @@ def get_mla_decode_head_plan_v1(
     has_scales: bool,
     use_opus: bool,
     use_ps1_asm: bool,
+    gfx1250_b0: bool = False,
 ) -> tuple[str, bool, bool, int, int, bool, int, int, int, int, bool, int]: ...
 
 
@@ -3816,6 +3821,8 @@ def _mla_decode_head_plan_cached(
             has_scales,
             use_opus,
             use_ps1_asm,
+            # Fixed for the process, so in no plan cache's key.
+            not is_gfx1250_a0(),
         )
     )
     return plan._replace(backend=_MlaBackendId.ASM) if asm_only else plan
@@ -3931,7 +3938,8 @@ def _mla_decode_launch_plan(
 
     It runs on every eager step, so it reads the env flags as raw strings and
     leaves parsing, the arch and both C++ rules to one cache lookup. PS1 code
-    objects additionally use the process-wide gfx1250 stepping gate.
+    objects and queries of several qo tiles additionally use the process-wide
+    gfx1250 stepping gate.
     """
     _mla_cpp_gpu_arch(torch.cuda.current_device())
     env = _os.environ
@@ -4410,14 +4418,26 @@ def get_mla_decode_num_heads(
 
     "Runs" is the shape rules' answer with their limits (MlaDecodeShapeSupport);
     nothing is launched. Narrower counts some arches accept (gfx950 fp8: 8 and
-    12 heads) are not tried, and fewer heads are not always faster.
+    12 heads) are not tried, and fewer heads are not always faster: on a gfx1250
+    B0, 32 or 64 heads with a query of more than 128 head-rows (64 x 4 tokens)
+    can lose to 96 heads at small batches or short KV. Such a query runs, up to 8
+    tokens, but counts here only with AITER_MLA_DECODE_PS1_TILED_Q=1. That switch
+    is temporary: remove it once 64 heads is no slower than 96 at batch 8 to 64.
     """
+    tiled_query = env_flag_atoi("AITER_MLA_DECODE_PS1_TILED_Q")
     for heads in sorted(
         {num_heads, *(n for n in MLA_DECODE_KERNEL_HEAD_COUNTS if n > num_heads)}
     ):
         s = get_mla_decode_shape_support(
             heads, max_seqlen_qo, q_dtype, kv_dtype, **kwargs
         )
+        if (
+            not tiled_query
+            and s.backend is MlaBackend.FLYDSL_PS1
+            and heads <= 64
+            and heads * max_seqlen_qo > 128
+        ):
+            continue
         if s.supported or (
             s.supported is None
             and s.asm_status is MlaAsmStatus.NOT_ASM
@@ -4628,9 +4648,12 @@ def _mla_legacy_max_qo_tiles_per_batch(
             and effective_seqlen_qo == 1
         )
         or (
-            # Mirrors the C++ gate, which tests max_seqlen_qo rather than the
-            # sparse-collapsed length; a mismatch here would size the reduce
-            # buffers for a fold the planner does not perform.
+            # The planner's FlyDSL PS1 gate at one token; it tests max_seqlen_qo
+            # rather than the sparse-collapsed length. The planner also leaves
+            # longer queries of 32 and 64 heads unfolded, up to 128 head-rows on an
+            # A0 and up to 8 tokens on a B0. Dense sizing reads that from the plan;
+            # sparse sizing keeps the larger 16-head estimate, which holds a dense
+            # plan of the same step too.
             get_gfx() in ("gfx1250", "gfx1250-strict")
             and env_flag_atoi("AITER_MLA_DECODE_PS1_FLYDSL")
             and q_dtype == dtypes.fp8
@@ -4700,8 +4723,9 @@ def get_mla_metadata_info_v1(
         5. Shape of reduce_final_map followed by its scalar type.
         6. Shape of reduce_partial_map followed by its scalar type.
     """
-    # Sizing is a pure function of the arguments, the arch and two env flags;
-    # cache it, since callers can ask on every step.
+    # Sizing is a pure function of the arguments, the arch, two env flags and the
+    # gfx1250 stepping, which is fixed for the process; cache it, since callers
+    # can ask on every step.
     return _mla_metadata_info_v1_cached(
         int(batch_size),
         int(max_seqlen_qo),
@@ -4783,7 +4807,17 @@ def _mla_metadata_info_v1_cached(
     planned = sizes(
         batch_size * plan.qk_batch_ratio, max_qo_tiles_per_batch, v12_intra=True
     )
-    if legacy_tiles is None:
+    # The legacy estimate takes a FlyDSL PS1 shape it does not list as folded to
+    # 16 heads, e.g. 16 tiles a request for the two of 64 heads x 4 tokens.
+    # An A0 keeps it: nothing has run there with less.
+    unfolded_ps1 = (
+        _flydsl_ps1
+        and fast_mode
+        and _arch == "gfx1250"
+        and not is_gfx1250_a0()
+        and plan.natively_supported
+    )
+    if legacy_tiles is None or unfolded_ps1:
         return planned
     return tuple(
         (_mla_max_shape(a[0], b[0]), a[1])
@@ -4887,6 +4921,7 @@ def _get_mla_metadata_v1_impl(
     dtype_q_rope: int | None = None,
     dtype_kv_nope: int | None = None,
     dtype_kv_rope: int | None = None,
+    gfx1250_b0: bool = False,
 ) -> None:
     """Compiled binding for ``get_mla_metadata_v1`` (bound via ``fc_name``).
 
@@ -4916,6 +4951,8 @@ def _get_mla_metadata_v1_impl(
         mla_version: MLA kernel version (default V32).
         dtype_q_nope / dtype_kv_nope: Q/KV NoPE dtypes. None -> bf16 (C++ default).
         dtype_q_rope / dtype_kv_rope: Q/KV RoPE dtypes. None -> the matching NoPE dtype.
+        gfx1250_b0: False plans as on an MI450 A0. Pass what get_mla_decode_head_plan_v1
+            got: the decode reads the plan by the host's head count (default False).
 
     Outputs (written into the buffers above):
         [0] work_metadata_ptrs  (2)             Two 64-bit pointers to the 1st elements of
@@ -5024,6 +5061,7 @@ def get_mla_metadata_v1(
         dtype_q_rope=_dtype_id(dtype_q_rope),
         dtype_kv_nope=_dtype_id(dtype_kv_nope),
         dtype_kv_rope=_dtype_id(dtype_kv_rope),
+        gfx1250_b0=not is_gfx1250_a0(),
     )
 
 
@@ -5222,6 +5260,13 @@ def decode_update_mla_metadata_v1(
     """
     Update MLA metadata incrementally for decode steps where the batch
     composition has not changed. It will also convert qlen > 1 to qlen = 1.
+
+    It keeps the plan's work items, so the longer query's plan must have one qo
+    tile a request and the head fold of a one-token plan. After any other plan,
+    plan the single token with get_mla_metadata_v1. Of those only the ones of 32
+    and 64 heads on FlyDSL PS1 are refused, e.g. 64 heads x 4 tokens: by
+    max_seqlen_qo, so also if the queries were shorter. The rest, e.g. 96 heads x 2
+    tokens there or 128 x 2 on gfx942 and gfx950, is not checked.
     """
     assert kv_granularity % page_size == 0
     assert num_heads_k == 1
@@ -5238,6 +5283,18 @@ def decode_update_mla_metadata_v1(
         fast_mode=True,
         intra_batch_mode=False,
     )
+    # FlyDSL PS1 decodes these lengths as several qo tiles a request. The items of
+    # every tile would stay, some on a row that a one-token query does not have.
+    if (
+        head_plan.backend == _MlaBackendId.FLYDSL_PS1
+        and head_plan.kernel_num_heads in (32, 64)
+        and head_plan.kernel_num_heads * max_seqlen_qo > head_plan.packed_qo_len_per_wg
+    ):
+        raise ValueError(
+            f"max_seqlen_qo={max_seqlen_qo} allows a {num_heads_per_head_k}-head query "
+            "several qo tiles, which this update can't turn into a one-token plan: "
+            "plan the token with get_mla_metadata_v1"
+        )
     qk_batch_ratio = head_plan.qk_batch_ratio
     num_heads_per_head_k = head_plan.kernel_num_heads
     cu_num = work_indptr.shape[0] - 1
