@@ -229,9 +229,10 @@ survivor by the unrounded error, with latency breaking an exact tie. If the
 globally most accurate candidate is already a performance finalist, the
 next-most-accurate unselected candidate is promoted instead, so one independent
 accuracy candidate always reaches the final stage when one is available. Every
-requested profiler sample counts toward the active-kernel average except the
-warm-up iterations and, once the sample count exceeds 30, the IQR outliers that
-`get_trace_perf` drops. With `AITER_MXFP4_TUNE_SWIGLU_LIMIT` set, the limit is
+requested profiler sample counts toward the active-kernel average except what
+`get_trace_perf` drops: the warm-up iterations, calls with missing or no GPU
+records and, once the sample count exceeds 30, the IQR outliers. With
+`AITER_MXFP4_TUNE_SWIGLU_LIMIT` set, the limit is
 applied to the shared reference, to every candidate launch, and to the parallel
 precompile, so the scan neither compares different clamps nor JITs during
 scoring. The final measured output is checked after timing as an additional

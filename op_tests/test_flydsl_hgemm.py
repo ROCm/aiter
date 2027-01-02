@@ -46,6 +46,7 @@ from aiter.test_common import (
     checkAllclose,
     run_perftest,
 )
+from aiter.utility import cuda_graph
 
 # The public wrapper selects the architecture; unsupported cards skip in main.
 SUPPORTED_GFX = ["gfx950", "gfx1250"]
@@ -273,10 +274,7 @@ def test_hgemm_preshuffle(m, n, k, dtype):
     def eager():
         return flydsl_hgemm(a, weight, out=out, bpreshuffle=True, **config)
 
-    eager()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        eager()
+    graph = cuda_graph.capture(eager)
     a.mul_(0.75)
     out.fill_(float("nan"))
     ref = run_torch(a, raw, dtype)

@@ -38,6 +38,7 @@ from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
     gr_combine_and_mix,
     merge_gr_two_stage_weight,
 )
+from aiter.utility import cuda_graph
 
 RDNA_ARCHES = ("gfx1201",)
 HC, HS, LOWRANK = 4, 2560, 320
@@ -108,12 +109,7 @@ def _validate(inp, tokens, fold_w):
 
 
 def _time_us(inp, fold_w, iters, graph_calls):
-    _run(inp, fold_w)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(graph_calls):
-            _run(inp, fold_w)
+    graph = cuda_graph.capture(lambda: _run(inp, fold_w), repeats=graph_calls)
     graph.replay()
     torch.cuda.synchronize()
     samples = []
@@ -136,11 +132,7 @@ def _time_graph_us(tokens, fold_w, calls, iters):
         for inp in inps:
             _run(inp, fold_w)
 
-    run_all()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        run_all()
+    graph = cuda_graph.capture(run_all)
     graph.replay()
     torch.cuda.synchronize()
     samples = []

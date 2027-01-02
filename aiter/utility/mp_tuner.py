@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 import torch
 
 from aiter import dtypes, logger
-from aiter.test_common import checkAllclose
+from aiter.test_common import IncompleteTraceError, checkAllclose
 from aiter.utility.tune_result import TuneResult
 from aiter_worker_limits import configure_worker_subprocesses
 
@@ -127,6 +127,8 @@ def _merge_error_ratio(current, observed):
 def _candidate_failure_status(exc: BaseException) -> str:
     # Labels a failure only; kernels signal unsupported via RuntimeError text.
     message = str(exc).lower()
+    if isinstance(exc, IncompleteTraceError):
+        return "bad_trace"
     if isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in message:
         return "oom_runtime"
     if isinstance(exc, (ValueError, NotImplementedError)) or any(
@@ -620,10 +622,10 @@ def mp_tuner(
         one (status, detail) per result, in the same order, where status is
         one of ok, ok_warm (timed, but the cold setup did not fit in free
         memory, so its inputs may have come from cache), mismatch,
-        unsupported, crash, timeout, zero_time,
-        oom_runtime, oom_preflight (outside a candidate's run, e.g. generating
-        inputs) or not_run (never run: its group kept faulting before
-        measuring anything).
+        unsupported, crash, timeout, zero_time, bad_trace (no try gave a
+        usable trace), oom_runtime, oom_preflight (outside a candidate's run,
+        e.g. generating inputs) or not_run (never run: its group kept faulting
+        before measuring anything).
     """
     from aiter.utility.selection_policy import LATENCY, active_policy
 

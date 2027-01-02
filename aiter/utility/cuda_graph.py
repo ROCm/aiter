@@ -6,10 +6,11 @@
 def capture(fn, repeats: int = 1, warmups: int = 1):
     """A ``torch.cuda.CUDAGraph`` that runs ``fn`` ``repeats`` times per replay.
 
-    ``fn`` runs ``warmups`` times on a side stream first, so lazy setup
-    (allocations, JIT loads, library handles) happens outside the capture, as
-    ``torch.cuda.graph`` requires. Raises when ``fn`` cannot be captured, for
-    example when it synchronizes with the host.
+    ``fn`` runs ``warmups`` times on a side stream first, and that stream is
+    captured. So lazy setup (allocations, JIT loads, library handles, buffers
+    kept per stream) happens outside the capture, as ``torch.cuda.graph``
+    requires. Raises when ``fn`` cannot be captured, for example when it
+    synchronizes with the host.
 
     ``run_perftest(testGraph=True)`` keeps its own capture on purpose. It
     captures after its profiled eager loop has already warmed the call, so it
@@ -29,7 +30,7 @@ def capture(fn, repeats: int = 1, warmups: int = 1):
     torch.cuda.current_stream().wait_stream(side)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=side):
         for _ in range(repeats):
             fn()
     return graph

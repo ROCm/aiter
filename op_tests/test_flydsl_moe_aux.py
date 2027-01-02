@@ -85,7 +85,7 @@ def _graph_runner(fn):
     torch.cuda.synchronize()
 
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    with torch.cuda.graph(g, stream=s):
         fn()
     return g.replay
 

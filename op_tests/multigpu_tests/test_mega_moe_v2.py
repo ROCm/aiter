@@ -134,7 +134,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
     _fp8_rows_min_rows,
 )
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
-from aiter.utility import fp4_utils
+from aiter.utility import cuda_graph, fp4_utils
 
 # Replica choices whose ret_merge rows regroup differ by rounding only: measured 3.5e-3 - 5.7e-3 relL2.
 _REPLICA_RTOL = 1e-2
@@ -1343,13 +1343,8 @@ def _large_forward(moe, x, weights, ids):
 
 def _time_replays(fn, calls, trials, device):
     """Median time of one call (us) over graph replays of ``calls`` calls, max over ranks."""
-    for _ in range(3):
-        fn()
+    graph = cuda_graph.capture(fn, repeats=calls, warmups=3)
     _barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
-        for _ in range(calls):
-            fn()
     for _ in range(3):
         graph.replay()
     _barrier()

@@ -493,6 +493,20 @@ class TestZeroTiming(unittest.TestCase):
         self.assertEqual(result[:3], ("candidate", -1, 1.0))
         self.assertEqual(result.status, "zero_time")
 
+    def test_incomplete_trace_is_not_reported_as_unsupported(self):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        lost = tuner.IncompleteTraceError("lost")
+
+        with (
+            patch("aiter.test_common.run_perftest", side_effect=lost),
+            patch.object(tuner.torch.cuda, "set_device"),
+            patch.object(tuner.torch.cuda, "synchronize"),
+        ):
+            result = tuner.worker(0, "candidate", lambda: None, [], {})
+
+        self.assertEqual(result[:3], ("candidate", -1, 1.0))
+        self.assertEqual(result.status, "bad_trace")
+
 
 class TestShapeGroupedContract(unittest.TestCase):
 
