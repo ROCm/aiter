@@ -69,6 +69,9 @@ fi
 
 skip_tests=(
     "op_tests/multigpu_tests/bench_mega_moe_gfx942.py"
+    # torchrun-only (the EP size is the world size) and outside the MegaMoE CI budget
+    # (aiter/ops/flydsl/AGENTS.md); run by hand with the commands in its docstring
+    "op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
