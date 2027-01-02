@@ -96,7 +96,7 @@ def create_wmma_layouts(num_warps, warp_bases=None):
     return (wmma_layout, operand_a, operand_b)
 
 
-@gluon.jit(repr=_gemm_a16w16_bandwidth_bound_repr)
+@gluon.jit(repr=_gemm_a16w16_bandwidth_bound_repr, do_not_specialize_on_alignment=["M"])
 def _gemm_a16w16_bandwidth_bound_kernel(
     a_ptr,
     b_ptr,
@@ -447,7 +447,7 @@ def _store_tile_from_registers(
     gl.amd.gfx1250.buffer_store(c_vals, c_base, offs_c, mask=mask_c)
 
 
-@gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
+@gluon.jit(repr=_gemm_a16w16_compute_bound_repr, do_not_specialize_on_alignment=["M"])
 def _gemm_a16w16_compute_bound_kernel(
     a_ptr,
     b_ptr,

@@ -44,7 +44,10 @@ _batched_gemm_bf16_compute_bound_repr = make_kernel_repr(
 )
 
 
-@gluon.jit(repr=_batched_gemm_bf16_bandwidth_bound_repr)
+@gluon.jit(
+    repr=_batched_gemm_bf16_bandwidth_bound_repr,
+    do_not_specialize_on_alignment=["M"],
+)
 def _batched_gemm_bf16_bandwidth_bound_kernel(
     a_ptr,
     b_ptr,

@@ -35,7 +35,7 @@ _gemm_afp4wfp4_repr = make_kernel_repr(
         and (args["K"] % (args["SPLITK_BLOCK_SIZE"] // 2) == 0),
     }
 )
-@triton.jit(repr=_gemm_afp4wfp4_repr)
+@triton.jit(repr=_gemm_afp4wfp4_repr, do_not_specialize_on_alignment=["M"])
 def _gemm_afp4wfp4_kernel(
     a_ptr,
     b_ptr,

@@ -69,7 +69,10 @@ _sum_bitmatrix_rows_repr = make_kernel_repr(
 )
 
 
-@triton.jit(repr=_sum_bitmatrix_rows_repr)
+@triton.jit(
+    repr=_sum_bitmatrix_rows_repr,
+    do_not_specialize_on_alignment=["shape_bm", "stride_pn", "num_pids_m"],
+)
 def _sum_bitmatrix_rows(
     B,
     shape_bm,

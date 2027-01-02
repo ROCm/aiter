@@ -187,7 +187,10 @@ _combined_routing_repr = make_kernel_repr(
 )
 
 
-@triton.jit(repr=_combined_routing_repr)
+@triton.jit(
+    repr=_combined_routing_repr,
+    do_not_specialize_on_alignment=["stride_pn", "max_num_tiles"],
+)
 def _combined_routing(
     GatherIndx,
     ScatterIndx,

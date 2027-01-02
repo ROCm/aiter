@@ -12,7 +12,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize_on_alignment=["M"])
 def reduce_grouped_gluon(
     X,  # [B, M, N] (flattened to [B*M, N] in the descriptor)
     Out,  # [num_groups, N]

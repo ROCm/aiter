@@ -558,7 +558,11 @@ def unshuffle_weights_gfx1250(
     )
 
 
-@gluon.jit(launch_metadata=matmul_launch_metadata, repr=_moe_gemm_a4w4_prefill_repr)
+@gluon.jit(
+    launch_metadata=matmul_launch_metadata,
+    do_not_specialize_on_alignment=["num_tokens", "grid_m"],
+    repr=_moe_gemm_a4w4_prefill_repr,
+)
 def _moe_gemm_a4w4_prefill(
     Y,
     stride_y_m,

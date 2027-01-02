@@ -829,7 +829,10 @@ def depreshuffle_b(
         # * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
     }
 )
-@gluon.jit(repr=_gemm_a8w8_blockscale_preshuffle_bandwidth_bound_repr)
+@gluon.jit(
+    repr=_gemm_a8w8_blockscale_preshuffle_bandwidth_bound_repr,
+    do_not_specialize_on_alignment=["M"],
+)
 def _gemm_a8w8_blockscale_preshuffle_bandwidth_bound_kernel(
     # Pointers to matrices
     a_ptr,
@@ -1335,7 +1338,10 @@ _gemm_a8w8_blockscale_preshuffle_compute_bound_repr = make_kernel_repr(
         # * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
     }
 )
-@gluon.jit(repr=_gemm_a8w8_blockscale_preshuffle_compute_bound_repr)
+@gluon.jit(
+    repr=_gemm_a8w8_blockscale_preshuffle_compute_bound_repr,
+    do_not_specialize_on_alignment=["M"],
+)
 def _gemm_a8w8_blockscale_preshuffle_compute_bound_kernel(
     # Pointers to matrices
     a_ptr,
