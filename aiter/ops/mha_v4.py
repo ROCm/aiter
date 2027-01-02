@@ -2084,8 +2084,8 @@ def mha_v4_packed(
     256 for operands that have such a row, on it and under a block holding every key, which
     masks nothing: for at least as many keys as queries, without seqlens_k or a block LUT.
     "auto" stays whole where that does not hold. Per-tensor operands (BF16, BF16/FP8, INT8/FP8
-    and FP8/FP8) split instead as mha_v4 splits them: over key ranges folded into the batch, or
-    under "auto" only a lone tail tile's rows.
+    and FP8/FP8) split instead as mha_v4 splits them, over key ranges folded into the batch;
+    "auto" may instead run a lone tail tile apart and split only its rows.
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
     pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
@@ -3236,14 +3236,14 @@ def _run_kv_splits(
     q_scale_mode: AttentionScaleMode,
     k_scale_mode: AttentionScaleMode,
     v_scale_mode: AttentionScaleMode,
-    softmax_scale: Optional[float],  # noqa: UP045
+    softmax_scale: float | None,
     v_pack: AttentionPack,
     splits: int,
     out: Tensor,
     out_given: bool,
-    lse: Optional[Tensor],  # noqa: UP045
+    lse: Tensor | None,
     return_lse: bool,
-) -> tuple[Tensor, Optional[Tensor]]:  # noqa: UP045
+) -> tuple[Tensor, Tensor | None]:
     """_split_kv_launch, as _split_kv_op under torch.compile; returns (out, lse or None).
 
     out_given says `out` is the caller's buffer, which the compiled op's result is copied into.

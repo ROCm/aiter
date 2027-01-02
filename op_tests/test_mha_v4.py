@@ -1868,14 +1868,15 @@ def test_mha_v4_kv_splits_auto_lone_tail_matches_the_unsplit_call(formats):
 
 @skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 LSE")
 @parametrize("formats", _KV_SPLIT_FORMATS)
-def test_mha_v4_packed_splits_per_tensor_keys_as_mha_v4(formats):
+@parametrize("batch", [1, 2])
+def test_mha_v4_packed_splits_per_tensor_keys_as_mha_v4(batch, formats):
     """Handed the operands mha_v4 quantizes, mha_v4_packed splits them as mha_v4 does: "auto" (on
-    4 patched CUs, a lone tail run apart) and a count with the LSE, eager, compiled and into the
-    caller's buffers.
+    4 patched CUs; at batch 1 a lone tail run apart) with and without the LSE, and a count, eager,
+    compiled and into the caller's buffers. "auto" stays whole under seqlens_k or a block LUT.
     """
     torch.manual_seed(49)
-    q = torch.randn((1, 1056, 1, 128), device="cuda", dtype=torch.bfloat16)
-    k = torch.randn((1, 4096, 1, 128), device="cuda", dtype=torch.bfloat16)
+    q = torch.randn((batch, 1056, 1, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((batch, 4096, 1, 128), device="cuda", dtype=torch.bfloat16)
     v = torch.randn_like(k)
     qk_quantizer = {
         AttentionFormat.BF16: lambda t: (t, t),
@@ -1899,23 +1900,42 @@ def test_mha_v4_packed_splits_per_tensor_keys_as_mha_v4(formats):
         assert not torch.equal(expected, packed())
         assert torch.equal(packed(kv_splits="auto"), expected)
         assert torch.equal(compiled(kv_splits="auto"), expected)
+        expected = mha_v4(q, k, v, *formats, kv_splits="auto", return_lse=True)
+        for call in (packed, compiled):
+            out, lse = call(kv_splits="auto", return_lse=True)
+            assert torch.equal(out, expected[0])
+            assert torch.equal(lse, expected[1])
 
     expected = mha_v4(q, k, v, *formats, kv_splits=4, return_lse=True)
     for call in (packed, compiled):
         out = torch.full_like(q, float("nan"))
-        lse = torch.full((1, 1, 1056), float("nan"), device="cuda")
+        lse = torch.full((batch, 1, 1056), float("nan"), device="cuda")
         result = call(kv_splits=4, return_lse=True, out=out, lse=lse)
         assert result[0].data_ptr() == out.data_ptr()
         assert result[1].data_ptr() == lse.data_ptr()
         assert torch.equal(out, expected[0])
         assert torch.equal(lse, expected[1])
 
-    lengths = torch.tensor([4000], device="cuda", dtype=torch.int32)
+    lengths = torch.full((batch,), 4000, device="cuda", dtype=torch.int32)
     assert torch.equal(
         packed(kv_splits="auto", seqlens_k=lengths), packed(seqlens_k=lengths)
     )
     with expect_raises(NotImplementedError, match="seqlens_k"):
         packed(kv_splits=4, seqlens_k=lengths)
+
+    # Every Q tile of every batch keeps the first half of the key blocks.
+    operands = mha_v4_operands(*formats, *scale_modes)
+    block_tile = mha_v4_module.mha_v4_block_tile(operands)
+    rows, blocks = batch * 5, 4096 // block_tile[1] // 2
+    int32 = {"device": "cuda", "dtype": torch.int32}
+    lut = {
+        "kv_block_indices": torch.arange(blocks, **int32).repeat(rows),
+        "lut_start": torch.arange(rows, **int32) * blocks,
+        "lut_count": torch.full((rows,), blocks, **int32),
+        "block_tile": block_tile,
+    }
+    with _patched_cu_count(4):
+        assert torch.equal(packed(kv_splits="auto", **lut), packed(**lut))
 
 
 @parametrize(
