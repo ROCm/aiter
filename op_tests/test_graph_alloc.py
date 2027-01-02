@@ -121,6 +121,24 @@ def test_every_cached_scratch_comes_from_the_private_pool():
     assert not wrong, f"not allocated from the private pool {want}: {wrong}"
 
 
+def test_capture_scoped_cache_fills_on_the_stream_argument():
+    """A split-K launch on an explicit stream follows the zeroing of its counters only if
+    that runs on the same stream."""
+    fills = []
+
+    @capture_scoped_cache
+    def build(*args):
+        fills.append(torch.cuda.current_stream())
+        return args
+
+    stream, current = torch.cuda.Stream(), torch.cuda.current_stream()
+    build(torch.device("cuda:0"), stream)
+    build(torch.device("cuda:0"), stream)  # cached
+    build(torch.device("cuda:0"), current.cuda_stream)
+    assert fills == [stream, current]
+    assert torch.cuda.current_stream() == current
+
+
 @pytest.mark.skipif(
     not ROUTES_INSIDE_CAPTURE,
     reason=f"torch {torch.__version__} ignores use_mem_pool inside a capture",

@@ -108,7 +108,10 @@ def capture_scoped_cache(fn):
         key = (_capture_id(_target_stream(args)), *args)
         buf = cache.get(key)
         if buf is None:
-            buf = cache[key] = fn(*args)
+            # The launch on an explicit stream does not wait for a fill on another one.
+            stream = next((a for a in args if isinstance(a, torch.cuda.Stream)), None)
+            with torch.cuda.stream(stream):
+                buf = cache[key] = fn(*args)
         return buf
 
     wrapper.eager_cached = lambda *args: cache.get((None, *args))

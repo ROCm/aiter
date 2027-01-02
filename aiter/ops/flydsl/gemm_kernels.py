@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import re
+from contextlib import nullcontext
 
 import torch
 from torch import Tensor
@@ -366,6 +367,21 @@ def flydsl_hgemm_workspace_shape_supported(params: dict, m: int, n: int, k: int)
     return validate_gemm_a16w16_candidate(m, n, k, config) is not None
 
 
+_CURRENT_STREAM = nullcontext()
+
+
+def _packed_aligned(x: Tensor, *, row_stride: bool = False) -> Tensor:
+    """``x``, or a copy of it with the packed rows and the 16-byte-aligned base that the
+    gfx950 DMA kernels' launchers require. ``contiguous()`` alone keeps a packed view with
+    another base, such as ``buf[1:].view(...)``. It also keeps the stride of a single row
+    cut from a wider buffer: ``row_stride`` is for the launchers that check that too."""
+    if not x.is_contiguous():
+        return x.contiguous()
+    if x.data_ptr() % 16 or (row_stride and x.stride()[0] * x.element_size() % 16):
+        return x.clone(memory_format=torch.contiguous_format)
+    return x
+
+
 def flydsl_hgemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -392,6 +408,10 @@ def flydsl_hgemm(
     split_k_workspace: bool = False,
 ) -> torch.Tensor:
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
+
+    ``stream`` is the stream to launch on, by default the current one of A's device.
+    Copies of the operands and a new result are made on it too. A caller that reads a
+    new result on another stream calls ``record_stream`` on it before releasing it.
 
     ``split_k_workspace`` reduces BF16 split-K partials with a second kernel
     instead of atomics (gfx950 only).
@@ -452,6 +472,9 @@ def flydsl_hgemm(
     )
     if launch_stream.device != a.device:
         raise ValueError(f"`stream` must be on {a.device}, got {launch_stream.device}")
+    # Copies and a new output belong on the launch stream. Without an explicit `stream`
+    # it is current already, and PyTorch's context would only cost host time.
+    on_launch_stream = _CURRENT_STREAM if stream is None else torch.cuda.stream(stream)
 
     gfx = get_gfx_runtime()
     if split_k_workspace and (gfx != "gfx950" or policy not in ("ft", "ht", "hti")):
@@ -496,9 +519,10 @@ def flydsl_hgemm(
             "a_lds": a_lds,
             "persistent_n": persistent_n,
         }
-        return gemm_a16w16_small_m(
-            a, b, config, bias=bias, out=out, stream=launch_stream
-        )
+        with on_launch_stream:
+            return gemm_a16w16_small_m(
+                a, b, config, bias=bias, out=out, stream=launch_stream
+            )
     if policy in TDM_POLICIES:
         if k_waves != 1 or out_dtype not in (None, a.dtype):
             raise ValueError(
@@ -533,35 +557,32 @@ def flydsl_hgemm(
                 stream=launch_stream,
             )
     if policy == "bs":
-        # A tuned row can serve strided inputs too. Preserve the legacy
-        # public HGEMM normalization; only the device kernel requires
-        # contiguous A/B. Copies must precede its launch on the same stream.
+        # A tuned row can serve strided or misaligned inputs too. Preserve the
+        # legacy public HGEMM normalization; only the device kernel requires
+        # packed, aligned A/B. Copies must precede its launch on the same stream.
         with torch.cuda.stream(launch_stream):
-            if not a.is_contiguous():
-                a = a.contiguous()
-            if not b.is_contiguous():
-                b = b.contiguous()
-        return gemm_a16w16_band(
-            a,
-            b,
-            out,
-            bias,
-            out_dtype,
-            launch_stream,
-            {
-                "block_m": block_m,
-                "block_n": block_n,
-                "block_k": block_k,
-                "stages": stages,
-                "split_k": split_k,
-                "m_waves": m_waves,
-                "n_waves": n_waves,
-                "k_waves": k_waves,
-                "group_m": group_m,
-                "k_stagger": k_stagger,
-                "b_non_temporal": b_non_temporal,
-            },
-        )
+            a, b = _packed_aligned(a), _packed_aligned(b)
+            return gemm_a16w16_band(
+                a,
+                b,
+                out,
+                bias,
+                out_dtype,
+                launch_stream,
+                {
+                    "block_m": block_m,
+                    "block_n": block_n,
+                    "block_k": block_k,
+                    "stages": stages,
+                    "split_k": split_k,
+                    "m_waves": m_waves,
+                    "n_waves": n_waves,
+                    "k_waves": k_waves,
+                    "group_m": group_m,
+                    "k_stagger": k_stagger,
+                    "b_non_temporal": b_non_temporal,
+                },
+            )
     if policy == RING_POLICY:
         if gfx != "gfx950":
             raise RuntimeError("The FlyDSL ring HGEMM policy supports gfx950 only")
@@ -591,19 +612,9 @@ def flydsl_hgemm(
         )
         # Row-major A/B as for the legacy path; a bpreshuffled B is read in place.
         with torch.cuda.stream(launch_stream):
-            if not a.is_contiguous():
-                a = a.contiguous()
-            # ``.contiguous()`` is a no-op on an already-contiguous view, so a 16-byte-misaligned base (e.g.
-            # ``buf[1:].view(...)``) survives it; the ring launcher requires an aligned base, so realign by copy.
-            if a.data_ptr() % 16:
-                a = a.clone()
-            if not b.is_contiguous():
-                b = b.contiguous()
-            if b.data_ptr() % 16:
-                b = b.clone()
             return gemm_a16w16_ring(
-                a,
-                b,
+                _packed_aligned(a),
+                _packed_aligned(b),
                 out,
                 "aiter" if bpreshuffle else False,
                 ring_name_tiling(params),
@@ -640,19 +651,15 @@ def flydsl_hgemm(
         mt, ks, ring_depth = tiling
         with torch.cuda.stream(launch_stream):
             # Row-major A/B as for the legacy path; a bpreshuffled B is read in place.
-            if a.stride(1) != 1 or a.stride(0) * a.element_size() % 16:
-                a = a.contiguous()
-            # A contiguous view with an aligned row stride can still have a 16-byte-misaligned base (e.g.
-            # ``buf[1:].view(...)``); the split-K ring launcher requires an aligned base, so realign by copy.
-            if a.data_ptr() % 16:
-                a = a.clone()
-            if not b.is_contiguous():
-                b = b.contiguous()
-            if b.data_ptr() % 16:
-                b = b.clone()
+            if (
+                a.stride(1) != 1
+                or a.stride(0) * a.element_size() % 16
+                or a.data_ptr() % 16
+            ):
+                a = _packed_aligned(a, row_stride=True)
             return gemm_a16w16_ring_splitk(
                 a,
-                b,
+                _packed_aligned(b),
                 out,
                 ks,
                 ring_depth,
@@ -670,18 +677,19 @@ def flydsl_hgemm(
             )
         if out_dtype not in (None, a.dtype):
             raise ValueError("The FlyDSL skinny HGEMM policy writes the input dtype")
-        return gemm_a16w16_skinny(
-            a,
-            b,
-            block_m=block_m,
-            block_n=block_n,
-            block_k=block_k,
-            stages=stages,
-            k_waves=k_waves,
-            out=out,
-            stream=launch_stream,
-            bpreshuffle=bpreshuffle,
-        )
+        with on_launch_stream:  # it copies strided operands
+            return gemm_a16w16_skinny(
+                a,
+                b,
+                block_m=block_m,
+                block_n=block_n,
+                block_k=block_k,
+                stages=stages,
+                k_waves=k_waves,
+                out=out,
+                stream=launch_stream,
+                bpreshuffle=bpreshuffle,
+            )
     if gfx in ("gfx1250", "gfx1250-strict"):
         if k_waves != 1:
             raise ValueError("The gfx1250 FlyDSL A16W16 kernel supports k_waves=1 only")
@@ -702,13 +710,6 @@ def flydsl_hgemm(
                 main_loop_unroll=policy in ("ht", "hti"),
             )
 
-    if not a.is_contiguous():
-        a = a.contiguous()
-    if not b.is_contiguous():
-        b = b.contiguous()
-    if bias is not None and not bias.is_contiguous():
-        bias = bias.contiguous()
-
     user_kwargs = {
         "block_m": block_m,
         "block_n": block_n,
@@ -725,16 +726,21 @@ def flydsl_hgemm(
         "use_half_tile_interleaved": policy in ("ht", "hti"),
         "use_split_k_workspace": split_k_workspace,
     }
-    return gemm_a16w16(
-        a,
-        b.t(),
-        out=out,
-        bias=bias,
-        user_kwargs=user_kwargs,
-        stream=launch_stream,
-        layout="nt",
-        out_dtype=out_dtype,
-    )
+    with on_launch_stream:
+        a = _packed_aligned(a, row_stride=True)
+        b = _packed_aligned(b, row_stride=True)
+        if bias is not None:
+            bias = bias.contiguous()
+        return gemm_a16w16(
+            a,
+            b.t(),
+            out=out,
+            bias=bias,
+            user_kwargs=user_kwargs,
+            stream=launch_stream,
+            layout="nt",
+            out_dtype=out_dtype,
+        )
 
 
 # ---------------------------------------------------------------------------

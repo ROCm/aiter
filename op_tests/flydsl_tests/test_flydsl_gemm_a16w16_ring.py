@@ -33,7 +33,10 @@ _SHAPES = ((50016, 6144), (32000, 4096), (24576, 7168))
 _ROWS = (1, 7, 8, 16, 17, 32, 48, 64, 65, 96, 97, 128)
 
 _SKIP = pytest.mark.skipif(
-    get_gfx_runtime() != "gfx950", reason="gfx950 and FlyDSL are required"
+    get_gfx_runtime() != "gfx950"
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_properties(0).multi_processor_count != 256,
+    reason="gfx950 with 256 CUs and FlyDSL are required",
 )
 
 
@@ -172,6 +175,10 @@ def test_flydsl_hgemm_ring_policy_and_tuned_dispatch(
     wt = shuffle_weight(w, layout=(16, 16)) if preshuffle else w
     out = flydsl_hgemm(x, wt, bpreshuffle=preshuffle, **config)
     assert torch.equal(out, ref)
+    # Packed from an odd element: flydsl_hgemm copies what the launcher would reject.
+    odd = [torch.cat((t.new_zeros(1), t.flatten()))[1:].view(t.shape) for t in (x, wt)]
+    assert all(t.data_ptr() % 16 for t in odd)
+    assert torch.equal(flydsl_hgemm(*odd, bpreshuffle=preshuffle, **config), ref)
     with pytest.raises(ValueError):
         flydsl_hgemm(
             x, wt, bias=torch.zeros(n, dtype=dtypes.bf16, device="cuda"), **config
