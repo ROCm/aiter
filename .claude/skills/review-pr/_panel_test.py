@@ -2115,8 +2115,90 @@ def test_a_finding_no_majority_decides_stops_the_gate(work, rows, votes, split, 
     out = capsys.readouterr().out
     assert f"NO MAJORITY on {split} (2 seat(s), 2 needed)" in out
     assert (work / "panel_tally.json").exists()
-    seat(work, "v3", votes[0])
+    # The seat made after it votes on the split ones alone (vote_on.json).
+    seat(work, "v3", [v for v in votes[0] if v[0] == split])
     assert gate(work) == 0
+
+
+TWO_SPLIT_ONE = (
+    [finding("a.py", 1, "warn", "K3"), finding("b.py", 2, "warn", "K3")],
+    [("r1.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED")],
+    [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED")],
+)
+
+
+def split_run(work):
+    """Two seats that decide r1.1.1 and split on r1.1.2: the gate stops at NO MAJORITY."""
+    rows, v1, v2 = TWO_SPLIT_ONE
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", v1)
+    seat(work, "v2", v2)
+    assert gate(work) == 1
+
+
+def test_a_seat_after_no_majority_votes_on_the_split_findings_alone(work, capsys):
+    """A reader seated to settle a split reads the split findings alone: the earlier
+    seats decided the rest, and no third vote moves a two-seat majority. One asked to
+    vote on them all ran out of time on a large PR before writing any ballot."""
+    split_run(work)
+    d = seat(work, "v3", None)
+    assert json.loads((d / "vote_on.json").read_text()) == ["r1.1.2"]
+    # Its ballot votes on r1.1.2 alone: a vote on the decided one is refused.
+    write_rows(
+        d / "ballot.jsonl",
+        [
+            {"id": "r1.1.1", "vote": "KILLED", "why": "x"},
+            {"id": "r1.1.2", "vote": "KILLED", "why": "x"},
+        ],
+    )
+    assert panel_cli("check-ballot", work, "v3").returncode == 1
+    assert gate(work) == 1 and "was decided before this seat" in capsys.readouterr().out
+    write_rows(d / "ballot.jsonl", [{"id": "r1.1.2", "vote": "KILLED", "why": "x"}])
+    assert panel_cli("check-ballot", work, "v3").returncode == 0
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1"]
+    tally = json.loads((work / "panel_tally.json").read_text())
+    votes = {r["id"]: len(r["votes"]) for r in tally["decided"]}
+    assert votes == {"r1.1.1": 2, "r1.1.2": 3}
+
+
+def test_a_split_seat_that_does_not_vote_is_named_with_its_count(work, capsys):
+    split_run(work)
+    seat(work, "v3", None)
+    assert gate(work) == 1
+    assert "v3: no ballot.jsonl voting on 1 finding(s)" in capsys.readouterr().out
+
+
+def test_a_seat_made_beside_another_new_seat_votes_on_every_finding(work):
+    """Only the first seat after a NO MAJORITY gate is told what it left split: a seat
+    deletes that gate's tally, so the next one, made before any gate, votes on all; a
+    finding's majority is of the seats asked about it (v1, v2, v4 for r1.1.1)."""
+    split_run(work)
+    seat(work, "v3", [("r1.1.2", "SURVIVED")])
+    d = seat(work, "v4", [("r1.1.1", "KILLED"), ("r1.1.2", "KILLED")])
+    assert not (d / "vote_on.json").exists()
+    # r1.1.1: 2 of its 3 seats keep it, posted; r1.1.2: 2 of 4 each way, short of 3.
+    assert gate(work) == 1
+    tally = json.loads((work / "panel_tally.json").read_text())
+    out = {r["id"]: r["outcome"] for r in tally["decided"]}
+    assert out == {"r1.1.1": "posted", "r1.1.2": "undecided"}
+    write_rows(
+        d / "ballot.jsonl",
+        [
+            {"id": "r1.1.1", "vote": "KILLED", "why": "x"},
+            {"id": "r1.1.2", "vote": "SURVIVED", "why": "x"},
+        ],
+    )
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1", "r1.1.2"]
+
+
+def test_a_vote_on_list_naming_no_finding_of_the_union_is_refused(work, capsys):
+    split_run(work)
+    d = seat(work, "v3", [("r1.1.2", "SURVIVED")])
+    (d / "vote_on.json").write_text('["r9.9.9"]')
+    assert gate(work) == 1 and nothing_to_post(work)
+    assert "vote_on.json is not a list of findings" in capsys.readouterr().out
 
 
 def test_findings_and_no_seat_is_a_panel_not_voted(work, capsys):
@@ -3397,6 +3479,156 @@ def test_a_kept_finding_with_a_detail_wrong_is_posted_and_marked(work, marking):
     assert "wrong" not in carried and "wrong_counts" not in carried
 
 
+@pytest.mark.parametrize("marking, sev", [(2, "nit"), (1, "warn")])
+def test_a_finding_every_keeper_doubts_is_shown_as_a_nit(work, marking, sev):
+    """Where every reader keeping an Important finding (two at least) marks a detail of
+    its problem wrong, no keeper vouches for it as written: the card shows it as a Nit,
+    saying why. One reader's doubt only marks it."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
+    for n in range(2):
+        mark = {"wrong": ["problem"]} if n < marking else {}
+        seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED", mark)])
+    assert gate(work) == 0
+    assert verdict(work)["findings"][0]["sev"] == sev
+    assert ("shown as a Nit" in card(work)) is (sev == "nit")
+    assert verdict(work)["carry"]["open"][0]["sev"] == sev
+
+
+def test_a_doubted_red_finding_is_no_block(work):
+    """A 🔴 finding every keeper doubts is a Nit: it decides no BLOCK."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "red", "K3")])])
+    for n in range(2):
+        seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED", {"wrong": ["problem"]})])
+    assert gate(work) == 0
+    assert verdict(work)["verdict"] == "needs_work"
+
+
+@pytest.mark.parametrize("cls, shown", [("K3", 1), ("K8", 2)])
+def test_two_finders_filing_one_rule_at_one_line_are_one_finding(work, cls, shown):
+    """Two finders' findings of the same rule at the same line of the same file are one
+    defect, folded whether or not a reader marked it a duplicate; another rule at that
+    line is another finding."""
+    a = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])
+    b = finder(work, "finder-b", [finding("a.py", 1, "warn", cls)])
+    assert union(work, [a, b]) == 0
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.2.1", "SURVIVED")])
+    assert gate(work) == 0
+    assert len(verdict(work)["findings"]) == shown
+    assert ("1 folded into another" in panel_line(work)) is (shown == 1)
+
+
+@pytest.mark.parametrize("finders, shown", [(2, 1), (1, 2)])
+def test_two_finders_on_one_pr_text_field_under_one_rule_are_one_finding(
+    work, finders, shown
+):
+    """A PR text field's false claims under one rule are one finding (K1): two finders
+    filing it are folded without a mark; one finder's two findings on it stay apart."""
+    rows = [finding("PR body", None, "warn", "K1") for _ in range(2)]
+    if finders == 2:
+        dirs = [finder(work, "finder-a", rows[:1]), finder(work, "finder-b", rows[1:])]
+        ids = ["r1.1.1", "r1.2.1"]
+    else:
+        dirs = [finder(work, "finder-a", rows)]
+        ids = ["r1.1.1", "r1.1.2"]
+    assert union(work, dirs) == 0
+    seat(work, "v1", [(i, "SURVIVED") for i in ids])
+    assert gate(work) == 0
+    assert len(verdict(work)["findings"]) == shown
+
+
+@pytest.mark.parametrize("moving, posted_as", [(2, "K3"), (1, "K4")])
+def test_the_readers_keeping_a_finding_decide_its_rule(work, moving, posted_as):
+    """A finding is posted under the rule a majority of the readers keeping it give
+    (its ballot `class`), else its finder's: a code defect filed as a missing test is
+    moved back among the findings, off the before-merge list."""
+    process_rules(work, ["K4"])
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K4")])])
+    for n in range(2):
+        mark = {"class": "K3"} if n < moving else {}
+        seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED", mark)])
+    assert gate(work) == 0
+    v = verdict(work)
+    assert v["carry"]["open"][0]["class"] == posted_as
+    assert [f["id"] for f in v["findings"]] == (["r1.1.1"] if posted_as == "K3" else [])
+    assert ("Before merge" in card(work)) is (posted_as == "K4")
+
+
+@pytest.mark.parametrize(
+    "row, why",
+    [
+        (("r1.1.1", "SURVIVED", {"class": "Z9"}), "class 'Z9' is not a rule derived"),
+        (("r1.1.1", "SURVIVED", {"class": 3}), "class 3 is not a rule derived"),
+        (("r1.1.1", "KILLED", {"class": "K3"}), "class on a KILLED row"),
+    ],
+)
+def test_a_ballots_class_is_a_rule_of_this_pr_on_a_kept_finding(work, capsys, row, why):
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K4")])])
+    seat(work, "v1", [row])
+    assert why in ballot_not_taken(work, capsys)
+
+
+def process_rules(work, rules):
+    """rules.json naming `rules` the project's process rules, as triage writes it."""
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
+    facts["process"] = list(rules)
+    (work / "rules.json").write_text(json.dumps(facts), encoding="utf-8")
+
+
+@pytest.mark.parametrize("sev, verdict_", [("warn", "needs_work"), ("red", "block")])
+def test_a_process_finding_is_a_before_merge_item(work, sev, verdict_):
+    """A finding of a process rule (rules.json `process`) is listed under the findings
+    as a before-merge item, one line, and in full in a collapsed block; the Review line
+    counts it apart. It still decides the verdict as its severity does."""
+    process_rules(work, ["K4"])
+    rows = [finding("a.py", 1, "warn", "K3"), finding("b.py", 2, sev, "K4")]
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED")])
+    assert gate(work) == 0
+    v, text = verdict(work), card(work)
+    assert v["verdict"] == verdict_
+    assert [f["id"] for f in v["findings"]] == ["r1.1.1"]
+    assert v["review"].endswith("1 Important, 0 Nit, 1 before merge")
+    assert "**Before merge** (1:" in text
+    item = [line for line in text.splitlines() if line.startswith("- ")]
+    assert len(item) == 1 and "`b.py:2`" in item[0] and "r1.1.2" in item[0]
+    assert ("🔴" in item[0]) is (sev == "red")
+    details = text.split("<details>", 1)[1].split("</details>")[0]
+    assert "b.py is wrong." in details and "a.py is wrong." not in details
+    assert sorted(f["id"] for f in v["carry"]["open"]) == ["r1.1.1", "r1.1.2"]
+
+
+def test_the_before_merge_list_shows_five_and_counts_the_rest(work):
+    """Over MAX_BEFORE_MERGE items, the list shows that many and counts the rest; the
+    collapsed block holds every one."""
+    process_rules(work, ["K4"])
+    n = _panel.MAX_BEFORE_MERGE + 2
+    rows = [finding("a.py", i + 1, "warn", "K4") for i in range(n)]
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", [(f"r1.1.{i + 1}", "SURVIVED") for i in range(n)])
+    assert gate(work) == 0
+    text = card(work)
+    listed = [
+        line
+        for line in text.split("<details>")[0].splitlines()
+        if line.startswith("- ")
+    ]
+    assert len(listed) == _panel.MAX_BEFORE_MERGE + 1
+    assert listed[-1] == "- …and 2 more, below"
+    details = text.split("<details>", 1)[1].split("</details>")[0]
+    assert details.count("a.py is wrong.") == n
+    assert verdict(work)["review"].endswith(f"0 Important, 0 Nit, {n} before merge")
+
+
+def test_without_process_rules_every_finding_is_a_line_of_its_own(work):
+    """A project whose rules.json names no process rule has no before-merge list."""
+    rows = [finding("b.py", 2, "warn", "K4")]
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+    assert gate(work) == 0
+    assert "Before merge" not in card(work)
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1"]
+
+
 def test_a_still_open_finding_with_a_detail_wrong_is_marked(work):
     """An open finding the readers keep with a detail wrong stays open, marked."""
     scope(work, 2, prior=[PRIOR[0]])
@@ -4016,6 +4248,30 @@ def test_github_renders_every_field_as_plain_text():
     tags = {t for t, _ in Tags(github_html(card)).seen}
     # g-emoji: the severity mark each line starts with, the card's own.
     assert tags == {"p", "code", "g-emoji"}, tags
+
+
+@pytest.mark.skipif(
+    not os.environ.get("GH_TOKEN") and not os.environ.get("REVIEW_PR_RENDER_REQUIRED"),
+    reason="GitHub's renderer needs GH_TOKEN (the selftest workflow's render step)",
+)
+def test_github_renders_the_before_merge_list_as_a_list_and_a_collapsed_block():
+    """The before-merge list as render_card writes it, every corpus value as an item's
+    Action and its full line: a list, a collapsed block, code and the severity's emoji
+    -- no link, mention, reference, image or HTML of its own."""
+    items = [
+        {
+            "line": _panel.before_merge_line(
+                {"file": "a.py", "line": 3, "sev": "red", "action": v, "id": "r1.1.1"}
+            ),
+            "text": corpus_line(v),
+        }
+        for v in ACTIVE.values()
+    ]
+    v = {"review": "Review: x", "what": "x", "coverage": None, "scope": None}
+    v |= {"validation": None, "notes": [], "findings": [], "before_merge": items}
+    tags = {t for t, _ in Tags(github_html(_panel.render_card(v))).seen}
+    want = {"p", "br", "code", "g-emoji", "strong", "ul", "li", "details", "summary"}
+    assert tags == want, tags
 
 
 def test_a_place_is_a_code_span_its_backticks_cannot_close():

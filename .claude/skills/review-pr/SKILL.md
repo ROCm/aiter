@@ -88,6 +88,9 @@ file is a fact. This list is the one description of what each holds:
   across the pages; a Validation line names the jobs it read by their `id`. Both are in
   every run: a fetch GitHub refuses either list fails, never a run with no CI to cite.
   `ci/failed-<id>.log`: the failed-step log of each failed or timed-out run.
+  `ci/annotations-<job id>.json`: the annotations of each job at the head that failed,
+  timed out or was cancelled and has any, as GitHub lists them: where a runner that lost
+  communication with the server, a shutdown signal or a cancellation is said.
 - `head/`: the PR's changed files at its head; `merge-target/`: a worktree of the merge
   target, the base branch's tip. This is what "the base tip" names throughout.
 
@@ -722,11 +725,18 @@ kills, stops the gate (BALLOT NOT TAKEN, naming each): run that
 reader again, never a card from the seats that remain. A majority of the seats decides
 each finding: posted, or killed. Its severity is the median of those the seats keeping
 it give (`_panel.severity_of`; an even split goes the finder's own way, so a severity
-moves only where more than half of them move it), always decided.
+moves only where more than half of them move it), always decided. Where every seat
+keeping a new Important finding -- two at least -- marks a detail of its problem wrong,
+no keeper vouches for it as written: it is posted as a Nit, saying so (`_panel.doubted`).
+Its rule (`class`) is the one a majority of the seats keeping it give, a seat's ballot
+`class` (one of rules.json's `rules`) or else the finder's own (`_panel.class_of`): a
+defect in the code filed under a process rule is moved back among the findings.
 The finding it folds into a majority of the seats that kept it decides (a seat that
 killed it says nothing of it): a fold is a decision too, so short of such a majority
 marking it a duplicate, a finding is posted as its own, never folded on one reader's
-word. Marks either way round between the same two findings are one vote that they
+word. Two new findings of the same rule at the same line of the same file and side are
+one defect without a mark (`_panel.same_site`): two finders filing one rule at one line
+file one defect. Marks either way round between the same two findings are one vote that they
 are one defect (which of two alike findings is the duplicate is arbitrary), and the
 findings so joined, however the marks chain, are one group posted once: hosted by
 a verified one (never folded into an inferred one), else an open finding of the last
@@ -735,7 +745,9 @@ open finding of the last round under a host of this round is superseded, folded 
 it and carried on by it. A finding whose vote is short of a majority (one seat each
 way, say) stops the gate (NO MAJORITY, naming each; each seat's `ballot.jsonl` holds
 its votes): no tie-break decides a vote; seat another reader and run the gate
-again. A seat
+again. That reader's seat holds `vote_on.json`, the findings the gate left undecided,
+and its ballot votes on those alone: the earlier seats decided the rest, and a
+finding's majority is of the seats asked about it. A seat
 made, or a ballot checked, after a gate deletes that gate's card, so no card decided
 without it is left to post. When the union holds no finding and the last round left
 none open, there is nothing to vote on: `seat` refuses, and the gate runs with no seat.
@@ -804,7 +816,7 @@ vote, not intent.
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data); every
 text a model or the PR wrote is one code span, and each list is most severe first:
 ```
-Review: [✅ LGTM — 0 Important, 0 Nit[, nothing to fix | <pre>] | ⚠️ NEEDS WORK — <n> Important, <m> Nit[<pre>] | 🔴 BLOCK — <n> Important, <m> Nit[<pre>] | ✂️ SPLIT — 0 Important, 0 Nit in the part read[<pre>]; the diff is beyond one review pass, so split it for a whole review (round 1 only)]
+Review: [✅ LGTM — 0 Important, 0 Nit[, nothing to fix | <pre>] | ⚠️ NEEDS WORK — <n> Important, <m> Nit[, <b> before merge][<pre>] | 🔴 BLOCK — <n> Important, <m> Nit[, <b> before merge][<pre>] | ✂️ SPLIT — 0 Important, 0 Nit in the part read[<pre>]; the diff is beyond one review pass, so split it for a whole review (round 1 only)]
 
 **`[what]`**
 
@@ -816,7 +828,7 @@ Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry chec
 [Filed under `<id>`, which is not on this card (killed | over the cap of <_panel.MAX_NITS> Nits): <rules> -- re-check that rule's concern on its own.]
 
 <sev icon> `file:line`[ (base tip)][ (inferred: to check)] `[problem]` `[action]`[ (also raised by [`<login>`](<comment link>), ... -- every comment it and its folds restate)] [`r<round>.<k>.<n>`]
-  [↳ the readers: <each part any of them marks wrong, in `_panel.WRONG`'s words> (<k> of <n>)[; ...] -- check it at the code first]
+  [↳ the readers: <each part any of them marks wrong, in `_panel.WRONG`'s words> (<k> of <n>)[; ...] --[ shown as a Nit (every reader keeping it doubts its account);] check it at the code first]
   [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's[ (the readers: <`_panel.WRONG`'s words for its place> (<k> of <n>))]]]
 
 **Still open from an earlier round:**
@@ -824,11 +836,26 @@ Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry chec
   [↳ the readers: <each part any of this round's readers marks wrong> (<k> of <n>)[; ...] -- check it at the code first]
   [↳ also `<id of a new finding restating it>`[ at `<its file:line>`, as above[ (the readers: ... (<k> of <n>))]]]
 
+**Before merge** (<b>: evidence, tests and PR text the process asks for; each in full below):
+- [🔴 ]`file:line` `[action, cut to _panel.BEFORE_MERGE_ACTION characters]` [`<its id>`]
+[- …and <k> more, below   (over _panel.MAX_BEFORE_MERGE)]
+
+<details><summary>The before-merge items in full</summary>
+<each as its line above: a new one's, or one still open's>
+</details>
+
 **Closed this round:**
 <sev icon, as carried> `file:line`[ (base tip)][ (inferred: to check)][ (not shown last round: over the cap of Nits)] `[problem, as that round carried it]` `[action, as that round carried it]`[ (also raised by ..., as carried)] [`<its id>`]
 
 <!-- review-pr:{the hidden block: the PR, the head, the base tip, the round, the findings still open -- the Nits over the cap among them, marked not shown} -->
 ```
+A finding of a process rule (rules.json `process`, triage's: for aiter K1, K4, K5,
+E4, P* and HK*; a test CI never runs, K13, HK12 or HK12b, is a finding of its own) asks for evidence, a test, a label or PR text, not a fix of the code: it
+is a before-merge item, listed one line each under the findings and in full in the
+collapsed block, new and still open alike, and the Review line counts the items apart
+from the Important findings. It decides the verdict as its severity does (a 🔴 one
+blocks), and the hidden block carries it as any finding. A project whose rules.json
+names no process rule has no such list.
 The Validation line states each fact once: the jobs read that did not pass, then
 those that passed, then the author's reports, each kind in the order the finders cite
 them (a fact where any finder cites it soonest among its kind, the first finder's

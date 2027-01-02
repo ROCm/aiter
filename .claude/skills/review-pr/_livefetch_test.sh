@@ -82,7 +82,7 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
       "--slurp repos/x/y/commits/$HEAD/check-runs?per_page=100")
         # NOJOBS: GitHub refuses the head's jobs.
         [ -z "\${NOJOBS:-}" ] || exit 1
-        echo '[{"total_count":2,"check_runs":[{"name":"gpu tests","head_sha":"$HEAD","status":"completed","conclusion":"skipped"},{"name":"unit tests","head_sha":"$HEAD","status":"completed","conclusion":"failure"}]}]' ;;
+        echo '[{"total_count":4,"check_runs":[{"id":21,"name":"gpu tests","head_sha":"$HEAD","status":"completed","conclusion":"skipped"},{"id":22,"name":"unit tests","head_sha":"$HEAD","status":"completed","conclusion":"failure","output":{"annotations_count":1}},{"id":23,"name":"shard 3","head_sha":"$HEAD","status":"completed","conclusion":"cancelled","output":{"annotations_count":1}},{"id":24,"name":"lint","head_sha":"$HEAD","status":"completed","conclusion":"success","output":{"annotations_count":2}}]}]' ;;
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
   "run list")
@@ -100,6 +100,11 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
       15) echo "failed to get run log: HTTP 410: Server Error (https://api.github.com/repos/x/y/actions/runs/15/logs)" >&2; exit 1 ;;
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
+  # A failed or cancelled job's annotations: 22's are served, 23's refused; a green
+  # job's (24) are never asked for.
+  "api repos/x/y/check-runs/22/annotations?per_page=100")
+    echo '[{"annotation_level":"failure","message":"The self-hosted runner lost communication with the server."}]' ;;
+  "api repos/x/y/check-runs/23/annotations?per_page=100") echo "HTTP 502" >&2; exit 1 ;;
   # The reviewer's login, asked only when the PR has reviews (ODDREVIEW).
   "api user") echo me ;;
   # The base branch's tip; NOBRANCH: GitHub cannot be asked.
@@ -146,6 +151,12 @@ check "the jobs are facts a seat copies" "$(grep -c ' ci/check_runs.json' "$W/ar
 check "a timed-out run's failed-step log is fetched" "$(cat "$W/ci/failed-14.log" 2>/dev/null)" "test  step  timed out"
 check "an expired log holds gh's 410 error" "$(cat "$W/ci/failed-15.log" 2>/dev/null)" \
   "failed to get run log: HTTP 410: Server Error (https://api.github.com/repos/x/y/actions/runs/15/logs)"
+check "a failed job's annotations are fetched" \
+  "$(grep -c 'lost communication' "$W/ci/annotations-22.json" 2>/dev/null)" "1"
+check "a job whose annotations GitHub refuses leaves no file" \
+  "$(ls "$W/ci/" | grep -c '^annotations-23')" "0"
+check "a green job's annotations are not asked for" \
+  "$([ -e "$W/ci/annotations-24.json" ] && echo yes || echo no)" "no"
 check "a cancelled run has no log" "$([ -e "$W/ci/failed-16.log" ] && echo yes || echo no)" "no"
 check "a run awaiting approval has no log" "$([ -e "$W/ci/failed-17.log" ] && echo yes || echo no)" "no"
 check "a run that failed to start has no log" "$([ -e "$W/ci/failed-18.log" ] && echo yes || echo no)" "no"

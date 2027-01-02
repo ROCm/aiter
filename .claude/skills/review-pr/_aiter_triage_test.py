@@ -396,6 +396,7 @@ def test_rules_json_carries_the_facts(tmp_path):
         "depth": "Quick",
         "depth_why": "x",
         "rules": ["K1", "K2"],
+        "process": ["K1"],
         "families": ["review-md", "generic-code"],
         "tiers": {"a.py": "TIER1", "b.py": "TIER3"},
     }
@@ -514,3 +515,27 @@ def test_skill_md_tier_table_has_a_row_for_each_tier_path_and_no_other(tier, pat
     for path in paths:
         assert f"| **{tier}** | `{path.removesuffix('*')}` |" in text
     assert text.count(f"\n| **{tier}** | `") == len(paths)
+
+
+@pytest.mark.parametrize(
+    "rule, process",
+    [
+        ("K1", True),
+        ("K4", True),
+        ("K5", True),
+        ("K13", False),
+        ("E4", True),
+        ("P3", True),
+        ("HK11", True),
+        ("HK12", False),
+        ("HK12b", False),
+        ("K2", False),
+        ("K11", False),
+        ("E5", False),
+        ("D14", False),
+        ("PX", False),
+        ("HK", False),
+    ],
+)
+def test_the_process_rules_ask_for_evidence_tests_or_text(rule, process):
+    assert _aiter_triage.is_process_rule(rule) is process

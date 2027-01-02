@@ -194,6 +194,11 @@ LEDGER = ("FIRE", "FILED", "CLEAR", "N/A", "UNCHECKED")
 STEP_SECTIONS = ("priors", "answers", "diagnostic", "core_files", "ledger")
 DISPOSITIONS = ("fixed", "still_open", "withdrawn")
 MAX_NITS = 3
+# The before-merge list (rules.json `process`, the project's process rules): how many of
+# its items the card lists one line each, the rest counted; every item is in full in the
+# collapsed block under it.
+MAX_BEFORE_MERGE = 5
+BEFORE_MERGE_ACTION = 200
 # From this round an Important finding still open asks for another approach.
 ROUND_CAP = 4
 FINDINGS = "findings.jsonl"
@@ -278,6 +283,11 @@ CARRY_END = " -->"
 # fetch.sh writes ARTIFACTS last, whole: a run holding it is a fetch that finished
 # (is_fetched).
 ARTIFACTS = "artifacts.txt"
+# A seat made after a gate stopped at NO MAJORITY: the ids of the findings that gate left
+# undecided, the only ones this seat votes on. The others the earlier seats decided, and
+# no later vote can move them; a reader asked to read them all ran out of time on a large
+# PR before writing a ballot (BALLOT NOT TAKEN).
+VOTE_ON = "vote_on.json"
 # A run's mark: fetch.sh writes it into the directory it takes, before anything else and
 # never on ARTIFACTS, so no seat holds one (is_work).
 RUN_MARK = "review-pr.run"
@@ -783,6 +793,12 @@ class Round:
                 f"{RULES}: tiers is not a tier for each of {SCOPE}'s files"
             )
         self.files = None if files is None else list(files)
+        # The project's process rules (rules.json `process`, triage's): a finding of one
+        # is a before-merge item of the card, not a line of its own. Absent, none is.
+        process = self.facts.get("process") or []
+        if not (isinstance(process, list) and all(map(text, process))):
+            raise PanelError(f"{RULES}: process is not a list of rule ids")
+        self.process = frozenset(process)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
         # What a finding or a Validation line references by id, as the run holds it.
         reviews = [r for _, r in jsonl(work / REVIEWS)]
@@ -1416,6 +1432,11 @@ def wrong_line(finding):
     parts = marked_parts(finding.get("wrong_counts"))
     if not parts:
         return ""
+    if finding.get("doubted"):
+        return (
+            f"\n  ↳ the readers: {parts} -- shown as a Nit (every reader keeping it "
+            "doubts its account); check it at the code first"
+        )
     return f"\n  ↳ the readers: {parts} -- check it at the code first"
 
 
@@ -1510,7 +1531,7 @@ def annotate(finding, folds, comments):
     return out
 
 
-def review_line(posted, still, asks_split):
+def review_line(posted, still, asks_split, process=frozenset()):
     """(verdict code, the card's Review line) from what is posted and still open from
     an earlier round, the count of both by severity (the Panel line says how many are
     still open), a pre-existing one counted apart -- the card shows it, and it is not
@@ -1519,15 +1540,20 @@ def review_line(posted, still, asks_split):
     finished, a finding no majority decided -- stops union or the gate before any card.
     Nothing found where the review asks for a split (`asks_split`: Round.asks_split)
     is no LGTM but a word to split, the one thing the author can do."""
-    rows = posted + still
+    every = posted + still
+    # A before-merge item (`process`: the project's process rules) is counted apart: it
+    # is no defect of the code; the card lists it under the findings, not among them.
+    items = [f for f in every if is_process(f, process)]
+    rows = [f for f in every if not is_process(f, process)]
     imp = sum(1 for f in rows if f.get("sev") in IMPORTANT)
     nit = sum(1 for f in rows if f.get("sev") == "nit")
     pre = sum(1 for f in rows if f.get("sev") == "pre-existing")
     count = f"{imp} Important, {nit} Nit"
+    count += f", {len(items)} before merge" if items else ""
     apart = f"; {pre} pre-existing, not this PR's" if pre else ""
-    if any(f.get("sev") == "red" for f in rows):
+    if any(f.get("sev") == "red" for f in every):
         verdict, line = "block", f"🔴 BLOCK — {count}{apart}"
-    elif imp or nit:
+    elif imp or nit or any(f.get("sev") in IMPORTANT for f in items):
         verdict, line = "needs_work", f"⚠️ NEEDS WORK — {count}{apart}"
     elif asks_split:
         verdict = "split"
@@ -1539,6 +1565,21 @@ def review_line(posted, still, asks_split):
         verdict = "lgtm"
         line = f"✅ LGTM — {count}{apart or ', nothing to fix'}"
     return verdict, f"Review: {line}"
+
+
+def is_process(finding, process):
+    """Whether a finding is a before-merge item: of a process rule (rules.json
+    `process`), at an Important severity or a Nit -- a pre-existing one is never the
+    PR's to do."""
+    return finding.get("class") in process and finding.get("sev") != "pre-existing"
+
+
+def before_merge_line(item):
+    """One line of the before-merge list: its place and its Action, cut to
+    BEFORE_MERGE_ACTION characters, a 🔴 one marked so; its id last."""
+    mark = "🔴 " if item.get("sev") == "red" else ""
+    action = code(short(str(item.get("action")), BEFORE_MERGE_ACTION))
+    return f"- {mark}{shown_anchor(item)} {action} [{code(str(item.get('id')))}]"
 
 
 def coverage(rnd):
@@ -1572,7 +1613,11 @@ def verdict_of(rnd, finders, findings, priors, notes, carry):
     round's open findings."""
     cards, panel = finders
     still, closed = priors
-    verdict, review = review_line(findings, still, rnd.asks_split)
+    verdict, review = review_line(findings, still, rnd.asks_split, rnd.process)
+    items = [(f, finding_line(f)) for f in findings if is_process(f, rnd.process)]
+    items += [(f, still_line(f)) for f in still if is_process(f, rnd.process)]
+    findings = [f for f in findings if not is_process(f, rnd.process)]
+    still = [f for f in still if not is_process(f, rnd.process)]
     return {
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
@@ -1586,6 +1631,12 @@ def verdict_of(rnd, finders, findings, priors, notes, carry):
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
         "still_open": [still_line(f) for f in still],
+        # The before-merge items, this round's and those still open alike, each one line
+        # (before_merge_line) and in full (finding_line or still_line).
+        "before_merge": [
+            {"id": f.get("id"), "line": before_merge_line(f), "text": full}
+            for f, full in items
+        ],
         "closed": [still_line(f) for f in closed],
         "carry": carry,
     }
@@ -1627,6 +1678,10 @@ def still_line(prior):
 
 
 STILL_OPEN = "**Still open from an earlier round:**"
+BEFORE_MERGE = (
+    "**Before merge** ({n}: evidence, tests and PR text the process asks for; each in "
+    "full below):"
+)
 CLOSED = "**Closed this round:**"
 
 
@@ -1639,6 +1694,14 @@ def render_card(v):
         lines += [""] + [f["text"] for f in v["findings"]]
     if v.get("still_open"):
         lines += ["", STILL_OPEN] + v["still_open"]
+    items = v.get("before_merge") or []
+    if items:
+        lines += ["", BEFORE_MERGE.format(n=len(items))]
+        lines += [i["line"] for i in items[:MAX_BEFORE_MERGE]]
+        if len(items) > MAX_BEFORE_MERGE:
+            lines.append(f"- …and {len(items) - MAX_BEFORE_MERGE} more, below")
+        lines += ["", "<details><summary>The before-merge items in full</summary>", ""]
+        lines += [i["text"] for i in items] + ["", "</details>"]
     if v.get("closed"):
         lines += ["", CLOSED] + v["closed"]
     if v.get("carry"):
@@ -1830,9 +1893,13 @@ def check_ballot(work, name):
     d = seat_dir(work, name)
     clear(pathlib.Path(work), GATE_OUT)
     ids = {r["id"]: r for _, r in jsonl(d / UNION) if isinstance(r, dict) and "id" in r}
-    votes, void = ballot(d / BALLOT, ids)
+    # The rules a ballot's `class` may name: rules.json's, as the gate reads them.
+    rules = read_json(pathlib.Path(work) / RULES).get("rules")
+    only = vote_on(work, name, ids)
+    votes, void = ballot(d / BALLOT, ids, rules if isinstance(rules, list) else None, only)
     if ids and not votes and not void:
-        void = [f"{name}: no {BALLOT} voting on {len(ids)} finding(s)"]
+        n = len(ids if only is None else only)
+        void = [f"{name}: no {BALLOT} voting on {n} finding(s)"]
     for line in void:
         print(f"ballot {line}")
     print(f"check-ballot: seat {name}: {len(void)} problem(s)")
@@ -1854,6 +1921,42 @@ def seat_facts(work):
     return facts
 
 
+def left_undecided(work):
+    """The ids the last gate left undecided (NO MAJORITY), as its panel_tally.json says,
+    or None: no tally, none undecided, or a tally of other seats than the run holds now
+    (a seat made or a ballot checked since deletes it, so one left is that gate's)."""
+    if not (work / TALLY).is_file():
+        return None
+    tally = read_json(work / TALLY)
+    try:
+        if tally["seats"] != seats(work):
+            return None
+        split = [r["id"] for r in tally["decided"] if r["outcome"] == "undecided"]
+    except (KeyError, TypeError) as exc:
+        raise PanelError(f"{TALLY} is not what the gate writes: {exc}") from exc
+    return split or None
+
+
+def vote_on(work, name, ids):
+    """The ids the seat `name` votes on: those its VOTE_ON lists, or None for a seat
+    without one, which votes on every finding. PanelError where it is not a non-empty
+    list of distinct ids of the union."""
+    f = pathlib.Path(work) / SEATS / name / VOTE_ON
+    if not os.path.lexists(f):
+        return None
+    listed = read_json(f)
+    if (
+        not isinstance(listed, list)
+        or not listed
+        or not all(isinstance(i, str) and i in ids for i in listed)
+        or len(set(listed)) != len(listed)
+    ):
+        raise PanelError(
+            f"{SEATS}/{name}/{VOTE_ON} is not a list of findings of {UNION}"
+        )
+    return set(listed)
+
+
 def seat(work, name):
     """A verifier's own directory under WORK/seats, with only what it reads, and its own
     ARTIFACTS naming exactly the facts copied into it. It is made whole beside the
@@ -1862,6 +1965,7 @@ def seat(work, name):
     every later stage's, so no card decided without this seat is left to post. A
     union with no finding and none open has nothing to vote on, and takes no seat."""
     work = pathlib.Path(work)
+    split = left_undecided(work)
     clear(work, GATE_OUT)
     if not plain_name(name):
         raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
@@ -1881,6 +1985,8 @@ def seat(work, name):
                 copied.append(str(f))
         listed = f"artifacts: {' '.join(copied[1:])}\n"
         (part / ARTIFACTS).write_text(listed, encoding="utf-8")
+        if split is not None:
+            write_json(part / VOTE_ON, split)
         for t in SEAT_TREES:
             if (work / t).is_dir():
                 (part / t).symlink_to((work / t).resolve(), target_is_directory=True)
@@ -1892,11 +1998,12 @@ def seat(work, name):
     return d
 
 
-def ballot(path, ids):
+def ballot(path, ids, rules=None, only=None):
     """({finding id: row}, [void lines]) of one seat; `ids` maps each finding of the
     union to its row. A ballot with any void line (a malformed row, a finding voted on
     twice, a finding not voted on, one kept as a duplicate of one it kills) or that
-    cannot be read is no ballot at all: the seat did not vote (prompts/refuter.md)."""
+    cannot be read is no ballot at all: the seat did not vote (prompts/refuter.md).
+    A seat with VOTE_ON (`only`) votes on those findings alone, and on no other."""
     seat_name = path.parent.name
     if not os.path.lexists(path):
         return {}, []
@@ -1906,14 +2013,19 @@ def ballot(path, ids):
         return {}, [f"{seat_name}: {exc}"]
     rows, void, count = {}, [], collections.Counter()
     for n, row in lines:
-        why = ballot_problem(row, ids)
+        why = ballot_problem(row, ids, rules)
+        if not why and only is not None and row["id"] not in only:
+            why = (
+                f"id {row['id']!r} was decided before this seat: "
+                f"it votes on the findings {VOTE_ON} lists alone"
+            )
         if why:
             void.append(f"{seat_name}:{n}: {why}")
             continue
         count[row["id"]] += 1
         rows[row["id"]] = row
     void += [f"{seat_name}: {f} voted {n} times" for f, n in count.items() if n > 1]
-    missing = sorted(set(ids) - set(count))
+    missing = sorted(set(ids if only is None else only) - set(count))
     if lines and missing and not void:
         # A ballot votes on every finding (prompts/refuter.md): one that stops short was
         # cut off, and its votes are not the reader's whole verdict.
@@ -1930,11 +2042,11 @@ def ballot(path, ids):
 
 BALLOT_KEYS = (
     ("id", "vote", "why"),
-    ("sev", "sev_why", "duplicate_of", "wrong"),
+    ("sev", "sev_why", "duplicate_of", "wrong", "class"),
 )
 
 
-def ballot_problem(row, ids):
+def ballot_problem(row, ids, rules=None):
     """Why one ballot row is no vote, or ''; every value's type is checked first.
     `ids` maps each finding of the union to its row. A reference is to another finding
     of the union (`duplicate_of`). No word of a reader's is on the card: one seat's
@@ -1966,6 +2078,9 @@ def ballot_problem(row, ids):
         why = wrong_problem(row["wrong"])
         if why:
             return why
+    cls = row.get("class")
+    if cls is not None and (not text(cls) or (rules is not None and cls not in rules)):
+        return f"class {cls!r} is not a rule derived for this PR ({RULES})"
     return row_keys_unread(row, ids[fid])
 
 
@@ -2000,6 +2115,7 @@ def row_keys_unread(row, finding):
             "sev",
             "sev_why",
             "duplicate_of",
+            "class",
         ), "an open finding of the last round"
     else:
         sev = row.get("sev")
@@ -2035,6 +2151,15 @@ def wrong_counts(cast):
     return {p: [k, len(alive)] for p, k in counts.items() if k}
 
 
+def class_of(finding, alive):
+    """The rule a finding is posted under: the one a majority of the readers keeping it
+    give (a vote without `class` keeps the finder's), else the finder's own -- a class
+    moves only where more than half of them move it."""
+    said = collections.Counter(b.get("class") or finding["class"] for b in alive)
+    top, n = said.most_common(1)[0] if said else (finding["class"], 0)
+    return top if alive and n >= kept_quorum(alive) else finding["class"]
+
+
 def kept_quorum(alive):
     """How many of the SURVIVED votes decide the finding one they keep duplicates: a
     majority of them."""
@@ -2055,8 +2180,11 @@ def fold_groups(up, votes):
     however the marks chain, are one group."""
     ids = [f["id"] for f in up]
     rows = list(votes.values())
+    found = {f["id"]: f for f in up}
 
     def joined(a, b):
+        if same_site(found[a], found[b]):
+            return True
         for one in (a, b):
             keeping = [s for s in rows if s.get(one, {}).get("vote") == "SURVIVED"]
             said = sum(marks(s, a, b) or marks(s, b, a) for s in keeping)
@@ -2076,6 +2204,39 @@ def fold_groups(up, votes):
             if joined(a, b):
                 group[root(b)] = root(a)
     return [[j for j in ids if root(j) == r] for r in dict.fromkeys(map(root, ids))]
+
+
+def same_site(a, b):
+    """Whether two new findings the panel posts are one defect by their place alone: the
+    same rule (`class`) at the same line of the same file on the same side, or two
+    finders' findings of the same rule on the same PR text field (PR_TEXT: a field is
+    one finding of each rule, K1). Two finders filing one rule at one place are filing
+    one defect, whether or not a reader marked it a duplicate; a finding open from the
+    last round is never joined so."""
+    if a.get("prior") or b.get("prior"):
+        return False
+    if a.get("class") != b.get("class") or a.get("file") != b.get("file"):
+        return False
+    if a.get("file") in PR_TEXT:
+        return finder_of(a) != finder_of(b)
+    line = a.get("line")
+    return type(line) is int and line > 0 and all(
+        a.get(k) == b.get(k) for k in ("side", "line")
+    )
+
+
+def finder_of(finding):
+    """The finder number a new finding's id names (`r<round>.<k>.<n>`), or its id."""
+    parts = str(finding.get("id")).split(".")
+    return parts[1] if len(parts) == 3 else finding.get("id")
+
+
+def doubted(cast):
+    """Whether every reader keeping a finding -- two at least -- marks a detail of its
+    problem wrong (WRONG): the panel keeps a defect none of its keepers vouches for as
+    written, so the card shows it as a Nit, never an Important one."""
+    alive = [b for b in cast if b["vote"] == "SURVIVED"]
+    return len(alive) >= 2 and all("problem" in (b.get("wrong") or ()) for b in alive)
 
 
 def fold_hosts(up, votes, groups):
@@ -2116,7 +2277,10 @@ def own_outcome(f, cast, quorum):
     open one of the last round keeps the severity it was carried with (decide)."""
     alive = [b for b in cast if b["vote"] == "SURVIVED"]
     if len(alive) >= quorum:
-        return "posted", f["sev"] if f.get("prior") else severity_of(f, alive)
+        if f.get("prior"):
+            return "posted", f["sev"]
+        sev = severity_of(f, alive)
+        return "posted", "nit" if sev in IMPORTANT and doubted(cast) else sev
     if len(cast) - len(alive) >= quorum:
         return "killed", f["sev"]
     return "undecided", f["sev"]
@@ -2132,11 +2296,14 @@ def decide(found, votes, quorum):
     own and the folded survivors'. An open one of the last round is open | closed |
     undecided (PRIOR_OUTCOME) | superseded (kept, but folded under a host of this
     round, which carries it on): one still open is carried at the severity prior.jsonl
-    carried it with, or a higher one folded into it."""
+    carried it with, or a higher one folded into it. `quorum` is the votes a majority
+    takes: one number, or {id: number} where seats were asked about some findings
+    alone (VOTE_ON)."""
     cast = {
         f["id"]: [v[f["id"]] for v in votes.values() if f["id"] in v] for f in found
     }
-    own = {f["id"]: own_outcome(f, cast[f["id"]], quorum) for f in found}
+    q = quorum if isinstance(quorum, dict) else collections.defaultdict(lambda: quorum)
+    own = {f["id"]: own_outcome(f, cast[f["id"]], q[f["id"]]) for f in found}
     # What folds: a finding its own votes post, or one of the last round still open
     # (PRIOR_OUTCOME: posted, open); a killed or undecided one stays so.
     up = [f for f in found if own[f["id"]][0] == "posted"]
@@ -2167,6 +2334,14 @@ def decide(found, votes, quorum):
         elif outcome == "posted" and into[f["id"]] != f["id"] and top == "posted":
             outcome = "duplicate"
         decided = dict(f, sev=sev)
+        if not f.get("prior") and outcome in ("posted", "duplicate", "repeat"):
+            # The rule the readers keeping it post it under (class_of).
+            alive = [b for b in cast[f["id"]] if b["vote"] == "SURVIVED"]
+            decided["class"] = class_of(f, alive)
+        if not f.get("prior") and sev == "nit" and doubted(cast[f["id"]]):
+            alive = [b for b in cast[f["id"]] if b["vote"] == "SURVIVED"]
+            # Shown as a Nit for the doubt alone: its readers' severity is Important.
+            decided["doubted"] = severity_of(f, alive) in IMPORTANT
         counts = wrong_counts(cast[f["id"]])
         if counts:
             decided["wrong_counts"] = counts
@@ -2360,12 +2535,16 @@ def vote(work):
         if read_bytes(work / where / UNION, where / UNION) != made:
             raise PanelError(f"{where / UNION} is not what union makes of the finders")
     ids = {f["id"]: f for f in found}
-    votes, void = {}, []
+    votes, void, asked = {}, [], {}
     for name in sat:
-        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids)
+        asked[name] = vote_on(work, name, ids)
+        votes[name], bad = ballot(
+            work / SEATS / name / BALLOT, ids, rnd.rules, asked[name]
+        )
         void += bad
         if ids and not votes[name] and not bad:
-            void.append(f"{name}: no {BALLOT} voting on {len(ids)} finding(s)")
+            n = len(ids if asked[name] is None else asked[name])
+            void.append(f"{name}: no {BALLOT} voting on {n} finding(s)")
     if void:
         # A seat the run launched whose ballot is missing or void is the operator's to
         # mend (that reader runs again, `check-ballot` first): no card is made from the
@@ -2378,7 +2557,12 @@ def vote(work):
             f"PANEL NOT VOTED: {len(found)} finding(s) and no verifier ballot"
         )
     quorum = len(sat) // 2 + 1
-    rows, shown_as = decide(found, votes, quorum)
+    # A finding's majority is of the seats asked to vote on it: a seat with VOTE_ON was
+    # seated for the findings left undecided alone.
+    quorums = {
+        fid: sum(a is None or fid in a for a in asked.values()) // 2 + 1 for fid in ids
+    }
+    rows, shown_as = decide(found, votes, quorums)
     # Every fold -- a duplicate into a posted finding, a repeat into one still open --
     # names the folded one and its place under the finding it folds into (folded_lines).
     folded = collections.defaultdict(list)

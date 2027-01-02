@@ -167,6 +167,23 @@ gh api --paginate --slurp "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100
   echo "the head's jobs could not be listed (gh above says why): fetch again" >&2
   exit 1
 }
+# Each job at the head that failed, timed out or was cancelled and carries annotations
+# gets them (ci/annotations-<job id>.json, GitHub's list as returned): a runner that lost
+# communication with the server, a job cancelled by a newer push or a shutdown signal is
+# said there and nowhere in a log, and K5 tells such an infrastructure failure from the
+# PR's own. One GitHub refuses leaves no file: the job reads as its conclusion alone.
+python3 -c '
+import json, sys
+for page in json.load(open(sys.argv[1])):
+    for job in page.get("check_runs") or ():
+        count = (job.get("output") or {}).get("annotations_count") or 0
+        if job.get("conclusion") in ("failure", "timed_out", "cancelled") and count:
+            print(job["id"])' "$WORK/ci/check_runs.json" | while IFS= read -r id; do
+    gh api "repos/$REPO/check-runs/$id/annotations?per_page=100" \
+      > "$WORK/ci/annotations-$id.json.part" 2>/dev/null \
+      && mv "$WORK/ci/annotations-$id.json.part" "$WORK/ci/annotations-$id.json" \
+      || rm -f "$WORK/ci/annotations-$id.json.part"
+  done
 
 # Whether this PR needs runtime evidence at all, and what could carry it: validation.txt and
 # validation_requirement.json, from scope.json's files by _aiter_triage.kind, the one classifier.
