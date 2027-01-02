@@ -1,0 +1,368 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Tests of dsa_indexer_prepare against an fp64 torch reference.
+The fp8 values are compared relative to the row amax, one e4m3 code at the top binade.
+"""
+
+import pytest
+import torch
+
+from aiter.ops.shuffle import shuffle_weight
+from aiter.ops.triton.quant.sage_attention_quant_wrappers import create_hadamard_matrix
+
+device = "cuda"
+
+H, D, HID, QK, PAGE, STRIDE = 32, 128, 6144, 2048, 64, 132
+EPS = 1e-6
+FP8 = torch.float8_e4m3fn
+WEIGHTS_SCALE = D**-0.5 * H**-0.5
+# One e4m3 code at the top binade, relative to the row amax.
+VAL_TOL = 32 / 448
+# Served decode rows (GLM-5.2 FP8 TP4/TP8/EP8) plus the non-power-of-two sizes
+# a CUDA-graph capture can ask for, which run the masked 16-row tiles.
+_TOKENS = [1, 2, 3, 4, 8, 12, 16, 32]
+_SEEDS = [0, 100]  # benign / cancellation draw with padded (-1) slots
+
+
+def _import_op():
+    try:
+        import triton.experimental.gluon  # noqa: F401
+    except ImportError:
+        pytest.skip("Triton Gluon not available")
+    from aiter.ops.triton.attention.dsa_indexer_prepare import dsa_indexer_prepare
+
+    return dsa_indexer_prepare
+
+
+def _requires_gfx950():
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    if get_arch() != "gfx950":
+        pytest.skip(f"Gluon DSA indexer prepare is gfx950-only, got {get_arch()}")
+
+
+def make_inputs(tokens, seed, hidden=HID, q_rank=QK, heads=H, pages=4096, pad=0):
+    """seed < 100: benign draws. seed >= 100: cancellation draws -- x = [a, -a]
+    over the two K halves with the second weight half equal to the first except
+    ~1/128 of the bytes nudged by one code, so every projection is a sum of
+    large partials that cancel to a small residual. ``pad`` trailing slots are -1."""
+    g = torch.Generator(device=device).manual_seed(seed)
+    cancel = seed >= 100
+
+    def randn(*shape, scale=1.0):
+        return (
+            torch.randn(*shape, generator=g, device=device, dtype=torch.float32) * scale
+        )
+
+    def rand(*shape):
+        return torch.rand(*shape, generator=g, device=device, dtype=torch.float32)
+
+    def activation(rows, k):
+        if not cancel:
+            return randn(rows, k).to(torch.bfloat16)
+        a = randn(rows, k // 2).to(torch.bfloat16)
+        return torch.cat([a, -a], 1).contiguous()
+
+    def fp8_weight(n, k):
+        if not cancel:
+            return randn(n, k).clamp(-448, 448).to(FP8)
+        wa = randn(n, k // 2).clamp(-448, 448).to(FP8).view(torch.uint8)
+        mag, sign = wa & 0x7F, wa & 0x80
+        nudge = (rand(n, k // 2) < 1 / 128).to(torch.int16) * torch.where(
+            rand(n, k // 2) < 0.5, -1, 1
+        ).to(torch.int16)
+        wb = (mag.to(torch.int16) + nudge).clamp(0, 0x7E).to(torch.uint8) | sign
+        return torch.cat([wa, wb], 1).contiguous().view(FP8)
+
+    def block_scales(rows, groups):
+        if not cancel:
+            return (0.5 + rand(rows, groups)) * 2e-2
+        s = (0.5 + rand(rows, groups // 2)) * 2e-2
+        return torch.cat([s, s], 1).contiguous()
+
+    def bf16_weight(n, k):
+        if not cancel:
+            return randn(n, k, scale=k**-0.5).to(torch.bfloat16)
+        wa = randn(n, k // 2).to(torch.bfloat16)
+        nudge = (rand(n, k // 2) < 1 / 128).to(torch.int16)
+        wb = (wa.view(torch.int16) + nudge).view(torch.bfloat16)
+        return torch.cat([wa, wb], 1).contiguous()
+
+    max_pos = 8192
+    angles = randn(max_pos, 32, scale=3.0)
+    slots = torch.randperm(pages * PAGE, generator=g, device=device)[:tokens]
+    if pad:
+        slots[tokens - pad :] = -1
+    wq_b = fp8_weight(heads * D, q_rank)
+    wk = fp8_weight(D, hidden)
+    return {
+        "x": activation(tokens, hidden),
+        "q_lora": activation(tokens, q_rank),
+        "wq_b_plain": wq_b,
+        "wq_b": shuffle_weight(wq_b, layout=(16, 16)),
+        "wq_b_scale": block_scales(heads, q_rank // 128),
+        "wk_plain": wk,
+        "wk": shuffle_weight(wk, layout=(16, 16)),
+        "wk_scale": block_scales(1, hidden // 128),
+        "weights_proj": bf16_weight(heads, hidden),
+        "norm_weight": (1.0 + randn(D, scale=0.1)).to(torch.bfloat16),
+        "norm_bias": randn(D, scale=0.1).to(torch.bfloat16),
+        "positions": torch.randint(0, max_pos, (tokens,), generator=g, device=device),
+        "cos_cache": angles.cos().to(torch.bfloat16).contiguous(),
+        "sin_cache": angles.sin().to(torch.bfloat16).contiguous(),
+        "slot_mapping": slots.contiguous(),
+        "kv_cache": torch.randint(
+            0, 256, (pages, PAGE, STRIDE), generator=g, device=device, dtype=torch.uint8
+        ),
+    }
+
+
+def _bf16(t):
+    return t.to(torch.bfloat16).float()
+
+
+def _rope_interleaved(x, cos, sin):
+    x = x.clone()
+    even, odd = x[..., 0:64:2].clone(), x[..., 1:64:2].clone()
+    x[..., 0:64:2] = even * cos - odd * sin
+    x[..., 1:64:2] = odd * cos + even * sin
+    return x
+
+
+def _ue8m0_quant(v):
+    amax = v.abs().amax(-1, keepdim=True).clamp_min(1e-4)
+    scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+    return (v / scale).to(FP8), scale.squeeze(-1)
+
+
+def _fp8_projection(x, w_plain, w_scale):
+    """fp64 block-FP8 projection with the kernel's 1x128 activation quant."""
+    m, k = x.shape
+    n = w_plain.shape[0]
+    xg = x.float().view(m, k // 128, 128)
+    sx = xg.abs().amax(-1).clamp_min(1e-10) / 448.0
+    xq = (xg / sx[..., None]).to(FP8).double()
+    w = w_plain.double().view(n, k // 128, 128)
+    ws = w_scale.double()[torch.arange(n, device=device) // 128]
+    partial = torch.einsum("mgk,ngk->mng", xq, w)
+    return (partial * sx.double()[:, None, :] * ws[None]).sum(-1).float()
+
+
+def ref_prepare(inp):
+    pos = inp["positions"]
+    cos, sin = inp["cos_cache"].float()[pos], inp["sin_cache"].float()[pos]
+    hm = create_hadamard_matrix(D, device=device, dtype=torch.float32) * D**-0.5
+    k = _bf16(_fp8_projection(inp["x"], inp["wk_plain"], inp["wk_scale"]))
+    mu = k.mean(-1, keepdim=True)
+    var = ((k - mu) ** 2).mean(-1, keepdim=True)
+    k = _bf16(
+        (k - mu) * torch.rsqrt(var + EPS) * inp["norm_weight"].float()
+        + inp["norm_bias"].float()
+    )
+    k = _bf16(_rope_interleaved(k, cos, sin))
+    k = _bf16(k @ hm.t())
+    heads = inp["weights_proj"].shape[0]
+    q = _bf16(
+        _fp8_projection(inp["q_lora"], inp["wq_b_plain"], inp["wq_b_scale"])
+    ).view(-1, heads, D)
+    q = _bf16(_rope_interleaved(q, cos[:, None], sin[:, None]))
+    q = _bf16(q @ hm.t())
+    q_codes, q_scale = _ue8m0_quant(q)
+    gate = _bf16(inp["x"].double() @ inp["weights_proj"].double().t())
+    return {
+        "k": k,
+        "q": q,
+        "q_codes": q_codes,
+        "q_scale": q_scale,
+        "weights": gate * q_scale * WEIGHTS_SCALE,
+    }
+
+
+def decode_cache(cache, slots):
+    """Preshuffled index-K cache -> (codes [T, 128], scales [T], code byte index, scale byte index)."""
+    flat = cache.view(torch.uint8).reshape(-1)
+    s = slots.clamp_min(0)
+    page, off = s // PAGE, s % PAGE
+    d = torch.arange(D, device=device)
+    base = page * PAGE * STRIDE
+    idx = (
+        base[:, None]
+        + (off // 16 * 2048)[:, None]
+        + (d // 16 * 256)[None, :]
+        + (off % 16 * 16)[:, None]
+        + (d % 16)[None, :]
+    )
+    sidx = base + PAGE * D + off * 4
+    scales = (
+        torch.stack([flat[sidx + i] for i in range(4)], -1)
+        .contiguous()
+        .view(torch.float32)
+        .view(-1)
+    )
+    return flat[idx].view(FP8), scales, idx, sidx
+
+
+def _assert_values(codes, scale, ref_val, what):
+    deq = codes.float() * scale.float().unsqueeze(-1)
+    amax = ref_val.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+    err = ((deq - ref_val).abs() / amax).max().item()
+    assert err <= VAL_TOL, f"{what}: max |deq - ref| / amax = {err:.4f} > {VAL_TOL:.4f}"
+
+
+def _run(inp, key_only=False):
+    op = _import_op()
+    return op(
+        inp["x"],
+        None if key_only else inp["q_lora"],
+        None if key_only else inp["wq_b"],
+        None if key_only else inp["wq_b_scale"],
+        inp["wk"],
+        inp["wk_scale"],
+        None if key_only else inp["weights_proj"],
+        inp["norm_weight"],
+        inp["norm_bias"],
+        inp["positions"],
+        inp["cos_cache"],
+        inp["sin_cache"],
+        inp["slot_mapping"],
+        inp["kv_cache"],
+        epsilon=EPS,
+        weights_scale=WEIGHTS_SCALE,
+        key_only=key_only,
+    )
+
+
+def _check_outputs(inp, ref, q_fp8, weights, cancel):
+    """q_fp8 and the weights against the reference."""
+    assert q_fp8.shape == ref["q_codes"].shape and q_fp8.dtype is ref["q_codes"].dtype
+    assert weights.shape == ref["weights"].shape and weights.dtype is torch.float32
+    # The kernel's ue8m0 q scale is folded into the weights. Where a head's amax
+    # sits on a binade edge it may be one power of two off the reference; read
+    # that flip back from the weights ratio and dequantize q at the kernel's scale.
+    ratio = weights / ref["weights"].abs().clamp_min(1e-30) * ref["weights"].sign()
+    flip = torch.round(torch.log2(ratio.abs().clamp_min(1e-30))).clamp(-1, 1)
+    assert (
+        flip != 0
+    ).float().mean().item() <= 0.02, "too many ue8m0 scale flips vs reference"
+    kernel_scale = ref["q_scale"] * torch.exp2(flip)
+    _assert_values(q_fp8, kernel_scale, ref["q"], "q_fp8")
+    # weights = bf16(gate) * q_scale * weights_scale. The gate is a bf16-rounded
+    # fp32 accumulation: rtol 1e-2 covers one bf16 ulp and the accumulation order.
+    # On the cancellation draw the gate is a small residual of large partials, so
+    # the accumulation-order error is bounded against the magnitude budget instead.
+    expect = ref["weights"] * torch.exp2(flip)
+    budget = (
+        (inp["x"].float().abs() @ inp["weights_proj"].float().abs().t())
+        * kernel_scale
+        * WEIGHTS_SCALE
+    )
+    atol = budget * 2.0**-16 if cancel else torch.zeros_like(budget)
+    bad = (weights - expect).abs() > 1e-2 * expect.abs() + atol
+    assert (
+        not bad.any()
+    ), f"weights: {bad.float().mean().item():.4f} of entries beyond tolerance"
+
+
+def _check_cache(inp, before, ref):
+    slots = inp["slot_mapping"]
+    valid = slots >= 0
+    codes, scale, idx, sidx = decode_cache(inp["kv_cache"], slots)
+    if valid.any():  # with one row and one pad, no slot is written
+        _assert_values(codes[valid], scale[valid], ref["k"][valid], "index-K cache")
+    touched = torch.zeros(inp["kv_cache"].numel(), dtype=torch.bool, device=device)
+    touched[idx[valid].reshape(-1)] = True
+    for i in range(4):
+        touched[sidx[valid] + i] = True
+    after = inp["kv_cache"].reshape(-1)
+    before = before.reshape(-1)
+    # torch.where, not a boolean index: with torch 2.10 on ROCm, indexing with a
+    # mask of 2**31 or more elements fails (the int64 cache test).
+    assert torch.equal(
+        torch.where(touched, before, after), before
+    ), "bytes outside the written slots changed"
+
+
+@pytest.mark.parametrize("tokens", _TOKENS)
+@pytest.mark.parametrize("seed", _SEEDS)
+def test_dsa_indexer_prepare_full(tokens, seed):
+    _requires_gfx950()
+    inp = make_inputs(tokens, seed, pad=max(1, tokens // 8) if seed >= 100 else 0)
+    before = inp["kv_cache"].clone()
+    ref = ref_prepare(inp)
+    q_fp8, weights = _run(inp)
+    torch.cuda.synchronize()
+    _check_cache(inp, before, ref)
+    _check_outputs(inp, ref, q_fp8, weights, seed >= 100)
+
+
+@pytest.mark.parametrize("tokens", _TOKENS)
+@pytest.mark.parametrize("seed", _SEEDS)
+def test_dsa_indexer_prepare_key_only(tokens, seed):
+    _requires_gfx950()
+    inp = make_inputs(tokens, seed, pad=1 if seed >= 100 else 0)
+    before = inp["kv_cache"].clone()
+    ref = ref_prepare(inp)
+    _run(inp, key_only=True)
+    torch.cuda.synchronize()
+    _check_cache(inp, before, ref)
+
+
+def test_dsa_indexer_prepare_pad_rows_skip_cache_and_keep_q():
+    _requires_gfx950()
+    inp = make_inputs(8, 0, pad=3)
+    before = inp["kv_cache"].clone()
+    ref = ref_prepare(inp)
+    q_fp8, weights = _run(inp)
+    torch.cuda.synchronize()
+    # Only the 5 live slots are written (checked by _check_cache); q and the
+    # weights of the 3 pad rows are still produced, as the graph-padded decode needs.
+    _check_cache(inp, before, ref)
+    _check_outputs(inp, ref, q_fp8, weights, False)
+
+
+def test_dsa_indexer_prepare_pad_rows_clamp_positions():
+    """A padded row can hold any position. The op clamps it to the rotary tables."""
+    _requires_gfx950()
+    inp = make_inputs(8, 0, pad=3)
+    max_pos = inp["cos_cache"].shape[0]
+    inp["positions"][-3:] = torch.tensor([-7, max_pos, 1 << 40], device=device)
+    ref = ref_prepare(dict(inp, positions=inp["positions"].clamp(0, max_pos - 1)))
+    before = inp["kv_cache"].clone()
+    q_fp8, weights = _run(inp)
+    torch.cuda.synchronize()
+    _check_cache(inp, before, ref)
+    _check_outputs(inp, ref, q_fp8, weights, False)
+    inp["kv_cache"].copy_(before)
+    _run(inp, key_only=True)
+    torch.cuda.synchronize()
+    _check_cache(inp, before, ref)
+
+
+def test_dsa_indexer_prepare_int64_cache():
+    """A cache >= 2 GiB takes the int64 addressing arm; the live slots sit past 2 GiB."""
+    _requires_gfx950()
+    pages = (1 << 31) // (PAGE * STRIDE) + 1
+    # The cache, its copy and the byte masks of _check_cache.
+    if torch.cuda.mem_get_info()[0] < 8 * pages * PAGE * STRIDE:
+        pytest.skip("not enough free memory for a 2 GiB index-K cache and its checks")
+    inp = make_inputs(16, 0)
+    g = torch.Generator(device=device).manual_seed(1)
+    shift = (pages - inp["kv_cache"].shape[0]) * PAGE
+    inp = dict(
+        inp,
+        kv_cache=torch.randint(
+            0, 256, (pages, PAGE, STRIDE), generator=g, device=device, dtype=torch.uint8
+        ),
+        slot_mapping=(inp["slot_mapping"] + shift).contiguous(),
+    )
+    before = inp["kv_cache"].clone()
+    ref = ref_prepare(inp)
+    q_fp8, weights = _run(inp)
+    torch.cuda.synchronize()
+    _check_cache(inp, before, ref)
+    _check_outputs(inp, ref, q_fp8, weights, False)
+    inp["kv_cache"].copy_(before)
+    _run(inp, key_only=True)
+    torch.cuda.synchronize()
+    _check_cache(inp, before, ref)
