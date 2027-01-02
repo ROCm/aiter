@@ -12,7 +12,7 @@ from aiter.ops.triton.gemm.batched.batched_gemm_a16wfp4 import (
     batched_gemm_a16wfp4,
 )
 from aiter.ops.triton.utils._triton import arch_info
-from op_tests.test_rope import RotateStyle
+from op_tests.test_rope import RotateStyle, ref_rope_sbhd_fwd
 from op_tests.triton_tests.gemm.batched.test_batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant import (
     generate_batched_gemm_a16w8_inputs,
 )
@@ -430,3 +430,142 @@ def test_fused_fp4_bmm_rope_odd_k_tail_masks(D_q_nope: int, dtype: torch.dtype):
 
     ref = run_torch_batched_a16wfp4(q_nope, w_k, w_k_scale, dtype).transpose(0, 1)
     torch.testing.assert_close(ref, triton_q[..., :D_lora], atol=1e-1, rtol=1e-1)
+
+
+def _fp8_prefill_inputs(T, variant=""):
+    """Arguments of a pure-prefill FP8 call with QH=8, KH=1, kv_lora_rank=512,
+    P=192 and RoPE dim 64, the RoPE angles of its tokens, and the buffer that
+    holds the KV cache.
+
+    ``variant`` changes the arguments:
+    - ``query-view``: q_nope is a view of a (T, QH, P + d_pe) tensor.
+    - ``query-transposed``: q_nope is a view of a (T, QH, P) tensor.
+    - ``negative-slots``: two tokens have slot -1. The storage of the KV cache
+      is larger than 2 GiB.
+    - ``no-k-scale``: k_scale is None.
+    - ``neox``: the rotation is NEOX.
+    - ``full-frequencies``: cos and sin have one column for each RoPE column.
+    - ``bf16-cache``: the KV cache is BF16.
+    """
+    if arch_info.get_arch() != "gfx950":
+        pytest.skip("The prefill configs are for gfx950")
+    q_nope, w_k, w_k_scale, _, _ = generate_batched_gemm_a16w8_inputs(
+        8, T, 512, 192, torch.bfloat16, False, False, transpose_bm=True
+    )
+    _, _, _, _, freqs, positions, _, cos, sin = generate_rope_inputs(
+        1,
+        T,
+        1,
+        8,
+        64,
+        cached=True,
+        reuse_freqs_front_part="full-frequencies" not in variant,
+        nope=False,
+        pos=True,
+        offs=False,
+        two_inputs=True,
+        layout="thd",
+        dtype=torch.bfloat16,
+    )
+    torch.manual_seed(0)
+    q_nope.normal_()
+    q_nope[..., :128].mul_(0.25)
+    w_k.copy_(torch.randn_like(w_k, dtype=torch.bfloat16) * 0.25)
+    w_k_scale.fill_(0.5)
+    if variant == "query-view":
+        queries = torch.zeros((T, 8, 256), dtype=torch.bfloat16, device="cuda")
+        queries[..., :192].copy_(q_nope.transpose(0, 1))
+        q_nope = queries[..., :192].transpose(0, 1)
+    if variant == "query-transposed":
+        q_nope = q_nope.transpose(0, 1).contiguous().transpose(0, 1)
+    slot_mapping = torch.randperm(T, device="cuda") + 3
+    if variant == "negative-slots":
+        slot_mapping[[0, -1]] = -1
+    k_scale = torch.full((), 0.75, dtype=torch.float32, device="cuda")
+    # Triton checks the bounds of a store when the storage of the tensor is less
+    # than 2 GiB, and a write for slot -1 then has no effect. The KV cache of a
+    # model is larger, so ``negative-slots`` uses a larger storage.
+    spare = 2**31 if variant == "negative-slots" else 0
+    # The cache is an inner part of this buffer. A write outside the cache
+    # changes a guard row.
+    cache_buffer = torch.full(
+        (spare + (T + 9) * 576,),
+        0.25,
+        dtype=torch.bfloat16 if variant == "bf16-cache" else w_k.dtype,
+        device="cuda",
+    )[: (T + 9) * 576].view(T + 9, 1, 576)
+    inputs = {
+        "q_nope": q_nope,
+        "w_k": w_k,
+        "w_k_scale": w_k_scale,
+        "q_pe": torch.randn((T, 8, 64), dtype=torch.bfloat16, device="cuda"),
+        "k_nope": torch.randn((T, 1, 512), dtype=torch.bfloat16, device="cuda"),
+        "k_rope": torch.randn((T, 1, 64), dtype=torch.bfloat16, device="cuda"),
+        # The call leaves cache rows on both sides of the slots as they are.
+        "kv_cache": cache_buffer[1:-1],
+        "slot_mapping": slot_mapping,
+        "positions": positions,
+        "cos": cos[:, None, None, :],
+        "sin": sin[:, None, None, :],
+        "group_size": 128,
+        "k_scale": None if variant == "no-k-scale" else k_scale,
+        "is_neox": "neox" in variant,
+        "q_out_dtype": w_k.dtype,
+        "num_decode_toks_for_zeros": 0,
+    }
+    return inputs, freqs[positions].squeeze(-2), cache_buffer
+
+
+@pytest.mark.parametrize(
+    "T, variant",
+    [
+        (300, ""),
+        (512, ""),
+        (1027, "bf16-cache"),
+        (131072, ""),
+        (2048, "neox"),
+        (4099, "neox-full-frequencies"),
+        (11073, "full-frequencies"),
+        (11073, "no-k-scale"),
+        (2049, "negative-slots"),
+        (11073, "query-view"),
+        (24577, "query-transposed"),
+    ],
+)
+def test_fused_fp8_bmm_mla_prefill(T, variant):
+    """A pure-prefill FP8 call gives the PyTorch results for the projection,
+    the RoPE outputs and the KV-cache write."""
+    inputs, ref_freqs, cache_buffer = _fp8_prefill_inputs(T, variant)
+    ref_buffer = cache_buffer.float()
+
+    q_out, _, k_pe_out, _ = fused_fp8_bmm_rope_cat_and_cache_mla(**inputs)
+
+    ref_q_nope = ref_fp8_bmm(
+        inputs["q_nope"], inputs["w_k"], inputs["w_k_scale"], 128, torch.float32
+    )
+    ref_q_pe, ref_k_pe = (
+        ref_rope_sbhd_fwd(
+            x.unsqueeze(0),
+            ref_freqs,
+            rotate_style=RotateStyle.NEOX if inputs["is_neox"] else RotateStyle.GPTJ,
+            reuse_freqs_front_part="full-frequencies" not in variant,
+            nope_first=False,
+        ).squeeze(0)
+        for x in (inputs["q_pe"], inputs["k_rope"])
+    )
+    ref_k = torch.cat((inputs["k_nope"], ref_k_pe), dim=-1).float()
+    if inputs["k_scale"] is not None:
+        ref_k = ref_k / inputs["k_scale"]
+    # A negative slot writes no cache row. Its k_pe output row is unspecified.
+    valid = inputs["slot_mapping"] >= 0
+    # Row 0 of the buffer is the guard row before the cache.
+    ref_buffer[inputs["slot_mapping"][valid] + 1] = ref_k[valid]
+
+    torch.testing.assert_close(
+        q_out.float(),
+        torch.cat((ref_q_nope, ref_q_pe.float()), dim=-1),
+        atol=1e-1,
+        rtol=1e-1,
+    )
+    torch.testing.assert_close(k_pe_out[valid], ref_k_pe[valid], atol=1e-1, rtol=1e-1)
+    torch.testing.assert_close(cache_buffer.float(), ref_buffer, atol=1e-1, rtol=1e-1)
