@@ -17,8 +17,9 @@ gfx1250 uses wave32 WMMA with native FP8 Q/P conversion or BF16 operands.
 Its four waves process 64- or 128-token compute tiles within each 256-token
 plan tile. Packed FP8 D128/D256 full-attention paths use K128 WMMA; other
 FP8 paths use K64 and BF16 uses K32. Four FP8 D128 query tiles over page128
-caches run in wave pairs that each cover half a page and keep P in registers. Supported layouts
-use TDM K/V transfers, with two LDS buffers where capacity permits.
+caches run in wave pairs that each cover half a page and keep P in registers,
+except in non-causal blocks of more than one token. Supported layouts use TDM
+K/V transfers, with two LDS buffers where capacity permits.
 One-partition plans can write final output directly. Plans with one task slot
 per sequence merge a sequence's few partitions in its last-arriving CTA, and
 plans whose sequences each fit one workgroup cluster merge within that
@@ -111,6 +112,7 @@ from .pa_decode.traits import (
     PaDecodeTraits,
     nvfp4_kv,
     pa_fx_dtypes,
+    resolve_causal,
 )
 from .pa_decode_plan import CLUSTER_PARTITIONS, CLUSTER_STEP_TOKENS
 from .tensor_shim import (
@@ -275,6 +277,7 @@ def compile_pa_decode_tile(
     wave_partials: bool = False,
     wave_pairs: bool = False,
     wave_dims: bool = False,
+    causal: bool = True,
 ):
     """Select and cache a PA-decode kernel and launch wrapper.
 
@@ -328,6 +331,9 @@ def compile_pa_decode_tile(
     ``work_capacity`` is a positive host integer matching the work plan.
     Positive ``sliding_window`` includes the query token.
     Plans cover the MTP window union; scores are masked per query row.
+    ``causal=False`` lets every query row see the whole context; its window is
+    two-sided, with the causal left edge, and so covers the same union.
+    Multi-token FP4 KV requires causal masking.
     ``trans_k=False`` requires ``trans_v=False`` and selects NHD caches
     (gfx950 only).
     gfx1250 uses wave32 WMMA, native BF16 or OCP FP8, and its larger LDS budget.
@@ -406,6 +412,7 @@ def compile_pa_decode_tile(
                 wave_partials=wave_partials,
                 wave_pairs=wave_pairs,
                 wave_dims=wave_dims,
+                causal=causal,
             )
         )
     if nvfp4:
@@ -444,6 +451,7 @@ def compile_pa_decode_tile(
         sliding_window=sliding_window,
         trans_k=trans_k,
         mask_unowned_kv=mask_unowned_kv,
+        causal=causal,
         direct_output=direct_output,
     )
     cached = _PA_DECODE_TILE_CACHE.get(schedule.cache_key)
@@ -978,6 +986,7 @@ def gfx1250_tile_traits(
     wave_partials: bool = False,
     wave_pairs: bool = False,
     wave_dims: bool = False,
+    causal: bool = True,
 ) -> Gfx1250Traits:
     """Select the gfx1250 tile ``compile_pa_decode_tile`` compiles.
 
@@ -1084,6 +1093,7 @@ def gfx1250_tile_traits(
             if fuse_tasks > 1
             else 0
         ),
+        causal=resolve_causal(causal, query_length, kv_dtype),
     )
 
 
