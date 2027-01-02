@@ -29,9 +29,9 @@ Off gfx1250 B0+ (e.g. the MI35X CI lane) the default run skips the kv_layout="de
 the head_major checks that need no PA kernel: layout, writers, host metadata, the SWA kernel rule and
 the argument refusals; on any gfx1250 (also A0) the GPU metadata tables too.
 The pytest node test_head_major runs the same checks as --layout head_major --skip-perf.
-These include page-home math on CPU with FlyDSL, the IOD probe and GPU routing
-records on supported devices. The record checks do not launch an ASM reader.
+These include page-home math on CPU with FlyDSL and the IOD probe on supported devices.
 Set AITER_TEST_REQUIRE_PAGE_HOMES=1 on a dedicated lane to require the probe.
+Set AITER_TEST_REQUIRE_LOCAL_Q1=1 to also require the paired and automatic decode checks.
 head_major Checks
   * layout: the K / V byte offsets of a head block are permutations of its 16384 bytes and follow
     the documented formulas; writer round trip (bf16 with scale and clamp to the fp8 max, fp8 input, slot
@@ -82,6 +82,8 @@ use decode-weighted long-context lengths (Hkv 4, q_len 8) on the persistent kern
 (the metadata kernel timed separately), SWA shapes on the sliding-window kernels; "+gate" rows add the
 fused epilogue, "+torch" / "+compile" rows the epilogue as separate eager / torch.compile'd PyTorch ops
 in the same graph. Use full_c36_b48,swa_c36_b48 for 36 active requests in a 48-slot graph.
+--layout head_major --locality: only the single-token locality checks and paired C36/B48
+benchmark (16 full layers + gate, one metadata refresh, no setup in the timed interval).
 """
 
 import argparse
@@ -2647,7 +2649,7 @@ def cu_masked_stream(cu_count):
     """A torch stream whose kernels may only use the first `cu_count` CUs (plus its destructor)."""
     import ctypes
 
-    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    cus = torch.cuda.get_device_properties("cuda").multi_processor_count
     words = (ctypes.c_uint32 * ((cus + 31) // 32))()
     for c in range(cu_count):
         words[c // 32] |= 1 << (c % 32)
@@ -3288,7 +3290,9 @@ def check_page_homes():
 
 
 LOCAL_KV_HEADS = 4
+LOCAL_Q_HEADS = LOCAL_KV_HEADS * GQA
 LOCAL_POLICIES = ("fixed", "local", "auto")
+LOCAL_MODES = ("last", "wait")
 
 
 def _check_q1_selection(m, expected):
@@ -3298,17 +3302,18 @@ def _check_q1_selection(m, expected):
         assert ((records[:, 12] >= 0) == paired).all()
 
 
-def _check_local_q1_votes(homes):
+def _check_local_q1_votes(inp, homes):
     """One 129-page split per worker: all four waves vote and lane 0 loops."""
-    batch, pages = 4, 129
+    batch, pages = len(inp.lengths), 129
     lengths = [256 * pages * P256 // batch] * batch
     lens = torch.tensor(lengths, dtype=torch.int32)
-    homes.colors[0, 0], homes.colors[0, 1] = 0, 1
-    homes.colors[1, 0], homes.colors[1, 1] = 1, 0
+    even, odd = inp.kv_indices[:2].tolist()
+    homes.colors[0, even], homes.colors[0, odd] = 0, 1
+    homes.colors[1, even], homes.colors[1, odd] = 1, 0
     # Same page IDs, opposite majorities across layers and adjacent workers.
     rows = [[(w % 2) ^ (j % 20 == 8) for j in range(pages)] for w in range(256)]
-    idx = torch.tensor(rows, dtype=torch.int32).flatten()
-    m = homes._routing_plan(idx, batch, policy="local")
+    idx = inp.kv_indices[torch.tensor(rows)].flatten()
+    m = homes.metadata(idx, batch, policy="local")
     aiter.update_pa_decode_bf16_metadata_(m, lens)
     route = m._locality
     assert m.work_indptr.tolist() == list(range(257))
@@ -3321,12 +3326,19 @@ def _check_local_q1_votes(homes):
         assert torch.equal(pair[:, 1], pair[:, 0] ^ 1)
     assert torch.equal(route.paired_table[:, :3], m.request_table[:, :3])
     assert torch.equal(route.paired_table[:, 3], 2 * m.request_table[:, 3])
+    pool = homes.caches[0]
+    stock = gpu_meta(lengths, 1, LOCAL_KV_HEADS, fixed=True, max_batch=batch)
+    ref = hm_attn(inp.q, pool, lens, idx, q_len=1, metadata=stock)
+    out = hm_attn(inp.q, pool, lens, idx, q_len=1, metadata=m)
+    assert ref.isfinite().all() and torch.equal(bits(out), bits(ref))
+    assert not m.status.any() and not m.counters.any()
 
     homes.colors[1].fill_(2)
-    auto = homes._routing_plan(idx, batch)
+    auto = homes.metadata(idx, batch)
 
     def step(_):
         aiter.update_pa_decode_bf16_metadata_(auto, lens)
+        hm_attn(inp.q, pool, lens, idx, q_len=1, metadata=auto, out=out)
 
     graph = capture(step, 1, 1)
     # Seven opposing pages give 122/129 (<95%); replacing the final
@@ -3334,58 +3346,458 @@ def _check_local_q1_votes(homes):
     blocks = idx.view(-1, pages)
     for column, paired in ((8, 0), (0, 1), (8, 0)):
         blocks[:, -1].copy_(blocks[:, column])
+        out.fill_(float("nan"))
         graph.replay()
         _check_q1_selection(auto, [paired, 0])
+        ref = hm_attn(inp.q, pool, lens, idx, q_len=1, metadata=stock)
+        assert torch.equal(bits(out), bits(ref))
+        assert not auto.status.any() and not auto.counters.any()
         assert not auto._locality.records[..., 13].any()
 
 
-def _check_local_q1_tables(homes):
-    """Only scheduled IDs count. A bad ID empties all layers until the next update."""
-    batch, stride = 4, 6
-    table = torch.arange(batch * stride, dtype=torch.int32).view(batch, stride)
-    table[:, -1] = -1
-    lens = torch.full((batch,), 5 * P256, dtype=torch.int32)
+def _check_local_q1_timeout(inp, homes):
+    """Stress wait-mode recovery on both readers of the automatic object."""
+    # Long splits with the minimum poll budget. Reuse populated pages rather
+    # than allocating 32 GiB of KV just to make the mergers wait.
+    count = 256 * 1025
+    batch = len(inp.lengths)
+    lens = torch.full_like(inp.kv_lens, count * P256 // batch)
+    idx = inp.kv_indices.repeat(ceil_div(count, inp.kv_indices.numel()))[:count]
     homes.colors[0].fill_(1)
-    homes.colors[0, 0] = 2
     homes.colors[1].fill_(2)
-    for policy in LOCAL_POLICIES:
-        m = homes._routing_plan(table, batch, policy=policy)
-        route = m._locality
-        for page in (0, -1, homes.num_pages, 0):
-            table[0, 0] = page
+    m = homes.metadata(idx, batch)
+    m.fuse_mode, m.timeout_us = "wait", 1
+    aiter.update_pa_decode_bf16_metadata_(m, lens)
+    _check_q1_selection(m, [1, 0])
+    last = dataclasses.replace(m, fuse_mode="last")
+    for layer, pool in enumerate(homes.caches):
+        ref = hm_attn(inp.q, pool, lens, idx, q_len=1, metadata=last)
+        assert ref.isfinite().all()
+        out = torch.empty_like(ref)
+
+        def step(_, pool=pool, out=out):
+            m.status.zero_()
             aiter.update_pa_decode_bf16_metadata_(m, lens)
-            info = aiter.pa_decode_bf16_metadata_info(m)
-            if page:
-                assert info["status"] == 7 and not route.records[..., 8:12].any()
-                assert info["paired_layers"] == [0, 0]
-                continue
-            assert info["status"] == 0
-            _check_q1_selection(m, [1, 0] if policy == "auto" else [1, 1])
-            assert route.scores[0, :, :3].sum(0).tolist() == [76, 76, 80]
-            pair = route.records[0, :, 6].view(-1, 2, 64)
-            assert torch.equal(pair[:, 1], pair[:, 0] ^ 1)
-            assert torch.equal(
-                pair[:, 0].flatten(),
-                (route.scores[0, :, 0] > 0).int() * (policy != "fixed"),
-            )
-    inp = Inputs([5 * P256] * batch, 1, LOCAL_KV_HEADS, seed=37, model=True)
-    with pytest.raises(ValueError, match="ordinary PS"):
-        hm_persistent(inp, -1, m)
+            hm_attn(inp.q, pool, lens, idx, q_len=1, metadata=m, out=out)
+
+        graph = capture(step, 1, 1)
+        for _ in range(2):
+            out.fill_(float("nan"))
+            graph.replay()
+            status = aiter.pa_decode_bf16_status(m)
+            assert status["timed_out_mergers"] > 0, (layer, status)
+            assert torch.equal(bits(out), bits(ref)), (layer, status)
+            assert not m.counters.any() and not m._locality.records[..., 13].any()
+
+
+def _check_local_q1_policies(inp, homes):
+    """Compare both merge modes, including the paired and four-head auto paths."""
+    idx = inp.kv_indices
+    batch = len(inp.lengths)
+    base = gpu_meta(inp.lengths, 1, LOCAL_KV_HEADS, fixed=True, max_batch=batch)
+    assert aiter.pa_decode_bf16_metadata_info(base)["split_rows"] > 0
+    sinks = make_sinks(LOCAL_Q_HEADS, 514) + 4
+    scales = (0.117, 1.75, 0.83, 1.125)
+    gate = make_gate(batch, LOCAL_KV_HEADS, 313)
+    cases = [(None, MODEL_SCALES, None), (sinks, scales, None), (sinks, scales, gate)]
+    expected = []
+    for sink, scale, g in cases:
+        out = hm_persistent(inp, -1, base, sinks=sink, scales=scale, gate=g)
+        if g is None:
+            ref, bound = reference(inp, -1, sinks=sink, scales=scale)
+            assert within(out, ref, bound)[0]
+        expected.append(out)
+    assert not torch.equal(
+        bits(expected[1]), bits(hm_persistent(inp, -1, base, scales=scales))
+    )
+    for policy in LOCAL_POLICIES:
+        m = homes.metadata(idx, batch, policy=policy)
+        aiter.update_pa_decode_bf16_metadata_(m, inp.kv_lens)
+        info = aiter.pa_decode_bf16_metadata_info(m)
+        assert info["status"] == 0
+        _check_q1_selection(m, [1, 0] if policy == "auto" else [1, 1])
+        assert m.counters.data_ptr() != base.counters.data_ptr()
+        route = m._locality
+        assert route.scores[0, :, :3].sum(0).tolist() == [76, 76, 80]
+        sibling = 64  # physical record partners differ by bit 6
+        pair = route.records[0].view(-1, 2, sibling, route.records.size(-1))
+        first = pair[:, 0, :, 6].flatten()
+        assert torch.equal(pair[:, 1, :, 6].flatten(), first ^ 1)
+        assert torch.equal(
+            first, (route.scores[0, :, 0] > 0).int() * (policy != "fixed")
+        )
+        for mode in LOCAL_MODES:
+            meta = dataclasses.replace(m, fuse_mode=mode)
+            for layer, pool in enumerate(homes.caches):
+                for (sink, scale, g), ref_out in zip(cases, expected):
+                    out = torch.full_like(ref_out, float("nan"))
+                    hm_attn(
+                        inp.q,
+                        pool,
+                        inp.kv_lens,
+                        idx,
+                        q_len=1,
+                        metadata=meta,
+                        out=out,
+                        sinks=sink,
+                        scales=scale,
+                        gate=g,
+                    )
+                    case = (policy, mode, layer, sink is not None, g is not None)
+                    assert torch.equal(bits(out), bits(ref_out)), case
+                    assert meta.last_launch["mode"] == mode, case
+                    assert meta.last_launch["object"] == (
+                        "q1_auto" if policy == "auto" else "q1_paired"
+                    ), case
+                    assert not route.records[..., 13].any(), case
+                    assert not meta.status.any() and not meta.counters.any(), case
+
+
+def _check_local_q1_tables(inp, homes):
+    """Every ID is legal: reading a padding column gives status 0 but wrong KV."""
+    batch = len(inp.lengths)
+    pool = homes.caches[0]
+    rows = inp.kv_indices.view(batch, -1)[:, :2].contiguous()
+    packed = rows[:, 0].contiguous()
+    lens = torch.full_like(inp.kv_lens, P256)
+    stock = gpu_meta([P256] * batch, 1, LOCAL_KV_HEADS, fixed=True, max_batch=batch)
+    ref = hm_attn(inp.q, pool, lens, packed, q_len=1, metadata=stock)
+    assert ref.isfinite().all()
+    for table, options in (
+        (rows, {}),
+        (rows, {"row_stride": 2}),
+        (rows.flatten(), {"row_stride": 2}),
+        (packed, {}),
+    ):
+        for policy in LOCAL_POLICIES:
+            m = homes.metadata(table, batch, policy=policy, **options)
+            aiter.update_pa_decode_bf16_metadata_(m, lens)
+            _check_q1_selection(m, [0, 0] if policy == "auto" else [1, 1])
+            out = hm_attn(inp.q, pool, lens, table, q_len=1, metadata=m)
+            assert aiter.pa_decode_bf16_metadata_info(m)["status"] == 0
+            assert torch.equal(bits(out), bits(ref)), (policy, table.shape, options)
     for stride in (0, 1, 3):
         with pytest.raises(ValueError, match="row_stride .*must match"):
-            homes._routing_plan(table, batch, row_stride=stride)
-    for bad in (table[0, 0], table.unsqueeze(0)):
+            homes.metadata(rows, batch, policy="local", row_stride=stride)
+    for bad in (rows[0, 0], rows.unsqueeze(0)):
         with pytest.raises(ValueError, match="1-D or 2-D"):
-            homes._routing_plan(bad, batch)
-    for bad in (table.long(), table[::2], table[:0]):
-        with pytest.raises(ValueError, match="original int32 device page table"):
-            homes._routing_plan(bad, batch)
+            homes.metadata(bad, batch, policy="local")
+    m = homes.metadata(rows, batch, policy="local")
     with pytest.raises(ValueError, match="original int32 device page table"):
         aiter.update_pa_decode_bf16_metadata_(
             dataclasses.replace(m, row_stride=0), lens
         )
+
+
+def _check_local_q1_graph(inp, homes, policy, mode):
+    """Vary scheduled requests independently of locality on a single captured graph."""
+    idx = inp.kv_indices
+    pools = homes.caches
+    batch = len(inp.lengths)
+    stride = idx.numel() // batch + 1
+    table = torch.full((batch, stride), -1, dtype=torch.int32)
+    table[:, :-1].copy_(idx.view(batch, -1))
+    lens = inp.kv_lens.clone()
+    limit = torch.tensor([batch], dtype=torch.int32)
+    m = homes.metadata(table, batch, policy=policy)
+    m.fuse_mode = mode
+    stock = aiter.get_pa_decode_bf16_metadata(
+        None, 1, LOCAL_KV_HEADS, max_batch=batch, row_stride=stride
+    )
+    out = torch.empty((len(pools), batch, LOCAL_Q_HEADS, DIM), dtype=torch.bfloat16)
+    gate = make_gate(batch, LOCAL_KV_HEADS, 313)
+
+    def step(_):
+        aiter.update_pa_decode_bf16_metadata_(m, lens, limit)
+        for i, pool in enumerate(pools):
+            hm_attn(
+                inp.q, pool, lens, table, q_len=1, metadata=m, out=out[i], gate=gate
+            )
+
+    graph = capture(step, 1, 1)
+    first_page, last_start = idx[0].long(), table[-1, 0].long()
+    # Independent gates: 3 vs 4 with perfect coverage; 76/80 vs 75/79 with 4.
+    # Scores are [signed vote, known chunks, total chunks] for the first layer.
+    for case, active, last_len, color, paired, scores in (
+        ("small", 3, 1280, 1, 0, [60, 60, 60]),
+        ("all_known", 4, 1280, 1, 1, [80, 80, 80]),
+        ("exact95", 4, 1280, 2, 1, [76, 76, 80]),
+        ("below95", 4, 1216, 2, 0, [75, 75, 79]),
+        ("direct", 4, 1, 1, 1, [59, 61, 61]),
+        ("dropped", 4, stride * P256 + 1, 1, 0, [60, 60, 60]),
+        ("bad", 4, 1280, 2, 0, None),
+        ("empty", 0, 1280, 2, 0, [0, 0, 0]),
+        ("high", 4, 1280, 2, 0, None),
+        ("tail", 4, 257, 2, 0, [61, 61, 65]),
+        ("recovered", 4, 1280, 2, 1, [76, 76, 80]),
+    ):
+        homes.colors[0, first_page] = color
+        homes.colors[0, last_start] = 0 if case == "direct" else 1
+        limit.fill_(active)
+        lens[-1] = last_len
+        table[0, 0] = {"bad": -1, "high": len(pools[0])}.get(case, idx[0])
+        invalid = case in ("bad", "high")
+        out.fill_(-123 if invalid else float("nan"))
+        graph.replay()
+        info = aiter.pa_decode_bf16_metadata_info(m)
+        assert (
+            not m._locality.records[..., 13].any()
+            and not m.status.any()
+            and not m.counters.any()
+        )
+        if invalid:
+            assert info["status"] == 7 and (out == -123).all(), (policy, case)
+            assert info["paired_layers"] == [0, 0], (policy, case)
+            assert not m._locality.records[..., 8:12].any()
+            continue
+        expected = [paired, 0] if policy == "auto" else [1, 1]
+        _check_q1_selection(m, expected)
+        assert info["status"] == (6 if case == "dropped" else 0), case
+        assert m._locality.scores[0, :, :3].sum(0).tolist() == scores, case
+        written = active - info["dropped"]
+        assert (
+            out[:, :written].isfinite().all() and out[:, written:].isnan().all()
+        ), case
+        aiter.update_pa_decode_bf16_metadata_(stock, lens, limit)
+        for i, pool in enumerate(pools):
+            ref = torch.full_like(out[i], float("nan"))
+            hm_attn(
+                inp.q, pool, lens, table, q_len=1, metadata=stock, out=ref, gate=gate
+            )
+            assert torch.equal(bits(out[i]), bits(ref)), (case, mode, i)
+        assert not stock.status.any() and not stock.counters.any()
+
+
+def _check_local_q1_bindings(inp, homes):
+    """Only the original table, updated lengths and surveyed pool may be launched."""
+    table, lens, pool = inp.kv_indices, inp.kv_lens, homes.caches[0]
+    batch = len(inp.lengths)
     with pytest.raises(ValueError, match="routing policy"):
-        homes._routing_plan(table, batch, policy="unknown")
+        homes.metadata(table, batch, policy="unknown")
+    for bad in (table.long(), table[::2], table[:0]):
+        with pytest.raises(ValueError, match="original int32 device page table"):
+            homes.metadata(bad, batch, policy="local")
+    m = homes.metadata(table, batch, policy="local")
+    assert m.ring_slots == 6
+    with pytest.raises(ValueError, match="updated lengths"):
+        hm_attn(inp.q, pool, lens, table, q_len=1, metadata=m)
+    aiter.update_pa_decode_bf16_metadata_(m, lens)
+    with pytest.raises(ValueError, match="surveyed cache"):
+        hm_attn(inp.q, inp.kv, lens, table, q_len=1, metadata=m)
+    with pytest.raises(ValueError, match="bound page table"):
+        hm_attn(inp.q, pool, lens, table.clone(), q_len=1, metadata=m)
+    with pytest.raises(ValueError, match="bound page table"):
+        hm_attn(inp.q, pool, lens, table.view(batch, -1), q_len=1, metadata=m)
+    with pytest.raises(ValueError, match="updated lengths"):
+        hm_attn(inp.q, pool, lens.clone(), table, q_len=1, metadata=m)
+    # Same address, different batch: the copy refreshed our shared work list.
+    other = dataclasses.replace(m, fuse_mode="last")
+    aiter.update_pa_decode_bf16_metadata_(other, lens[:2])
+    with pytest.raises(ValueError, match="updated lengths"):
+        hm_attn(inp.q, pool, lens, table, q_len=1, metadata=m)
+    aiter.update_pa_decode_bf16_metadata_(m, lens)
+    with pytest.raises(ValueError, match="local Q1"):
+        hm_attn(inp.q, pool, lens, table, q_len=1, metadata=m, window_left=2047)
+    for change in (
+        {"fuse_mode": "off"},
+        {"cluster": 0},
+        {"use_q8": True},
+        {"use_h2": True},
+        {"records": None},
+        {"status": None},
+        {"ring_slots": 5},
+        {"ring_slots": 7},
+    ):
+        with pytest.raises(ValueError, match="full decode metadata"):
+            hm_attn(
+                inp.q,
+                pool,
+                lens,
+                table,
+                q_len=1,
+                metadata=dataclasses.replace(m, **change),
+            )
+    # A 64-bit timeout must not wrap to a valid 32-bit value before validation.
+    overflow = dataclasses.replace(m, timeout_us=2**32 + 1000)
+    with pytest.raises(RuntimeError, match="timeout_us"):
+        hm_attn(inp.q, pool, lens, table, q_len=1, metadata=overflow)
+
+    out = torch.full_like(inp.q, -123, dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+    stream, destroy = cu_masked_stream(2)
+    try:
+        with torch.cuda.stream(stream):
+            assert homes.is_supported() and not homes.is_local_q1_supported()
+            with pytest.raises(ValueError, match="CU mask"):
+                homes.metadata(table, batch, policy="local")
+            with pytest.raises(RuntimeError, match="CU mask"):
+                hm_attn(inp.q, pool, lens, table, q_len=1, metadata=m, out=out)
+            stream.synchronize()
+    finally:
+        destroy()
+    assert (out == -123).all() and not m.status.any() and not m.counters.any()
+
+    # Even if every ID is valid, the last scheduled page must be in the table.
+    short = table[:-1]
+    for policy, mode in itertools.product(LOCAL_POLICIES, LOCAL_MODES):
+        m = homes.metadata(short, batch, policy=policy)
+        m.fuse_mode = mode
+        aiter.update_pa_decode_bf16_metadata_(m, lens)
+        assert aiter.pa_decode_bf16_metadata_info(m)["status"] == 7, policy
+        out = torch.full_like(inp.q, -123, dtype=torch.bfloat16)
+        hm_attn(inp.q, pool, lens, short, q_len=1, metadata=m, out=out)
+        assert (out == -123).all() and not m.status.any(), policy
+        assert not m.counters.any() and not m._locality.records[..., 13].any(), policy
+
+
+def check_local_q1(homes):
+    inp = Inputs([1280] * 4, 1, LOCAL_KV_HEADS, seed=37, model=True)
+    for pool in homes.caches:
+        pool[: len(inp.kv)].copy_(inp.kv)
+    homes.colors[0].fill_(1)
+    homes.colors[0, inp.kv_indices[0].long()] = 2
+    homes.colors[1].fill_(2)
+    _check_local_q1_tables(inp, homes)
+    _check_local_q1_policies(inp, homes)
+    for policy, mode in itertools.product(LOCAL_POLICIES, LOCAL_MODES):
+        _check_local_q1_graph(inp, homes, policy, mode)
+    _check_local_q1_bindings(inp, homes)
+    _check_local_q1_votes(inp, homes)
+    _check_local_q1_timeout(inp, homes)
+    print("PASS local Q1: votes, fixed/local/auto, status 7 and timeout recovery")
+
+
+def perf_local_q1(rounds):
+    """Two comparisons: same-object fixed vs local, and ordinary vs automatic dispatch."""
+    if rounds < 5:
+        raise ValueError("local Q1 requires at least five paired rounds")
+    layers, batch = 16, 48
+    sizes = model_contexts(36) + [0] * 12
+    lens = torch.tensor(sizes, dtype=torch.int32)
+    pages = sum(ceil_div(n, P256) for n in sizes)
+    payload = sum(sizes) * 2 * LOCAL_KV_HEADS * DIM
+    pools = [_page_home_pool(ceil_div(pages, 16) * 16) for _ in range(layers)]
+    homes = aiter.PaDecodeBf16PageHomes(pools)
+    gen = torch.Generator(device="cuda").manual_seed(5700)
+    source = aiter.pa_decode_bf16_kv_cache(pages, LOCAL_KV_HEADS, "cuda")
+    fill_fp8(source, gen, "model")
+    q = torch.empty((layers, batch, LOCAL_Q_HEADS, DIM), dtype=FP8)
+    fill_fp8(q, gen, "model")
+    gate = make_gate(layers * batch, LOCAL_KV_HEADS, 5700).view(layers, batch, -1)
+    idx = torch.arange(pages, dtype=torch.int32)
+    arms = {
+        k: aiter.get_pa_decode_bf16_metadata(
+            None,
+            1,
+            LOCAL_KV_HEADS,
+            max_batch=batch,
+            counters=torch.zeros_like(aiter.pa_decode_bf16_counters(batch=batch)),
+        )
+        for k in ("stock", "stock2")
+    }
+    for k in ("fixed", "fixed2", "local", "auto"):
+        arms[k] = homes.metadata(idx, batch, policy="fixed" if k == "fixed2" else k)
+    out = {k: torch.empty_like(q, dtype=torch.bfloat16) for k in arms}
+
+    def step(k):
+        m = arms[k]
+        aiter.update_pa_decode_bf16_metadata_(m, lens)
+        for i, pool in enumerate(pools):
+            hm_attn(
+                q[i],
+                pool,
+                lens,
+                idx,
+                q_len=1,
+                metadata=m,
+                out=out[k][i],
+                gate=gate[i],
+                scales=MODEL_SCALES,
+            )
+
+    def check(phase):
+        for k, m in arms.items():
+            tickets = m._locality.records[..., 13] if m._locality is not None else None
+            assert (
+                not m.status.any()
+                and not m.counters.any()
+                and not m.info[0].item()
+                and (tickets is None or not tickets.any())
+            ), {
+                "round": i,
+                "phase": phase,
+                "layout": layout,
+                "arm": k,
+                "timeout_us": m.timeout_us,
+                "launch": aiter.pa_decode_bf16_status(m),
+                "metadata": aiter.pa_decode_bf16_metadata_info(m),
+                "nonzero_counter_words": m.counters.count_nonzero().item(),
+                "nonzero_tickets": (
+                    0 if tickets is None else tickets.count_nonzero().item()
+                ),
+                "bf16_mismatches": (bits(out[k]) != bits(out["stock"])).sum().item(),
+            }
+            assert torch.equal(bits(out[k]), bits(out["stock"])), k
+            assert out[k][:, :36].isfinite().all() and out[k][:, 36:].isnan().all()
+
+    def place(ids):
+        idx.copy_(ids)
+        dst = ids.long()
+        for pool in pools:
+            pool.view(torch.uint8).index_copy_(0, dst, source.view(torch.uint8))
+
+    place(idx)
+    graphs = {k: capture(lambda _, k=k: step(k), 1, 1) for k in arms}
+    results = {"grouped": [], "mixed": []}
+    for i in range(rounds):
+        fill_fp8(q, gen, "model")
+        free = torch.randperm(pages, dtype=torch.int32, generator=gen)
+        for layout in (list(results) if i % 2 == 0 else reversed(results)):
+            place(homes.order_free_pages(free) if layout == "grouped" else free)
+            for k, graph in graphs.items():
+                out[k].fill_(float("nan"))
+                graph.replay()
+            check("before timing")
+            # Mirror the replay order within each sample, discarding the first
+            # pass. Short bursts otherwise measure changes in clock state.
+            samples = []
+            for j in range(4):
+                order = list(arms)
+                random.Random(100 * i + j).shuffle(order)
+                first = {k: gpu_time(graphs[k], layers) for k in order}
+                both = {
+                    k: (first[k] + gpu_time(graphs[k], layers)) / 2
+                    for k in reversed(order)
+                }
+                if j:
+                    samples.append(both)
+            us = {k: statistics.median(s[k] for s in samples) for k in arms}
+            check("after timing")
+            route = arms["auto"]._locality
+            selected = int(route.selected.sum())
+            votes, known, total, _ = route.scores.long().unbind(-1)
+            hit = ((known + votes.abs()) // 2).sum(1)
+            assert torch.equal(route.selected.bool(), 20 * hit >= 19 * total.sum(1))
+            predicted = hit.sum().item() / total.sum().item()
+            print(
+                f"local Q1 {layout} round {i} paired_layers={selected}/{layers} "
+                f"estimated local={predicted:.2%} us/layer={us}"
+            )
+            results[layout].append(us)
+    for layout, times in results.items():
+        for old, new in (("fixed", "local"), ("stock", "auto")):
+            ref = [(t[old] + t[old + "2"]) / 2 for t in times]
+            trial = [t[new] for t in times]
+            aa = statistics.median(abs(t[old] / t[old + "2"] - 1) for t in times)
+            gain = statistics.median(a / b - 1 for a, b in zip(ref, trial))
+            saved = statistics.median(1 - b / a for a, b in zip(ref, trial))
+            wins = sum(b < a for a, b in zip(ref, trial))
+            a, b = statistics.median(ref), statistics.median(trial)
+            print(
+                f"{layout} {old}->{new}: {a:.3f}->{b:.3f} us/layer, "
+                f"{payload/a/1e6:.3f}->{payload/b/1e6:.3f} logical TB/s, "
+                f"BW {gain:+.2%} latency saved {saved:+.2%} A/A {aa:.2%} wins {wins}/{rounds}"
+            )
 
 
 def perf(name, rounds=5, data="randn", gate_modes=("none", "gate", "torch")):
@@ -3527,6 +3939,19 @@ def has_pa_kernels(gfx):
 
 def run_head_major(args):
     """Run the portable checks, GPU metadata on any gfx1250, and PA kernels on B0+."""
+    cls = aiter.PaDecodeBf16PageHomes
+    if args.locality:
+        if not cls.is_local_q1_supported():
+            raise RuntimeError(
+                "--locality requires a supported local Q1 device and stream"
+            )
+        if not args.skip_check:
+            check_page_home_device()
+            check_page_colors()
+            check_local_q1(check_page_homes())
+        if not args.skip_perf:
+            perf_local_q1(args.rounds)
+        return 0
     current_gfx = get_gfx_runtime()
     has_gpu_metadata = is_gfx1250_family(current_gfx)
     has_kernels = has_pa_kernels(current_gfx)
@@ -3535,17 +3960,19 @@ def run_head_major(args):
     if not args.skip_check:
         check_page_home_device()
         check_page_colors()
-        if aiter.PaDecodeBf16PageHomes.is_supported():
-            homes = check_page_homes()
-            _check_local_q1_votes(homes)
-            _check_local_q1_tables(homes)
-            print("PASS local Q1: per-layer votes, records and status 7 recovery")
-        else:
+        homes = check_page_homes() if cls.is_supported() else None
+        if homes is None:
             with pytest.raises(ValueError, match="page homes: requires"):
-                aiter.PaDecodeBf16PageHomes([torch.empty(0, device="cpu")])
+                cls([torch.empty(0, device="cpu")])
             if os.getenv("AITER_TEST_REQUIRE_PAGE_HOMES") == "1":
                 raise RuntimeError("page homes required but unavailable")
             print("SKIP page homes: IOD probe unavailable")
+        if homes is not None and homes.is_local_q1_supported():
+            check_local_q1(homes)
+        elif os.getenv("AITER_TEST_REQUIRE_LOCAL_Q1") == "1":
+            raise RuntimeError("local Q1 required but unavailable")
+        else:
+            print("SKIP local Q1: unsupported device, build or stream")
         # no gfx1250 kernel: layout, writers, host metadata, the SWA kernel rule, refusals
         results.append(check_layout())
         for h in (4, 2):
@@ -3839,6 +4266,11 @@ def parse_args(argv=None):
         head_major objects are installed).""",
     )
     head_major = parser.add_argument_group("--layout head_major")
+    head_major.add_argument(
+        "--locality",
+        action="store_true",
+        help="run the local Q1 checks and 16-layer C36/B48 A/B",
+    )
     head_major.add_argument("--skip-perf", action="store_true")
     head_major.add_argument("--skip-check", action="store_true")
     head_major.add_argument(
@@ -3852,7 +4284,12 @@ def parse_args(argv=None):
     head_major.add_argument("--perf-epilogue", default="none,gate,torch,compile")
     head_major.add_argument("--rounds", type=int, default=5)
     head_major.add_argument("--random-metadata", type=int, default=300)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.locality and (
+        args.layout != "head_major" or (args.skip_check and args.skip_perf)
+    ):
+        parser.error("--locality needs --layout head_major and checks or perf enabled")
+    return args
 
 
 def test_head_major():

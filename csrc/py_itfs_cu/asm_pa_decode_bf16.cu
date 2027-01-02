@@ -379,11 +379,16 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 //   main / q8 / h2: persistent, split merge fused into the launch; metadata from
 //       pa_decode_bf16_hm_metadata_gpu (device) or pa_decode_bf16_hm_metadata (host reference).
 //       Entry pa_decode_bf16_hm_asm.
-//   swa_plain / swa_rs / swa_rv / swa_q4: sliding-window verify, no metadata. Entry pa_decode_bf16_hm_swa_asm.
+//   q1_auto / q1_paired: full single-token decode with complementary head records.
+//       q1_paired runs one wave per group; q1_auto runs two and can use the four-head loop.
+//       Entry pa_decode_bf16_hm_routed_asm.
+//   swa_plain / swa_rs / swa_rv / swa_q4: sliding-window verify, no metadata. Entry
+//   pa_decode_bf16_hm_swa_asm.
 //
 // SP3 release sources (SHA-256 prefixes) and generator settings for these objects:
 //   main / h2: PS17  (239cad902cea), build_ps17.sh final
 //   q8:        PS37  (8f8b90409fa7), build_ps37.sh release
+//   q1_auto / q1_paired: PS37 (9086c515462e), build_ps37.sh auto-q1 / paired-q1
 //   all SWA:   PS30W (3c75703766b3), build_ps30.sh release
 //
 // Contract:
@@ -538,7 +543,7 @@ constexpr int64_t kMaxPsSplitRows   = int64_t(1) << 24;
 constexpr int64_t kPsCounterBytes   = 64;
 constexpr uint32_t kPsQ8Waves       = 8; // HKV_Q8W of the q8 object
 constexpr uint32_t kPsH2Waves       = 8; // h2: 4 compute waves, the producer, 3 merge waves
-constexpr int64_t kPsH2SlotBytes    = 2 * 64 * (2 * 64 + 16); // one Hkv 2 ring slot (K + V)
+constexpr int64_t kPsTwoHeadSlotBytes = 2 * kPageSize * (2 * kHeadDim + 16); // H2 or Q1 pair
 constexpr int64_t kPsStatusWords    = 4;
 constexpr int kPsMaxCluster         = 16;
 // KV layout (pa_decode_bf16_hm_asm): 256-token pages [K: kv_heads x 16 KiB][V: kv_heads x 16 KiB], every head
@@ -548,10 +553,13 @@ constexpr int64_t kKvHeadBytes    = int64_t(kKvPage) * kHeadDim;  // 16384
 constexpr uint32_t kKvChunkStride = uint32_t(kPageSize * kHeadDim); // kernarg 0x50: 4096
 constexpr int kRecordDwords     = 16;                             // kernarg 0x78: 64 B per grid worker
 constexpr int kQ8Slots          = 6; // q8 ring slots (the only validated value)
+constexpr int kPairRingSlots      = 6; // fixed per wave on the paired reader
+
+int64_t device_cus(int device);
 
 // Every CU of the device is enabled in the stream's CU mask (a cluster launch on a CU-masked stream
 // may never be dispatched).
-bool stream_all_cus(hipStream_t stream)
+bool stream_all_cus(hipStream_t stream, int64_t cus)
 {
     uint32_t mask[64] = {};
     if(hipExtStreamGetCUMask(stream, 64, mask) != hipSuccess)
@@ -559,7 +567,7 @@ bool stream_all_cus(hipStream_t stream)
     int64_t bits = 0;
     for(uint32_t w : mask)
         bits += __builtin_popcount(w);
-    return bits >= (int64_t)get_num_cu_func();
+    return bits >= cus;
 }
 
 // Resolve the generated manifest only on a cache miss. All head_major variants share the same
@@ -603,7 +611,7 @@ uint32_t resident_workgroups(AiterAsmKernel* kernel, int threads, size_t lds_byt
     AITER_CHECK(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
                     &per_cu, function, threads, lds_bytes) == hipSuccess,
                 "pa_decode_bf16_hm_asm: occupancy query failed");
-    const uint32_t resident = uint32_t(per_cu) * get_num_cu_func();
+    const uint32_t resident = uint32_t(per_cu) * uint32_t(device_cus(device));
     cache.emplace(key, resident);
     return resident;
 }
@@ -1551,7 +1559,7 @@ int ps_launch(const std::string& arch_id,
     // ceil(workers / 2) workgroups resident; a requested wait mode the main object could not keep
     // (2 workgroups per CU not all resident) stays wait on the h2 object.
     const int h2_ring       = h2_slots ? h2_slots : 5;
-    const size_t h2_lds     = size_t(2) * h2_ring * kPsH2SlotBytes + 576;
+    const size_t h2_lds       = size_t(2) * h2_ring * kPsTwoHeadSlotBytes + 576;
     const int64_t h2_groups = (workers + 1) / 2;
     bool h2                 = false;
     AiterAsmKernel* h2_kernel = nullptr;
@@ -1577,7 +1585,7 @@ int ps_launch(const std::string& arch_id,
         if(padded <= (int64_t)resident_workgroups(h2_kernel, int(32 * kPsH2Waves), h2_lds))
             grid = padded;
     }
-    if(C && (grid % C || !stream_all_cus(stream)))
+    if(C && (grid % C || !stream_all_cus(stream, cus)))
         C = 0;
 
     HmKernelArgs& a      = args.base;
@@ -1647,6 +1655,54 @@ void ps_fill_args(HmPsKernelArgs& args,
     args.counters           = counters->data_ptr();
     args.sinks              = sinks ? (const float*)sinks->data_ptr() : nullptr;
     args.status             = status ? (uint32_t*)status->data_ptr() : nullptr;
+}
+
+void ps_set_kv_and_gate(const char* fn,
+                        HmPsKernelArgs& args,
+                        const aiter_tensor_t* Q,
+                        const aiter_tensor_t* K,
+                        const aiter_tensor_t* V,
+                        const aiter_tensor_t* records,
+                        int64_t record_count,
+                        const aiter_tensor_t* gate,
+                        float eps)
+{
+    auto& a          = args.base;
+    const int device = Q->device_id;
+    check_hm_kv(fn, K, V, a.kv_heads, device);
+    if(records)
+    {
+        check_dev_i32(records, "records", device, kRecordDwords * record_count);
+        AITER_CHECK((reinterpret_cast<uintptr_t>(records->data_ptr()) & 63) == 0,
+                    fn,
+                    ": records must be 64-byte aligned");
+        a.partial_o = static_cast<float*>(records->data_ptr());
+    }
+    AITER_CHECK(std::isfinite(eps) && eps >= 0.0f, fn, ": eps must be finite and >= 0, got ", eps);
+    a.key               = K->data_ptr();
+    a.value             = V->data_ptr();
+    a.chunk_stride      = kKvChunkStride;
+    a.page_stride_bytes = 2 * a.kv_heads * kKvHeadBytes;
+    args.gate_stride    = gate_stride_bytes(fn, gate, Q->size(0), a.kv_heads * kGqa, device);
+    args.gate           = gate ? gate->data_ptr() : nullptr;
+    args.eps            = eps;
+}
+
+// Cache device properties, never the current stream's CU mask.
+bool local_q1_supported(int device, hipStream_t stream)
+{
+#ifdef AITER_ENABLE_CLUSTER_LAUNCH
+    static SynchronizedCache<int, bool> devices;
+    const bool supported = devices.get_or_create(device, [device]() {
+        hipDeviceProp_t props{};
+        HIP_CALL(hipGetDeviceProperties(&props, device));
+        return gfx1250_stepping(props) == Gfx1250Stepping::B0OrLater &&
+               props.multiProcessorCount == pa_q1::kWorkers && is_gfx1250_asm_supported();
+    });
+    return supported && stream_all_cus(stream, pa_q1::kWorkers);
+#else
+    return false;
+#endif
 }
 
 } // namespace
@@ -1766,7 +1822,6 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_asm,
     const std::string arch_id = get_gpu_arch();
     AITER_CHECK(arch_id == "gfx1250" || arch_id == "gfx1250-strict", fn,
                 ": only supported on gfx1250, got ", arch_id);
-    const int device      = Q->device_id;
     const float scales[4] = {softmax_scale, q_scale, k_scale, v_scale};
     const PsShape shape   = ps_check(fn, Q, context_lens, kv_indptr, kv_indices, work_indptr,
                                      work_info, split_o, split_lse, reduce_indptr,
@@ -1776,31 +1831,163 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_asm,
                                      scales);
     AITER_CHECK(q8_slots == 0 || (q8_slots >= 3 && q8_slots <= 8), fn,
                 ": q8_slots must be 0 or in [3, 8], got ", q8_slots);
-    check_hm_kv(fn, K, V, kv_heads, device);
-    if(records)
-    {
-        check_dev_i32(records, "records", device, kRecordDwords * shape.workers);
-        AITER_CHECK((reinterpret_cast<uintptr_t>(records->data_ptr()) & 63) == 0, fn,
-                    ": records must be 64-byte aligned");
-    }
-
     HmPsKernelArgs args{};
     ps_fill_args(args, Q, context_lens, kv_indptr, kv_indices, work_indptr, work_info, split_o,
                  split_lse, reduce_indptr, reduce_partial_map, request_table, counters, out, sinks,
                  status, q_len, kv_heads, window_left, scales);
-    HmKernelArgs& a          = args.base;
-    a.key                  = K->data_ptr();
-    a.value                = V->data_ptr();
-    a.chunk_stride         = kKvChunkStride;                              // 0x50: chunk stride
-    a.page_stride_bytes    = uint32_t(2 * kv_heads * kKvHeadBytes);       // 0x64: page stride
-    a.partial_o            = records ? (float*)records->data_ptr() : nullptr; // 0x78: records
-    AITER_CHECK(std::isfinite(eps) && eps >= 0.0f, fn, ": eps must be finite and >= 0, got ", eps);
-    args.gate_stride       = gate_stride_bytes(fn, gate, Q->size(0), int64_t(kv_heads) * kGqa, device);
-    args.gate              = gate ? gate->data_ptr() : nullptr;
-    args.eps               = eps;
+    ps_set_kv_and_gate(fn, args, Q, K, V, records, shape.workers, gate, eps);
     return ps_launch(arch_id, args, shape.workers, shape.split_rows, q_len, kv_heads,
                      ring_slots, q8_slots ? q8_slots : kQ8Slots, pipe, fuse_mode, use_q8,
                      timeout_us, use_h2, h2_slots, cluster, stream);
+}
+
+AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_local_supported, (hipStream_t stream), (stream))
+{
+    int device;
+    HIP_CALL(hipGetDevice(&device));
+    return local_q1_supported(device, stream);
+}
+
+AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_routed_asm,
+                               (aiter_tensor_t * Q,
+                                aiter_tensor_t* K,
+                                aiter_tensor_t* V,
+                                aiter_tensor_t* context_lens,
+                                aiter_tensor_t* kv_indptr,
+                                aiter_tensor_t* kv_indices,
+                                aiter_tensor_t* work_indptr,
+                                aiter_tensor_t* work_info,
+                                aiter_tensor_t* split_o,
+                                aiter_tensor_t* split_lse,
+                                aiter_tensor_t* reduce_indptr,
+                                aiter_tensor_t* reduce_partial_map,
+                                aiter_tensor_t* request_table,
+                                aiter_tensor_t* counters,
+                                aiter_tensor_t* records,
+                                aiter_tensor_t* out,
+                                aiter_tensor_t* sinks,
+                                aiter_tensor_t* status,
+                                aiter_tensor_t* gate,
+                                int64_t ring_slots,
+                                int64_t fuse_mode,
+                                int64_t timeout_us,
+                                int automatic,
+                                float softmax_scale,
+                                float q_scale,
+                                float k_scale,
+                                float v_scale,
+                                float eps,
+                                hipStream_t stream),
+                               (Q,
+                                K,
+                                V,
+                                context_lens,
+                                kv_indptr,
+                                kv_indices,
+                                work_indptr,
+                                work_info,
+                                split_o,
+                                split_lse,
+                                reduce_indptr,
+                                reduce_partial_map,
+                                request_table,
+                                counters,
+                                records,
+                                out,
+                                sinks,
+                                status,
+                                gate,
+                                ring_slots,
+                                fuse_mode,
+                                timeout_us,
+                                automatic,
+                                softmax_scale,
+                                q_scale,
+                                k_scale,
+                                v_scale,
+                                eps,
+                                stream))
+{
+    constexpr const char* fn = "pa_decode_bf16_hm_routed_asm";
+    constexpr int workers = pa_q1::kWorkers, heads = pa_q1::kHeads;
+    constexpr int readers = pa_q1::kReadersPerWorker * workers;
+    AITER_CHECK(Q && Q->is_gpu() && out && records &&
+                    (automatic ? ring_slots <= kPairRingSlots : ring_slots == kPairRingSlots) &&
+                    (fuse_mode == 0 || fuse_mode == 1),
+                fn,
+                ": invalid Q1 launch configuration");
+    const int device = Q->device_id;
+    HipDeviceGuard guard{device};
+    AITER_CHECK(local_q1_supported(device, stream), fn, ": unsupported device, build or CU mask");
+    const float scales[4] = {softmax_scale, q_scale, k_scale, v_scale};
+    const PsShape shape   = ps_check(fn,
+                                   Q,
+                                   context_lens,
+                                   kv_indptr,
+                                   kv_indices,
+                                   work_indptr,
+                                   work_info,
+                                   split_o,
+                                   split_lse,
+                                   reduce_indptr,
+                                   reduce_partial_map,
+                                   request_table,
+                                   counters,
+                                   out,
+                                   sinks,
+                                   status,
+                                   1,
+                                   heads,
+                                   -1,
+                                   ring_slots,
+                                   0,
+                                   fuse_mode,
+                                   0,
+                                   timeout_us,
+                                   0,
+                                   0,
+                                   kPsMaxCluster,
+                                   scales);
+    AITER_CHECK(shape.workers == workers, fn, ": expected 256 workers");
+    HmPsKernelArgs args{};
+    ps_fill_args(args,
+                 Q,
+                 context_lens,
+                 kv_indptr,
+                 kv_indices,
+                 work_indptr,
+                 work_info,
+                 split_o,
+                 split_lse,
+                 reduce_indptr,
+                 reduce_partial_map,
+                 request_table,
+                 counters,
+                 out,
+                 sinks,
+                 status,
+                 1,
+                 heads,
+                 -1,
+                 scales);
+    ps_set_kv_and_gate(fn, args, Q, K, V, records, readers, gate, eps);
+    args.base.ring_slots  = ring_slots;
+    args.base.log2_splits = automatic ? workers : 0; // 0x74 bounds the auto reader's logical grid.
+    args.mode             = fuse_mode;
+    args.timeout          = timeout_us * 100;
+    // Auto has two independent wave32 rings per TG, or one shared four-head ring.
+    const int waves   = automatic ? pa_q1::kReadersPerWorker : 1;
+    const int threads = waves * pa_q1::kWaveSize;
+    const int grid    = readers / waves;
+    const size_t lds  = kPairRingSlots * kPsTwoHeadSlotBytes * waves;
+    auto* kernel      = load_hm_kernel("gfx1250", automatic ? "q1_auto" : "q1_paired");
+    AITER_CHECK(resident_workgroups(kernel, threads, lds) >= grid, fn, ": insufficient residency");
+    size_t size = sizeof(args);
+    AiterAsmKernelArgs launch{&args, &size, grid, 1, 1, threads, 1, 1, stream};
+    launch.cluster_x = kPsMaxCluster;
+    launch.smem      = lds;
+    kernel->launch_kernel(launch);
+    return int(fuse_mode) | (kPsMaxCluster << 8);
 }
 
 // ---------------------------------------------------------------------------------------

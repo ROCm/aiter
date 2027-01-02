@@ -1097,6 +1097,11 @@ def pa_decode_bf16(
         With checks disabled, no allocation and no sync with ``metadata`` and
         ``out`` given and by-value scales (CUDA-graph safe). Check mode also
         validates the scheduled page-table entries before launching.
+      * Optional full decode locality (gfx1250 B0+, 32 Q / 4 KV): build
+        metadata with :class:`aiter.PaDecodeBf16PageHomes` before graph capture.
+        It requires ``mtp=0``, ``window_left=-1`` and ``wait`` or ``last``.
+        A scheduled page outside the table or pool leaves all output rows
+        untouched (status 7). Ordinary metadata does not survey or route pages.
       * scales: ``query_scale``/``key_scale``/``value_scale`` as Python floats
         (graph-safe) or 1-element tensors (read on the host: a GPU tensor
         syncs); None = 1. ``softmax_scale`` by value. Logit = softmax_scale *
@@ -1505,6 +1510,7 @@ class PaDecodeBf16Metadata:
     Launch settings (change with dataclasses.replace):
         fuse_mode: "wait" (needs a merger in every group; GPU schedules always allow it; falls back
             to "last" when the workers cannot all be resident), "last", or "off" (timing only).
+            Local Q1 requires full residency and supports only "wait" and "last".
         timeout_us: wait-mode poll limit per merger (default 2000); after it the group's completion
             merges the whole group (correct, slower; counted in `status`).
         check: None = env AITER_PA_DECODE_BF16_CHECK (read at import); True: check table bounds and
@@ -1514,6 +1520,8 @@ class PaDecodeBf16Metadata:
             non-zero counters (then zeroed); not CUDA-graph safe.
     status: int32 [4] status words of this metadata's launches (see pa_decode_bf16_status).
     last_launch: {"mode", "q8", "h2", "cluster", "epilogue"} of the latest launch.
+        For local Q1, "object" names the loaded kernel; see pa_decode_bf16_metadata_info
+        for the actual per-layer routing decisions.
     """
 
     work_indptr: torch.Tensor
@@ -2091,7 +2099,7 @@ def update_pa_decode_bf16_metadata_(
             )
         _pa_hm_fill_gpu(metadata, lens, num_requests)
         if metadata._locality is not None:
-            metadata._locality.update(metadata)
+            metadata._locality.update(metadata, lens)
         return metadata
     lens = _pa_hm_lens(context_lens)
     if not 1 <= lens.numel() <= metadata.max_batch:
@@ -2621,8 +2629,6 @@ def _pa_decode_bf16_head_major(
         )
     if metadata.batch > context_lens.numel():
         raise ValueError(f"{fn}: metadata built for more requests than context_lens")
-    if metadata._locality is not None:
-        raise ValueError(f"{fn}: ordinary PS cannot consume per-layer routing records")
     mode = metadata.fuse_mode
     if mode not in _PA_HM_MODES:
         raise ValueError(
@@ -2637,41 +2643,59 @@ def _pa_decode_bf16_head_major(
         _pa_hm_check_pages(metadata, kv_indices, K.size(0))
     before = metadata.status.tolist() if check and metadata.status is not None else None
     require_gfx1250_asm("pa_decode_bf16_asm")
-    code = _pa_decode_bf16_hm_asm(
-        query,
-        K,
-        V,
-        context_lens,
-        metadata.kv_indptr,
-        kv_indices,
-        metadata.work_indptr,
-        metadata.work_info,
-        metadata.split_o,
-        metadata.split_lse,
-        metadata.reduce_indptr,
-        metadata.reduce_partial_map,
-        metadata.request_table,
-        metadata.counters,
-        metadata.records,
-        output,
-        sink,
-        metadata.status,
-        gate,
-        q_len,
-        kv_heads,
-        window_left,
-        metadata.ring_slots,
-        metadata.q8_slots,
-        metadata.pipe,
-        _PA_HM_MODES[mode],
-        1 if metadata.use_q8 else 0,
-        int(metadata.timeout_us),
-        -1 if metadata.use_h2 else 0,
-        metadata.h2_slots,
-        metadata.cluster,
-        *scales,
-        eps,
-    )
+    locality = metadata._locality
+    if locality is not None:
+        code = locality.launch(
+            metadata,
+            query,
+            K,
+            V,
+            context_lens,
+            kv_indices,
+            window_left,
+            output,
+            sink,
+            gate,
+            _PA_HM_MODES[mode],
+            scales,
+            eps,
+        )
+    else:
+        code = _pa_decode_bf16_hm_asm(
+            query,
+            K,
+            V,
+            context_lens,
+            metadata.kv_indptr,
+            kv_indices,
+            metadata.work_indptr,
+            metadata.work_info,
+            metadata.split_o,
+            metadata.split_lse,
+            metadata.reduce_indptr,
+            metadata.reduce_partial_map,
+            metadata.request_table,
+            metadata.counters,
+            metadata.records,
+            output,
+            sink,
+            metadata.status,
+            gate,
+            q_len,
+            kv_heads,
+            window_left,
+            metadata.ring_slots,
+            metadata.q8_slots,
+            metadata.pipe,
+            _PA_HM_MODES[mode],
+            1 if metadata.use_q8 else 0,
+            int(metadata.timeout_us),
+            -1 if metadata.use_h2 else 0,
+            metadata.h2_slots,
+            metadata.cluster,
+            *scales,
+            eps,
+        )
     metadata.last_launch = {
         "mode": _PA_HM_MODE_NAMES[code & 3],
         "q8": bool(code & 4),
@@ -2679,6 +2703,8 @@ def _pa_decode_bf16_head_major(
         "cluster": (code >> 8) & 31,
         "epilogue": gate is not None,
     }
+    if locality is not None:
+        metadata.last_launch["object"] = locality.variant
     if check:
         _pa_hm_check(metadata, before)
     return out
