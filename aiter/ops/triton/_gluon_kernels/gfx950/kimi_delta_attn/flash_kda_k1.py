@@ -11,6 +11,9 @@ from aiter.ops.triton._gluon_kernels.common.utils import (
     sigmoid_log2,
     sum_combine,
 )
+from aiter.ops.triton._gluon_kernels.gfx950.kimi_delta_attn.flash_kda_k2 import (
+    _past_2gib,
+)
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.fast_launch import fast_launch
 
@@ -243,6 +246,7 @@ def k1_prepare_gluon(
     CM_LOAD: gl.constexpr = ".cg",
     epoch=None,
     STRIDE_BETA: gl.constexpr = 0,
+    I64: gl.constexpr = False,
 ):
     """FlashKDA K1 on gfx950, for the Gluon K2 only: the inverse carries diag(beta),
     and the contraction indices of kd, qd, kr, inv and Mqk are in perm32 order.
@@ -268,6 +272,14 @@ def k1_prepare_gluon(
     base = bos * H + i_h
     ws_idx = i_h * TOTAL_TILES + g_tile
     tb = ws_idx * (C * K)
+    if I64:
+        # A tensor spans 2 GiB: the tile's first rows go into the 64-bit bases, and the
+        # int32 offsets count from there.
+        q, k, g_raw = q + base * K, k + base * K, g_raw + base * K
+        ws_kd, ws_qd, ws_kr = ws_kd + tb, ws_qd + tb, ws_kr + tb
+        ws_gt = ws_gt + ws_idx * K
+        ws_inv_mqk = ws_inv_mqk + ws_idx * (2 * C * C)
+        base, ws_idx, tb = base * 0, ws_idx * 0, tb * 0
     o_k_v = gl.arange(0, K, layout=_BLK1)
     o_i_r = gl.arange(0, C, layout=gl.SliceLayout(1, _MMA_B16))
     o_i_c = gl.arange(0, C, layout=gl.SliceLayout(0, _MMA_B16))
@@ -278,6 +290,8 @@ def k1_prepare_gluon(
     # beta's token stride: H when packed, else the projection it is sliced from.
     SB: gl.constexpr = H if STRIDE_BETA == 0 else STRIDE_BETA
     b_base = bos * SB + i_h
+    if I64:  # beta can also be a column of a projection past 2 GiB
+        beta_raw, b_base = beta_raw + b_base, b_base * 0
     beta_raw_v = gl.amd.cdna4.buffer_load(
         ptr=beta_raw,
         offsets=gl.where(o_bt < actual_len, b_base.to(gl.int32) + o_bt * SB, 1 << 30),
@@ -484,6 +498,7 @@ def gluon_k1_prepare(
         CM_LOAD=CM_LOAD,
         epoch=epoch,
         STRIDE_BETA=stride_beta,
+        I64=_past_2gib(q, k, g_raw, beta_raw, ws_kd, ws_qd, ws_kr, ws_gt, ws_inv_mqk),
         num_warps=num_warps,
         waves_per_eu=waves_per_eu,
     )

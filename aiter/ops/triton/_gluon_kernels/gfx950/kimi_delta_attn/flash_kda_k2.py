@@ -93,6 +93,16 @@ def _cp(s, ptr, off, mask=None, cm: gl.constexpr = ""):
 
 
 @gluon.jit
+def _cp_rows(s, ptr, off, row, I64: gl.constexpr, mask=None, cm: gl.constexpr = ""):
+    # `_cp` from element `row` on: in the 64-bit base with I64 (the tensor spans
+    # 2 GiB, beyond int32 buffer offsets), else in the int32 offsets.
+    if I64:
+        _cp(s, ptr + row, off, mask, cm)
+    else:
+        _cp(s, ptr, off + row.to(gl.int32), mask, cm)
+
+
+@gluon.jit
 def _prow(x):
     R: gl.constexpr = x.shape[0]
     N: gl.constexpr = x.shape[1]
@@ -163,31 +173,36 @@ def _issue_chunk(
     OUT: gl.constexpr,
     PARTS: gl.constexpr,
     GATE: gl.constexpr = False,
+    I64: gl.constexpr = False,
 ):
     ws_kd, ws_kr, ws_gt, ws_inv_mqk, v_input, ws_qd, gate = ws
     s_kd, s_kr, s_inv, s_v, s_gt, s_qd, s_mqk, s_g = ring
     ws_off, cc_off, v_off, o_c_v, o_t, g_off = offs
     K: gl.constexpr = s_kd.shape[2]
-    wi = wi.to(gl.int32)
+    # With I64 the chunk's first row goes into the 64-bit base of every operand, as
+    # `_store_o` does for out: v, the gate and the workspaces pass 2 GiB.
+    wi = wi.to(gl.int64 if I64 else gl.int32)
     ck = wi * (C * K)
     cc = wi * (2 * C * C)
     if PARTS & 1:
-        _cp(s_gt.index(slot), ws_gt, o_t + wi * K, o_t < K)
-        _cp(s_kd.index(slot).reinterpret(layout=SH_FLAT), ws_kd, ws_off + ck)
+        _cp_rows(s_gt.index(slot), ws_gt, o_t, wi * K, I64, o_t < K)
+        _cp_rows(s_kd.index(slot).reinterpret(layout=SH_FLAT), ws_kd, ws_off, ck, I64)
     if PARTS & 2:
-        _cp(s_kr.index(slot).reinterpret(layout=SH_FLAT), ws_kr, ws_off + ck)
-        _cp(s_inv.index(slot), ws_inv_mqk, cc_off + cc)
+        _cp_rows(s_kr.index(slot).reinterpret(layout=SH_FLAT), ws_kr, ws_off, ck, I64)
+        _cp_rows(s_inv.index(slot), ws_inv_mqk, cc_off, cc, I64)
     if PARTS & 4:
         m_v = (o_c_v < (tok_end - t0).to(gl.int32))[:, None]
-        _cp(s_v.index(slot), v_input, v_off + (t0 * (H * V)).to(gl.int32), m_v)
+        _cp_rows(s_v.index(slot), v_input, v_off, t0 * (H * V), I64, m_v)
         if OUT:
-            _cp(s_qd.index(slot).reinterpret(layout=SH_FLAT), ws_qd, ws_off + ck)
+            _cp_rows(
+                s_qd.index(slot).reinterpret(layout=SH_FLAT), ws_qd, ws_off, ck, I64
+            )
             if s_inv.shape[1] == C:  # else inv | Mqk is one [2C, C] tile
-                _cp(s_mqk.index(slot), ws_inv_mqk, cc_off + (cc + C * C))
+                _cp_rows(s_mqk.index(slot), ws_inv_mqk, cc_off, cc + C * C, I64)
         if GATE:
             # Output norm gate rows [C, BW] (token stride gate_stride), tail rows unread.
-            g_t = g_off + (t0 * gate_stride).to(gl.int32)
-            _cp(s_g.index(slot), gate, g_t, m_v, ".cs")
+            # The gate can also be a column of a projection past 2 GiB.
+            _cp_rows(s_g.index(slot), gate, g_off, t0 * gate_stride, I64, m_v, ".cs")
     if PARTS & 8:
         gl.amd.cdna4.async_copy.commit_group()
 
@@ -409,6 +424,7 @@ def _cw_walk(
     H: gl.constexpr,
     V: gl.constexpr,
     C: gl.constexpr,
+    I64: gl.constexpr,
 ):
     _ws_kd, _ws_kr, _ws_gt, ws_inv_mqk, v_input, _ws_qd, gate = ws
     seg_chunk_base, seg_nchunks, seg_tok_base, seg_tok_end, seg_seq = seg
@@ -459,13 +475,15 @@ def _cw_walk(
         wi0 = ws0.to(gl.int32)
         if n_chunks > 0:
             _issue_chunk(
-                ws, ring, 0, wi0, tok_base, offs, tok_end, 0, H, V, C, True, 15
+                ws, ring, 0, wi0, tok_base, offs, tok_end, 0, H, V, C, True, 15, I64=I64
             )
             # Pairs with the compute waves' pre-loop barrier.
             gl.barrier()
             j1 = gl.minimum(n_chunks - 1, 1)
             t1 = tok_base + j1 * C
-            _issue_chunk(ws, ring, 1, wi0 + j1, t1, offs, tok_end, 0, H, V, C, True, 15)
+            _issue_chunk(
+                ws, ring, 1, wi0 + j1, t1, offs, tok_end, 0, H, V, C, True, 15, I64=I64
+            )
         w_n = gl.load(norm_w + o_w_v).to(gl.float32)
         own0 = ws0 * 2 + i_w
         prt0 = ws0 * 2 + (1 - i_w)
@@ -507,15 +525,28 @@ def _cw_walk(
             tg = tok_base + cg * C
             lg = j + 1 >= CW_D
             # partner partial + gate of chunk j + 1 - D (read at step j + 2)
-            pp_off = ((prt0 + 2 * cg) * (2 * C)).to(gl.int32) + o_t
-            _cp(s_pp.index(cg % 3), xp32, pp_off, (o_t < 2 * C) & lg, ".cv")
+            pp = (prt0 + 2 * cg) * (2 * C)
+            _cp_rows(s_pp.index(cg % 3), xp32, o_t, pp, I64, (o_t < 2 * C) & lg, ".cv")
             m_g = ((rr < (tok_end - tg).to(gl.int32)) & lg)[:, None]
-            _cp(s_g.index(cg % 3), gate, g_off + (tg * gate_stride).to(gl.int32), m_g)
+            _cp_rows(s_g.index(cg % 3), gate, g_off, tg * gate_stride, I64, m_g)
             if j + 2 < n_chunks:
                 t2 = tok_base + (j + 2) * C
                 nb = (j + 2) % 3
                 _issue_chunk(
-                    ws, ring, nb, wi0 + j + 2, t2, offs, tok_end, 0, H, V, C, True, 15
+                    ws,
+                    ring,
+                    nb,
+                    wi0 + j + 2,
+                    t2,
+                    offs,
+                    tok_end,
+                    0,
+                    H,
+                    V,
+                    C,
+                    True,
+                    15,
+                    I64=I64,
                 )
             else:
                 gl.amd.cdna4.async_copy.commit_group()
@@ -713,6 +744,7 @@ def _scan_item(
     RMAX: gl.constexpr,
     HAS_H0: gl.constexpr,
     PAGED: gl.constexpr,
+    I64: gl.constexpr,
 ):
     A_seg, b_seg, h0, seq_seg_off, NH = scan
     r = (e >> 26) & 7
@@ -737,6 +769,9 @@ def _scan_item(
     a_off = _offs(LA, [8, 2, 4, 16, 16], [2048, 1024, 256, 16, 1])
     HKK = H * K * K
     HKV = H * K * V
+    if I64:  # segment offsets s * HKK, s * HKV in 64 bits: past 2^31 with many segments
+        HKK = gl.cast(HKK, gl.int64)
+        HKV = gl.cast(HKV, gl.int64)
     A_base = A_seg + i_h * (K * K)
     b_base = b_seg + i_h * (K * V)
     h_base = h_in + r.to(gl.int64) * HSLAB + i_h * (K * V)
@@ -818,6 +853,7 @@ def k2_ab_fused_gluon(
     BW: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    I64: gl.constexpr = False,
 ):
     # Keeps a (segment, head)'s V blocks on one XCD, sharing an L2.
     n_w = gl.num_programs(0)
@@ -849,7 +885,9 @@ def k2_ab_fused_gluon(
     for q in gl.static_range(2):
         jq = gl.minimum(n_chunks - 1, q)
         t_q = tok_base + jq * C
-        _issue_chunk(ws, ring, q, ws0 + jq, t_q, offs, tok_end, 0, H, V, C, False, 15)
+        _issue_chunk(
+            ws, ring, q, ws0 + jq, t_q, offs, tok_end, 0, H, V, C, False, 15, I64=I64
+        )
     for j in range(n_chunks):
         cur = j % 3
         # Chunk j is in slot `cur`; the copy of min(j + 2, n - 1) goes to the free
@@ -859,7 +897,7 @@ def k2_ab_fused_gluon(
         nb = (j + 2) % 3
         tn = tok_base + jn * C
         nxt = (ws, ring, nb, ws0 + jn, tn, offs, tok_end, 0)
-        _issue_chunk(*nxt, H, V, C, False, 1)
+        _issue_chunk(*nxt, H, V, C, False, 1, I64=I64)
         kd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
             s_kd.index(cur), gl.DotOperandLayout(0, MMA, 8)
         )
@@ -879,10 +917,10 @@ def k2_ab_fused_gluon(
         # Two independent chains, so the scheduler interleaves their MFMAs.
         u_b, _h = _solve_u(h_b, kd_a, inv_a, b_v, MMA, True)
         h_b = _update(h_b, kr_a, u_b, gt, MMA)
-        _issue_chunk(*nxt, H, V, C, False, 2)
+        _issue_chunk(*nxt, H, V, C, False, 2, I64=I64)
         u_a, _h = _solve_u(h_a, kd_a, inv_a, b_v, MMA, False)
         h_a = _update(h_a, kr_a, u_a, gt, MMA)
-        _issue_chunk(*nxt, H, V, C, False, 12)
+        _issue_chunk(*nxt, H, V, C, False, 12, I64=I64)
 
     s_base = (i_seg * H + i_h) * (K * V)
     gl.amd.cdna4.async_copy.wait_group(0)
@@ -991,6 +1029,7 @@ def k2_c_gluon(
     ckpt_rows=None,
     ckpt_bos=None,
     CKPT_STRIDE: gl.constexpr = 0,
+    I64: gl.constexpr = False,
 ):
     """Pass C: one segment's recurrence from its incoming state, writing outputs.
 
@@ -1022,7 +1061,7 @@ def k2_c_gluon(
             st = (state_cache, state_indices, has_initial_state, cache_stride)
             seg = (seg_chunk_base, seg_nchunks, seg_tok_base, seg_tok_end, seg_seq)
             nrm = (norm_w, gate_stride, norm_eps, xbuf, ep)
-            _cw_walk(ws, out, seg, st, TOTAL_TILES, nrm, i_sh, i_w, H, V, C)
+            _cw_walk(ws, out, seg, st, TOTAL_TILES, nrm, i_sh, i_w, H, V, C, I64)
         return
     if SCW:
         scan = (A_seg, b_seg, h0 if HAS_H0 else A_seg, seq_seg_off, NH)
@@ -1049,6 +1088,7 @@ def k2_c_gluon(
                 RMAX,
                 HAS_H0,
                 PAGED_CACHE,
+                I64,
             )
         if (e < 0) or ((e >> 30) == 1):
             return
@@ -1168,6 +1208,7 @@ def k2_c_gluon(
             True,
             15,
             NORM,
+            I64=I64,
         )
     if SCW:
         # h_in in the scan's [V // 16, K, 16] layout, behind its flags (same XCD).
@@ -1198,6 +1239,7 @@ def k2_c_gluon(
                     True,
                     15,
                     True,
+                    I64=I64,
                 )
             g_c = gl.amd.cdna4.async_copy.load_shared_relaxed(s_g.index(cur), MT)
         else:
@@ -1206,7 +1248,7 @@ def k2_c_gluon(
             gl.amd.cdna4.async_copy.wait_group(1)
             jn = gl.minimum(j + 2, n_chunks - 1)
             nxt = (ws, ring, (j + 2) % 3, ws0 + jn, tok_base + jn * C, offs, tok_end)
-            _issue_chunk(*nxt, 0, H, V, C, True, 1)
+            _issue_chunk(*nxt, 0, H, V, C, True, 1, I64=I64)
 
         t0 = tok_base + j * C
         kd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
@@ -1225,7 +1267,7 @@ def k2_c_gluon(
         # projection to keep the next state and kr out of registers meanwhile.
         big_u, h_op = _solve_u(h, kd_a, inv_a, b_v, MMA, True)
         if not NORM:
-            _issue_chunk(*nxt, 0, H, V, C, True, 2)
+            _issue_chunk(*nxt, 0, H, V, C, True, 2, I64=I64)
         qd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
             s_qd.index(cur), gl.DotOperandLayout(0, MMA, 8)
         )
@@ -1258,7 +1300,7 @@ def k2_c_gluon(
                     h, ckpt_state + ckpt_off + i_h * (V * K), s_off_vk
                 )
         if not NORM:
-            _issue_chunk(*nxt, 0, H, V, C, True, 12)
+            _issue_chunk(*nxt, 0, H, V, C, True, 12, I64=I64)
     if NORM:  # noqa: SIM102
         if n_chunks > 0:
             o_n = _gnorm(o_p, _rowss_get(s_ss, MT), g_p, w_n, norm_eps, V)
@@ -1284,6 +1326,22 @@ def k2_c_gluon(
 
 k2_ab_fused_fast = fast_launch(k2_ab_fused_gluon)
 k2_c_fast = fast_launch(k2_c_gluon)
+
+# A buffer op reaches 2^31 - 2 bytes from its base (32-bit offsets): a call with a
+# tensor that spans that (less 64 KiB of slack) takes the I64 kernels.
+_I64_BYTES = (1 << 31) - (1 << 16)
+
+
+def _past_2gib(*ts):
+    for t in ts:
+        if t is None:
+            continue
+        n = t.numel()
+        if not t.is_contiguous():  # a gate column of a projection spans its rows
+            n = 1 + sum((d - 1) * s for d, s in zip(t.shape, t.stride()))
+        if n * t.element_size() >= _I64_BYTES:
+            return True
+    return False
 
 
 def gluon_k2_ab_fused(
@@ -1321,6 +1379,7 @@ def gluon_k2_ab_fused(
         BW=BW,
         NUM_XCDS=get_num_xcds(),
         NUM_WARPS=num_warps,
+        I64=_past_2gib(ws_kd, ws_kr, ws_gt, ws_inv_mqk, v_input),
         num_warps=num_warps,
         waves_per_eu=waves_per_eu,
     )
@@ -1426,6 +1485,19 @@ def gluon_k2_c(
         ckpt_rows=ckpt_rows,
         ckpt_bos=ckpt_bos,
         CKPT_STRIDE=0 if ckpt_state is None else ckpt_state.stride(0),
+        I64=_past_2gib(
+            ws_kd,
+            ws_qd,
+            ws_kr,
+            ws_gt,
+            ws_inv_mqk,
+            v_input,
+            out_gate,
+            xbuf,
+            h_in,
+            extra.get("A_seg"),
+            extra.get("b_seg"),
+        ),
         **extra,
         num_warps=num_warps,
         waves_per_eu=2 if scf is not None and out_gate is None else 0,
