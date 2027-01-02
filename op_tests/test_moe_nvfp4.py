@@ -10,7 +10,7 @@ runs with one- and two-m-tile stage-1 blocks side by side, a dispatch
 CSV (AITER_CONFIG_MOE_NVFP4) naming a kernel outside the prebuilt module
 (per-kernel JIT), CSV rows whose kernels cannot run their shape, the fused_moe
 errors, weights / inputs / raw GEMM entry arguments that are not one layer, and a
-caller output buffer.
+caller output buffer (moe_nvfp4 out= and fused_moe output=, written without a copy).
 
 python3 op_tests/test_moe_nvfp4.py: these tests, then the moe_nvfp4 / fused_moe
 benchmark sweep (main).
@@ -168,7 +168,8 @@ def test_moe_nvfp4(shape, T, dtype):
 @pytest.mark.parametrize("T", [1, 16, 2048])
 def test_out(shape, T, dtype):
     """Caller output (NaN-filled) on the main path (T 1, 16) and the fallback
-    (T 2048): fully written (atomics targets zeroed); a bad out raises."""
+    (T 2048): fully written (atomics targets zeroed); a bad out (shape,
+    strides, dtype, alignment) raises."""
     I, raw, W, _ = shape
     x, tid, tw = _inputs(T, dtype, seed=T + 1)
     buf = torch.full((T, H), float("nan"), dtype=dtype, device="cuda")
@@ -176,7 +177,8 @@ def test_out(shape, T, dtype):
     assert torch.isfinite(buf).all()
     _check(buf, _reference(x, raw, tid, tw), f"out I={I} T={T} {dtype}")
     strided = torch.empty(T, 2 * H, dtype=dtype, device="cuda")[:, ::2]
-    for bad in (buf[:, :-1], strided, buf.float()):
+    misaligned = torch.empty(T * H + 1, dtype=dtype, device="cuda")[1:].view(T, H)
+    for bad in (buf[:, :-1], strided, buf.float(), misaligned):
         with pytest.raises(ValueError, match="out must be"):
             moe_nvfp4(W, x, tid, tw, out=bad)
 
@@ -205,6 +207,37 @@ def test_mixed_m_tiles(dtype):
     ref = _reference(x, raw, tid, tw)
     for run in range(10):
         _check(moe_nvfp4(W, x, tid, tw), ref, f"mixed m-tiles run {run} {dtype}")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("T", [16, 2048])
+def test_fused_moe_output(shape, T, dtype, monkeypatch):
+    """fused_moe output= on the NVFP4 path (main path T 16, fallback T 2048): the
+    kernels write the caller's buffer, so fused_moe returns it without a copy
+    (moev2 declines NVFP4 calls, so the legacy _return_output sees them); a
+    buffer that is not 16-byte aligned gets a fresh output and the copy."""
+    import aiter.fused_moe as fm
+
+    I, raw, _, fused = shape
+    x, tid, tw = _inputs(T, dtype, seed=T + 2)
+    direct = []
+    real = fm._return_output
+
+    def spy(ret, output):
+        direct.append(ret is output)
+        return real(ret, output)
+
+    monkeypatch.setattr(fm, "_return_output", spy)
+    ref = _reference(x, raw, tid, tw)
+    for offset in (0, 1):
+        direct.clear()
+        flat = torch.full((T * H + offset,), float("nan"), dtype=dtype, device="cuda")
+        buf = flat[offset:].view(T, H)
+        out = fused_moe(x, topk_weight=tw, topk_ids=tid, output=buf,
+                        activation=ActivationType.Swiglu, **fused)  # fmt: skip
+        assert out is buf and direct, direct
+        assert all(d == (offset == 0) for d in direct), (offset, direct)
+        _check(buf, ref, f"fused_moe output I={I} T={T} {dtype} offset={offset}")
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
