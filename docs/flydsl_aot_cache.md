@@ -793,13 +793,14 @@ is still to be checked.
 
 ### 5.3 gfx950: mxfp8 / a4w4 GEMMs
 
-Three launcher families, five caches:
+Four launcher families, six caches:
 
 | Cache | Wrapper | Key |
 |---|---|---|
 | `mxscale_preshuffle_gemm`, `_fused`, `mxscale_preshuffle_splitk_reduce` | `mxscale_preshuffle_kernels.flydsl_mxscale_preshuffle_gemm` (also a4w4) | the launcher's constexprs; `(split_k, tile_m, tile_n, out_dtype)` for the reduce |
 | `gemm_a8w8_mxfp8_8wave` | `gemm_a8w8_mxfp8_8wave` | `compile_mxfp8_8wave_gemm`'s arguments |
 | `bmm_a8w8_mxscale_gfx950` | `batched_gemm_a8w8_gfx950` | the launcher's constexprs |
+| `gemm_a4w4_decode` | `gemm_a4w4_decode.run_gemm_a4w4_decode`; `gemm_a4w4` tries it with `AITER_USE_A4W4_DECODE_GEMM_FLYDSL=1` only | the arguments of `compile_a4w4_decode_gemm`, itself an `aot_factory` |
 
 The key is each `aot_factory`'s arguments. Every launch also passes the device
 of the output or first tensor as `specialization_key`, for the JIT path
@@ -821,6 +822,9 @@ aiter.aot.flydsl.gemm` on two tuned CSVs: 20 a8w8 mxfp8 rows (bmm split-K
   same 62 `gpu.binary` blobs (compared in FlyDSL's cache `.pkl` files, not the
   per-name ISA dumps, which keep only the last of several compiles), identical
   to the earlier FlyDSL as well.
+- `gemm_a4w4_decode`, with FlyDSL 0.6.0 and no GPU: `gemm_a4w4` with the switch
+  on, at the five tuned (N, K) and ten M, builds 50 `.o`. A second process builds
+  none, and mode `0` leaves the same `.pkl` files.
 
 Runtime on gfx950 hardware is still to be checked. gfx1250 mxfp8 kernels are
 not converted.
