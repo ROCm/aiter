@@ -1616,8 +1616,10 @@ def test_ep16_e25_megakernel_config_and_mhc_warmup(monkeypatch):
             _dsv_cfg(16, exp, hidden=h, inter=inter, topk=topk), comm
         )
         assert calls == want
-    assert mc._dsv_stream(_dsv_cfg(16, 384)) and mc._dsv_stream(_dsv_cfg(16, 400))
-    assert not mc._dsv_stream(_dsv_cfg(16, 416))
+    for exp in range(384, 513, 16):
+        assert mc._dsv_stream(_dsv_cfg(16, exp))
+    for exp in (368, 528):
+        assert not mc._dsv_stream(_dsv_cfg(16, exp))
     assert not mc._dsv_stream(_dsv_cfg(8, 400))
     assert not mc._dsv_stream(_dsv_cfg(16, 400, hidden=7168))
     assert mc.by_shape(mc.SLOTS_PREFETCH_MIN_TOK, 5120, 2304, 16) == 32
@@ -1633,6 +1635,7 @@ def test_ep16_e25_megakernel_config_and_mhc_warmup(monkeypatch):
             "reduce_items" not in t and "half_gemm" not in t for _, _, t, _ in ncv
         )
         assert "producers" not in ncv[-1][2]
+        assert "weight_th" not in ncv[-1][2]
     for loc in ("0", "1"):
         monkeypatch.setenv("AITER_MOE_LOC", loc)
         monkeypatch.setenv("AITER_EP16_EPLB", "1")
@@ -1677,7 +1680,8 @@ def test_ep16_e25_megakernel_config_and_mhc_warmup(monkeypatch):
             t1["gm1"],
             t1["gm2"],
             t1["reduce_items"],
-        ) == (3, 3, True, 64, 2, 8, 8, 1)
+            t1["weight_th"],
+        ) == (3, 3, True, 64, 2, 8, 8, 1, (1, 1))
     cv384 = mc.compact_variants(_dsv_cfg(16, 384))
     assert [hi for _, hi, _, _ in cv384] == [6144, 32768, 65536]
     assert cv384[2][2]["ep4"] == "iod"
@@ -1745,3 +1749,138 @@ def test_ep16_e25_megakernel_wiring(monkeypatch):
         build(cv[1][2], npes=16, experts=528, epr=33)
     c528 = build(dict(cv[1][2], half_gemm=False), npes=16, experts=528, epr=33)
     assert not c528["static"].HALF
+
+
+def test_ep16_dsv41_eplb_range_dspark_and_weight_th11(monkeypatch):
+    from aiter import ActivationType
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mc
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import kernel as mk
+
+    for env in ("AITER_MOE_LOC", "AITER_EP16_EPLB", "AITER_EP16_RANK_LOAD"):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+
+    # EPLB EP16 target range 384..512 step 16: weight_th=(1,1) on M128 STREAM,
+    # and AITER_EP16_EPLB=1 never attaches ep4 past (384, 400).
+    monkeypatch.setenv("AITER_EP16_EPLB", "1")
+    for exp in (416, 448, 512):
+        cv = mc.compact_variants(_dsv_cfg(16, exp))
+        assert [hi for _, hi, _, _ in cv] == [6144, 65536]
+        assert all("ep4" not in t for _, _, t, _ in cv)
+        t1 = cv[-1][2]
+        assert (
+            t1["producers"],
+            t1["rbk"],
+            t1["gm1"],
+            t1["gm2"],
+            t1["half_gemm"],
+            t1["weight_th"],
+            t1["reduce_items"],
+        ) == (64, 2, 8, 8, True, (1, 1), 1)
+
+    # DSpark draft MoE at EP16 (E=128, topk in (3, 4, 6)): tuned M128 STREAM.
+    for loc in ("0", "1"):
+        monkeypatch.setenv("AITER_MOE_LOC", loc)
+        for topk in (3, 4, 6):
+            cfg = _dsv_cfg(16, 128, topk=topk)
+            assert mc._dsv_dspark_ep16(cfg) and not mc._dsv_stream(cfg)
+            st = mc.slots_variants(cfg)[0][2]
+            assert (
+                st["tile_n2"],
+                st["tile_k2"],
+                st["num_buffers2"],
+                st["prefetch_min_tok"],
+            ) == (256, 256, 3, 1 << 30)
+            cv = mc.compact_variants(cfg)
+            assert [hi for _, hi, _, _ in cv] == [6144, 65536]
+            assert cv[0][2]["tile_m"] == 64 and cv[0][2]["reduce_items"] == 1
+            assert all("ep4" not in t for _, _, t, _ in cv)
+            t1 = cv[-1][2]
+            assert (
+                t1["producers"],
+                t1["rbk"],
+                t1["gm1"],
+                t1["gm2"],
+                t1["half_gemm"],
+                t1["weight_th"],
+                t1["reduce_items"],
+            ) == (56, 2, 4, 4, True, (1, 1), 1)
+
+    monkeypatch.delenv("AITER_MOE_LOC", raising=False)
+    monkeypatch.delenv("AITER_EP16_EPLB", raising=False)
+    # Non-target DSpark / EP16 shapes stay excluded.
+    for bad in (
+        _dsv_cfg(16, 128, topk=2),
+        _dsv_cfg(16, 128, topk=5),
+        _dsv_cfg(16, 128, topk=8),
+        _dsv_cfg(8, 128, topk=6),
+        _dsv_cfg(4, 128, topk=6),
+        _dsv_cfg(16, 112, topk=6),
+        _dsv_cfg(16, 144, topk=6),
+        _dsv_cfg(16, 256, topk=6),
+        _dsv_cfg(16, 128, topk=6, act=ActivationType.Swiglu),
+        _dsv_cfg(16, 128, topk=6, hidden=7168),
+        _dsv_cfg(16, 128, topk=6, inter=2048),
+        _dsv_cfg(16, 128, topk=6, mtpr=16),
+    ):
+        assert not mc._dsv_dspark_ep16(bad)
+        ncv = mc.compact_variants(bad)
+        assert all("half_gemm" not in t and "weight_th" not in t for _, _, t, _ in ncv)
+    # Plain EP16 DSpark keeps the 8192-tok/rank compact cap when mtpr > 8192,
+    # while placed EP16 covers full max_recv.
+    cfg_big = _dsv_cfg(16, 128, mtpr=16384, topk=6)
+    assert mc.compact_variants(cfg_big)[-1][1] == 16 * mc.COMPACT_MAX_TOKENS
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    assert mc.compact_variants(cfg_big)[-1][1] == 16 * 16384
+    monkeypatch.delenv("AITER_MOE_LOC", raising=False)
+
+    # Real make_megakernel wiring for E=448, E=512, and DSpark E=128 (topk=3/4/6).
+    for exp, topk, want_p, want_gm in (
+        (448, 6, 64, 8),
+        (512, 6, 64, 8),
+        (128, 3, 56, 4),
+        (128, 4, 56, 4),
+        (128, 6, 56, 4),
+    ):
+        tile = mc.compact_variants(_dsv_cfg(16, exp, topk=topk))[-1][2]
+        fn = mk.make_megakernel(
+            rank=0,
+            npes=16,
+            experts=exp,
+            experts_per_rank=exp // 16,
+            topk=topk,
+            model_dim=5120,
+            inter_dim=2304,
+            max_tok_per_rank=4096,
+            cap=4096,
+            row_stride=2816,
+            off_disp=0,
+            off_rowmap=0,
+            off_ctl=0,
+            off_comb_inp=0,
+            comb_slot_stride=10240,
+            arena_handle=1,
+            stage1_act=1,
+            workers=512,
+            layout="compact",
+            mt_cap=32,
+            stream=True,
+            **tile,
+        )
+        cells = {
+            n: c.cell_contents
+            for n, c in zip(fn.func.__code__.co_freevars, fn.func.__closure__)
+        }
+        st = cells["static"]
+        assert (st.P, st.RBK, st.GM1, st.GM2, st.HALF, st.RED_UN) == (
+            want_p,
+            2,
+            want_gm,
+            want_gm,
+            True,
+            1,
+        )
+        assert (cells["TH1"], cells["TH2"]) == (1, 1)
+        assert f"_st{want_p}02_gm{want_gm}0{want_gm}" in cells["knob_sfx"]
+        assert "_ru1_hf1" in cells["knob_sfx"]

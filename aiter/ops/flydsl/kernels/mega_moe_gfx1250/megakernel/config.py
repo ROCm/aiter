@@ -96,7 +96,7 @@ DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 def _dsv_recipe(config, *worlds) -> bool:
     """The EP4/EP8 specialized protocols require 384 routed experts
-    (EP16 also admits 400 in _dsv_stream)."""
+    (EP16 also admits EPLB 384..512 step 16 in _dsv_stream)."""
     return (
         config.world_size in worlds
         and config.geometry.experts == 384
@@ -104,12 +104,13 @@ def _dsv_recipe(config, *worlds) -> bool:
     )
 
 
-def _dsv_stream_compatible(config) -> bool:
+def _dsv_stream_compatible(config, topks=(6,)) -> bool:
     """STREAM eligibility known collectively, before any rank's weights exist."""
     geo = config.geometry
     loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
     if (
-        (config.hidden_dim, geo.inter_dim, config.topk) != (5120, 2304, 6)
+        (config.hidden_dim, geo.inter_dim) != (5120, 2304)
+        or config.topk not in topks
         or not 32 <= geo.max_tokens_per_rank <= EP4_MAX_TOKENS
         or not read_megakernel()
         or loc not in ("0", "1")
@@ -142,10 +143,19 @@ def _dsv_ep4(config) -> bool:
 
 
 def _dsv_stream(config) -> bool:
-    """DSV4.1 Flash at EP8 / EP16 (including EP16 EPLB 400-expert layout)."""
-    if config.world_size == 16 and config.geometry.experts in (384, 400):
+    """DSV4.1 Flash at EP8 / EP16 (including EP16 EPLB 384..512 experts)."""
+    if config.world_size == 16 and config.geometry.experts in range(384, 513, 16):
         return _dsv_stream_compatible(config)
     return _dsv_recipe(config, 8)
+
+
+def _dsv_dspark_ep16(config) -> bool:
+    """DSV4.1 Flash DSpark draft MoE at EP16 (E=128, topk in (3, 4, 6))."""
+    return (
+        config.world_size == 16
+        and config.geometry.experts == 128
+        and _dsv_stream_compatible(config, topks=(3, 4, 6))
+    )
 
 
 def _dsv_24_local(config) -> bool:
@@ -478,7 +488,7 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         if max_tokens_per_rank > 64:
             # Let long runs share one W1 slice over two M16 groups.
             tile["tile_m"] = 32
-    elif _dsv_stream(config):
+    elif _dsv_stream(config) or _dsv_dspark_ep16(config):
         if config.world_size == 8:
             tile["ep4"] = "iod" if placed else "plain"
             if max_tokens_per_rank > stream_until:
@@ -574,7 +584,7 @@ def _compact_tiles(config):
         return (COMPACT_TILES[-1],)
     shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
-    if config.world_size == 16 and _dsv_stream(config):
+    if config.world_size == 16 and (_dsv_stream(config) or _dsv_dspark_ep16(config)):
         # The previous 256-token switch applied to the old tile_k=128 small
         # tile. Two-CTA M64 STREAM serves up to 384 tokens/rank past slots' cap
         # (129..384 plain, 193..384 placed; skipped when AITER_EP16_RANK_LOAD
@@ -858,6 +868,8 @@ def compact_variants(config) -> list:
     top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
     ep4 = _dsv_ep4(config)
     dsv_stream = _dsv_stream(config)
+    dsv_dspark = _dsv_dspark_ep16(config)
+    ep16_dsv = config.world_size == 16 and (dsv_stream or dsv_dspark)
     ep8 = config.world_size == 8 and dsv_stream
     # Staged grouped GEMM cannot read placed weights. Cover the full
     # instance with ordinary STREAM even without a specialized protocol
@@ -866,11 +878,11 @@ def compact_variants(config) -> list:
     if (
         ep4
         or ep8
-        or (placed and dsv_stream)
+        or (placed and (dsv_stream or dsv_dspark))
         or (placed and config.world_size in (2, 4) and _dsv_stream_compatible(config))
     ):
         top = config.max_recv
-    elif dsv_stream:
+    elif dsv_stream or dsv_dspark:
         # Plain EP16 keeps the staged fallback beyond the measured 8192.
         top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS)
     out = []
@@ -896,15 +908,16 @@ def compact_variants(config) -> list:
                 config.world_size,
             )
         )
-        if config.world_size == 16 and dsv_stream:
+        if ep16_dsv:
             out[-1][2].update(
-                producers=64,
+                producers=56 if dsv_dspark else 64,
                 rbk=2,
-                gm1=8,
-                gm2=8,
+                gm1=4 if dsv_dspark else 8,
+                gm2=4 if dsv_dspark else 8,
                 half_gemm=True,
+                weight_th=(1, 1),
             )
-    if config.world_size == 16 and dsv_stream:
+    if ep16_dsv:
         for _, _, tile, _ in out:
             tile["reduce_items"] = 1
     if ep4 or ep8:
@@ -934,6 +947,7 @@ def compact_variants(config) -> list:
                     out.append((cut, hi, tile, ctas))
     elif (
         dsv_stream
+        and config.geometry.experts in (384, 400)
         and out
         and os.environ.get("AITER_EP16_EPLB") == "1"
         and not (placed and config.experts_per_rank % 2)
