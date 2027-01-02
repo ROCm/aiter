@@ -367,14 +367,18 @@ def flydsl_hgemm_workspace_shape_supported(params: dict, m: int, n: int, k: int)
     return validate_gemm_a16w16_candidate(m, n, k, config) is not None
 
 
+_CURRENT_STREAM = nullcontext()
+
+
 def _packed_aligned(x: Tensor, *, row_stride: bool = False) -> Tensor:
     """``x``, or a copy of it with the packed rows and the 16-byte-aligned base that the
     gfx950 DMA kernels' launchers require. ``contiguous()`` alone keeps a packed view with
     another base, such as ``buf[1:].view(...)``. It also keeps the stride of a single row
     cut from a wider buffer: ``row_stride`` is for the launchers that check that too."""
-    x = x.contiguous()
-    if x.data_ptr() % 16 or (row_stride and x.stride(0) * x.element_size() % 16):
-        x = x.clone(memory_format=torch.contiguous_format)
+    if not x.is_contiguous():
+        return x.contiguous()
+    if x.data_ptr() % 16 or (row_stride and x.stride()[0] * x.element_size() % 16):
+        return x.clone(memory_format=torch.contiguous_format)
     return x
 
 
@@ -469,7 +473,7 @@ def flydsl_hgemm(
         raise ValueError(f"`stream` must be on {a.device}, got {launch_stream.device}")
     # Copies and a new output belong on the launch stream. Without an explicit `stream`
     # it is current already, and PyTorch's context would only cost host time.
-    on_launch_stream = nullcontext() if stream is None else torch.cuda.stream(stream)
+    on_launch_stream = _CURRENT_STREAM if stream is None else torch.cuda.stream(stream)
 
     gfx = get_gfx_runtime()
     if split_k_workspace and (gfx != "gfx950" or policy not in ("ft", "ht", "hti")):
