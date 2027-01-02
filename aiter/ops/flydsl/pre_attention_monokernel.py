@@ -13,7 +13,8 @@ rotation from the prep's DPP-ordered one, so a default op does not give the same
 
 The projection's GEMM hosts the transport as hooks (``kernels/gemm_hooks.py``,
 ``kernels/pre_attention_monokernel_hooks.py``). ``gemm`` picks the host: the INT8 4-wave
-GEMM (``"int8"``) or the MXFP6 A6W6 4-wave GEMM (``"a6w6"``).
+GEMM (``"int8"``), the MXFP6 A6W6 4-wave GEMM (``"a6w6"``) or the MXFP4 A4W4 4-wave GEMM
+(``"a4w4"``).
 """
 
 import hashlib
@@ -25,6 +26,7 @@ import torch
 import torch.distributed as dist
 
 from aiter.jit.utils.chip_info import get_cdna4_num_xcds, get_cu_num, get_gfx_runtime
+from aiter.utility import dtypes
 
 from . import attention_a2a_intranode, pre_attention_monokernel_layout
 from .attention_a2a_intranode import PackedRoleResult
@@ -32,11 +34,12 @@ from .attention_a2a_profiles import AttentionA2AProfile, attention_a2a_profile
 from .communication_ops_host_utils import _vote
 from .kernels import (
     attention_a2a_intranode_kernel,
+    gemm_a4w4_4wave_host,
     gemm_a6w6_4wave_host,
     gemm_a8w8_int8_4wave,
 )
 
-# Callers pack the fused weight for gemm="a6w6" in this row order.
+# Callers pack the fused weight for gemm="a6w6" and gemm="a4w4" in this row order.
 from .kernels.gemm_a6w6_4wave_host import host_weight_order  # noqa: F401
 from .kernels.gemm_hooks import GemmHooks
 from .kernels.qk_prep import HEAD_DIM, Hadamard, PrepSpec
@@ -44,7 +47,11 @@ from .kernels.tensor_shim import _compile_only
 from .pre_attention_monokernel_layout import role_layouts
 
 # The host GEMMs by name; each host's own block sizes set the session's block counts.
-HOSTS = {"int8": gemm_a8w8_int8_4wave, "a6w6": gemm_a6w6_4wave_host}
+HOSTS = {
+    "int8": gemm_a8w8_int8_4wave,
+    "a6w6": gemm_a6w6_4wave_host,
+    "a4w4": gemm_a4w4_4wave_host,
+}
 GEMMS = tuple(HOSTS)
 # A CU mask can leave workgroups of the persistent kernel without a CU.
 _CU_MASK_ENV = ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
@@ -114,6 +121,8 @@ def pre_attention_monokernel_unsupported(
         return f"heads * {HEAD_DIM} must be a multiple of {host.BLOCK_N}"
     if gemm == "int8" and K % (2 * host.BLOCK_K):
         return f"K must be a multiple of {2 * host.BLOCK_K}, got {K}"
+    if gemm == "a4w4" and K % host.BLOCK_K:
+        return f"K must be a multiple of {host.BLOCK_K}, got {K}"
     if K <= 0:
         return f"K must be positive, got {K}"
     if rows <= 0 or rows % profile.pad_multiple:
@@ -126,6 +135,8 @@ def pre_attention_monokernel_unsupported(
             mxfp6_gemm_pack_size(rows, K)[0],
             mxfp6_gemm_pack_size(n, K)[0],
         )
+    elif gemm == "a4w4":
+        a_bytes, b_bytes = rows * K // 2, n * K // 2
     else:
         a_bytes, b_bytes = rows * K, n * K
     for what, nbytes in (
@@ -197,7 +208,7 @@ class PreAttentionMonokernel:
     (``int8-e4m3``): Q and K pass the same rotation, which leaves the scores unchanged,
     and the quantization takes the rotated values. ``valid_kv_len``: global tokens
     before the sequence padding, trimming K/V for profiles with direct K/V output.
-    ``gemm``: the host GEMM, ``"int8"`` or ``"a6w6"``.
+    ``gemm``: the host GEMM, ``"int8"``, ``"a6w6"`` or ``"a4w4"``.
     """
 
     def __init__(
@@ -372,6 +383,8 @@ class PreAttentionMonokernel:
                     self.launch = kernels.compile_a6w6_host_4w(
                         K=-(-K // kernels.BLOCK_K) * kernels.BLOCK_K, **host
                     )
+                elif gemm == "a4w4":
+                    self.launch = kernels.compile_a4w4_host_4w(K=K, **host)
                 else:
                     self.launch = kernels.compile_int8_gemm_4w(K=K, **host)
                 torch.cuda.synchronize()
@@ -394,8 +407,14 @@ class PreAttentionMonokernel:
         them. ``weight`` and ``weight_scale``: the fused Q/K/V weight's rows in the host
         layout (``w[host_weight_order(3 * heads * 128)]``), packed the same way.
 
+        A4W4 host: ``x_q`` and ``x_scale``: the activations' MXFP4 codes ``[rows, K / 2]``
+        and shuffled E8M0 scales ``[pad256(rows), K / 32]``, as
+        ``get_hip_quant(QuantType.per_1x32)(x, shuffle=True)`` returns them (or their
+        bytes). ``weight`` and ``weight_scale``: the fused Q/K/V weight's rows in the host
+        layout, quantized the same way, the codes then ``shuffle_weight(layout=(16, 16))``.
+
         ``columns``: FP32 per column of the fused weight, as ``prep.pack_columns`` packs
-        them: the INT8 host's column scales (the A6W6 host takes none: ``scales=None``),
+        them: the INT8 host's column scales (the MX hosts take none: ``scales=None``),
         then the biases (``prep.bias``), then the prep's column vectors (V's are unused).
         ``tables``: the prep's FP32 tables, ``[rows, prep.table_width]``, as
         ``prep.pack_tables`` packs them (with tables).
@@ -444,8 +463,17 @@ class PreAttentionMonokernel:
         operands and the current stream."""
         rows, n = self.rows, 3 * self.role_cols
         prep = self.prep
-        column_sets = (self.gemm != "a6w6") + prep.bias + len(prep.columns)
-        if self.gemm == "a6w6":
+        column_sets = (self.gemm == "int8") + prep.bias + len(prep.columns)
+        if self.gemm == "a4w4":
+            # The quantizer's dtypes, or their bytes; the shuffled scales pad rows to 256.
+            codes, e8m0 = (dtypes.fp4x2, torch.uint8), (dtypes.fp8_e8m0, torch.uint8)
+            operands = (
+                ("x_q", x_q, codes, rows * self.K // 2),
+                ("x_scale", x_scale, e8m0, -(-rows // 256) * 256 * self.K // 32),
+                ("weight", weight, codes, n * self.K // 2),
+                ("weight_scale", weight_scale, e8m0, n * self.K // 32),
+            )
+        elif self.gemm == "a6w6":
             from aiter.ops.gemm_op_a6w6 import mxfp6_gemm_pack_size
 
             x_sizes = mxfp6_gemm_pack_size(rows, self.K)
@@ -475,16 +503,19 @@ class PreAttentionMonokernel:
                 else ()
             )
         ):
+            allowed = tuple(
+                dict.fromkeys(dtype if isinstance(dtype, tuple) else (dtype,))
+            )
             if (
                 tensor is None
-                or tensor.dtype != dtype
+                or tensor.dtype not in allowed
                 or tensor.numel() != numel
                 or not tensor.is_contiguous()
                 or tensor.device != self.device
             ):
                 raise ValueError(
-                    f"{name} must be a contiguous {dtype} tensor of {numel} elements on "
-                    f"{self.device}"
+                    f"{name} must be a contiguous {' or '.join(map(str, allowed))} "
+                    f"tensor of {numel} elements on {self.device}"
                 )
         # The kernel reads no operand it has nothing for; any tensor serves.
         if not column_sets:
@@ -497,8 +528,13 @@ class PreAttentionMonokernel:
                 f"pre-attention monokernel: the current stream is on {stream.device}, "
                 f"the session on {self.device}"
             )
+        if self.gemm == "a4w4":
+            # FlyDSL takes no FP4 or E8M0 tensors.
+            x_q, x_scale, weight, weight_scale = (
+                t.view(torch.uint8) for t in (x_q, x_scale, weight, weight_scale)
+            )
         scales = (x_scale.view(-1),) + (
-            (weight_scale.view(-1),) if self.gemm == "a6w6" else ()
+            (weight_scale.view(-1),) if self.gemm != "int8" else ()
         )
         return (
             x_q.view(-1),
