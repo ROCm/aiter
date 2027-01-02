@@ -675,12 +675,15 @@ def torch_mla_extend_split_kv(
 
     for work_idx in range(num_works):
         row = work_info_set[work_idx]
-        batch_idx = row[0].item() // q_ratio
         partial_qo_loc = row[1].item()
         qo_start = row[2].item()
         qo_end = row[3].item()
         if qo_start == qo_end:
             continue
+        # A folded plan's row[0] is the head group at page size 1 and the request
+        # above it, so take the head group from the query range.
+        head_group = qo_start // max_seqlen_q if q_ratio > 1 else row[0].item()
+        batch_idx = head_group // q_ratio
         kv_start = row[4].item()
         # kv_end = row[5].item()
         kv_offset = row[6].item()
@@ -712,11 +715,11 @@ def torch_mla_extend_split_kv(
             if q_ratio > 1:
                 # Folded head layout: qo_start/qo_end index the folded token
                 # space, where every (batch, head-group) pair is its own batch of
-                # max_seqlen_q tokens starting at row[0] * max_seqlen_q. qo_indptr
+                # max_seqlen_q tokens starting at head_group * max_seqlen_q. qo_indptr
                 # only describes the unfolded batches, so measuring the query
                 # offset against it shifts the diagonal by head_group *
                 # max_seqlen_q for every group past the first.
-                q_local_start = qo_start - row[0].item() * max_seqlen_q
+                q_local_start = qo_start - head_group * max_seqlen_q
                 total_q_len = max_seqlen_q
             else:
                 q_local_start = qo_start - qo_indptr[batch_idx].item()
@@ -1736,7 +1739,8 @@ def test_mla(
             msg=f"mla_decode-absorb_fp8    [golden fp8 vs aiter_asm]: {us_asm_decode:>8.2f} us......",
         )
 
-        if not non_persistent_mode:
+        # An intra-batch (v1_0) plan has no partial buffer to split and reduce over.
+        if not non_persistent_mode and not intra_batch_mode:
             partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
                 torch_mla_extend_3buffer_split_kv_and_reduce(
                     q,
@@ -1917,6 +1921,89 @@ def test_mla_v1_0_kv_tail():
         f"v1_0 decode mismatches the reference at kv_granularity {kv_granularity}: "
         + ", ".join(f"ctx_len {k} on {v:.1%} of outputs" for k, v in bad.items())
     )
+
+
+def test_mla_folded_partial_last_page():
+    # gfx942 decodes bf16 Q with a byte KV as head groups of 16. Above page size 1
+    # every group must look up its own request's entry of kv_indptr and
+    # kv_last_page_lens, and not attend to the last page's other slots. The four
+    # requests differ in length and in last page, and the default planner splits
+    # some of them.
+    if get_gfx() != "gfx942":
+        return
+    page_size, kv_granularity = 64, 16  # split at 16 pages
+    bad = []
+    for nhead, metadata_mode in (
+        (64, "fast"),
+        (64, "v1_0"),
+        (64, "v1_1"),
+        (128, "fast"),
+    ):
+        random.seed(0)  # varlen draws 2534, 780, 2352 and 1752 keys
+        try:
+            ret = test_mla(
+                ctx_lens=3000,
+                batch_size=4,
+                nhead=nhead,
+                kv_lora_rank=512,
+                qk_nope_head_dim=512,
+                qk_rope_head_dim=64,
+                v_head_dim=512,
+                dtype=dtypes.bf16,
+                kvtype=dtypes.fp8,
+                page_size=page_size,
+                varlen=True,
+                decode_qlen=1,
+                max_split_per_batch=32,
+                non_persistent_mode=False,
+                paged_layout="3BUFFER",
+                scale_dim=4,
+                return_lse=False,
+                causal=True,
+                metadata_mode=metadata_mode,
+                kv_granularity=kv_granularity,
+            )
+            passed = ret["decode:err"] <= 0.05
+        except (AssertionError, IndexError):
+            # test_mla's own bound on the output, or an empty KV range that its
+            # split reference finds in a plan with another request's last page.
+            passed = False
+        if not passed:
+            bad.append(f"{nhead} heads {metadata_mode}")
+    assert not bad, "folded heads miss the reference at page size 64: " + ", ".join(bad)
+
+    # One query token needs no causal mask, so the output does not show a wrong
+    # kv_offset, the number of the request's keys after a work item. Check it here.
+    key_lens = torch.tensor([2534, 780, 2352, 1752], dtype=torch.int32)
+    last_page_lens = (key_lens - 1) % page_size + 1
+    kv_indptr = torch.zeros(5, dtype=torch.int32)
+    kv_indptr[1:] = torch.cumsum((key_lens + page_size - 1) // page_size, dim=0)
+    for nhead in (64, 128):
+        plan = _make_mla_metadata(
+            torch.arange(5, dtype=torch.int32),
+            kv_indptr,
+            last_page_lens,
+            nhead,
+            1,
+            dtypes.bf16,
+            dtypes.fp8,
+            page_size,
+            1,
+            1,
+            32,
+            kv_granularity=kv_granularity,
+        )
+        works = plan["work_info_set"][: plan["work_indptr"][-1]]
+        request = (works[:, 2] // (nhead // 16)).long()  # from the query start
+        pages_after = kv_indptr[request + 1] - works[:, 5]
+        want = torch.where(
+            pages_after > 0,
+            (pages_after - 1) * page_size + last_page_lens[request],
+            0,
+        )
+        assert (pages_after > 0).any(), "the plan does not split a request"
+        assert torch.equal(works[:, 0].long(), request), f"{nhead} heads: batch_idx"
+        assert torch.equal(works[:, 6], want.int()), f"{nhead} heads: kv_offset"
 
 
 def test_mla_xcd_wave_cap():
@@ -2629,6 +2716,8 @@ def main():
     aiter.logger.info("_fold_seqlen_indptr cuda-graph capture: passed")
     test_mla_v1_0_kv_tail()
     aiter.logger.info("v1_0 KV tail end-to-end: passed")
+    test_mla_folded_partial_last_page()
+    aiter.logger.info("folded heads with a partly filled last page: passed")
     if get_gfx() == "gfx950":
         test_mla_xcd_wave_cap()
         aiter.logger.info("XCD wave cap re-cut on and off: passed")
