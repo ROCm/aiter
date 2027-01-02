@@ -699,24 +699,39 @@ def test_quick_allreduce_int4_alias_matches_old_vllm_usage():
 
 
 def test_eligible_payload_bytes():
-    """The size of an input ``check_payload`` accepts, and None for each input
-    it rejects, without raising."""
+    """The size of an input ``check_payload`` accepts once aligned, and None for
+    each input it rejects, without raising. The address is not looked at: a
+    rank that declined an unaligned input alone would leave its peers waiting
+    in the engine (the dispatchers copy it, ``aligned_payload``)."""
     cpu = torch.device("cpu")
     x = torch.zeros(1024, dtype=torch.bfloat16)
     assert eligible_payload_bytes(x, device=cpu) == 2048
     assert eligible_payload_bytes(x[:0], device=cpu) == 0
+    assert x[1:9].data_ptr() % 16 and eligible_payload_bytes(x[1:9], device=cpu) == 16
     rejected = {
         "not a tensor": [0.0] * 8,
         "fp16": x.half(),
         "other device": x.to("meta"),
         "non-contiguous": x.view(32, 32).t(),
-        "misaligned address": x[1:9],
         "size not a multiple of 16 B": x[:7],
     }
     for name, inp in rejected.items():
         assert eligible_payload_bytes(inp, device=cpu) is None, name
     with mock.patch.object(H, "MAX_PAYLOAD_BYTES", 1024):
         assert eligible_payload_bytes(x, device=cpu) is None, "too large"
+
+
+def test_aligned_payload():
+    """An aligned tensor is passed as is; an unaligned one is copied to an
+    aligned address with the same values, the input that ``check_payload``
+    then accepts."""
+    x = torch.arange(1024, dtype=torch.bfloat16)
+    assert H.aligned_payload(x) is x
+    view = x[1:9]
+    assert view.data_ptr() % 16
+    got = H.aligned_payload(view)
+    assert got.data_ptr() % 16 == 0 and got.is_contiguous()
+    assert torch.equal(got, view)
 
 
 if __name__ == "__main__":
@@ -1245,9 +1260,10 @@ def test_fused_backends_split_the_families():
 
 
 def test_fused_selector_rejects_what_the_engines_reject():
-    """The fused predicate declines a weakly-contiguous view, a misaligned
-    tensor, a non-bf16 one and a wrong-width weight: once dispatch picks
-    FlyDSL, the engine's exception replaces the fallback."""
+    """The fused predicate declines a weakly-contiguous view, a non-bf16
+    tensor and a wrong-width weight: once dispatch picks FlyDSL, the engine's
+    exception replaces the fallback. It takes a misaligned tensor, which
+    fly_fused_ar_rms copies, so every rank answers alike."""
     b = _fused_backend(False)
     hidden = 4096
     inp = torch.zeros(4, hidden, dtype=torch.bfloat16)
@@ -1263,7 +1279,7 @@ def test_fused_selector_rejects_what_the_engines_reject():
     flat = torch.zeros(4 * hidden + 1, dtype=torch.bfloat16)
     shifted = flat[1:].view(4, hidden)
     assert shifted.data_ptr() % 16
-    assert not b.should_fly_fused_ar_rms(shifted, res, w)
+    assert b.should_fly_fused_ar_rms(shifted, res, w)
     assert not b.should_fly_fused_ar_rms(inp.half(), res, w)
     assert not b.should_fly_fused_ar_rms(inp, res, w[:-64])
 

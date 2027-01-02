@@ -73,6 +73,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_flydsl_aot_launch.py" \
                 "tests/test_mori_sdma_bitcode.py" \
                 "tests/test_ar_rmsnorm_routing.py" \
+                "tests/test_custom_ar_rank_align.py" \
                 "tests/test_flydsl_pull_mxfp8_ready.py" \
                 "tests/test_iod_locality_realign.py" \
                 "tests/test_multigpu_args.py" \

@@ -421,7 +421,8 @@ inbox, ladder or super-tile.
 
 The fused path declines a call if:
 
-* a tensor is not bf16, not contiguous, or not 16-byte aligned,
+* a tensor is not bf16 or not contiguous (an unaligned tensor is copied to
+  an aligned one instead, so that every rank takes the same path),
 * the caller asks for gemma norm or a padded output (the quick-reduce
   classes themselves accept `gemma_norm`; the dispatcher routes it only to the pull schedule above),
 * no build exists for the hidden size. One workgroup covers one row, so only
