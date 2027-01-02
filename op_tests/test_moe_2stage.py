@@ -3556,6 +3556,37 @@ def test_per_1x32_rejects_mismatched_w2_dtype():
     aiter.logger.info("moe_2stage: per_1x32 mismatched-w2-dtype rejection test passed")
 
 
+def test_a16wi4_rejects_doweight_stage1():
+    # The a16wi4 kernels never apply the routing weights with doweight_stage1, and
+    # used to return wrong output with no error. See #10570.
+    token, model_dim, inter_dim, E, topk = 4, 256, 128, 2, 1
+    w1 = torch.zeros((E, inter_dim * 2, model_dim // 2), dtype=torch.uint8)
+    w2 = torch.zeros((E, model_dim, inter_dim // 2), dtype=torch.uint8)
+    w1, w2 = w1.view(dtypes.i4x2), w2.view(dtypes.i4x2)
+    w1.is_shuffled = w2.is_shuffled = True
+    try:
+        fused_moe(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            w1,
+            w2,
+            torch.full((token, topk), 0.5, dtype=dtypes.fp32),
+            torch.zeros((token, topk), dtype=dtypes.i32),
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_1x32,
+            doweight_stage1=True,
+            w1_scale=torch.ones((E, inter_dim * 2, model_dim // 32), dtype=dtypes.bf16),
+            w2_scale=torch.ones((E, model_dim, inter_dim // 32), dtype=dtypes.bf16),
+        )
+        raise AssertionError(
+            "expected NotImplementedError for a16wi4 with doweight_stage1, none raised"
+        )
+    except NotImplementedError as e:
+        assert "a16wi4" in str(e) and "doweight_stage1" in str(
+            e
+        ), f"expected the a16wi4 doweight_stage1 guard's message, got: {e!r}"
+    aiter.logger.info("moe_2stage: a16wi4 doweight_stage1 rejection test passed")
+
+
 def test_relu2_fp8_per_tensor_regression():
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
@@ -4640,6 +4671,7 @@ else:
     test_per_token_rejects_mismatched_w2_dtype()
     test_dp_shared_expert_rejects_mismatched_w2_dtype()
     test_per_1x32_rejects_mismatched_w2_dtype()
+    test_a16wi4_rejects_doweight_stage1()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()

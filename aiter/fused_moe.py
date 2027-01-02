@@ -6666,6 +6666,17 @@ def fused_moe_2stages(
             "kernel module is chosen from w1.dtype, so w2 would be read "
             "as w1's dtype)."
         )
+    if (
+        doweight_stage1
+        and QuantType(quant_type) == QuantType.per_1x32
+        and w1.dtype == dtypes.i4x2
+    ):
+        # The a16wi4 stage 1 kernels ignore the routing weights. Stage 2 then gets none
+        # and would multiply by an uninitialized buffer instead (see #10570).
+        raise NotImplementedError(
+            "a16wi4 (bf16 A x int4 W) does not support doweight_stage1=True: its "
+            "stage 1 kernels do not apply the routing weights."
+        )
     if _metadata is not None:
         metadata = _metadata
     else:
