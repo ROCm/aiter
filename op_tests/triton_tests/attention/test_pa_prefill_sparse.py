@@ -509,8 +509,8 @@ def _inject_invalid_slots(indices, num_kv):
         (32, torch.bfloat16),
     ],
 )
-@pytest.mark.parametrize("with_sink", [True, False])
-def test_pa_prefill_sparse_single_source(H, dtype, with_sink):
+@pytest.mark.parametrize("sink_kind", ["none", "contiguous", "strided"])
+def test_pa_prefill_sparse_single_source(H, dtype, sink_kind):
     _triton_branch_only()
 
     T, D, max_len = 300, 512, 640
@@ -519,7 +519,11 @@ def test_pa_prefill_sparse_single_source(H, dtype, with_sink):
     num_kv = 4096
     q = torch.randn(T, H, D, dtype=dtype, device=dev)
     kv = torch.randn(num_kv, D, dtype=dtype, device=dev)
-    sink = torch.randn(H, dtype=torch.float32, device=dev) if with_sink else None
+    sink = None
+    if sink_kind != "none":
+        sink = torch.randn(2 * H, dtype=torch.float32, device=dev)
+        # The Triton branch reads a strided sink in place.
+        sink = sink[::2] if sink_kind == "strided" else sink[:H]
     lens = torch.randint(1, max_len + 1, (T,), device=dev)
     lens[::7] = 0  # empty rows: output is 0 (sink only)
     lens[1::7] = torch.randint(1, 17, (lens[1::7].numel(),), device=dev)  # short rows
@@ -714,3 +718,122 @@ def test_pa_prefill_sparse_nonfinite_row0_ignored_by_invalid_slots():
     out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, D**-0.5)
     assert torch.isfinite(out).all()
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def _gfx942_two_source_only():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if DEVICE_ARCH != "gfx942":
+        pytest.skip("covers the gfx942 two-source branch")
+
+
+def _two_source_pool(lengths, padded, invalid):
+    """A BF16 [rows, 512] pool and CSR slot lists of the given per-query
+    lengths. Row 0 is NaN and never selected validly, so it must not be read.
+    ``padded`` gives the pool a 528-element row stride. ``invalid`` sets the
+    first 16 slots to ``-1``, the next 16 to one past the pool, and the last
+    slot to ``-1``."""
+    total = sum(lengths)
+    pool = torch.randn(total + 1, 528 if padded else 512, device="cuda")
+    pool = pool.to(torch.bfloat16)[:, :512]
+    pool[0] = float("nan")
+    indices = torch.randperm(total, device="cuda", dtype=torch.int32) + 1
+    if invalid:
+        indices[:16] = -1
+        indices[16:32] = pool.shape[0]
+        indices[-1] = -1
+    indptr = torch.tensor([0, *lengths], dtype=torch.int32, device="cuda")
+    return pool, indices, indptr.cumsum(0, dtype=torch.int32)
+
+
+# DSv4.1-Flash TP4 CSA prefill: top-512 compressed slots from the paged pool
+# plus up to 128 sliding-window rows of this forward's K. Lengths cover empty
+# lists, partial and full 16-slot tiles, and full rows.
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("invalid", [False, True])
+@pytest.mark.parametrize("padded", [False, True])
+def test_pa_prefill_sparse_two_source_gfx942(padded, invalid, alias):
+    _gfx942_two_source_only()
+    torch.manual_seed(1729)
+    T, H, D = 10, 16, 512
+    q = torch.randn(T, H, D, dtype=torch.bfloat16, device="cuda")
+    sink = torch.randn(H, dtype=torch.float32, device="cuda")
+    prefix = _two_source_pool([0, 16, 16, 1, 15, 17, 0, 127, 511, 512], padded, invalid)
+    extend = _two_source_pool([0, 16, 16, 0, 17, 15, 1, 128, 127, 129], padded, invalid)
+    scale = D**-0.5
+    ref = _sparse_prefill_attn_torch(q, *prefix, *extend, sink, scale)
+    q_before = q.clone()
+    out = q if alias else torch.full_like(q, float("nan"))
+    # has_invalid=False is only safe when every slot is in its pool.
+    has_invalid = None if invalid else False
+    ret = pa_prefill_sparse(
+        q, *prefix, *extend, sink, scale, has_invalid=has_invalid, out=out
+    )
+    assert ret is out
+    if not alias:
+        assert torch.equal(q, q_before)
+    # Rows whose slots are all empty or invalid get the sink-only output, 0.
+    assert not torch.count_nonzero(out[: 3 if invalid else 1])
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_pa_prefill_sparse_two_source_gfx942_edges():
+    _gfx942_two_source_only()
+    torch.manual_seed(7)
+    T, H, D = 4, 16, 512
+    q = torch.randn(T, H, D, dtype=torch.bfloat16, device="cuda")
+    prefix = _two_source_pool([3, 40, 0, 512], False, True)
+    extend = _two_source_pool([128, 0, 5, 17], False, True)
+    scale = D**-0.5
+    # Without a sink the softmax runs over the gathered slots alone.
+    ref = _sparse_prefill_attn_torch(q, *prefix, *extend, None, scale)
+    out = pa_prefill_sparse(q, *prefix, *extend, None, scale)
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+    # A strided sink is read in place.
+    sink = torch.randn(2 * H, dtype=torch.float32, device="cuda")[::2]
+    ref = _sparse_prefill_attn_torch(q, *prefix, *extend, sink, scale)
+    out = pa_prefill_sparse(q, *prefix, *extend, sink, scale)
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+    empty = torch.empty(0, H, D, dtype=torch.bfloat16, device="cuda")
+    pool = torch.empty(0, D, dtype=torch.bfloat16, device="cuda")
+    indptr = torch.zeros(1, dtype=torch.int32, device="cuda")
+    source = (pool, indptr[:0], indptr)
+    sink = torch.zeros(H, dtype=torch.float32, device="cuda")
+    assert pa_prefill_sparse(empty, *source, *source, sink, scale).shape == empty.shape
+
+    # Other head counts still reject a second source on gfx942.
+    wide = torch.randn(T, 2 * H, D, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(NotImplementedError):
+        pa_prefill_sparse(wide, *prefix, *extend, sink.repeat(2), scale)
+
+
+# out may be q itself; any other overlap with q or a KV pool would let one
+# program overwrite rows that another one has not read yet.
+def test_pa_prefill_sparse_two_source_gfx942_rejects_overlap():
+    _gfx942_two_source_only()
+    T, H, D = 4, 16, 512
+    prefix = _two_source_pool([3, 40, 0, 512], False, False)
+    extend = _two_source_pool([128, 0, 5, 17], False, False)
+    sink = torch.randn(H, dtype=torch.float32, device="cuda")
+    scale = D**-0.5
+    buffer = torch.randn(T + 1, H, D, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="overlaps q"):
+        pa_prefill_sparse(buffer[:T], *prefix, *extend, sink, scale, out=buffer[1:])
+
+    q = buffer[:T]
+    out = torch.empty_like(q)
+    rows = out.view(T * H, D)
+    lengths = torch.tensor([0, 3, 0, 1, 2], dtype=torch.int32, device="cuda")
+    over_out = (
+        rows,
+        torch.arange(6, dtype=torch.int32, device="cuda"),
+        lengths.cumsum(0, dtype=torch.int32),
+    )
+    with pytest.raises(ValueError, match="overlaps kv"):
+        pa_prefill_sparse(q, *prefix, *over_out, sink, scale, out=out)
+    with pytest.raises(ValueError, match="overlaps unified_kv"):
+        pa_prefill_sparse(q, *over_out, *extend, sink, scale, out=out)
+    with pytest.raises(ValueError, match="overlaps unified_kv"):
+        pa_prefill_sparse(q, *over_out, None, None, None, sink, scale, out=out)
