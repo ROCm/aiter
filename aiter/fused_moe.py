@@ -1242,6 +1242,75 @@ def _warn_flydsl_blockscale_fallback(reason: str) -> None:
     )
 
 
+# CK-Tile's MoE GEMMs (ck_tile::MoeFlatmmKernel) gather and scatter rows at
+# int32 element offsets, token * stride or (token * topk + slot) * stride, so
+# each tensor a call addresses must stay under 2**31 elements. Split-K stage 1
+# writes a [tokens * topk, w1.shape[1]] workspace: at top-k 8 and w1.shape[1]
+# 4096 the rows of token 65,536 on wrap onto other tokens' rows. Such calls run
+# in token chunks (_fused_moe_in_token_chunks).
+_CKTILE_MOE_MAX_ELEMENTS = 2**31 - 1
+
+
+def _cktile_moe_max_tokens(w1, w2, topk_ids) -> int:
+    """Most tokens one CK-Tile MoE call addresses correctly."""
+    # A token has topk rows of the stage 1 output (at most w1.shape[1] wide)
+    # and of the stage 2 input, and a model_dim (w2.shape[1]) row of input and
+    # output.
+    return _CKTILE_MOE_MAX_ELEMENTS // max(topk_ids.shape[1] * w1.shape[1], w2.shape[1])
+
+
+def _cktile_moe_unsplittable(call_args: dict) -> list[str]:
+    """The arguments of the _fused_moe_impl call ``call_args`` that token
+    chunks can't split."""
+    return [
+        name
+        for name in ("a1_scale", "a2_scale", "stage2_scatter", "_stage2_override")
+        if call_args[name] is not None
+    ] + [
+        name for name in ("_stage1_extra_args", "_stage2_extra_args") if call_args[name]
+    ]
+
+
+def _fused_moe_in_token_chunks(call_args: dict) -> torch.Tensor:
+    """Run the _fused_moe_impl call ``call_args`` in equal token chunks that
+    CK-Tile addresses correctly."""
+    hidden_states = call_args["hidden_states"]
+    topk_weight = call_args["topk_weight"]
+    topk_ids = call_args["topk_ids"]
+    num_local_tokens = call_args["num_local_tokens"]
+    output = call_args["output"]
+    num_tokens = topk_ids.shape[0]
+    max_tokens = _cktile_moe_max_tokens(call_args["w1"], call_args["w2"], topk_ids)
+    unsplittable = _cktile_moe_unsplittable(call_args)
+    if unsplittable:
+        raise NotImplementedError(
+            f"fused_moe of {num_tokens} tokens runs CK-Tile, which addresses at "
+            f"most {max_tokens} tokens a call, and cannot split it into token "
+            f"chunks with {', '.join(unsplittable)}; split the call"
+        )
+    # Equal chunks: 70,000 tokens at most 65,535 a call run as two of 35,000.
+    chunk = -(-num_tokens // -(-num_tokens // max_tokens))
+    impl = getattr(_fused_moe_impl, "__wrapped__", _fused_moe_impl)
+    outs = []
+    for start in range(0, num_tokens, chunk):
+        end = min(start + chunk, num_tokens)
+        chunk_args = dict(
+            call_args,
+            hidden_states=hidden_states[start:end],
+            topk_weight=topk_weight[start:end],
+            topk_ids=topk_ids[start:end],
+        )
+        if num_local_tokens is not None:
+            # The rows from num_local_tokens on are padding.
+            chunk_args["num_local_tokens"] = (num_local_tokens - start).clamp(
+                0, end - start
+            )
+        if output is not None:
+            chunk_args["output"] = output[start:end]
+        outs.append(impl(**chunk_args))
+    return output if output is not None else torch.cat(outs)
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
 # validation and derived values and the get_2stage_cfgs key in
 # aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
@@ -1315,6 +1384,17 @@ def _fused_moe_impl(
     # Consume a caller's presort first, so every path (including early returns
     # and errors) clears it.
     presorted_aux = pop_presorted_moe()
+    # The arguments as passed, before any is rebound, for a call CK-Tile may
+    # have to run in token chunks.
+    call_args = None
+    if topk_ids.shape[0] > _cktile_moe_max_tokens(w1, w2, topk_ids):
+        call_args = dict(locals())
+        del call_args["presorted_aux"], call_args["call_args"]
+        # A padded call that can't be split runs as one call, as before. Its
+        # rows stay correct while its valid tokens (num_local_tokens, on the
+        # device) stay under the limit.
+        if num_local_tokens is not None and _cktile_moe_unsplittable(call_args):
+            call_args = None
     # vLLM sends 0.0 for "no limit". Check floats and the raw int first:
     # pybind enum comparisons are much slower than int compares.
     silu_limit = (
@@ -2010,6 +2090,17 @@ def _fused_moe_impl(
         metadata.run_1stage or metadata.full_impl is not None
     ):
         raise RuntimeError("_stage2_override requires a two-stage MoE config")
+    if (
+        call_args is not None
+        and metadata.full_impl is None
+        and (
+            getattr(metadata.stage1, "func", metadata.stage1) is cktile_moe_stage1
+            or stage2_func is cktile_moe_stage2
+        )
+    ):
+        if presorted_aux:
+            presorted_moe_ignored("CK-Tile runs the call in token chunks")
+        return _fused_moe_in_token_chunks(call_args)
     if presorted_aux and not metadata.output_aux:
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)

@@ -10,6 +10,12 @@ masking, so a split of model_dim that is not a multiple of 256 (model_dim=256,
 The same path must trim only up's intermediate_pad tail rows of the standard
 [gate | up] w1; trimming 2 * intermediate_pad used to drop real up channels.
 
+CK-Tile addresses rows at int32 element offsets, so a call whose split-k
+workspace reaches 2**31 elements runs in token chunks; in one call the rows
+past that limit used to overwrite other tokens' rows. Such a call that the
+chunks can't split raises, unless it is padded (num_local_tokens): that one
+runs as one call, as before.
+
 Run this file directly for the numerical/performance sweep and Markdown table;
 use pytest for the numerical, selector and expected-error regression checks.
 """
@@ -557,6 +563,136 @@ def test_silu_cktile_stage1_forced_split(model_dim, split_k, k_batch):
         model_dim, 128, 4, 1, ActivationType.Silu, split_k=split_k
     )
     assert ret["k_batch"] == k_batch
+
+
+def _record_cktile_gemm1_tokens(monkeypatch):
+    """The token count of each CK-Tile stage 1 launch, in order."""
+    tokens = []
+    gemm1 = aiter.moe_cktile2stages_gemm1
+
+    def spy(*args, **kwargs):
+        tokens.append(args[0].shape[0])
+        return gemm1(*args, **kwargs)
+
+    monkeypatch.setattr(aiter, "moe_cktile2stages_gemm1", spy)
+    return tokens
+
+
+def _swiglu_mxfp4(x, topk_weight, topk_ids, w1, w2, **kwargs):
+    return fused_moe(
+        x,
+        w1[0],
+        w2[0],
+        topk_weight,
+        topk_ids,
+        activation=ActivationType.Swiglu,
+        quant_type=QuantType.per_1x32,
+        w1_scale=w1[1],
+        w2_scale=w2[1],
+        **kwargs,
+    )
+
+
+@_SKIP
+@pytest.mark.parametrize("num_local_tokens", [None, 23])
+@pytest.mark.parametrize("given_output", [False, True])
+def test_cktile_moe_token_chunks(monkeypatch, num_local_tokens, given_output):
+    # With CK-Tile addressing at most 16 tokens a call, 40 tokens run as
+    # chunks of 14, 14 and 12 (23 local tokens: 14, 9 and 0 of them) and give
+    # the result of one call.
+    model_dim, E, topk, token = 512, 8, 2, 40
+    x, topk_weight, topk_ids, w1, w2, _ = _make(model_dim, E, topk, token)
+    monkeypatch.setenv("AITER_FLYDSL_FORCE", "0")
+    nlt = None
+    if num_local_tokens is not None:
+        nlt = torch.tensor([num_local_tokens], dtype=dtypes.i32, device="cuda")
+    ref = _swiglu_mxfp4(x, topk_weight, topk_ids, w1, w2, num_local_tokens=nlt)
+    row = topk * w1[0].shape[1]  # stage 1 workspace elements a token
+    monkeypatch.setattr(fused_moe_module, "_CKTILE_MOE_MAX_ELEMENTS", 17 * row - 1)
+    tokens = _record_cktile_gemm1_tokens(monkeypatch)
+    output = torch.empty_like(x) if given_output else None
+    out = _swiglu_mxfp4(
+        x, topk_weight, topk_ids, w1, w2, num_local_tokens=nlt, output=output
+    )
+    assert tokens == [14, 14, 12]
+    if given_output:
+        assert out is output
+    rows = token if num_local_tokens is None else num_local_tokens
+    assertAllclose(
+        ref[:rows].float(),
+        out[:rows].float(),
+        rtol=1e-2,
+        atol=1e-2,
+        tol_err_ratio=0.0,
+    )
+
+
+@_SKIP
+def test_cktile_moe_token_chunks_unsplittable(monkeypatch):
+    # With CK-Tile addressing at most 16 tokens a call, 40 tokens with an
+    # argument token chunks can't split raise. Padded to 40 rows with 12 valid
+    # tokens, the call runs as one call, as before: its rows stay correct while
+    # its valid tokens stay under the limit. Stage 2 extra args stand in for
+    # such an argument, like precomputed activation scales (zeros_out=False is
+    # cktile_moe_stage2's default); fused_moe doesn't take them, so this calls
+    # _fused_moe_impl.
+    model_dim, E, topk, token, valid = 512, 8, 2, 40, 12
+    x, topk_weight, topk_ids, w1, w2, _ = _make(model_dim, E, topk, token)
+    monkeypatch.setenv("AITER_FLYDSL_FORCE", "0")
+    nlt = torch.tensor([valid], dtype=dtypes.i32, device="cuda")
+    ref = _swiglu_mxfp4(x, topk_weight, topk_ids, w1, w2, num_local_tokens=nlt)
+    row = topk * w1[0].shape[1]  # stage 1 workspace elements a token
+    monkeypatch.setattr(fused_moe_module, "_CKTILE_MOE_MAX_ELEMENTS", 17 * row - 1)
+    call = partial(
+        fused_moe_module._fused_moe_impl,
+        x,
+        w1[0],
+        w2[0],
+        topk_weight,
+        topk_ids,
+        activation=ActivationType.Swiglu.value,
+        quant_type=QuantType.per_1x32.value,
+        w1_scale=w1[1],
+        w2_scale=w2[1],
+        dtype=dtypes.bf16,
+        _stage2_extra_args={"zeros_out": False},
+    )
+    with pytest.raises(NotImplementedError, match="_stage2_extra_args"):
+        call()
+    tokens = _record_cktile_gemm1_tokens(monkeypatch)
+    out = call(num_local_tokens=nlt)
+    assert tokens == [token]
+    assertAllclose(
+        ref[:valid].float(),
+        out[:valid].float(),
+        rtol=1e-2,
+        atol=1e-2,
+        tol_err_ratio=0.0,
+    )
+
+
+@_SKIP
+def test_cktile_moe_token_chunks_past_int32_offsets(monkeypatch):
+    # Top-k 8 and w1.shape[1] 4096: one CK-Tile call addresses at most 65,535
+    # tokens. In one call the stage 1 rows of token 65,536 on wrapped onto
+    # tokens 0, 1, ... and left their own rows zero; 69,632 tokens now run as
+    # two calls of 34,816.
+    model_dim, E, topk, inter_dim, token = 512, 16, 8, 2048, 69_632
+    x, topk_weight, topk_ids, w1, w2, _ = _make(
+        model_dim, E, topk, token, inter_dim=inter_dim
+    )
+    monkeypatch.setenv("AITER_FLYDSL_FORCE", "0")
+    tokens = _record_cktile_gemm1_tokens(monkeypatch)
+    # bf16 activations at any token count keep the call on CK-Tile.
+    out = _swiglu_mxfp4(x, topk_weight, topk_ids, w1, w2, quant_dtype_a=dtypes.bf16)
+    assert tokens == [34_816, 34_816]
+    # Tokens at both ends of the wrap, against float64.
+    idx = torch.tensor([0, 1, 4_095, 4_096, 65_535, 65_536, 69_631], device="cuda")
+    ref = run_torch(
+        x[idx], topk_weight[idx], topk_ids[idx], w1[2], w2[2], ActivationType.Swiglu
+    )
+    rel_l2 = ((out[idx].double() - ref).norm() / ref.norm()).item()
+    assert rel_l2 < MAX_REL_L2
 
 
 def main():
