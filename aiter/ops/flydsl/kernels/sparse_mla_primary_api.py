@@ -116,6 +116,7 @@ def build_primary_api(
     split_head_groups=1,
     tdm_partial_output=False,
     split_prefetch_two=False,
+    split_uniform_csr=False,
 ):
     """Build a shared computation template with distinct complete GPU ABIs."""
     if kv_tile not in (32, 64):
@@ -165,7 +166,17 @@ def build_primary_api(
         """Gather a full KV tile with legal tail masks and the captured stride."""
         lane = fx.Int32(gpu.thread_id("x")) % 32
         masks = []
-        if fx.const_expr(split_output):
+        if fx.const_expr(split_output and split_uniform_csr):
+            # The ballot predicate is a contiguous CSR tail. Construct its
+            # identical 32-bit mask from the uniform count, including 0/32.
+            # The shift is always 0..31; no undefined shift-by-32 is used.
+            for phase in range_constexpr(probability_blocks):
+                remaining = stop - position - phase * 32
+                count = (remaining < 0).select(0, (remaining > 32).select(32, remaining))
+                shift = (fx.Int32(32) - count) & 31
+                bits = fx.Uint32(0xFFFFFFFF) >> shift
+                masks.append((count > 0).select(bits.bitcast(fx.Int32), fx.Int32(0)))
+        elif fx.const_expr(split_output):
             for phase in range_constexpr(probability_blocks):
                 index = position + phase * 32 + lane
                 row = indices[(index < stop).select(index, position)]
@@ -180,7 +191,7 @@ def build_primary_api(
             # The second zero keeps the unchanged template result shape.
             masks = [stop - position, fx.Int32(0)]
         first_row = wave * (kv_tile // waves)
-        if fx.const_expr(not split_output):
+        if fx.const_expr(not split_output or split_uniform_csr):
             # Keep the hardware byte bound even though a full wave uses its
             # raw IDs directly. Partial SMEM loads return zero per DWORD.
             scalar_ids = fx.get_iter(
@@ -193,15 +204,27 @@ def build_primary_api(
             )
             # The vendored FlyDSL buffer API supports a uniform 16-DWORD
             # intrinsic. Keep the complete source helper pinned in this packet.
-            wave_ids = fx.Vector(
-                buffer_load(
-                    fx.rocdl.get_buffer_rsrc(scalar_ids),
-                    wave_offset,
-                    vec_width=kv_tile // waves,
-                    is_scalar=True,
+            if fx.const_expr(split_uniform_csr and kv_tile // waves == 32):
+                first_ids = fx.Vector(buffer_load(
+                    fx.rocdl.get_buffer_rsrc(scalar_ids), wave_offset,
+                    vec_width=16, is_scalar=True,
+                ))
+                second_ids = fx.Vector(buffer_load(
+                    fx.rocdl.get_buffer_rsrc(scalar_ids), wave_offset + 16,
+                    vec_width=16, is_scalar=True,
+                ))
+                fixed_ids = [first_ids[i] for i in range_constexpr(16)]
+                fixed_ids += [second_ids[i] for i in range_constexpr(16)]
+            else:
+                wave_ids = fx.Vector(
+                    buffer_load(
+                        fx.rocdl.get_buffer_rsrc(scalar_ids),
+                        wave_offset,
+                        vec_width=kv_tile // waves,
+                        is_scalar=True,
+                    )
                 )
-            )
-            fixed_ids = [wave_ids[i] for i in range_constexpr(kv_tile // waves)]
+                fixed_ids = [wave_ids[i] for i in range_constexpr(kv_tile // waves)]
             # Match the main's one uniform tail branch. Raw out-of-domain IDs
             # are zero-filled by tensor_dim1 and still contribute zero scores.
             if wave_offset + kv_tile // waves > stop:
@@ -215,7 +238,7 @@ def build_primary_api(
             in_pool = (row >= 0) & (row < pool_rows)
             safe = ((index < stop) & in_pool).select(row, pool_rows)
         for phase in range_constexpr(kv_tile // (8 * waves)):
-            if fx.const_expr(not split_output):
+            if fx.const_expr(not split_output or split_uniform_csr):
                 rows = fixed_ids[phase * 8 : (phase + 1) * 8]
             else:
                 rows = [
