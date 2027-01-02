@@ -132,7 +132,7 @@
         "BLOCK_SIZE_N": 128,
         "NUM_BUFFERS": 2,
         "NUM_KSPLIT": 1,
-        "cache_modifier": null,
+        "cache_modifier": ".cg",
         "kernel_type": "bandwidth_bound",
         "num_warps": 2,
         "waves_per_eu": 2
@@ -165,7 +165,7 @@
         "BLOCK_SIZE_N": 256,
         "NUM_BUFFERS": 2,
         "NUM_KSPLIT": 1,
-        "cache_modifier": ".cs",
+        "cache_modifier": ".cg",
         "kernel_type": "bandwidth_bound",
         "num_warps": 4,
         "waves_per_eu": 2
@@ -176,7 +176,7 @@
         "BLOCK_SIZE_N": 256,
         "NUM_BUFFERS": 2,
         "NUM_KSPLIT": 1,
-        "cache_modifier": ".cs",
+        "cache_modifier": ".cg",
         "kernel_type": "bandwidth_bound",
         "num_warps": 4,
         "waves_per_eu": 2

@@ -99,7 +99,7 @@
         "BLOCK_SIZE_N": 256,
         "NUM_BUFFERS": 2,
         "NUM_KSPLIT": 1,
-        "cache_modifier": ".cs",
+        "cache_modifier": ".cg",
         "kernel_type": "bandwidth_bound",
         "num_warps": 4,
         "waves_per_eu": 1
@@ -121,7 +121,7 @@
         "BLOCK_SIZE_N": 256,
         "NUM_BUFFERS": 2,
         "NUM_KSPLIT": 1,
-        "cache_modifier": ".cs",
+        "cache_modifier": ".cg",
         "kernel_type": "bandwidth_bound",
         "num_warps": 4,
         "waves_per_eu": 1
@@ -132,10 +132,10 @@
         "BLOCK_SIZE_N": 256,
         "NUM_BUFFERS": 2,
         "NUM_KSPLIT": 1,
-        "cache_modifier": ".cs",
+        "cache_modifier": ".cg",
         "kernel_type": "bandwidth_bound",
         "num_warps": 4,
-        "waves_per_eu": 0
+        "waves_per_eu": 1
     },
     "M_LEQ_16384": {
         "BLOCK_SIZE_K": 128,
@@ -143,10 +143,10 @@
         "BLOCK_SIZE_N": 256,
         "NUM_BUFFERS": 2,
         "NUM_KSPLIT": 1,
-        "cache_modifier": ".cs",
+        "cache_modifier": ".cg",
         "kernel_type": "bandwidth_bound",
         "num_warps": 4,
-        "waves_per_eu": 0
+        "waves_per_eu": 1
     },
     "any": {
         "BLOCK_SIZE_K": 128,
@@ -154,9 +154,9 @@
         "BLOCK_SIZE_N": 256,
         "NUM_BUFFERS": 2,
         "NUM_KSPLIT": 1,
-        "cache_modifier": ".cs",
+        "cache_modifier": ".cg",
         "kernel_type": "bandwidth_bound",
         "num_warps": 4,
-        "waves_per_eu": 0
+        "waves_per_eu": 1
     }
 }
