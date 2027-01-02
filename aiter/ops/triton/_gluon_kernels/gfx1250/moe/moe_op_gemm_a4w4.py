@@ -388,22 +388,37 @@ def get_moe_a4w4_layouts_decode(
         SHUFFLED_BLOCK_N_WS = PACKED_BLOCK_N_W
 
     # wmma layouts
-    if num_warps == 4:
+    WMMA_TILE_N = _fp4_wmma_m()
+    TILES_PER_QUANT_GROUP = max(1, (32 * int(ACTIVATION_REDUCTION_N)) // WMMA_TILE_N)
+    if (
+        int(ACTIVATION_REDUCTION_N) > 1
+        and BLOCK_N // WMMA_TILE_N >= TILES_PER_QUANT_GROUP * int(num_warps)
+    ):
+        # One warp owns whole 32-wide MXFP4 groups of the swiglu output, so the
+        # epilogue quantizes in place without a convert_layout through LDS.
+        reg_bases = [[0, 1 << i] for i in range(TILES_PER_QUANT_GROUP.bit_length() - 1)]
+        warp_bases = [
+            [0, TILES_PER_QUANT_GROUP << i]
+            for i in range(int(num_warps).bit_length() - 1)
+        ]
+    elif num_warps == 4:
+        reg_bases = []
         warp_bases = [[0, 1], [0, 2]]
     else:
+        reg_bases = []
         warp_bases = [[0, 1], [0, 2], [0, 4]]
     WMMA_LAYOUT = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
         warp_bases=warp_bases,
-        reg_bases=[],
+        reg_bases=reg_bases,
         instr_shape=[_fp4_wmma_m(), 16, 128],
     )
     WMMA_LAYOUT_PACKED = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
         warp_bases=warp_bases,
-        reg_bases=[],
+        reg_bases=reg_bases,
         instr_shape=[_fp4_wmma_m(), 16, 64],
     )
     DOT_LAYOUT_X = gl.DotOperandLayout(
@@ -1531,7 +1546,8 @@ def _moe_gemm_a4w4_decode(
         pid = remap_xcd(pid, total_actual_tiles, XCD_SWIZZLE)
     else:
         unpadded_m = grid_m
-    pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, 1)
+    pid_m = pid % unpadded_m
+    pid_n = pid // unpadded_m
 
     # unpack expert data
     expt_data = gl.load(ExptData + pid_m)
@@ -1696,6 +1712,28 @@ def _moe_gemm_a4w4_decode(
         shape=[NUM_BUFFERS] + w_scales_desc.block_shape,
         layout=w_scales_desc.layout,
     )
+
+    if B is not None:
+        B += expt_id * stride_b_e
+        SHARED_LAYOUT_BIAS: gl.constexpr = gl.SwizzledSharedLayout(
+            vec=1, per_phase=1, max_phase=1, order=[1, 0]
+        )
+        bias_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=B,
+            shape=(1, N),
+            strides=(stride_b_e, 1),
+            block_shape=(1, BLOCK_N),
+            layout=SHARED_LAYOUT_BIAS,
+        )
+        bias_buffer = gl.allocate_shared_memory(
+            bias_desc.dtype, shape=[1, BLOCK_N], layout=bias_desc.layout
+        )
+        gl.amd.gfx1250.tdm.async_load(
+            bias_desc,
+            [0, pid_n * BLOCK_N],
+            bias_buffer,
+        )
+    TDM_BIAS_WAIT: gl.constexpr = 0
 
     load_idx = 0
     wmma_idx = 0
@@ -2004,31 +2042,6 @@ def _moe_gemm_a4w4_decode(
             cur_x, cur_x_scales, "e2m1", cur_w, cur_w_scales, "e2m1", acc
         )
 
-    # load bias into LDS while the pipeline drains
-    if B is not None:
-        B += expt_id * stride_b_e
-        SHARED_LAYOUT_BIAS: gl.constexpr = gl.SwizzledSharedLayout(
-            vec=1, per_phase=1, max_phase=1, order=[1, 0]
-        )
-        bias_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=B,
-            shape=(1, N),
-            strides=(stride_b_e, 1),
-            block_shape=(1, BLOCK_N),
-            layout=SHARED_LAYOUT_BIAS,
-        )
-        bias_buffer = gl.allocate_shared_memory(
-            bias_desc.dtype, shape=[1, BLOCK_N], layout=bias_desc.layout
-        )
-        gl.amd.gfx1250.tdm.async_load(
-            bias_desc,
-            [0, pid_n * BLOCK_N],
-            bias_buffer,
-        )
-        TDM_BIAS_WAIT: gl.constexpr = 1
-    else:
-        TDM_BIAS_WAIT: gl.constexpr = 0
-
     # epilogue: drain remaining tiles (no new TDM loads)
     for k_ep in gl.static_range(NUM_BUFFERS - 1):
         gl.amd.gfx1250.tdm.async_wait(
@@ -2093,7 +2106,12 @@ def _moe_gemm_a4w4_decode(
     # apply activation function
     if APPLY_SWIGLU:
         out = _swiglu(acc, alpha, limit, ADD_RESIDUAL)
-        out = gl.convert_layout(out, WMMA_LAYOUT)
+        if (
+            not HAS_MX_OUT
+            or Gammas is not None
+            or BLOCK_N < 32 * ACTIVATION_REDUCTION_N * num_warps
+        ):
+            out = gl.convert_layout(out, WMMA_LAYOUT)
         gl.static_assert(
             out.shape[1] == OUT_BLOCK_N,
             f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
