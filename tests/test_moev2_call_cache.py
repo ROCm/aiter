@@ -26,7 +26,7 @@ import torch
 import aiter.fused_moe as legacy
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fhmoe import fhmoe_
-from aiter.moev2 import envs, paths
+from aiter.moev2 import api, envs, paths, policy
 from aiter.moev2.dispatch import call_cache, tuned
 from aiter.moev2.execute import executor
 from aiter.ops.flydsl.moe_common import GateMode
@@ -633,3 +633,12 @@ def test_rows_split_a_bucket_at_a_tier(monkeypatch):
     assert rows[0] != rows[1]
     assert rows[0] == call_cache._rows(torch.empty(3584, 8, device="meta"))
     assert rows[1] == call_cache._rows(torch.empty(4096, 8, device="meta"))
+
+
+def test_dispatch_key_keys_on_a_tier(monkeypatch):
+    dims = (256, 128, 8, 2)  # 3000 rows of dims with a 3584 tier row key on it
+    monkeypatch.setattr(tuned, "_shape_tiers", lambda: {dims: ((3584,), None)})
+    monkeypatch.setattr(tuned, "_tiers", lambda shape: (3584,))
+    call = _op_call(QuantType.per_1x32, dtypes.fp4x2, 3000, shape=dims)
+    c = executor.prologue(call, policy.quant_remap, prepare=False)
+    assert api.dispatch_key(c)[0][0] == 3584

@@ -110,6 +110,8 @@ class ExtraMTierTest(unittest.TestCase):
             self.assertEqual(tuned.tuned_token(3200, *A4W4), 3584)
             self.assertEqual(tuned.tuned_token(2500, *OTHER), 3000)
             self.assertEqual(tuned.tuned_token(3200, *OTHER), 4096)
+            self.assertEqual(tuned.tuned_token(2500), 3000)
+            self.assertEqual(tuned.tuned_token(3200), 3584)
 
     def test_a_pad_keyed_row_is_no_tier(self):
         """Pad-keyed as `read_table` reads the cell: a nonzero number (32), not 0.5."""
