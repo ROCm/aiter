@@ -2198,6 +2198,26 @@ __global__ void cp_gather_indexer_k_quant_cache_kernel(
     }
 }
 
+// Rotates one (x, y) pair by a RoPE angle. Interleaved pairs (!IS_NEOX) are
+// neighbours in memory, so ROCm 7.2's clang packs their two sin products and
+// swaps them with op_sel: [0,1] on v_pk_mul_f32 or [0,0,1] on v_pk_fma_f32. On
+// gfx950 the low half of such an op can read 0 instead of the high dword of a
+// VGPR pair, in lanes 48..63 while another wave on the same SIMD runs MFMA (any
+// kernel, queue or process sharing the GPU), and rot_x loses its sin term.
+// Keep each product in a register of its own there. LLVM cac3cc283676 stopped
+// emitting these forms.
+template <bool IS_NEOX>
+__device__ __forceinline__ void rope_rotate(
+    float x, float y, float cos, float sin, float& rot_x, float& rot_y)
+{
+    float y_sin = y * sin;
+    float x_sin = x * sin;
+    if constexpr(!IS_NEOX)
+        asm("" : "+v"(y_sin), "+v"(x_sin));
+    rot_x = x * cos - y_sin;
+    rot_y = y * cos + x_sin;
+}
+
 template <typename scalar_t, typename cache_t, bool IS_NEOX>
   inline __device__ void apply_token_rotary_embedding(
       const scalar_t *__restrict__ arr_in,
@@ -3494,14 +3514,14 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           float f32_y = static_cast<float>(y);
           float f32_cos = static_cast<float>(cos);
           float f32_sin = static_cast<float>(sin);
+          float q_rot_x, q_rot_y;
+          rope_rotate<is_neox>(f32_x, f32_y, f32_cos, f32_sin, q_rot_x, q_rot_y);
           if constexpr (std::is_same_v<query_t, opus::fp8_t>) {
-              q_out_rope[x_index] = opus::cast<opus::fp8_t>(
-                      (f32_x * f32_cos - f32_y * f32_sin) * inverted_qscale);
-              q_out_rope[y_index] = opus::cast<opus::fp8_t>(
-                      (f32_y * f32_cos + f32_x * f32_sin) * inverted_qscale);
+              q_out_rope[x_index] = opus::cast<opus::fp8_t>(q_rot_x * inverted_qscale);
+              q_out_rope[y_index] = opus::cast<opus::fp8_t>(q_rot_y * inverted_qscale);
           } else {
-              q_out_rope[x_index] = static_cast<query_t>(f32_x * f32_cos - f32_y * f32_sin);
-              q_out_rope[y_index] = static_cast<query_t>(f32_y * f32_cos + f32_x * f32_sin);
+              q_out_rope[x_index] = static_cast<query_t>(q_rot_x);
+              q_out_rope[y_index] = static_cast<query_t>(q_rot_y);
           }
       }
 
@@ -3835,8 +3855,8 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           
           float kx = static_cast<float>(k_in[x_idx]);
           float ky = static_cast<float>(k_in[y_idx]);
-          float k_rot_x = kx * f32_cos - ky * f32_sin;
-          float k_rot_y = ky * f32_cos + kx * f32_sin;
+          float k_rot_x, k_rot_y;
+          rope_rotate<is_neox>(kx, ky, f32_cos, f32_sin, k_rot_x, k_rot_y);
           
           if constexpr (std::is_same_v<cache_t, opus::fp8_t>) {
             k_out[x_idx] = opus::cast<opus::fp8_t>(k_rot_x * inverted_kscale);
@@ -3852,8 +3872,8 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           
           float qx = static_cast<float>(q_in[x_idx]);
           float qy = static_cast<float>(q_in[y_idx]);
-          float q_rot_x = qx * f32_cos - qy * f32_sin;
-          float q_rot_y = qy * f32_cos + qx * f32_sin;
+          float q_rot_x, q_rot_y;
+          rope_rotate<is_neox>(qx, qy, f32_cos, f32_sin, q_rot_x, q_rot_y);
           
           if constexpr (std::is_same_v<query_t, opus::fp8_t>) {
             q_out_ptr[x_idx] = opus::cast<opus::fp8_t>(q_rot_x * inverted_qscale);
@@ -3891,13 +3911,15 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           
           float qx = static_cast<float>(q_in[x_idx]);
           float qy = static_cast<float>(q_in[y_idx]);
+          float q_rot_x, q_rot_y;
+          rope_rotate<is_neox>(qx, qy, f32_cos, f32_sin, q_rot_x, q_rot_y);
           
           if constexpr (std::is_same_v<query_t, opus::fp8_t>) {
-            q_out_ptr[x_idx] = opus::cast<opus::fp8_t>((qx * f32_cos - qy * f32_sin) * inverted_qscale);
-            q_out_ptr[y_idx] = opus::cast<opus::fp8_t>((qy * f32_cos + qx * f32_sin) * inverted_qscale);
+            q_out_ptr[x_idx] = opus::cast<opus::fp8_t>(q_rot_x * inverted_qscale);
+            q_out_ptr[y_idx] = opus::cast<opus::fp8_t>(q_rot_y * inverted_qscale);
           } else {
-            q_out_ptr[x_idx] = static_cast<query_t>(qx * f32_cos - qy * f32_sin);
-            q_out_ptr[y_idx] = static_cast<query_t>(qy * f32_cos + qx * f32_sin);
+            q_out_ptr[x_idx] = static_cast<query_t>(q_rot_x);
+            q_out_ptr[y_idx] = static_cast<query_t>(q_rot_y);
           }
       }
     }

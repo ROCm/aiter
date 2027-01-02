@@ -7,6 +7,7 @@ import torch
 
 import aiter
 from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
 
 # torch.set_printoptions(threshold=torch.inf)
@@ -766,6 +767,104 @@ def check_lat_hpt_all_negative_sentinel(
     aiter.logger.info("%s left Q and KV unchanged", tag)
 
 
+def rope_interleaved_ref(
+    pe: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """fp32 RoPE of interleaved (x, y) pairs. pe: [T, H, D], cos/sin: [T, 1, D/2]."""
+    x, y = pe[..., 0::2].float(), pe[..., 1::2].float()
+    return torch.stack((x * cos - y * sin, y * cos + x * sin), dim=-1).flatten(-2)
+
+
+def check_rope_under_gemm_load(
+    num_tokens: int,
+    num_heads: int,
+    num_kv_heads: int,
+    dtype: torch.dtype,
+    device: str,
+    launches: int = 200,
+) -> None:
+    """Q and K must stay right while bf16 GEMMs run on another stream.
+
+    On gfx950, the low half of a packed FP32 op can read 0 instead of the high
+    dword of an operand while another wave on the same SIMD runs MFMA
+    (ROCm/TheRock#10109). ROCm 7.2's clang built the interleaved rotation from
+    such ops, and Q lost its sin term. Only some launches hit it, so the call is
+    repeated. Every launch is compared with an fp32 reference.
+    """
+    kv_lora_rank, pe_dim = 512, 64
+
+    def rand(*shape):
+        return torch.randn(*shape, dtype=dtype, device=device)
+
+    q_nope = rand(num_tokens, num_heads, kv_lora_rank)
+    q_pe = rand(num_tokens, num_heads, pe_dim)
+    kv_c = rand(num_tokens, num_kv_heads, kv_lora_rank)
+    k_pe = rand(num_tokens, num_kv_heads, pe_dim)
+    q_out = torch.empty(
+        num_tokens, num_heads, kv_lora_rank + pe_dim, dtype=dtype, device=device
+    )
+    kv_cache = torch.empty(
+        num_tokens, 1, num_kv_heads, kv_lora_rank + pe_dim, dtype=dtype, device=device
+    )
+    slot_mapping = torch.randperm(num_tokens, device=device)
+    positions = torch.randperm(num_tokens, device=device)
+    cos_cache, sin_cache = (
+        c.to(device) for c in compute_cache(num_tokens, pe_dim // 2, dtype)
+    )
+    scale = torch.ones((), dtype=torch.float32, device=device)
+
+    cos, sin = (c[positions].float().unsqueeze(1) for c in (cos_cache, sin_cache))
+    refs = [
+        torch.cat((nope.float(), rope_interleaved_ref(pe, cos, sin)), dim=-1)
+        for nope, pe in ((q_nope, q_pe), (kv_c, k_pe))
+    ]
+    # One rounding step of dtype, and 1e-5 for the cancellation in x*cos - y*sin.
+    tols = [torch.finfo(dtype).eps * ref.abs() + 1e-5 for ref in refs]
+
+    gemm_a = torch.randn(64, 4096, dtype=torch.bfloat16, device=device)
+    gemm_b = torch.randn(4096, 4096, dtype=torch.bfloat16, device=device)
+    gemm_out = gemm_a @ gemm_b
+    gemm_stream = torch.cuda.Stream(device=device)
+    torch.cuda.synchronize(device)
+    # Launches with a wrong Q and launches with a wrong K.
+    wrong = torch.zeros(2, dtype=torch.long, device=device)
+    for _ in range(launches):
+        with torch.cuda.stream(gemm_stream):
+            for _ in range(32):
+                torch.matmul(gemm_a, gemm_b, out=gemm_out)
+        q_out.fill_(float("nan"))
+        kv_cache.fill_(float("nan"))
+        aiter.fused_qk_rope_concat_and_cache_mla(
+            q_nope,
+            q_pe,
+            kv_c,
+            k_pe,
+            kv_cache,
+            q_out,
+            slot_mapping,
+            scale,
+            scale,
+            positions,
+            cos_cache,
+            sin_cache,
+            False,
+            True,
+        )
+        for i, out in enumerate((q_out, kv_cache[slot_mapping, 0])):
+            # NaN (not written) counts as wrong.
+            wrong[i] += (~((out.float() - refs[i]).abs() <= tols[i])).any()
+    wrong_q, wrong_k = wrong.tolist()
+    torch.cuda.synchronize(device)
+    tag = (
+        f"T={num_tokens} H={num_heads} KV heads={num_kv_heads} {dtype} with GEMMs "
+        f"on another stream: {wrong_q} launches with a wrong Q and {wrong_k} with "
+        f"a wrong K out of {launches}"
+    )
+    if wrong_q or wrong_k:
+        raise AssertionError(tag)
+    aiter.logger.info("%s", tag)
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -933,10 +1032,11 @@ parser.add_argument(
     "-c",
     "--case",
     type=str,
-    choices=["normal", "fused_qk"],
+    choices=["normal", "fused_qk", "gemm_load"],
     nargs="*",
-    default=["normal", "fused_qk"],
-    help="""tests concat and cache or fused_qk.
+    default=["normal", "fused_qk", "gemm_load"],
+    help="""tests concat and cache, fused_qk, or fused_qk while GEMMs run on
+    another stream (gemm_load, gfx950 only).
     e.g.: -c normal""",
 )
 
@@ -1084,3 +1184,13 @@ if "fused_qk" in args.case:
     df = pd.DataFrame(df)
     df_md = df.to_markdown(index=False)
     aiter.logger.info("fused_rope_concat_and_cache_mla summary (markdown):\n%s", df_md)
+
+if "gemm_load" in args.case:
+    gfx = get_gfx_runtime_for_device(args.device)
+    if gfx == "gfx950":
+        # Two kernels had the problem: the prefill kernel (more than one KV head)
+        # and the older decode kernel (one KV head, fp32 input).
+        for num_kv_heads, dtype in ((8, torch.bfloat16), (1, torch.float32)):
+            check_rope_under_gemm_load(4096, 16, num_kv_heads, dtype, args.device)
+    else:
+        aiter.logger.info("gemm_load: skipped on %s, only gfx950 has the problem", gfx)
