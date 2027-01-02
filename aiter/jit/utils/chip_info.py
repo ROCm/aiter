@@ -462,6 +462,130 @@ def get_gfx_runtime_device(device_index: int) -> str:
     return get_gfx_runtime_for_device(device_index)
 
 
+_SYSFS_PCI_DEVICES = "/sys/bus/pci/devices"
+_PARTITION_COUNTS = {"SPX": 1, "DPX": 2, "TPX": 3, "QPX": 4}
+
+
+@functools.lru_cache(maxsize=1)
+@assume_constant_result
+def get_num_compute_partitions() -> int | None:
+    """Number of compute partitions of each GPU whose KFD nodes this process
+    can read, from the amdgpu driver. Unless CU_NUM is set, the full chip has
+    get_cu_num() (or get_cu_num_device(d)) times this many CUs.
+
+    The mode is current_compute_partition of the PCI device of each of these
+    GPUs. All these GPUs must give one count. The driver makes one KFD node per
+    partition. Thus a GPU shows at most as many nodes as its mode has
+    partitions. It shows all of them when no node is hidden. In CPX, each node
+    has one XCC. The count is then the node count. Only a process that reads
+    every node knows it. None when the process reads no GPU node, or when a
+    mode is missing, unreadable or unknown. None also when these facts
+    disagree, and in an AOT replay. An AOT replay describes no GPU of this
+    node. Does not start HIP.
+    """
+    if aot_replay_arch() is not None:
+        return None
+    gpus: dict[str, list[int]] = {}  # num_xcc of each KFD node, by PCI device
+    hidden = False
+    for path in glob.glob(os.path.join(_KFD_TOPOLOGY_NODES, "*", "properties")):
+        # KFD fails the read of a node of a GPU outside the device cgroup.
+        try:
+            with open(path) as f:
+                props = dict(kv for kv in map(str.split, f) if len(kv) == 2)
+            if not int(props["simd_count"]):
+                continue
+            location, domain = int(props["location_id"]), int(props["domain"])
+            num_xcc = int(props["num_xcc"])
+        except (OSError, KeyError, ValueError):
+            hidden = True
+            continue
+        # location_id[15:0] is the PCI BDF. A partition sets its index in the
+        # function bits; the GPU is .0.
+        pci = f"{domain:04x}:{location >> 8 & 0xFF:02x}:{location >> 3 & 0x1F:02x}.0"
+        gpus.setdefault(pci, []).append(num_xcc)
+    counts = set()
+    for pci, xccs in gpus.items():
+        path = os.path.join(_SYSFS_PCI_DEVICES, pci, "current_compute_partition")
+        try:
+            with open(path) as f:
+                mode = f.read().strip()
+        except (OSError, ValueError):
+            return None
+        count = _PARTITION_COUNTS.get(mode)
+        if mode == "CPX" and not hidden and set(xccs) == {1}:
+            count = len(xccs)
+        if count is None or len(xccs) > count or not hidden and len(xccs) < count:
+            return None
+        counts.add(count)
+    return counts.pop() if len(counts) == 1 else None
+
+
+# The compute partition count of the GPU that an AOT dry run stands for. Only
+# aiter.aot.flydsl.dry_run sets it.
+_dry_run_partitions: int | None = None
+
+
+@functools.cache
+def get_tuned_cu_nums(cu_num: int) -> tuple[int, ...]:
+    """CU counts whose tuned rows serve a lookup for cu_num, the CU count of
+    the GPU, in lookup order.
+
+    A compute partition has an equal share of the CUs of its chip. Its lookups
+    use its own CU count, then the CU count of the full chip, which has the
+    same gfx. Other GPUs, such as MI308X or MI300A in SPX, use only their own
+    CU count. When CU_NUM sets the CU count, the lookup uses only that count.
+    This rule does not apply in an AOT dry run, which sets CU_NUM. There, the
+    lookups use the partition count that dry_run gets, 1 by default. A call
+    replay gets the partition count that the lookups of the waiting process
+    use. AITER_TUNED_CU_FALLBACK=0 turns the full-chip fallback off. It is a
+    temporary rollback switch while the fallback is validated, not a tuning
+    knob.
+
+    The CU counts are the inner loop of a lookup. A table tries its shapes in
+    its own order: exact shape, then padded or nearest shapes. For each shape,
+    the lookup tries these CU counts in turn. Thus an exact-shape row of the
+    full chip comes before a padded-shape row of the partition. Tables whose
+    rows set CU or CTA counts of cross-GPU kernels (MegaMoE, comm_fused_moe)
+    keep the exact CU count.
+    """
+    partitions = _dry_run_partitions or get_num_compute_partitions() or 1
+    if (
+        partitions == 1
+        or (_dry_run_partitions is None and int(os.getenv("CU_NUM", "0")))
+        or os.getenv("AITER_TUNED_CU_FALLBACK", "1").strip() == "0"
+    ):
+        return (cu_num,)
+    return (cu_num, cu_num * partitions)
+
+
+def find_tuned_cu_row(tuned, key, gfx: str, cu_num: int, source: str):
+    """tuned[key(cu)] for the first CU count of get_tuned_cu_nums() that has one.
+
+    For tables with one shape key. source names the table in the log line of
+    a fallback. None when no CU count has a row.
+    """
+    for tuned_cu in get_tuned_cu_nums(cu_num):
+        row = tuned.get(key(tuned_cu))
+        if row is not None:
+            if tuned_cu != cu_num:
+                log_tuned_cu_fallback(source, gfx, cu_num, tuned_cu)
+            return row
+    return None
+
+
+@functools.cache
+def log_tuned_cu_fallback(source: str, gfx: str, cu_num: int, tuned_cu: int):
+    """Log once that source serves a gfx partition of cu_num CUs with tuned_cu rows."""
+    logger.info(
+        "%s: no row for some shapes on the %d-CU %s partition; "
+        "using the rows tuned for the full chip (%d CUs)",
+        source,
+        cu_num,
+        gfx,
+        tuned_cu,
+    )
+
+
 def get_build_targets() -> list[tuple[str, int]]:
     """Return (gfx, cu_num) pairs to compile kernels for.
 
@@ -474,8 +598,10 @@ def get_build_targets() -> list[tuple[str, int]]:
          every CU count in GFX_CU_NUMS_MAP unless CU_NUM is set.
       2. GPU_ARCHS unset, empty/whitespace, or "native" -> call get_gfx()
          (GPU_ARCHS-aware; falls back to detecting the GPU, _detect_native,
-         when GPU_ARCHS is unset) and get_cu_num(), which correctly reflect
-         partition mode and binned variants.
+         when GPU_ARCHS is unset) and get_tuned_cu_nums(get_cu_num()), which
+         correctly reflect partition mode and binned variants. A compute
+         partition also gets its full chip, for the lookups that use
+         get_tuned_cu_nums().
       3. Neither -> raise RuntimeError with a clear message.
     """
     gpu_archs = os.getenv("GPU_ARCHS")
@@ -486,7 +612,8 @@ def get_build_targets() -> list[tuple[str, int]]:
     try:
         # get_gfx() is intentional here -- this is a build-time path; get_gfx_runtime()
         # would fail in CI environments without a live GPU.
-        return [(get_gfx(), get_cu_num())]
+        gfx = get_gfx()
+        return [(gfx, cu_num) for cu_num in get_tuned_cu_nums(get_cu_num())]
     except Exception as e:
         raise RuntimeError(
             "No GPU detected and GPU_ARCHS is not set to an explicit target. "
@@ -744,7 +871,7 @@ def _pci_chip_id_from_kfd_topology(device_id):
             f"hipDeviceGetPCIBusId failed with error {err} for device {device_id}"
         )
     # "dddd:bb:dd.f". KFD location_id[15:0] is the BDF (bus << 8 | device << 3 |
-    # function); partitioned (CPX/DPX/QPX) nodes also set the partition id in [31:28].
+    # function); a partition sets its index in the function bits.
     domain, bus, dev_fn = bus_id.value.decode().split(":")
     domain = int(domain, 16)
     location = (int(bus, 16) << 8) | (int(dev_fn.split(".")[0], 16) << 3)

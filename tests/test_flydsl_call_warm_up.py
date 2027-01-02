@@ -828,6 +828,7 @@ def test_a_call_is_described_by_the_device_its_tokens_are_on(monkeypatch):
     import torch
 
     from aiter.aot.flydsl import call_warm_up
+    from aiter.jit.utils import chip_info
 
     class OnDevice1(torch.Tensor):
         @property
@@ -841,9 +842,12 @@ def test_a_call_is_described_by_the_device_its_tokens_are_on(monkeypatch):
     assert call_warm_up._call_device(entry, {"x": cpu}) is None
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
-        call_warm_up, "_device_info_cached", lambda index: (("index", index),)
+        call_warm_up,
+        "_device_info_cached",
+        lambda index: (("index", index), ("cu_num", 152)),
     )
-    assert call_warm_up._device_info(1) == (("index", 1),)
+    monkeypatch.setattr(chip_info, "get_tuned_cu_nums", lambda cu_num: (cu_num,))
+    assert call_warm_up._device_info(1) == (("index", 1), ("cu_num", 152))
 
 
 def test_a_call_on_another_device_than_the_current_one_is_not_warmed_up(

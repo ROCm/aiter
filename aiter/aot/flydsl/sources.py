@@ -65,6 +65,10 @@ ENV_NOT_CODE = frozenset(
         "AITER_GPU_ARCHS",
         "CU_NUM",
         "AITER_AOT_REPLAY",
+        # Temporary rollback switch of the full-chip tuned rows of a compute
+        # partition. The values of a row reach a kernel as factory arguments.
+        # These arguments are its key.
+        "AITER_TUNED_CU_FALLBACK",
         # chip_info.get_num_xcds' replay override, read through chip_info.py
         # (a common source). A kernel that sizes itself by the XCD count takes
         # it as a factory argument (NUM_XCDS), which is its key; the variable

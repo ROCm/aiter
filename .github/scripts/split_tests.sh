@@ -76,6 +76,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_flydsl_pull_mxfp8_ready.py" \
                 "tests/test_iod_locality_realign.py" \
                 "tests/test_multigpu_args.py" \
+                "tests/test_chip_info_partition.py" \
                 "tests/test_flydsl_warm_up_windows.py" \
                 "tests/test_qsa_sparse_prefill_support.py" \
                 "tests/test_qsa_paged_kv.py" \
@@ -86,6 +87,8 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
             # coordinate changes with its owners (@qli88), see aiter/moev2/README.md.
             find tests -maxdepth 1 -type f \
                 \( -name 'test_moev2_*.py' -o -name 'test_moe_dispatch_snapshot.py' \)
+            # Tests of the tuned CU count lookups on compute partitions.
+            find tests -maxdepth 1 -type f -name 'test_tuned_cu_partition*.py'
         } | LC_ALL=C sort -u
     )
 elif [[ "$TEST_TYPE" == "triton" ]]; then

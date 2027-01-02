@@ -214,9 +214,15 @@ class TestBuildTargets(unittest.TestCase):
     def test_native_build_uses_live_cu_count(self):
         from aiter.jit.utils import chip_info
 
+        chip_info.get_tuned_cu_nums.cache_clear()
+        self.addCleanup(chip_info.get_tuned_cu_nums.cache_clear)
         with _EnvGuard(GPU_ARCHS=None, CU_NUM=None), mock.patch.object(
             chip_info, "get_gfx", return_value="gfx942"
-        ), mock.patch.object(chip_info, "get_cu_num", return_value=228):
+        ), mock.patch.object(
+            chip_info, "get_cu_num", return_value=228
+        ), mock.patch.object(
+            chip_info, "get_num_compute_partitions", return_value=1
+        ):
             self.assertEqual(chip_info.get_build_targets(), [("gfx942", 228)])
 
 
