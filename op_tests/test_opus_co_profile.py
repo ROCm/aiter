@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def load_chip_parsers(output):
     source = ROOT / "aiter/jit/utils/chip_info.py"
     wanted = {
+        "_checked_asic_revision",
         "_parse_asic_revision",
         "_rocminfo_gpu_agents",
         "_hipinfo_gpu_agents",

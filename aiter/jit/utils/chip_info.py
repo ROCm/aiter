@@ -218,6 +218,28 @@ def get_gfx_runtime_for_device(device=None) -> str:
     return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0].lower()
 
 
+def _checked_asic_revision(rev: int, source: str) -> int:
+    if not 0 <= rev <= 15:
+        raise RuntimeError(f"implausible ASIC Revision {rev} {source}")
+    return rev
+
+
+def get_asic_revision_device(device_index: int) -> int:
+    """Return the ASIC revision of one HIP device, not the node-wide minimum."""
+    import ctypes
+
+    hipDeviceAttributeAsicRevision = 10012
+    rev = ctypes.c_int()
+    err = load_hip_runtime().hipDeviceGetAttribute(
+        ctypes.byref(rev), hipDeviceAttributeAsicRevision, device_index
+    )
+    if err:
+        raise RuntimeError(
+            f"hipDeviceGetAttribute(AsicRevision) failed with error {err} for device {device_index}"
+        )
+    return _checked_asic_revision(rev.value, f"from HIP device {device_index}")
+
+
 def _parse_asic_revision(value: str) -> int:
     """Parse rocminfo/hipinfo decimal or hex ASIC Revision, not chip revision."""
     token = value.split("(", 1)[0].strip()
@@ -304,13 +326,7 @@ def get_asic_revision() -> int:
             f"{_GPU_INFO_TOOL} reported no ASIC Revision for a {arch} agent "
             f"(GPU agents seen: {agents})"
         )
-    rev = min(revs)
-    # A bogus parse must not read as A0 and disable asm on good silicon.
-    if not 0 <= rev <= 15:
-        raise RuntimeError(
-            f"implausible ASIC Revision {rev} parsed from {_GPU_INFO_TOOL}"
-        )
-    return rev
+    return _checked_asic_revision(min(revs), f"parsed from {_GPU_INFO_TOOL}")
 
 
 # Backfill map for legacy tuned configs that predate the `gfx` column.

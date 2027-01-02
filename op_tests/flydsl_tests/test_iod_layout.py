@@ -7,6 +7,7 @@ writing placed experts in the stock layout, and the kernels' schedule."""
 
 import gc
 import weakref
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -360,6 +361,38 @@ def test_probe_sample_catches_any_offset():
     phase = lambda q: ((q >> 2) ^ (q >> 5) ^ 1) & 1
     for s in range(1, 64):
         assert int((phase(head + s) != phase(head)).sum()) * 16 > head.size, s
+
+
+def test_probe_page_validity(monkeypatch):
+    """A few weak pages among 64 can pass every pool-wide class check."""
+    from aiter.ops.flydsl.kernels.iod import probe
+
+    def measure(_kernel, _base, lat, _pages, count, line, _stream, **kwargs):
+        # Rotation zero: the first four probers prefer even granules for phase 0.
+        t = lat[:-8].numpy().reshape(8, count, 16)
+        t[:4] = [10, 20] * 4 + [20, 10] * 4
+        t[4:] = 30 - t[:4]
+        t[:, 0] = 30 - t[:, 0]  # Strong phase 1 next to weak pages.
+        t[:, 1] = 10  # Equal odd/even medians.
+        if line in (1, 2):
+            t[:, 2] = 30 - t[:, 2]  # Two passes for each phase.
+        if line == 1:
+            t[:, 3] = 30 - t[:, 3]  # Only 24 of 32 agree.
+        t[0, 4] = 10  # Four ties would all look like phase 0 with a strict '<'.
+        if line in (1, 2, 3):
+            t[0, 5] = 30 - t[0, 5]  # 29 of 32 agree.
+
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(probe.fx, "Stream", Mock())
+    monkeypatch.setattr(probe, "_drain_dirty_lines", Mock())
+    monkeypatch.setattr(probe, "ptr_arg", lambda t: t)
+    monkeypatch.setattr(probe, "_run_compiled", measure)
+    pages = np.arange(64)
+    legacy = probe.probe_pages(0, pages, "cpu")
+    phase, valid = probe.probe_pages(0, pages, "cpu", return_validity=True)
+    assert legacy.tolist() == [1] + [0] * 63
+    assert np.array_equal(phase, legacy)
+    assert np.flatnonzero(~valid).tolist() == [1, 2, 3, 4]
 
 
 def test_align_check_switch(monkeypatch):
