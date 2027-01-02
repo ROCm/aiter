@@ -38,6 +38,18 @@ try:
 except:  # noqa: E722
     _unified_attention_kernel_2d_gfx1250 = None
 try:
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_decode_2h import (
+        kernel_unified_attention_decode_2h_gluon as _decode_2h_kernel_gfx1250,
+    )
+except:  # noqa: E722
+    _decode_2h_kernel_gfx1250 = None
+try:
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_decode_2h_streamk import (
+        kernel_unified_attention_decode_2h_streamk_gluon as _decode_2h_streamk_kernel_gfx1250,
+    )
+except:  # noqa: E722
+    _decode_2h_streamk_kernel_gfx1250 = None
+try:
     from aiter.ops.triton._gluon_kernels.gfx1250.attention import (
         unified_attention_reduce as _gfx1250_reduce,
     )
@@ -741,12 +753,13 @@ def _gfx12_split_rebalance_tiles(
     num_kv_heads: int,
     tile_size: int,
     min_tiles: int = _GFX12_UA_SPLIT_REBALANCE_MIN_TILES,
+    programs: int = _GFX12_UA_SPLIT_REBALANCE,
+    max_tiles: int = _GFX12_UA_SPLIT_REBALANCE_MAX_TILES,
 ) -> torch.Tensor:
     """The split rebalance's tiles per segment, [1] int32, in one single-program
     Triton launch (unified_attention_3d_split_rebalance_kernel):
-      clamp(ceil(sum_i ceil(seqused_k[i] / tile_size) * num_kv_heads
-                 / _GFX12_UA_SPLIT_REBALANCE),
-            min_tiles, _GFX12_UA_SPLIT_REBALANCE_MAX_TILES).
+      clamp(ceil(sum_i ceil(seqused_k[i] / tile_size) * num_kv_heads / programs),
+            min_tiles, max_tiles).
 
     No host read of device data and a fixed grid, so it captures into a CUDA graph
     and recomputes from the live seqused_k on replay.
@@ -761,9 +774,9 @@ def _gfx12_split_rebalance_tiles(
         seqused_k.stride(0),
         num_kv_heads,
         TILE_SIZE=tile_size,
-        PROGRAMS=_GFX12_UA_SPLIT_REBALANCE,
+        PROGRAMS=programs,
         MIN_TILES=min_tiles,
-        MAX_TILES=_GFX12_UA_SPLIT_REBALANCE_MAX_TILES,
+        MAX_TILES=max_tiles,
         BLOCK=min(1024, max(64, triton.next_power_of_2(num_seqs))),
         num_warps=4,
     )
@@ -1261,6 +1274,12 @@ def unified_attention(
         if epilogue and not fused_2d_gate:
             _output_epilogue(out, final_out, output_gate, output_rows)
     else:
+        if (
+            not epilogue
+            and _decode_2h_supported(params, backend)
+            and _unified_attention_decode_2h_gfx1250(params)
+        ):
+            return final_out
         use_gluon_3d = is_3d_gluon_available(params, backend)
         split_params = params
         if use_gluon_3d and DEVICE_ARCH == "gfx950":
@@ -2338,6 +2357,248 @@ def _reduce_segments_split_rebalance_gfx1250(
         FP8_MIN=torch.finfo(e4m3_dtype).min,
         FP8_MAX=torch.finfo(e4m3_dtype).max,
         num_warps=num_warps,
+    )
+
+
+# gfx1250 two-KV-head decode (gpt-oss: GQA 8, head 64, 64-token pages, fp8 Q/K/V,
+# plain KV cache). A program covers two adjacent KV heads, so it reads both halves of
+# each 256-byte token row; the pages come in by TDM through an LDS ring. The
+# attn_decode_2h entry turns it on: STREAMK runs the stream-K kernel (producer and
+# reduce in one persistent launch) for MIN_SEQS sequences or more, PRODUCER runs the
+# split-KV producer and then the split reduce. Without these rows, the default path runs.
+_DECODE_2H_STREAMK_MAX_SEQS = 1024
+# Per-device unit counters of the stream-K kernel. The kernel sets them back to zero,
+# so they are allocated (zeroed) once, before graph capture (the warmup call). A
+# captured graph keeps the buffer's address, so a buffer that grows keeps the old one
+# alive.
+_decode_2h_streamk_counter_bufs: dict = {}
+_decode_2h_streamk_retired_bufs: list = []
+
+
+def _decode_2h_supported(params: _UAParams, backend: str) -> bool:
+    """The two-KV-head decode kernels support this call. The TDM descriptor views the
+    cache as [num_blocks * 64, row] token rows, so a page must be a contiguous run of
+    rows and the heads of a row must be contiguous."""
+    k, v = params.k, params.v
+    return (
+        IS_DEVICE_ARCH_GFX12
+        and backend == "gluon"
+        and _decode_2h_kernel_gfx1250 is not None
+        and params.all_decode
+        and 0 < params.num_seqs == params.num_tokens
+        and not params.shuffled_kv_cache
+        and not params.skip_reduce
+        and not params.deterministic
+        and params.num_queries_per_kv == 8
+        and params.num_kv_heads % 2 == 0
+        and params.head_size == params.head_size_v == 64
+        and params.block_size == 64
+        and params.q_dtype == e4m3_dtype
+        and params.kv_cache_dtype == params.v_cache_dtype == e4m3_dtype
+        and params.sliding_window <= 0
+        and not params.softcap
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and params.q_scales is None
+        and params.q.stride(2) == 1
+        and params.out.stride(2) == 1
+        and k.stride(3) == v.stride(3) == 1
+        and k.stride(2) == v.stride(2) == params.head_size
+        and k.stride(1) == v.stride(1)
+        and k.stride(0) == params.block_size * k.stride(1)
+        and v.stride(0) == params.block_size * v.stride(1)
+        and k.shape[0] * params.block_size < 2**31
+        and params.block_table.stride(1) == 1
+        and params.seqused_k.is_contiguous()
+        and (params.sinks is None or params.sinks.is_contiguous())
+    )
+
+
+def _unified_attention_decode_2h_gfx1250(params: _UAParams) -> bool:
+    """Run the two-KV-head decode into params.out. False if the attn_decode_2h entry
+    does not turn it on for this call."""
+    config = get_unified_attention_config("attn_decode_2h", params, backend="gluon")
+    streamk = config.get("STREAMK")
+    if (
+        streamk is not None
+        and _decode_2h_streamk_kernel_gfx1250 is not None
+        and params.num_seqs >= streamk["MIN_SEQS"]
+        and _decode_2h_streamk_seq_block(params.num_seqs) <= _DECODE_2H_STREAMK_MAX_SEQS
+    ):
+        _unified_attention_decode_2h_streamk_gfx1250(params, streamk)
+        return True
+    producer = config.get("PRODUCER")
+    if producer is None:
+        return False
+
+    tile_size = params.block_size
+    rebalance = config.get("SPLIT_REBALANCE")
+    segm_tiles = None
+    if rebalance is not None and params.num_seqs >= rebalance["MIN_SEQS"]:
+        # every segment covers the same number of tiles; a program covers a KV-head
+        # pair, so the tiles count over pairs. The grid covers the block table's
+        # width at MIN_TILES a segment: no sequence is longer than its table, and a
+        # CUDA graph keeps its capture's grid while the context grows. The spare
+        # segments exit at once.
+        segm_tiles = _gfx12_split_rebalance_tiles(
+            params.seqused_k,
+            params.num_kv_heads // 2,
+            tile_size,
+            min_tiles=rebalance["MIN_TILES"],
+            programs=rebalance["PROGRAMS"],
+            max_tiles=rebalance["MAX_TILES"],
+        )
+        num_segments = triton.next_power_of_2(
+            max(
+                2,
+                triton.cdiv(
+                    params.block_table.shape[1] * params.block_size,
+                    rebalance["MIN_TILES"] * tile_size,
+                ),
+            )
+        )
+    else:
+        num_segments = int(config.get("NUM_SEGMENTS", 1))
+    # the producer always splits; one segment takes the default path
+    if num_segments < 2:
+        return False
+
+    shape = (params.num_tokens, params.num_query_heads, num_segments)
+    dev = params.q.device
+    segm_output = torch.empty(
+        *shape, params.head_size_v, dtype=torch.float32, device=dev
+    )
+    segm_max = torch.empty(*shape, dtype=torch.float32, device=dev)
+    segm_expsum = torch.empty(*shape, dtype=torch.float32, device=dev)
+    _decode_2h_kernel_gfx1250[
+        (params.num_kv_heads // 2, params.num_seqs, num_segments)
+    ](
+        segm_output,
+        segm_max,
+        segm_expsum,
+        params.q,
+        params.k,
+        params.v,
+        params.sinks,
+        params.block_table,
+        params.seqused_k,
+        segm_tiles,
+        params.softmax_scale,
+        params.q_descale,
+        params.k_descale,
+        params.v_descale,
+        params.k.shape[0] * params.block_size,
+        params.k.stride(1),
+        params.block_table.stride(0),
+        params.q.stride(0),
+        params.q.stride(1),
+        NUM_QUERY_HEADS=params.num_query_heads,
+        NUM_KV_HEADS=params.num_kv_heads,
+        NUM_SEGMENTS_PER_SEQ=num_segments,
+        USE_SINKS=params.sinks is not None,
+        NUM_STAGES=producer["NUM_STAGES"],
+        NUM_WARPS=producer["num_warps"],
+        num_warps=producer["num_warps"],
+    )
+
+    if segm_tiles is not None and is_reduce_split_rebalance_gluon_available(
+        params, num_segments, "gluon"
+    ):
+        _reduce_segments_split_rebalance_gfx1250(
+            params,
+            segm_output,
+            segm_max,
+            segm_expsum,
+            num_segments,
+            tile_size,
+            segm_tiles=segm_tiles,
+        )
+    elif is_reduce_gluon_available(params, num_segments, "gluon"):
+        _reduce_segments_gfx1250(
+            params,
+            segm_output,
+            segm_max,
+            segm_expsum,
+            num_segments,
+            tile_size,
+            segm_tiles=segm_tiles,
+        )
+    else:
+        _reduce_segments_triton(
+            params,
+            segm_output,
+            segm_max,
+            segm_expsum,
+            num_segments,
+            tile_size,
+            segm_tiles=segm_tiles,
+        )
+    return True
+
+
+def _decode_2h_streamk_seq_block(num_seqs: int) -> int:
+    """The stream-K kernel's SEQ_BLOCK: the sequence lengths it holds in registers."""
+    return max(32, triton.next_power_of_2(num_seqs))
+
+
+def _decode_2h_streamk_counters(dev, n: int) -> torch.Tensor:
+    buf = _decode_2h_streamk_counter_bufs.get(dev)
+    if buf is None or buf.numel() < n:
+        if buf is not None:
+            _decode_2h_streamk_retired_bufs.append(buf)
+        buf = torch.zeros(max(n, 1 << 14), dtype=torch.int32, device=dev)
+        _decode_2h_streamk_counter_bufs[dev] = buf
+    return buf
+
+
+def _unified_attention_decode_2h_streamk_gfx1250(params: _UAParams, row: dict):
+    """The stream-K two-KV-head decode: PROGRAMS_PER_CU x CUs persistent programs take
+    equal slices of all the sequences' pages, so the grid ends together. A (sequence,
+    KV-head pair) cut by a slice boundary leaves fp32 partials; the program that
+    completes it merges them and writes the output."""
+    dev = params.q.device
+    programs = row["PROGRAMS_PER_CU"] * params.num_sms
+    counters = _decode_2h_streamk_counters(
+        dev, (params.num_kv_heads // 2) * params.num_seqs
+    )
+    part_o = torch.empty(programs, 2, 16, 64, dtype=torch.float32, device=dev)
+    part_ml = torch.empty(programs, 2, 2, 16, dtype=torch.float32, device=dev)
+    out = params.out
+    _decode_2h_streamk_kernel_gfx1250[(programs,)](
+        out,
+        part_o,
+        part_ml,
+        counters,
+        params.q,
+        params.k,
+        params.v,
+        params.sinks,
+        params.block_table,
+        params.seqused_k,
+        params.softmax_scale,
+        params.q_descale,
+        params.k_descale,
+        params.v_descale,
+        params.output_scale,
+        params.num_seqs,
+        params.k.shape[0] * params.block_size,
+        params.k.stride(1),
+        params.block_table.stride(0),
+        params.q.stride(0),
+        params.q.stride(1),
+        out.stride(0),
+        out.stride(1),
+        NUM_KV_HEADS=params.num_kv_heads,
+        USE_SINKS=params.sinks is not None,
+        NUM_STAGES=row["NUM_STAGES"],
+        NUM_WARPS=row["num_warps"],
+        MIN_TILES=row["MIN_TILES"],
+        SEQ_BLOCK=_decode_2h_streamk_seq_block(params.num_seqs),
+        IS_FP8_OUT=(out.dtype == e4m3_dtype),
+        FP8_MIN=torch.finfo(e4m3_dtype).min,
+        FP8_MAX=torch.finfo(e4m3_dtype).max,
+        MERGE_PIECES=row["MERGE_PIECES"],
+        num_warps=row["num_warps"],
     )
 
 
