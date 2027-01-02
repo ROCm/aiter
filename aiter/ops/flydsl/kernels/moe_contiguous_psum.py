@@ -16,8 +16,8 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
-from flydsl.expr.typing import Int32
+from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
+from flydsl.expr.typing import Int32, T
 
 from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.kernels_common import get_warp_size
@@ -31,12 +31,14 @@ from aiter.ops.flydsl.kernels.topk.topk_common import _warp_inclusive_prefix_i32
 
 MAX_EXPERTS_PER_BLOCK = 512
 
-# The row remap is grid-strided across this many blocks. Each block re-derives the
-# tiny per-expert prefix sum in LDS (barrier-free across blocks), so no cross-block
+# The ep_rowmap remap is grid-strided across this many blocks. Each block re-derives
+# the tiny per-expert prefix sum in LDS (barrier-free across blocks), so no cross-block
 # sync is needed. Sized to fill the 256-CU gfx1250; the grid-stride loop stays
-# correct for any token count. Shared by the plain and the ep_rowmap remap.
-REMAP_NBLK = 256
-EP_REMAP_NBLK = REMAP_NBLK
+# correct for any token count.
+EP_REMAP_NBLK = 256
+
+# Routes a lane of the plain remap takes; its grid follows from the route count.
+REMAP_ROUTES_PER_LANE = 4
 
 # Widest E the remap can serve: it keeps one exclusive start per expert in LDS so
 # the scatter never reads them back from global. The bound is LDS, not the
@@ -88,21 +90,19 @@ class _PsumRemapEpStorage:
 
 @fx.struct
 class _PsumRemapStorage:
-    """LDS for the grid-strided remap kernel.
+    """LDS for the remap kernel.
 
-    The ping-pong buffers and ``carry`` are the chunked scan's, as in
-    :class:`_PsumStorage`. ``starts`` is what lets the blocks stay independent:
-    each one keeps the full exclusive-start table, so the remap resolves
-    ``starts[expert]`` from LDS and never waits on another block's scan.
+    ``wave_rows`` holds the tile-aligned rows of each wave's experts. ``starts`` is
+    what lets the blocks stay independent: each one keeps the full exclusive-start
+    table, so the remap resolves ``starts[expert]`` from LDS and never waits on
+    another block's scan.
     """
 
-    lds0: fx.Array[fx.Int32, MAX_EXPERTS_PER_BLOCK, 16]
-    lds1: fx.Array[fx.Int32, MAX_EXPERTS_PER_BLOCK, 16]
-    carry: fx.Array[fx.Int32, 1, 16]
+    wave_rows: fx.Array[fx.Int32, 32, 16]
     starts: fx.Array[fx.Int32, MAX_REMAP_EXPERTS, 16]
 
 
-# The chunked scan below is written out in both kernels rather than shared:
+# The scans below are written out in every kernel rather than shared:
 # @flyc.kernel AST-transforms only the decorated body, so a dynamic `for`/`if`
 # does not survive being factored into a plain helper.
 
@@ -230,24 +230,36 @@ def build_moe_contiguous_psum_module():
 
 @aot_factory("moe_contiguous_psum_remap")
 @functools.cache
-def build_moe_contiguous_psum_remap_module(packed_expert_map: bool = False):
+def build_moe_contiguous_psum_remap_module(
+    packed_expert_map: bool = False, max_experts: int = MAX_REMAP_EXPERTS
+):
     """JIT launcher: contiguous psum + in-place masked-to-contiguous row remap.
 
     The scan spans E and costs nothing; the remap walks every route. Running both
     in one workgroup would pin the remap to a single CU, so instead every block
-    re-runs the scan into its own LDS start table and the remap is grid-strided
-    over ``REMAP_NBLK`` blocks -- reading starts from LDS is what keeps the blocks
-    independent. Only block 0 writes the global starts/psum/contiguous_m.
+    re-runs the scan into its own LDS start table and remaps its share of the
+    routes -- reading starts from LDS is what keeps the blocks independent. Only
+    block 0 writes the global starts/psum/contiguous_m; the expert map's tiles are
+    dealt out over the blocks, as one expert can own most of them.
 
-    Requires ``experts <= MAX_REMAP_EXPERTS`` (the LDS table); the scan itself is
-    chunked, so it is not bounded by ``MAX_EXPERTS_PER_BLOCK``.
+    Every load is issued before the first wait: the counts (a wave scans its
+    ``max_experts / 16`` consecutive experts with xor shuffles, the waves' totals
+    meet in LDS) and the block's routes.
+
+    Requires ``experts <= max_experts``, a multiple of the block.
     """
+    assert max_experts % MAX_EXPERTS_PER_BLOCK == 0
+    assert 0 < max_experts <= MAX_REMAP_EXPERTS
+    wave_size = get_warp_size()
+    waves = MAX_EXPERTS_PER_BLOCK // wave_size
+    assert waves <= wave_size
+    per_lane = max_experts // MAX_EXPERTS_PER_BLOCK
+    routes_per_block = MAX_EXPERTS_PER_BLOCK * REMAP_ROUTES_PER_LANE
 
     @flyc.kernel(
         name=(
-            "moe_contiguous_psum_remap_packed"
-            if packed_expert_map
-            else "moe_contiguous_psum_remap"
+            f"moe_contiguous_psum_remap_e{max_experts}"
+            f"{'_packed' if packed_expert_map else ''}"
         ),
         known_block_size=[MAX_EXPERTS_PER_BLOCK, 1, 1],
     )
@@ -266,19 +278,15 @@ def build_moe_contiguous_psum_remap_module(packed_expert_map: bool = False):
         num_valid_routes: fx.Pointer,
         row_to_token: fx.Pointer,
         topk: Int32,
+        blocks: Int32,
     ):
+        zero = fx.Int32(0)
         tid = fx.Uint32(fx.thread_idx.x)
         bid = fx.Uint32(fx.block_idx.x)
-        gtid = bid * MAX_EXPERTS_PER_BLOCK + tid
+        wave = fx.Uint32(rocdl.readfirstlane(T.i32, fx.Uint32(tid // wave_size)))
+        lane = tid - wave * wave_size
         is_blk0 = bid == 0
         tile_v = fx.Uint32(tile_m)
-        tile_minus_1 = tile_v - 1
-
-        lds = fx.SharedAllocator().allocate(_PsumRemapStorage).peek()
-        lds0 = lds.lds0.ptr
-        lds1 = lds.lds1.ptr
-        carry = lds.carry.ptr
-        starts_lds = lds.starts.ptr
 
         m_p = ptr_buf_tensor(masked_m)
         rows_p = ptr_buf_tensor(topids_to_rows)
@@ -291,94 +299,96 @@ def build_moe_contiguous_psum_remap_module(packed_expert_map: bool = False):
             fx.Int64 if packed_expert_map else fx.Int32,
         )
 
-        is_lane0 = tid == 0
-        if is_lane0:
-            carry[0] = fx.Int32(0)
+        expert_ids = [
+            (wave * per_lane + i) * wave_size + lane for i in range_constexpr(per_lane)
+        ]
+        in_range = [e < fx.Uint32(experts) for e in expert_ids]
+        counts = [
+            m_p[ok.select(e, fx.Uint32(0))] for e, ok in zip(expert_ids, in_range)
+        ]
+        routes = [
+            bid * routes_per_block + tid + j * MAX_EXPERTS_PER_BLOCK
+            for j in range_constexpr(REMAP_ROUTES_PER_LANE)
+        ]
+        raw_rows = [
+            rows_p[(route < fx.Uint32(numel)).select(route, fx.Uint32(0))]
+            for route in routes
+        ]
+        counts = [
+            fx.Uint32(ok.select(fx.Int32(n), zero)) for n, ok in zip(counts, in_range)
+        ]
+
+        lds = fx.SharedAllocator().allocate(_PsumRemapStorage).peek()
+        wave_rows = lds.wave_rows.ptr
+        starts_lds = lds.starts.ptr
+
+        # The wave's own prefix: lane l holds experts l + wave_size * i of its range, one
+        # butterfly per i, whose total ends up in every lane.
+        aligned = [fx.Int32((n + tile_v - 1) // tile_v * tile_v) for n in counts]
+        inclusive = list(aligned)
+        totals = list(aligned)
+        for offset in range_constexpr(1, wave_size):
+            if const_expr((offset & (offset - 1)) != 0):
+                continue
+            upper = (lane & fx.Uint32(offset)) != fx.Uint32(0)
+            for i in range_constexpr(per_lane):
+                peer = fx.shuffle_xor(totals[i], offset, wave_size)
+                inclusive[i] = inclusive[i] + upper.select(peer, zero)
+                totals[i] = totals[i] + peer
+        local_starts = []
+        rows_before = zero
+        for i in range_constexpr(per_lane):
+            local_starts.append(rows_before + inclusive[i] - aligned[i])
+            rows_before = rows_before + totals[i]
+        if lane == 0:
+            wave_rows[wave] = rows_before
         gpu.barrier()
 
-        # Chunked scan; see psum_kernel for why E is swept in block-sized chunks.
-        # Every block runs it, and each chunk's starts also land in the LDS table.
-        for base in range(0, experts, MAX_EXPERTS_PER_BLOCK):
-            e = fx.Uint32(base) + tid
-            in_expert = e < fx.Uint32(experts)
-            m_e = fx.Uint32(0)
-            if in_expert:
-                m_e = fx.Uint32(m_p[e])
-            lds0[tid] = fx.Int32((m_e + tile_minus_1) // tile_v * tile_v)
-            gpu.barrier()
-
-            src = lds0
-            dst = lds1
-            for offset in range_constexpr(1, MAX_EXPERTS_PER_BLOCK):
-                if const_expr((offset & (offset - 1)) != 0):
-                    continue
-                val = src[tid]
-                has_prev = tid >= offset
-                prev = fx.Int32(0)
-                if has_prev:
-                    prev = src[tid - offset]
-                dst[tid] = val + prev
-                gpu.barrier()
-                src, dst = dst, src
-
-            base_off = carry[0]
-            if in_expert:
-                is_not_first = tid != 0
-                excl = fx.Int32(0)
-                if is_not_first:
-                    excl = src[tid - 1]
-                start = excl + base_off
-                starts_lds[e] = start
-                # One block owns the global outputs; the other 255 only need the
-                # LDS table, and duplicate stores would just burn bandwidth.
-                if is_blk0:
-                    s_p[e] = start
-                    p_p[e] = start + fx.Int32(m_e)
-
-            # Fold this chunk's total in before the next one overwrites lds0.
-            chunk_total = src[MAX_EXPERTS_PER_BLOCK - 1]
-            gpu.barrier()
-            if is_lane0:
-                carry[0] = base_off + chunk_total
-            gpu.barrier()
-
-        if is_blk0 & is_lane0:
-            total = carry[0]
-            gt = total > fx.Int32(tile_v)
-            c_p[0] = gt.select(total, tile_v)
-
+        # The rows of the waves below, and of all of them.
+        other = fx.Int32(wave_rows[(lane < waves).select(lane, fx.Uint32(0))])
+        below = (lane < wave).select(other, zero)
+        total = (lane < waves).select(other, zero)
+        for offset in range_constexpr(1, wave_size):
+            if const_expr((offset & (offset - 1)) != 0):
+                continue
+            below = below + fx.shuffle_xor(below, offset, wave_size)
+            total = total + fx.shuffle_xor(total, offset, wave_size)
+        expert_starts = [start + below for start in local_starts]
+        for i in range_constexpr(per_lane):
+            starts_lds[expert_ids[i]] = expert_starts[i]
+        if is_blk0:
+            for i in range_constexpr(per_lane):
+                if in_range[i]:
+                    s_p[expert_ids[i]] = expert_starts[i]
+                    p_p[expert_ids[i]] = expert_starts[i] + fx.Int32(counts[i])
+            if tid == 0:
+                c_p[0] = (total > fx.Int32(tile_v)).select(total, fx.Int32(tile_v))
         gpu.barrier()
 
         # Use map to find experts instead of binary search
         expert_map_is_set = fx.Int64(ptrtoint(expert_tile_map)) != 0
-        if expert_map_is_set & is_blk0:
-            # Process in chunks instead of one block, or
-            # some experts get left behind and tests fail
-            for base in range(0, experts, MAX_EXPERTS_PER_BLOCK):
-                e = fx.Uint32(base) + tid
-                in_expert = e < fx.Uint32(experts)
-                if in_expert:
-                    m_e = fx.Uint32(m_p[e])
-                    aligned_rows = (m_e + tile_minus_1) // tile_v * tile_v
-                    fine_tile = fx.Uint32(expert_tile_m)
-                    map_start = fx.Uint32(starts_lds[e]) // fine_tile
-                    map_count = aligned_rows // fine_tile
-                    for local_tile in range(map_count):
-                        if const_expr(packed_expert_map):
-                            expert_end = fx.Uint32(starts_lds[e]) + m_e
-                            expert_bits = fx.Int64(e)
-                            if local_tile > 0:
-                                # bit 31 flags that this expert's weights are
-                                # reusable (reuse_resident_b policy).
-                                expert_bits = expert_bits | fx.Int64(1 << 31)
-                            packed = (
-                                fx.Int64(expert_end) << fx.Int64(32)
-                            ) | expert_bits
-                            expert_map_p[map_start + fx.Uint32(local_tile)] = packed
-                        else:
-                            expert_map_p[map_start + fx.Uint32(local_tile)] = fx.Int32(
-                                e
-                            )
+        if expert_map_is_set:
+            fine_tile = fx.Uint32(expert_tile_m)
+            for i in range_constexpr(per_lane):
+                map_start = fx.Uint32(expert_starts[i]) // fine_tile
+                map_count = fx.Uint32(aligned[i]) // fine_tile
+                for local_tile in range(bid, map_count, fx.Uint32(blocks)):
+                    if const_expr(packed_expert_map):
+                        expert_end = fx.Uint32(expert_starts[i]) + counts[i]
+                        # bit 31 flags that this expert's weights are
+                        # reusable (reuse_resident_b policy).
+                        reusable = (fx.Uint32(local_tile) > 0).select(
+                            fx.Int64(1 << 31), fx.Int64(0)
+                        )
+                        expert_map_p[map_start + fx.Uint32(local_tile)] = (
+                            (fx.Int64(expert_end) << fx.Int64(32))
+                            | fx.Int64(expert_ids[i])
+                            | reusable
+                        )
+                    else:
+                        expert_map_p[map_start + fx.Uint32(local_tile)] = fx.Int32(
+                            expert_ids[i]
+                        )
 
         # Only remap valid routes ([0, valid_route_count)); dead-tail routes hold
         # unwritten rows from the route kernel and must not be used as a row index.
@@ -391,23 +401,22 @@ def build_moe_contiguous_psum_remap_module(packed_expert_map: bool = False):
                 ptr_buf_tensor(num_valid_routes)[fx.Uint32(0)]
             )
         write_row_to_token = fx.Int64(ptrtoint(row_to_token)) != 0
-        topk_v = fx.Uint32(topk)
-        for route in range(gtid, valid_route_count, REMAP_NBLK * MAX_EXPERTS_PER_BLOCK):
-            row_raw = rows_p[route]
+        m = fx.Uint32(route_max_m)
+        for j in range_constexpr(REMAP_ROUTES_PER_LANE):
             # An EP route with no grouped row carries the negative
             # DROPPED_ROUTE_ROW sentinel: the row math would turn it into a wild
             # expert index, and downstream consumers check for the sentinel, so
             # leave the slot untouched.
-            row_is_mapped = fx.Int32(row_raw) >= 0
+            row_is_mapped = (fx.Int32(raw_rows[j]) >= 0) & (
+                routes[j] < valid_route_count
+            )
             if row_is_mapped:
-                row = fx.Uint32(row_raw)
-                m = fx.Uint32(route_max_m)
+                row = fx.Uint32(raw_rows[j])
                 expert = row // m
-                slot = row - expert * m
-                final_row = fx.Uint32(starts_lds[expert]) + slot
-                rows_p[route] = final_row
+                final_row = fx.Uint32(starts_lds[expert]) + (row - expert * m)
+                rows_p[routes[j]] = final_row
                 if write_row_to_token:
-                    r2t_p[final_row] = route // topk_v
+                    r2t_p[final_row] = routes[j] // fx.Uint32(topk)
 
     @flyc.jit
     def launch_psum_remap(
@@ -427,6 +436,8 @@ def build_moe_contiguous_psum_remap_module(packed_expert_map: bool = False):
         topk: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
+        blocks = (fx.Int32(numel) + routes_per_block - 1) // routes_per_block
+        blocks = (blocks > 0).select(blocks, fx.Int32(1))
         psum_remap_kernel(
             masked_m,
             topids_to_rows,
@@ -442,8 +453,9 @@ def build_moe_contiguous_psum_remap_module(packed_expert_map: bool = False):
             num_valid_routes,
             row_to_token,
             topk,
+            blocks,
         ).launch(
-            grid=(REMAP_NBLK, 1, 1),
+            grid=(fx.Int64(blocks), 1, 1),
             block=(MAX_EXPERTS_PER_BLOCK, 1, 1),
             stream=stream,
         )
