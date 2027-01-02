@@ -461,14 +461,13 @@ def _install_stubs(*, run_only=False, adapter_fn=None, public_ua_fn=None):
     pkg("flydsl.compiler")
     mod("aiter", logger=logging.getLogger("test"))
     pkg("aiter.ops")
-    if public_ua_fn is None:
-        mod("aiter.ops.unified_attention", _pa_decode_env=lambda: None)
-    else:
-        mod(
-            "aiter.ops.unified_attention",
-            _pa_decode_env=lambda: None,
-            unified_attention=public_ua_fn,
-        )
+    ua = mod(
+        "aiter.ops.unified_attention",
+        _pa_decode_env=lambda: None,
+        _device_of=lambda q: ("gfx950", 256),
+    )
+    if public_ua_fn is not None:
+        ua.unified_attention = public_ua_fn
     pkg("aiter.ops.flydsl.kernels")
     mod(
         "aiter.ops.flydsl.kernels.buffer_ops",
@@ -497,6 +496,7 @@ def _install_stubs(*, run_only=False, adapter_fn=None, public_ua_fn=None):
     pkg("aiter.ops.flydsl.kernels.fmha_gfx950")
     mod(
         "aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950",
+        _FP8_AUTOSPLIT_MAX_WS_BYTES=1 << 30,
         _FP8_MAX_FLAT_ELEMS=2**31 - 1,
         _fp8_auto_block_m=lambda *a: 128,
         _fp8_rescale_threshold=lambda *a: 8.0,
@@ -508,6 +508,16 @@ def _install_stubs(*, run_only=False, adapter_fn=None, public_ua_fn=None):
     mod(
         "aiter.ops.flydsl.kernels.fmha_gfx950.flash_attn_fp8_gfx950",
         build_flash_attn_dualwave_swp_fp8_module=lambda **k: None,
+    )
+    mod(
+        "aiter.ops.flydsl.kernels.fmha_gfx950.op_combine",
+        dualwave_splitk_workspace_elems=lambda *a: 0,
+    )
+    d64 = pkg("aiter.ops.flydsl.kernels.fmha_gfx950_d64")
+    d64.fp8_extend_gfx950 = mod(
+        "aiter.ops.flydsl.kernels.fmha_gfx950_d64.fp8_extend_gfx950",
+        P_MAX_LOG2=8.0,
+        fp8_extend_attention=lambda *a, **k: None,
     )
     mod(
         "aiter.ops.flydsl.kernels.fmha_gfx950.pipeline",
@@ -3095,3 +3105,83 @@ def test_balanced_aot_jobs_replay_through_real_router():
             torch.Tensor.is_cuda = orig_cuda
             torch.cuda.current_device = od
             torch.cuda.device = odev
+
+
+def _linear_d64_call(torch, kernels, *, hkv=4, num_seqs=2, **features):
+    """Public-entry call on rank-4 linear K/V, full-window q8, which the
+    fp8_extend gate accepts when no Muse feature is set."""
+    c = _muse_inputs(torch, hkv, 16, total_q=8 * num_seqs, num_seqs=num_seqs)
+    kv = torch.empty((4, 16, hkv, 64), dtype=torch.float8_e4m3fn)
+    out = kernels.flydsl_unified_attention(
+        c["q"],
+        kv,
+        kv,
+        c["out"],
+        c["cu"],
+        8,
+        c["seq"],
+        64,
+        0.125,
+        True,
+        (-1, -1),
+        c["bt"],
+        0.0,
+        c["ks"],
+        c["ks"],
+        c["vs"],
+        num_kv_heads=hkv,
+        block_size=16,
+        num_seqs=num_seqs,
+        **features,
+    )
+    return c, out
+
+
+def test_linear_kv_muse_features_decline_before_fp8_extend():
+    """fp8_extend has no gate or split-partial arguments: serving these calls
+    there would return ungated or unsplit output without an error."""
+    torch = pytest.importorskip("torch")
+    with _stubbed_modules():
+        kernels = _load_file("aiter.ops.flydsl.unified_attention_kernels", KERNELS_MOD)
+        reached = []
+        kernels.flydsl_fp8_extend = lambda *a, **k: (reached.append(1), a[3])[1]
+        T, H = 16, 32
+        features = {
+            "output_gate": torch.empty((T, H * 64), dtype=torch.bfloat16),
+            "output_gate_norm_eps": 1e-5,
+            "segments": 2,
+            "partials": (
+                torch.empty(T * H * 2 * 64, dtype=torch.float32),
+                torch.empty(T * H * 2, dtype=torch.float32),
+                torch.empty(T * H * 2, dtype=torch.float32),
+                2,
+            ),
+        }
+        # Control: without a feature this call does reach fp8_extend.
+        c, out = _linear_d64_call(torch, kernels)
+        assert out is c["out"] and len(reached) == 1
+        for name, value in features.items():
+            reached.clear()
+            _c, out = _linear_d64_call(torch, kernels, **{name: value})
+            assert out is None and not reached, name
+
+
+def test_linear_kv_skips_muse_gate_and_reaches_fp8_extend_gate():
+    """The Muse gate is for rank-5 K/V and must not see a rank-4 call."""
+    torch = pytest.importorskip("torch")
+    with _stubbed_modules():
+        kernels = _load_file("aiter.ops.flydsl.unified_attention_kernels", KERNELS_MOD)
+        muse_calls, gate_calls = [], []
+        kernels._muse_fp8_extend_ok = lambda *a, **k: muse_calls.append(1)
+        real_gate = kernels._fp8_extend_gate
+
+        def gate(*a, **k):
+            gate_calls.append(real_gate(*a, **k))
+            return gate_calls[-1]
+
+        kernels._fp8_extend_gate = gate
+        kernels.flydsl_fp8_extend = lambda *a, **k: a[3]
+        c, out = _linear_d64_call(torch, kernels)
+        assert not muse_calls
+        assert gate_calls == [(True, "")]
+        assert out is c["out"]

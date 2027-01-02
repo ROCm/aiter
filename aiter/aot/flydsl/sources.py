@@ -650,6 +650,7 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    "fp8_extend": {"caches": (), "jit": True, "archs": ("gfx950",)},
     "muse_attention": {
         "caches": ("muse_attn_fp8_d64", "muse_balanced_verify"),
         "archs": ("gfx950",),
