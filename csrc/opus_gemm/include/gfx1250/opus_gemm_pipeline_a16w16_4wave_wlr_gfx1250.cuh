@@ -1482,6 +1482,11 @@ __device__ void gemm_a16w16_4wave_wlr_body_gfx1250(
     // Kept for the direct-store path too: the peeled step still ds_reads B out of
     // peel_slot, and this is once per workgroup.
     __builtin_amdgcn_s_wait_tensorcnt(0);
+    // The wait above retires only this wave's own DMAs. C is staged across the whole
+    // tile, so another wave's zero-fill still in flight would wipe rows this wave has
+    // already staged: every wave has to be drained before any of them stages.
+    __builtin_amdgcn_s_barrier_signal(-1);
+    __builtin_amdgcn_s_barrier_wait(-1);
     if constexpr (!OPUS_C_DIRECT_STORE) {
 #if OPUS_C_STAGE_RING
         // The A segment is dead (A is pinned in VGPRs) and holds the whole C tile

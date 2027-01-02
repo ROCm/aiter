@@ -668,6 +668,11 @@ __device__ void gemm_a16w16_4wave_compute_body_gfx1250(
     // A step past the last is not a no-op: measured on gfx1250 it zero-fills its
     // whole LDS tile, and C stages in one such slot -- so drain before staging.
     __builtin_amdgcn_s_wait_tensorcnt(0);
+    // The wait above retires only this wave's own DMAs. C is staged across the whole
+    // tile, so another wave's zero-fill still in flight would wipe rows this wave has
+    // already staged: every wave has to be drained before any of them stages.
+    __builtin_amdgcn_s_barrier_signal(-1);
+    __builtin_amdgcn_s_barrier_wait(-1);
     smem_c = reinterpret_cast<DataC*>(
         smem_b + (size_t)((peel_slot + 1 == PT::kSlots) ? 0 : (peel_slot + 1)) * T::kSlotElemsB);
 
