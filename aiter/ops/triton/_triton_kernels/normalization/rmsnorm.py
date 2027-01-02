@@ -326,6 +326,9 @@ def _quant_rms_norm_kernel(
 
             aux_ptrs = row_aux_ptr + cols
             tl.store(aux_ptrs, rms_norm, mask=mask)
+            # The read back below splits a row over the warps in another way
+            # than these stores: order them first.
+            tl.debug_barrier()
 
             # Apply quantization and write output
             for blk_idx in tl.range(0, n_cols_blks, num_stages=2):
@@ -735,6 +738,9 @@ def _quant_fused_add_rmsnorm_kernel(
 
             aux_ptrs = row_aux_ptr + cols
             tl.store(aux_ptrs, rms_norm, mask=mask)
+            # The read back below splits a row over the warps in another way
+            # than these stores: order them first.
+            tl.debug_barrier()
 
             # Apply quantization and write output
             for blk_idx in tl.range(0, n_cols_blks, num_stages=2):
