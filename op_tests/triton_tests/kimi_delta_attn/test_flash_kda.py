@@ -571,6 +571,111 @@ def test_segmented_varlen_uneven():
     assert rel_err(ht_seg, ht_ref) < 2e-2
 
 
+def _skip_unless_scaling_gluon_k2(gluon):
+    # gfx942 has no Gluon K2: the gluon case would run the triton case's route.
+    # The gfx1250 Gluon K2 does not scale into fp16 range yet.
+    if gluon and _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("only the gfx950 Gluon K2 scales into fp16 range")
+
+
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+@pytest.mark.parametrize("chunks_per_seg", [0, 4])
+def test_large_incoming_state(chunks_per_seg, gluon):
+    """A long chunked prefill hands each call a state that can reach 1e5-1e7.
+    Weak writes and weak decay keep it alive across the call: the fp16 operands
+    of the recurrence must not overflow, nor the segment scan amplify it.
+    Runs the Triton K2 and, on gfx950, the Gluon K2."""
+    _skip_unless_scaling_gluon_k2(gluon)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, 512, 4)
+    args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
+    h0 = torch.randn(1, 4, K_DIM, K_DIM, device=device, dtype=torch.float32) * 1e6
+    kw = {"initial_state": h0, "output_final_state": True}
+    o_gold, ht_gold = fp32_gold(*args, **kw)
+    with _route(k1=gluon, k2=gluon):
+        o, ht = run_flash(*args, **kw, chunks_per_seg=chunks_per_seg)
+    assert o.isfinite().all()
+    assert rel_err(o, o_gold) < 2e-2
+    assert rel_err(ht, ht_gold) < 2e-2
+
+
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+def test_only_big_u_leaves_fp16_range(gluon):
+    """U = inv u can leave fp16 range while u stays in it, so the guard must
+    cover the output product's U too (the Triton route's end-of-segment check
+    sees it only through the o * 0 it adds to U). The first two tokens share a
+    key, beta ~ 1, no decay and v = +a, -a: u = +a, -a but U = +a, -2a, so at
+    a = 4e4 only U overflows. The other tokens have their own keys, so the
+    state does not cancel back to 0."""
+    _skip_unless_scaling_gluon_k2(gluon)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, 64, 4)
+    k[:, 1] = k[:, 0]
+    v[:, 0], v[:, 1] = 4e4, -4e4
+    args = (q, k, v, g, beta + 10.0, A_log, dt_bias - 12.0, scale)
+    o_gold, ht_gold = fp32_gold(*args, output_final_state=True)
+    with _route(k1=gluon, k2=gluon):
+        o, ht = run_flash(*args, output_final_state=True)
+    assert o.isfinite().all()
+    assert rel_err(o, o_gold) < 2e-2
+    assert rel_err(ht, ht_gold) < 2e-2
+
+
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+@pytest.mark.parametrize("alias", [False, True], ids=["out", "out_is_v"])
+@pytest.mark.parametrize("lens", [[256], [128] * 8])
+def test_large_incoming_state_in_place(lens, alias, gluon):
+    """The K2 pass C on a paged cache it reads and writes in place. The scaled
+    redo is a second launch that starts from the incoming state, so the first
+    launch must leave that state in the cache when it overflows. Half the heads
+    start small, so the redo launch has programs it redoes and programs it
+    skips; in the other half one V column starts at 1e6, so a redone program
+    also holds small columns. With out=v the redo launch must still read the
+    original v, not the output the first launch wrote over it."""
+    _skip_unless_scaling_gluon_k2(gluon)
+    H, n = 12, len(lens)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), H, seed=3)
+    args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
+    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32)
+    h0[:, : H // 2, 0] *= 1e6
+    h0[:, H // 2 :] *= 0.1
+    # Before the calls: with out=v they overwrite v.
+    o_gold, ht_gold = fp32_gold(
+        *args,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=True,
+        cu_seqlens=_varlen(lens),
+    )
+    v0 = v.clone()
+    cache, indices, _storage = _paged_pool(n, H, h0)
+    out = v if alias else torch.empty_like(v)
+    call = {
+        "lower_bound": LOWER_BOUND,
+        "state_v_first": True,
+        "cu_seqlens": _varlen(lens).to(torch.int32),
+        "chunks_per_seg": 0,
+        "out": out,
+        "state_cache": cache,
+        "state_indices": indices,
+        "has_initial_state": torch.ones(n, device=device, dtype=torch.bool),
+    }
+    with _route(k1=gluon, k2=gluon):
+        # The first call may autotune, which reruns the kernel in place.
+        flash_kda_fwd(*args, **call)
+        cache[indices] = h0
+        v.copy_(v0)
+        flash_kda_fwd(*args, **call)
+    assert out.isfinite().all()
+    # Each group on its own: the large column's error would hide the others'.
+    big, small = slice(0, H // 2), slice(H // 2, H)
+    for heads, cols in (
+        (big, slice(0, 1)),
+        (big, slice(1, None)),
+        (small, slice(None)),
+    ):
+        assert rel_err(out[:, :, heads, cols], o_gold[:, :, heads, cols]) < 2e-2
+        assert rel_err(cache[indices][:, heads, cols], ht_gold[:, heads, cols]) < 2e-2
+
+
 def test_segmented_agrees_with_unsegmented():
     """The segment count is a scheduling choice and must not change the result."""
     args = make_inputs(1, 1024, 4)
@@ -663,7 +768,8 @@ def test_unpublished_gluon_schedules_fall_back_to_triton(monkeypatch):
         _count_launches(_flash_kda, ["_prepare_fast", "_segment_fast"]) as calls,
     ):
         o, _ = run_flash(*args, chunks_per_seg=4)
-    assert calls == {"_prepare_fast": 1, "_segment_fast": 3}
+    # b_seg, A_seg and pass C; the two with v launch twice (attempt 0, the redo).
+    assert calls == {"_prepare_fast": 1, "_segment_fast": 5}
     assert rel_err(o, o_ref) < 2e-2
 
 
@@ -1373,6 +1479,50 @@ def test_norm_matches_fp32_reference(lens, gluon_k2, w_dtype):
     ref = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + 1e-3)
     ref = ref * w.float() * torch.sigmoid(gate.float())
     assert rel_err(kw["out"], ref) < 1e-2
+
+
+@pytest.mark.parametrize("lens", [[256], [128] * 8, [384, 384], [1024]])
+def test_large_incoming_state_copier_wave_walk(lens, monkeypatch):
+    """test_large_incoming_state on the call ATOM makes: paged, fused norm and
+    one segment per sequence, which the gfx950 Gluon K2 runs as the copier-wave
+    walk. There only the compute waves run the fp16 scaling, so it must not add
+    a barrier that the copier waves do not reach. Past 10 chunks the walk also
+    runs every barrier pair of test_copier_walk_past_ten_chunks with the
+    scaling in."""
+    _skip_unless_scaling_gluon_k2(True)
+    monkeypatch.setenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", "0")
+    H, T, n = 12, sum(lens), len(lens)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H, seed=3)
+    args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
+    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 1e6
+    cache, indices, _storage = _paged_pool(n, H, h0)
+    gate = torch.randn(1, T, H, K_DIM, device=device, dtype=dtype)
+    w = torch.rand(K_DIM, device=device, dtype=torch.float32) + 0.5
+    kw = _kimi_kwargs(
+        *args,
+        cu_seqlens=_varlen(lens).to(torch.int32),
+        out=torch.empty_like(v),
+        state_cache=cache,
+        state_indices=indices,
+        has_initial_state=torch.ones(n, device=device, dtype=torch.bool),
+        out_gate=gate,
+        norm_weight=w,
+        norm_eps=1e-3,
+    )
+    with _route(k1=True, k2=True):
+        chunk_kimi_delta_attn(**kw)
+    o_gold, ht_gold = fp32_gold(
+        *args,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=True,
+        cu_seqlens=_varlen(lens),
+    )
+    ref = o_gold * torch.rsqrt(o_gold.square().mean(-1, keepdim=True) + 1e-3)
+    ref = ref * w * torch.sigmoid(gate.float())
+    assert kw["out"].isfinite().all()
+    assert rel_err(kw["out"], ref) < 2e-2
+    assert rel_err(cache[indices], ht_gold) < 2e-2
 
 
 @pytest.mark.parametrize(

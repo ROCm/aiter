@@ -62,6 +62,7 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.triton._triton_kernels.common.fp16_range import scale_to_fp16_range
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils import (
     CHUNK_DELTA_ATTN_TRITON_AUTOTUNE,
@@ -74,9 +75,11 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
     tensor_cache,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
+from aiter.ops.triton.utils.tensor_copy import copy_if_shared
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
 from aiter.utility.graph_alloc import (
     _capture_id,
@@ -399,6 +402,9 @@ _K2_CONFIGS: list = (
     )
 )
 _K2_DEFAULT_CONFIG = _K2_CONFIGS[0]
+# The narrowest BW: cdiv(W, _K2_MIN_BW) * num_segs * H bounds a K2 launch's
+# programs, one redo flag each.
+_K2_MIN_BW = min(c.kwargs["BW"] for c in _K2_CONFIGS)
 
 
 def _seg_occupancy_class(num_segs: int) -> int:
@@ -411,6 +417,24 @@ def _seg_occupancy_class(num_segs: int) -> int:
     the schedules that differ.
     """
     return max(1, num_segs).bit_length()
+
+
+_segment_repr = make_kernel_repr(
+    "_flash_kda_segment_kernel",
+    [
+        "BW",
+        "HAS_H_IN",
+        "HAS_V",
+        "COMPUTE_OUTPUT",
+        "STORE_H_OUT",
+        "STORE_FINAL",
+        "STATE_V_FIRST",
+        "CM_OUT",
+        "PAGED_CACHE",
+        "PAGED_H_IN",
+        "ATTEMPT",
+    ],
+)
 
 
 @triton.autotune(
@@ -442,7 +466,7 @@ def _seg_occupancy_class(num_segs: int) -> int:
         ),
     }
 )
-@triton.jit
+@triton.jit(repr=_segment_repr)
 def _flash_kda_segment_kernel(
     ws_kd,
     ws_qd,
@@ -482,6 +506,8 @@ def _flash_kda_segment_kernel(
     state_indices=None,
     has_initial_state=None,
     cache_stride=0,
+    redo_flags=None,
+    ATTEMPT: tl.constexpr = 0,
     PAGED_CACHE: tl.constexpr = False,
     PAGED_H_IN: tl.constexpr = False,
 ):
@@ -504,12 +530,18 @@ def _flash_kda_segment_kernel(
     # they land on one XCD and share its L2 instead of each pulling it through
     # their own.
     n_w = tl.num_programs(0)
-    pid = remap_xcd(
-        tl.program_id(1) * n_w + tl.program_id(0), n_w * tl.num_programs(1), NUM_XCDS
-    )
+    i_run = tl.program_id(1) * n_w + tl.program_id(0)
+    pid = remap_xcd(i_run, n_w * tl.num_programs(1), NUM_XCDS)
     i_w = (pid % n_w).to(tl.int64)
     i_sh = (pid // n_w).to(tl.int64)
     i_seg, i_h = i_sh // H, i_sh % H
+
+    # A launch with ATTEMPT 0 runs the segment unscaled and flags the program
+    # in redo_flags if its state ends non-finite, storing no state then; a
+    # second launch with ATTEMPT 1 redoes only the flagged programs from the
+    # incoming state, with u and U scaled into fp16 range every chunk.
+    if ATTEMPT == 1 and tl.load(redo_flags + i_run) == 0:
+        return
 
     chunk_base = tl.load(seg_chunk_base + i_seg).to(tl.int64)
     n_chunks = tl.load(seg_nchunks + i_seg)
@@ -585,20 +617,35 @@ def _flash_kda_segment_kernel(
 
         cc = ws_idx * 2 * C * C + o_c[:, None] * C + o_c[None, :]
         b_inv = tl.load(ws_inv_mqk + cc)
-        b_U = tl.dot(b_inv, b_u.to(ws_inv_mqk.dtype.element_ty))
-
         if COMPUTE_OUTPUT:
             b_mqk = tl.load(ws_inv_mqk + cc + C * C)
             b_qd1 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k1[None, :])
             b_qd2 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k2[None, :])
             b_o = tl.dot(b_qd1, b_h1_bf) + tl.dot(b_qd2, b_h2_bf)
-            b_o += tl.dot(b_mqk, b_U.to(b_mqk.dtype))
+        if ATTEMPT == 0:
+            b_U = tl.dot(b_inv, b_u.to(ws_inv_mqk.dtype.element_ty))
+            if COMPUTE_OUTPUT:
+                b_o += tl.dot(b_mqk, b_U.to(b_mqk.dtype))
+        else:
+            b_us, b_e = scale_to_fp16_range(b_u, 0)
+            b_U = tl.dot(b_inv, b_us.to(ws_inv_mqk.dtype.element_ty))
+            b_U *= tl.exp2(b_e)[None, :]
+            if COMPUTE_OUTPUT:
+                b_Us, b_e = scale_to_fp16_range(b_U, 0)
+                b_o = tl.dot(b_mqk, b_Us.to(b_mqk.dtype), b_o * tl.exp2(-b_e)[None, :])
+                b_o *= tl.exp2(b_e)[None, :]
+
+        if COMPUTE_OUTPUT:
             tl.store(
                 out + vo_off,
                 b_o.to(out.dtype.element_ty),
                 mask=m_cw,
                 cache_modifier=CM_OUT,
             )
+            if ATTEMPT == 0 and HAS_V:
+                # The output product can overflow its fp16 cast while U is
+                # finite: o * 0 carries a non-finite output into the state.
+                b_U += b_o * 0.0
 
         b_gt1 = tl.load(ws_gt + ws_idx * K + o_k1).to(tl.float32)
         b_gt2 = tl.load(ws_gt + ws_idx * K + o_k2).to(tl.float32)
@@ -613,6 +660,12 @@ def _flash_kda_segment_kernel(
 
         b_h1 = b_h1 * b_gt1[:, None] + tl.dot(b_kr1_t, b_U_bf).to(tl.float32)
         b_h2 = b_h2 * b_gt2[:, None] + tl.dot(b_kr2_t, b_U_bf).to(tl.float32)
+
+    if ATTEMPT == 0 and HAS_V:
+        overflow = tl.sum(tl.sum(b_h1 * 0.0 + b_h2 * 0.0, axis=1), axis=0) != 0.0
+        tl.store(redo_flags + i_run, overflow.to(tl.int32))
+        if overflow:
+            return
 
     if STORE_H_OUT:
         s_off = (i_seg * H + i_h) * K * W + o_w[None, :]
@@ -1996,9 +2049,24 @@ def flash_kda_fwd(
 
     def _launch_k2(*, W, **kw):
         launch_args = {**common, **unpaged_args, **kw}
-        return _segment_fast[
-            lambda meta, _w=W: (triton.cdiv(_w, meta["BW"]), num_segs * H)
-        ](W=W, **launch_args)
+
+        def grid(meta):
+            return (triton.cdiv(W, meta["BW"]), num_segs * H)
+
+        if not launch_args["HAS_V"]:
+            # Without v |u| <= 1 (unit-norm keys, beta and decay <= 1): no redo.
+            _segment_fast[grid](W=W, **launch_args)
+            return
+        # The second launch redoes, scaled, only the programs the first flagged,
+        # so the first keeps main's occupancy. It reads v after the first wrote out.
+        launch_args["v_input"] = copy_if_shared(
+            launch_args["v_input"], launch_args["out"]
+        )
+        flags = torch.empty(
+            triton.cdiv(W, _K2_MIN_BW) * num_segs * H, dtype=torch.int32, device=dev
+        )
+        for attempt in (0, 1):
+            _segment_fast[grid](W=W, redo_flags=flags, ATTEMPT=attempt, **launch_args)
 
     if max_segs > 1:
         # Pass A: b_seg (affine part) and A_seg (linear part), both fully
