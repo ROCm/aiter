@@ -644,6 +644,51 @@ def test_mha_v4_rotated_fp8_quantization_matches_reference(sequence, heads):
     ), f"scale {scale.item():.9e} vs expected {expected_scale.item():.9e}"
 
 
+@skipif(
+    get_gfx_runtime() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 HIP quantizers",
+)
+def test_mha_v4_per_tensor_and_rotated_fp8_fuse_scale_launch():
+    """Small per-tensor, per-channel V and rotated FP8 calls take two launches, and rotated FP8
+    matches rotate-then-quantize on both sides of its 2048-block limit."""
+    torch.manual_seed(41)
+    value = torch.randn((1, 512, 8, 128), device="cuda", dtype=torch.bfloat16)
+
+    # Warm up JIT before profiling.
+    quantize_fp8(value)
+    quantize_int8(value)
+    quantize_v_fp8(value)
+    quantize_fp8_rotated(value)
+    torch.cuda.synchronize()
+
+    for name, fn in (
+        ("quantize_fp8", lambda: quantize_fp8(value)),
+        ("quantize_int8", lambda: quantize_int8(value)),
+        ("quantize_v_fp8", lambda: quantize_v_fp8(value)),
+        ("quantize_fp8_rotated", lambda: quantize_fp8_rotated(value)),
+    ):
+        torch.cuda.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            fn()
+            torch.cuda.synchronize()
+        launches = [ev for ev in prof.events() if ev.name == "hipLaunchKernel"]
+        assert (
+            len(launches) == 2
+        ), f"{name} expected 2 HIP launches, got {len(launches)}"
+
+    reciprocal = torch.tensor(1.0 / torch.finfo(dtypes.fp8).max, device="cuda")
+    for x in (value, torch.randn((1, 8200, 8, 128), device="cuda", dtype=value.dtype)):
+        rotated = torch.empty_like(x)
+        rotate_activation_hd128(rotated, x)
+        expected_scale = (rotated.float().abs().max() * reciprocal).view(1)
+        expected = (rotated.float() * (1.0 / expected_scale)).to(dtypes.fp8)
+        actual, scale = quantize_fp8_rotated(x)
+        assert torch.equal(scale, expected_scale)
+        assert torch.equal(actual, expected)
+
+
 def test_mha_v4_rotated_fp8_quantization_rejects_noncontiguous_input():
     value = torch.randn((1, 1, 128, 2), device="cuda", dtype=torch.bfloat16)
     value = value.transpose(-1, -2)
