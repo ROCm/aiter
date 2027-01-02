@@ -228,6 +228,7 @@ def batched_gemm_bf16(shape, backend):
     from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import (
         batched_gemm_bf16 as gemm,
     )
+    from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
     from op_tests.triton_tests.gemm.batched.test_batched_gemm_bf16 import (
         generate_batched_gemm_a16w16_inputs,
     )
@@ -239,8 +240,8 @@ def batched_gemm_bf16(shape, backend):
     )
 
     def call(config, x, w, bias, y):
-        if backend == "triton":
-            add_splitk_block_size(config, K)
+        if config is not None and backend == "triton":
+            compute_splitk_params(config, K)
         return gemm(
             x, w, bias=bias, dtype=torch.bfloat16, YQ=y, config=config, backend=backend
         )
