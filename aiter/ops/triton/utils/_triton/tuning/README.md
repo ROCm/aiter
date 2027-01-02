@@ -93,6 +93,14 @@ carries keys that `DEFAULT.json` does not have are those stripped and the rest p
 (`dropped_keys` in the record). The numbers include dispatch gaps and both split-K kernels, so
 they are not comparable with the old rocprof logs.
 
+For Triton `batched_gemm_bf16`, a family with `TILE_MAJOR_INTERLEAVED` in `DEFAULT.json`
+times every candidate and the installed baseline on both batch-major and token-major TN inputs.
+Each layout gets half the cold-copy budget. The worker records both medians in `layout_us`.
+The two layouts share one bucket, so `us` ranks candidates by the geometric mean of their
+medians, with equal weight for each layout. Check both times for regressions before submitting
+a tuned file. `verify_configs.py` reports both installed timings. Use a new runs directory
+or `--fresh` when switching from single-layout results.
+
 ## Results, resume, failures
 
 Results go to `runs/sweep-<arch>-<backend>-<kernel>-[B=..-]M=..-N=..-K=..jsonl` (worker output in

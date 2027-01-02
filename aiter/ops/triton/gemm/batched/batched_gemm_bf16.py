@@ -32,6 +32,15 @@ def _is_gluon_available():
         return False
 
 
+def _fits_int32_per_batch(*tensors: torch.Tensor) -> bool:
+    """True if the largest element offset inside one batch fits in int32."""
+    for t in tensors:
+        n, s = t.shape, t.stride()
+        if (n[-2] - 1) * s[-2] + (n[-1] - 1) * s[-1] >= 2**31:
+            return False
+    return True
+
+
 def _tdm_aligned(t, dims):
     """True when the base and the strides of dims are 16-byte aligned (TDM)."""
     return t.data_ptr() % 16 == 0 and all(
@@ -390,7 +399,8 @@ def batched_gemm_bf16(
         if YQ is None:
             YQ = torch.empty((B, M, N), dtype=dtype, device=XQ.device)
 
-        if config is None:
+        auto_config = config is None
+        if auto_config:
             config, _ = _get_config(M, N, K, B=B)
 
         num_ksplit = config["NUM_KSPLIT"]
@@ -405,12 +415,36 @@ def batched_gemm_bf16(
         else:
             y_pp = None
 
-        grid = lambda META: (
-            B,
-            META["NUM_KSPLIT"]
-            * triton.cdiv(M, META["BLOCK_SIZE_M"])
-            * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+        # Interleaved rows have a different store order. Only automatic
+        # lookup uses the layout policy. Keep explicit grid requests intact.
+        config = config.copy()
+        interleaved = config.pop("TILE_MAJOR_INTERLEAVED", False)
+        tile_major = config.get("TILE_MAJOR", False)
+        if auto_config and tile_major:
+            x_interleaved = XQ.stride(0) < XQ.stride(1)
+            y_interleaved = YQ.stride(0) < YQ.stride(1)
+            if x_interleaved or y_interleaved:
+                tile_major = interleaved and x_interleaved and y_interleaved
+
+        # Tile offsets inside one batch must fit in int32.
+        out = YQ if num_ksplit == 1 else y_pp
+        tile_major = tile_major and _fits_int32_per_batch(XQ, WQ, out)
+        num_tiles = (
+            num_ksplit
+            * triton.cdiv(M, config["BLOCK_SIZE_M"])
+            * triton.cdiv(N, config["BLOCK_SIZE_N"])
         )
+        # HIP requires grid.x * block.x < 2**32. Only query the device when
+        # the tile count could reach that limit with 64 lanes per warp.
+        if tile_major and num_tiles * config["num_warps"] * 64 >= 2**32:
+            warp_size = torch.cuda.get_device_properties(XQ.device).warp_size
+            block_x = config["num_warps"] * warp_size
+            tile_major = num_tiles * block_x < 2**32
+            if not tile_major and (B * block_x >= 2**32 or num_tiles >= 2**31):
+                raise ValueError("Batched GEMM grid exceeds the launch limits")
+
+        config["TILE_MAJOR"] = tile_major
+        grid = (num_tiles, B) if tile_major else (B, num_tiles)
 
         _batched_gemm_bf16_kernel[grid](
             XQ,

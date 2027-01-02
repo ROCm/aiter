@@ -46,7 +46,7 @@ Winner = namedtuple(
 )  # baseline: the installed config's record or None
 
 
-def load_winners(runs_dir, arch, backend, spec, shape_nk, cu_num=None):
+def load_winners(runs_dir, arch, backend, spec, shape_nk, cu_num=None, paired=False):
     """M -> Winner from every per-M result file of this (kernel, backend, N, K[, B]).
 
     When several GPUs swept an M, only the final round (<results>.final.jsonl, timed on one
@@ -75,6 +75,8 @@ def load_winners(runs_dir, arch, backend, spec, shape_nk, cu_num=None):
                 f"  M={M}: timed on several GPUs but the final round is missing; rerun the sweep. Skipped."
             )
             continue
+        if any(("layout_us" in r) != paired for r in ok):
+            sys.exit(f"{path} used different input layouts; rerun with --fresh")
         plan_file = plan_path(runs_dir, arch, backend, spec.name, dict(shape_nk, M=M))
         if os.path.exists(plan_file):
             with open(plan_file) as f:
@@ -164,7 +166,9 @@ def install(spec, backend, shape_nk, runs_dir, cu_dir=False):
         cu_num = get_config_cu_num()
         if cu_num is None:
             sys.exit("--cu-dir: the CU count of this device cannot be read")
-    winners = load_winners(runs_dir, arch, backend, spec, shape_nk, cu_num)
+    keys, default_buckets, _ = load_defaults(spec, backend, cu_num)
+    paired = spec.time_both_layouts(backend, keys)
+    winners = load_winners(runs_dir, arch, backend, spec, shape_nk, cu_num, paired)
     if not winners:
         sys.exit(f"no results for {spec.name} {backend} {shape_nk} in {runs_dir}")
 
@@ -172,7 +176,6 @@ def install(spec, backend, shape_nk, runs_dir, cu_dir=False):
     print(f"seeding from {seed_path}")
     # the loader walks the kernel's explicit bounds, else the M_BOUNDS of the file it picks
     bounds = spec.bounds or seed.get("M_BOUNDS") or gemm_config_utils.STANDARD_M_BOUNDS
-    keys, default_buckets, _ = load_defaults(spec, backend, cu_num)
     assignments = assign_buckets(winners, bounds)
     if not assignments:
         sys.exit(
