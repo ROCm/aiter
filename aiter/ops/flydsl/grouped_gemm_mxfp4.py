@@ -483,6 +483,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         *shared_args,
         fx.Int32(shared.x.shape[0] if shared_spec else 0),
         specialization_key=(
+            int(N),
             gemm_spec,
             route_spec,
             quant_spec,
