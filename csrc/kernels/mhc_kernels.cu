@@ -2484,13 +2484,14 @@ namespace aiter {
                 } 
                 else {
                     sumsq = wave_reduce<float, decltype(sum_f), warp_size, false>(sumsq_per_td, sum_f);
-                    float *s_sumsq_ptr = reinterpret_cast<float*>(&s_hc_mult3);
+                    // Not in s_hc_mult3: other waves may still read their mix coefficients there.
+                    __shared__ float s_row_sumsq[num_warps];
                     if(lane_id == warp_size - 1) {
-                        s_sumsq_ptr[warp_id] = sumsq;
+                        s_row_sumsq[warp_id] = sumsq;
                     }
                     __syncthreads();
                     if(lane_id < pre_thread_num / warp_size) {
-                        sumsq_per_td = s_sumsq_ptr[lane_id];
+                        sumsq_per_td = s_row_sumsq[lane_id];
                     }
                     sumsq = multithread_reduce(sumsq_per_td, sum_f, warp_num_per_row);
                 }
@@ -2597,7 +2598,8 @@ namespace aiter {
     constexpr int hc_mult3_threads = num_rows * hc_mult3 / 4; \
     int reduce_splits_per_round = block_size / hc_mult3_threads; \
     size_t layer_input_smem_bytes = static_cast<size_t>(num_rows) * static_cast<size_t>(hidden_size) * out.element_size(); \
-    size_t hc_partial_smem_bytes = static_cast<size_t>(reduce_splits_per_round) * static_cast<size_t>(num_rows) * static_cast<size_t>(hc_mult3) * sizeof(float); \
+    /* the partial sums start after num_rows * ceil_pow2(num_warps) floats of rms scratch */ \
+    size_t hc_partial_smem_bytes = (static_cast<size_t>(reduce_splits_per_round) * static_cast<size_t>(num_rows) * static_cast<size_t>(hc_mult3) + static_cast<size_t>(num_rows) * static_cast<size_t>(ceil_pow2(num_warps))) * sizeof(float); \
     size_t smem_bytes = layer_input_smem_bytes > hc_partial_smem_bytes ? layer_input_smem_bytes : hc_partial_smem_bytes; \
     dim3 grid(m_blocks); \
     dim3 block(block_size); \
