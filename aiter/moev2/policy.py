@@ -16,7 +16,7 @@ import os
 import torch
 
 from aiter import ActivationType, QuantType
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime, is_gfx11
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -70,7 +70,8 @@ def resolve_activation_dtype(
     any path.
 
     `q_dtype_w` is `w1.dtype`; `hidden_dtype` / `has_a1_scale` only matter for
-    the per_1x128 fp8 passthrough.
+    the per_1x128 fp8 passthrough and for int4 (i4x2) weights on gfx11, whose
+    activations stay in `hidden_dtype` (None when it is not given).
     """
     quant_type = QuantType(quant_type)
     quant_type = quant_remap.get(quant_type, quant_type)
@@ -78,6 +79,14 @@ def resolve_activation_dtype(
     gate_mode = GateMode(gate_mode)
     gfx = get_gfx_runtime() if gfx is None else gfx
 
+    if (
+        q_dtype_w == dtypes.i4x2
+        and dtypes.i4x2 != torch.uint8
+        and quant_type in (QuantType.per_1x32, QuantType.per_1x128)
+        and is_gfx11(gfx)
+    ):
+        # The gfx11 a16wi4 backend takes bf16 or fp16 activations as they are.
+        return hidden_dtype if hidden_dtype in (dtypes.bf16, dtypes.fp16) else None
     q_dtype_a = q_dtype_w if q_dtype_w != torch.uint32 else dtypes.fp8
     # If input is already FP8-quantized (e.g. from FP8 dispatch) with block scale,
     # use FP8 as activation dtype to skip redundant re-quantization
