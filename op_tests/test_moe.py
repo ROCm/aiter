@@ -2,13 +2,21 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import ctypes
+import mmap
+import statistics
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
 
 import torch
 
-from aiter import ActivationType, dtypes, get_gfx, pertoken_quant
+from aiter import ActivationType, dtypes, fmoe_g1u1, get_gfx, pertoken_quant
 from aiter.fused_moe import fused_topk, torch_moe
-from aiter.fused_moe_bf16_asm import asm_moe
+from aiter.fused_moe_bf16_asm import asm_moe, moe_sorting_ck
 from aiter.int4_utils import *
+from aiter.jit.utils.hip_runtime import load_hip_runtime
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import checkAllclose, perftest
 
@@ -317,6 +325,88 @@ def test_fmoe(
         checkAllclose(ref2, out_b, rtol=0.01, atol=100, msg=msg)
 
 
+# Child test -> weight dtype and kernel. Named, since the default choice may be another kernel.
+XNACK_FAULT = {
+    "g1u1_xnack_fault_int8": (
+        dtypes.i8,
+        "_ZN5aiter49fmoe_bf16_pertokenInt8_g1u1_vs_silu_1tg_ps_32x256E",
+    ),
+    "g1u1_xnack_fault_fp8": (
+        dtypes.fp8,
+        "_ZN5aiter48fmoe_bf16_pertokenFp8_g1u1_vs_silu_1tg_ps_32x256E",
+    ),
+}
+
+
+def launch_with_xnack_fault(quant_dtype, kernel):
+    """Page-fault the kernel's load of num_valid_ids[1] but not its load of num_valid_ids[0].
+
+    The pair straddles two pages of managed memory, and the second page is moved to the
+    host before each launch. Under XNACK the GPU replays the load that faulted, which goes
+    wrong if a load next to it has overwritten its address register by then.
+    """
+    M, dim, inter_dim, E, topk = 1024, 4096, 256, 32, 1
+    x = torch.randn((M, dim), device="cuda")
+    w1 = torch.randn((E, inter_dim * 2, dim), device="cuda") / 10.0
+    w2 = torch.randn((E, dim, inter_dim), device="cuda")
+    (x, x_scale), (w1, w1_scale), (w2, w2_scale) = (
+        pertoken_quant(t, quant_dtype=quant_dtype) for t in (x, w1, w2)
+    )
+    w1, w2 = shuffle_weight(w1), shuffle_weight(w2)
+    topk_weights, topk_ids = torch.rand((M, E), device="cuda").topk(topk)
+    *sorted_args, num_valid_ids, out = moe_sorting_ck(
+        topk_ids.int(), topk_weights, E, dim, dtypes.bf16
+    )
+
+    def launch(valid_ids):
+        out.zero_()
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        args = (*sorted_args, valid_ids, topk, x_scale, w1_scale, w2_scale, kernel)
+        fmoe_g1u1(out, x, w1, w2, *args)
+        torch.cuda.synchronize()
+        return out.clone(), (time.perf_counter() - start) * 1e6
+
+    ref, _ = launch(num_valid_ids)  # its time includes loading the kernel
+    # No assert in this case: `python -O` would drop it, along with any call inside it.
+    if not ref.any():
+        raise RuntimeError("the reference launch wrote nothing")
+    us = statistics.median(launch(num_valid_ids)[1] for _ in range(5))
+
+    hip, page, base = load_hip_runtime(), mmap.PAGESIZE, ctypes.c_void_p()
+    size = ctypes.c_size_t(2 * page)
+    err = hip.hipMallocManaged(ctypes.byref(base), size, 1)
+    if err:
+        raise RuntimeError(f"hipMallocManaged returned {err}")
+
+    def prefetch(addr, size, device):
+        addr, size = ctypes.c_void_p(addr), ctypes.c_size_t(size)
+        err = hip.hipMemPrefetchAsync(addr, size, device, None)
+        if err:
+            raise RuntimeError(f"hipMemPrefetchAsync returned {err}")
+
+    data = (base.value + page - 4, False)
+    pair = {"shape": (2,), "typestr": "<i4", "version": 3, "data": data}
+    pair = SimpleNamespace(__cuda_array_interface__=pair)
+    pair = torch.as_tensor(pair, device="cuda").copy_(num_valid_ids)
+    times = []
+    for i in range(20):
+        prefetch(base.value, 2 * page, torch.cuda.current_device())
+        prefetch(base.value + page, page, -1)  # -1 is the host
+        got, fault_us = launch(pair)
+        times.append(fault_us)
+        msg = f"[xnack fault] launch {i}: {fault_us:.0f} us, {us:.0f} us without fault"
+        if checkAllclose(ref, got, tol_err_ratio=0, msg=f"{msg} ") > 0:
+            raise RuntimeError(f"wrong output: {msg}")
+    # A served fault costs milliseconds; without one a launch takes about `us`.
+    fault_us = statistics.median(times)
+    if fault_us <= 3 * us:
+        raise RuntimeError(
+            f"no page fault was served, or too fast to tell: median {fault_us:.0f} us with "
+            f"the page on the host, {us:.0f} us without. The outputs are right but prove nothing"
+        )
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="select test",
@@ -334,6 +424,8 @@ parser.add_argument(
         "g1u1_int8smoothquant",
         "g1u1_fp8smoothquant",
         "g1u1_int4",
+        "g1u1_xnack_fault",
+        *XNACK_FAULT,
     ],
     default=[
         "test_fmoe_16_bit",
@@ -344,6 +436,7 @@ parser.add_argument(
         "g1u1_int8smoothquant",
         "g1u1_fp8smoothquant",
         "g1u1_int4",
+        "g1u1_xnack_fault",
     ],
     nargs="*",
     help="""Select test to run.
@@ -355,7 +448,8 @@ parser.add_argument(
           or  -t g1u0_int8smoothquant
           or  -t g1u1_int8smoothquant
           or  -t g1u1_fp8smoothquant
-          or  -t g1u1_int4""",
+          or  -t g1u1_int4
+          or  -t g1u1_xnack_fault""",
 )
 parser.add_argument(
     "-d",
@@ -590,5 +684,26 @@ for test in args.test:
                             use_g1u1=True,
                             activation=args.activation,
                         )
+
+    elif test == "g1u1_xnack_fault":
+        gpu = torch.cuda.get_device_properties(0).gcnArchName
+        if not gpu.startswith("gfx942") or "xnack+" not in gpu:
+            print(
+                f"skip {test} on {gpu}: needs gfx942 with HSA_XNACK=1. "
+                "Not a pass: no page fault was tested"
+            )
+            continue
+        # A child each, since the failure can be a memory fault that aborts the process.
+        failed = []
+        for child in XNACK_FAULT:
+            cmd = [sys.executable, __file__, "-t", child]
+            if subprocess.run(cmd, check=False, timeout=600).returncode:
+                failed.append(child)
+        if failed:
+            raise RuntimeError(f"failed with a page fault forced: {failed}")
+
+    elif test in XNACK_FAULT:
+        launch_with_xnack_fault(*XNACK_FAULT[test])
+
     else:
         raise ValueError(f"Unknown test: {test}")
