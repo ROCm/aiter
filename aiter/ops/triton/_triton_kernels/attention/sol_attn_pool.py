@@ -19,7 +19,7 @@ POOL_AUX_SQUARE_MEAN = 2
 
 _sol_attn_pool_kernel_repr = make_kernel_repr(
     "_sol_attn_pool_kernel",
-    ["BLOCK", "ROWS", "HEAD_DIM", "HEADS_PER_PROGRAM", "AUX", "ROUND"],
+    ["BLOCK", "ROWS", "HEAD_DIM", "HEADS_PER_PROGRAM", "AUX", "ROUND", "ABSMAX"],
 )
 
 
@@ -28,6 +28,7 @@ def _sol_attn_pool_kernel(
     x_ptr,
     mean_ptr,
     aux_ptr,
+    absmax_ptr,
     seqlen,
     nheads,
     num_blocks,
@@ -42,6 +43,7 @@ def _sol_attn_pool_kernel(
     HEADS_PER_PROGRAM: tl.constexpr,
     AUX: tl.constexpr,
     ROUND: tl.constexpr,
+    ABSMAX: tl.constexpr,
 ):
     """
     Each program pools one block of BLOCK tokens for HEADS_PER_PROGRAM adjacent heads, reading it
@@ -49,7 +51,8 @@ def _sol_attn_pool_kernel(
     programs read neighbouring bytes of the same token rows.
 
     Outputs are contiguous (batch, num_blocks, nheads, HEAD_DIM). A short last block is divided by
-    its real token count.
+    its real token count. ABSMAX also writes the block's channel |max| to absmax_ptr, contiguous
+    (batch * nheads, num_blocks, HEAD_DIM).
     """
     COLS: tl.constexpr = HEADS_PER_PROGRAM * HEAD_DIM
     pid = tl.program_id(0)
@@ -75,6 +78,7 @@ def _sol_attn_pool_kernel(
     # per chunk costs more than the chunk's load.
     acc = tl.zeros([ROWS, COLS], dtype=tl.float32)
     acc_sq = tl.zeros([ROWS, COLS], dtype=tl.float32)
+    acc_max = tl.zeros([ROWS, COLS], dtype=tl.float32)
     for r0 in tl.static_range(0, BLOCK, ROWS):
         tokens = token0 + r0 + tl.arange(0, ROWS)
         ok = (tokens < seqlen)[:, None] & col_ok[None, :]
@@ -83,7 +87,14 @@ def _sol_attn_pool_kernel(
         acc += x
         if AUX == 2:
             acc_sq += x * x
+        if ABSMAX:
+            acc_max = tl.maximum(acc_max, tl.abs(x))
     mean = tl.sum(acc, axis=0) / count
+    if ABSMAX:
+        absmax_off = (
+            (b.to(tl.int64) * nheads + head) * num_blocks + block
+        ) * HEAD_DIM + dim
+        tl.store(absmax_ptr + absmax_off, tl.max(acc_max, axis=0), mask=col_ok)
 
     out_off = ((b.to(tl.int64) * num_blocks + block) * nheads + head) * HEAD_DIM + dim
     stored_mean = mean
