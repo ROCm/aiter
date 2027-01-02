@@ -1049,6 +1049,37 @@ def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=No
     )
 
 
+_SORT_BOUND_FAMILIES = (
+    ("flydsl_moe1_abf16_wfp4_", "a16w4"),
+    ("flydsl_moe1_afp4_wfp4_", "a4w4"),
+    ("flydsl_moe1_afp8_wfp4_", "a8w4"),
+    ("flydsl_moe1_abf16_wint4_", "a16wi4"),
+    ("flydsl_moe1_afp8_wfp8_", "mxfp8"),
+)
+
+
+def _flydsl_sort_bound_family(kernel_name):
+    """The family of FlyDSL stage 1 `kernel_name` if its tuned row must leave a call
+    that sorts with another block_size_M, else None.
+
+    The sort runs with the caller's block_size_M, which is not in the row key, while
+    each kernel takes its tile from its name: stage 1 checks the sort block for a16w4
+    only, a FlyDSL stage 2 raises "sorting layout mismatch" and an Opus stage 2
+    launches with the row's sort block. Each listed family's route without a row was
+    read for such a call. a16w16 rows keep their ValueError, and the gfx942 a8w4
+    ("_g942") rows their stage-2 error: their route without a row cannot read the
+    relaid weights.
+    """
+    for prefix, family in _SORT_BOUND_FAMILIES:
+        if kernel_name.startswith(prefix):
+            if family == "a8w4" and _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(
+                kernel_name
+            ):
+                return None
+            return family
+    return None
+
+
 def _a16w4_flydsl_row_takes_bias(
     gfx: str,
     kn1: str,

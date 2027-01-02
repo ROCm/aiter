@@ -46,11 +46,13 @@ def _tuned_key(
     model_dim=MODEL_DIM,
     experts=E,
     topk=TOPK,
+    token=TOKEN,
+    q_dtype_w=dtypes.fp4x2,
 ):
     return (
         fused_moe_module.get_gfx_runtime(),
         fused_moe_module.get_cu_num(),
-        TOKEN,
+        token,
         model_dim,
         inter_dim,
         experts,
@@ -58,7 +60,7 @@ def _tuned_key(
         str(activation),
         str(dtypes.bf16),
         str(q_dtype_a),
-        str(dtypes.fp4x2),
+        str(q_dtype_w),
         str(QuantType.per_1x32),
         True,
         False,
@@ -81,6 +83,7 @@ def _dispatch(
     is_ep=False,
     token=TOKEN,
     swiglu_limit=None,
+    q_dtype_w=dtypes.fp4x2,
 ):
     get_2stage_cfgs.cache_clear()
     return get_2stage_cfgs(
@@ -91,7 +94,7 @@ def _dispatch(
         TOPK,
         dtype,
         q_dtype_a,
-        dtypes.fp4x2,
+        q_dtype_w,
         QuantType.per_1x32,
         True,
         activation,
@@ -480,6 +483,14 @@ A4W4_ROW = {
     "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_sbm32",
     "run_1stage": False,
 }
+# A tuned a4w4 prefill row (M=8192) with a layout stage 2 that checks the sort block.
+A4W4_M8192_ROW = {
+    "block_m": 64,
+    "ksplit": 0,
+    "kernelName1": "flydsl_moe1_afp4_wfp4_bf16_t64x128x256_w4_bnt0_fp4",
+    "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x256_reduce_sbm64",
+    "run_1stage": False,
+}
 
 
 _FP4_STAGE1 = "flydsl_moe1_afp4_wfp4_bf16_t32x32x256_kw2_fp4"
@@ -704,8 +715,8 @@ def _collect_warnings(monkeypatch):
     return warnings
 
 
-def _a16w4_discards(warnings):
-    return [w for w in warnings if "discarding a16w4 FlyDSL tuned config" in w]
+def _flydsl_discards(warnings, family="a16w4"):
+    return [w for w in warnings if f"discarding {family} FlyDSL tuned config" in w]
 
 
 def _a16w4_call_tensors(tokens=TOKEN, experts=4, topk=2, model_dim=256, inter_dim=256):
@@ -729,18 +740,29 @@ def _dispatch_tuned(
     *,
     activation=ActivationType.Swiglu,
     q_dtype_a=dtypes.bf16,
+    q_dtype_w=dtypes.fp4x2,
+    token=TOKEN,
+    family="a16w4",
     **call,
 ):
-    key = _tuned_key(A16W4_INTER, activation, q_dtype_a)
-    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({key: row}, {}))
+    key = _tuned_key(
+        A16W4_INTER, activation, q_dtype_a, token=token, q_dtype_w=q_dtype_w
+    )
+    rows = {key: row} if row is not None else {}
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", (rows, {}))
     warnings = _collect_warnings(monkeypatch)
     try:
         meta = _dispatch(
-            inter_dim=A16W4_INTER, activation=activation, q_dtype_a=q_dtype_a, **call
+            inter_dim=A16W4_INTER,
+            activation=activation,
+            q_dtype_a=q_dtype_a,
+            q_dtype_w=q_dtype_w,
+            token=token,
+            **call,
         )
     finally:
         get_2stage_cfgs.cache_clear()
-    return meta, _a16w4_discards(warnings)
+    return meta, _flydsl_discards(warnings, family)
 
 
 @_SKIP
@@ -835,11 +857,9 @@ def test_a16w4_flydsl_tuned_row_is_discarded_for_bias_or_interleave(
     ("row", "activation", "q_dtype_a", "call"),
     [
         (A4W4_ROW, ActivationType.Swiglu, dtypes.fp4x2, {"has_stage1_bias": True}),
-        (A4W4_ROW, ActivationType.Swiglu, dtypes.fp4x2, {"block_size_M": 16}),
     ],
     ids=[
         "swiglu-a4w4-bias",
-        "swiglu-a4w4-block",
     ],
 )
 def test_flydsl_tuned_row_outside_guarded_a16w4_prefix_is_kept(
@@ -872,6 +892,125 @@ def test_a16w4_flydsl_tuned_row_is_discarded_for_other_block_size(
     )
     assert len(discarded) == 1 and "block_size_M=32" in discarded[0]
     assert (_stage_backend(meta.stage1), _stage_backend(meta.stage2)) == want_backend
+
+
+def _route(meta):
+    stages = (meta.stage1, meta.stage2)
+    kernels = [getattr(s, "keywords", {}).get("kernelName") for s in stages]
+    return [_stage_backend(s) for s in stages], kernels, meta.block_m
+
+
+def _row(block_m, kernel1, kernel2):
+    return {
+        "block_m": block_m,
+        "ksplit": 0,
+        "kernelName1": kernel1,
+        "kernelName2": kernel2,
+        "run_1stage": False,
+    }
+
+
+_FP8_INTERLEAVED = {
+    "q_dtype_a": dtypes.fp8,
+    "gate_mode": GateMode.INTERLEAVE,
+    "gate_up_interleave": True,
+}
+# The same for the other FlyDSL stage-1 families (their stage 1 checks nothing; a FlyDSL
+# stage 2 raises, an Opus stage 2 runs with the row's sort block): shipped rows, the
+# call that reads them, and the untuned tile an M=8192 call sorts with without the row.
+# An override equal to that tile runs as it did before the row.
+_SORT_BOUND = {
+    "a4w4": (A4W4_M8192_ROW, {"q_dtype_a": dtypes.fp4x2}, 128),
+    "a8w4": (
+        _row(
+            64,
+            "flydsl_moe1_afp8_wfp4_bf16_t64x256x256_w3_gui_fp8",
+            "flydsl_moe2_afp8_wfp4_bf16_t64x256x256_atomic_bnt2_persist",
+        ),
+        _FP8_INTERLEAVED,
+        128,
+    ),
+    "a8w4-opus": (
+        _row(
+            32,
+            "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_gui_fp8",
+            "opus_moe2_afp8_wfp4_atomic_t32x128x256_sbm32_occ1_cache_b3_ws2",
+        ),
+        _FP8_INTERLEAVED,
+        128,
+    ),
+    "a16wi4": (
+        _row(
+            64,
+            "flydsl_moe1_abf16_wint4_bf16_t64x128x128_bnt0",
+            "flydsl_moe2_abf16_wint4_bf16_t64x128x128_atomic",
+        ),
+        {"q_dtype_a": dtypes.bf16, "q_dtype_w": dtypes.i4x2},
+        32,
+    ),
+    "mxfp8": (
+        _row(
+            64,
+            "flydsl_moe1_afp8_wfp8_bf16_t64x128x256_w4_bnt0_gui",
+            "flydsl_moe2_layout_afp8_wfp8_bf16_t64x256x256_reduce_sbm64",
+        ),
+        {**_FP8_INTERLEAVED, "q_dtype_w": dtypes.fp8},
+        128,
+    ),
+}
+# Per family: no override, the row's block_m, the untuned tile, and one fitting neither.
+_SORT_BOUND_CASES = [
+    (name, block_size_M)
+    for name, (row, _, tile) in _SORT_BOUND.items()
+    for block_size_M in (
+        None,
+        row["block_m"],
+        tile,
+        next(b for b in (32, 64, 128) if b not in (row["block_m"], tile)),
+    )
+]
+
+
+@_SKIP
+@pytest.mark.skipif(
+    fused_moe_module.get_gfx_runtime() != "gfx950",
+    reason="these per_1x32 FlyDSL kernels run only on gfx950",
+)
+@pytest.mark.parametrize(
+    ("name", "block_size_M"),
+    _SORT_BOUND_CASES,
+    ids=[f"{name}-{block_size_M}" for name, block_size_M in _SORT_BOUND_CASES],
+)
+def test_flydsl_tuned_row_is_discarded_for_other_block_size(
+    monkeypatch, name, block_size_M
+):
+    row, call, tile = _SORT_BOUND[name]
+    family = name.split("-")[0]
+    call = {
+        **call,
+        "activation": ActivationType.Silu,
+        "token": 8192,
+        "block_size_M": block_size_M,
+        "family": family,
+    }
+    meta, discarded = _dispatch_tuned(monkeypatch, row, **call)
+    if block_size_M in (None, row["block_m"]):
+        assert not discarded
+        assert _route(meta)[1:] == (
+            [row["kernelName1"], row["kernelName2"]],
+            row["block_m"],
+        )
+    else:
+        assert discarded == [
+            (
+                f"[fused_moe] discarding {family} FlyDSL tuned config: block_size_M="
+                f"{block_size_M} differs from the row's block_m={row['block_m']}; "
+                "using default heuristics"
+            )
+        ]
+        no_row, _ = _dispatch_tuned(monkeypatch, None, **call)
+        assert _route(meta) == _route(no_row)
+        assert meta.block_m == tile
 
 
 class _Lookup(Exception):
@@ -964,7 +1103,7 @@ def test_fused_moe_2stages_selects_by_block_size(
     finally:
         get_2stage_cfgs.cache_clear()
     assert seen == [(want, want)]
-    assert len(_a16w4_discards(warnings)) == n_discards
+    assert len(_flydsl_discards(warnings)) == n_discards
 
 
 @_SKIP
@@ -1178,7 +1317,7 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
         )
     finally:
         get_2stage_cfgs.cache_clear()
-    return meta, _a16w4_discards(warnings)
+    return meta, _flydsl_discards(warnings)
 
 
 # The a16w4 stage 1 launches tuned rows with the standard layout for every
