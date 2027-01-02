@@ -80,6 +80,29 @@ void k_smooth_mean(aiter_tensor_t& out,
                    const aiter_tensor_t& input,
                    int64_t sample_rows,
                    double min_common);
+// MHA v4's MXFP8 hd128 operands from contiguous BSHD q, k and v of one shape, in 3 launches on
+// gfx950: what k_smooth_mean, the per-tensor FP8 quantization of v and
+// rotate_activation_mxfp8_quant of q and of k (with the gated mean) write, bitwise for finite
+// inputs whose largest |v| is above about 5.4e-33 (mha_v4_quant.cu). `q_scale` is the Q
+// scales' padded storage: 4 bytes per row, then slack this zeroes. `k_partial` (batch * heads,
+// chunks, 129) and `v_partial` (one fp32 per 8192 elements of v) are workspaces; `dtype_max` is the
+// FP8 maximum v is scaled to.
+void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
+                              aiter_tensor_t& q_scale,
+                              aiter_tensor_t& k_out,
+                              aiter_tensor_t& k_scale,
+                              aiter_tensor_t& v_out,
+                              aiter_tensor_t& v_scale,
+                              aiter_tensor_t& k_mean,
+                              aiter_tensor_t& k_partial,
+                              aiter_tensor_t& v_partial,
+                              const aiter_tensor_t& q,
+                              const aiter_tensor_t& k,
+                              const aiter_tensor_t& v,
+                              double multiplier,
+                              int64_t sample_rows,
+                              double min_common,
+                              double dtype_max);
 
 } // namespace torch_itfs
 } // namespace aiter

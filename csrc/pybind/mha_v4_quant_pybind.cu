@@ -86,4 +86,22 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("input"),
           py::arg("sample_rows"),
           py::arg("min_common"));
+    m.def("_mxfp8_quant_chain_hip",
+          &aiter::torch_itfs::mha_v4_mxfp8_quant_chain,
+          py::arg("q_out"),
+          py::arg("q_scale"),
+          py::arg("k_out"),
+          py::arg("k_scale"),
+          py::arg("v_out"),
+          py::arg("v_scale"),
+          py::arg("k_mean"),
+          py::arg("k_partial"),
+          py::arg("v_partial"),
+          py::arg("q"),
+          py::arg("k"),
+          py::arg("v"),
+          py::arg("multiplier"),
+          py::arg("sample_rows"),
+          py::arg("min_common"),
+          py::arg("dtype_max"));
 }
