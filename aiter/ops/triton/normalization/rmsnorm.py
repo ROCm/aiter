@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import operator
+
 import torch
 import triton
 
@@ -25,7 +27,10 @@ from aiter.ops.triton.utils.config_utils import (
 )
 from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.ops.triton.utils.logger import AiterTritonLogger
-from aiter.ops.triton.utils.normalization_config_utils import get_normalization_config
+from aiter.ops.triton.utils.normalization_config_utils import (
+    get_normalization_config,
+    get_normalization_num_warps,
+)
 from aiter.ops.triton.utils.types import get_dtype_max
 
 _LOGGER = AiterTritonLogger()
@@ -135,6 +140,14 @@ def _rmsnorm_forward_gluon(x: torch.Tensor, weight: torch.Tensor, epsilon: float
     return y, rsigma
 
 
+@torch.compiler.assume_constant_result
+def _rmsnorm_fwd_num_warps(blk_size: int) -> int | None:
+    # This function holds the decorator, because config loaders must not import
+    # torch. torch.compile uses the result as a constant and does not trace the
+    # file read. An arch without the config file uses the Triton default.
+    return get_normalization_num_warps("rmsnorm", get_arch(), blk_size)
+
+
 def _rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, epsilon: float):
 
     if _use_gluon_rmsnorm(x, weight):
@@ -149,6 +162,11 @@ def _rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, epsilon: float):
     USE_BLOCKED = use_blocked(x)
     num_prgms = num_programs_fwd(x)
 
+    # operator.index makes torch.compile use a constant block size here, also
+    # when N is dynamic.
+    num_warps = _rmsnorm_fwd_num_warps(operator.index(blk_size))
+    launch_kwargs = {} if num_warps is None else {"num_warps": num_warps}
+
     grid = lambda meta: (num_prgms,)
     _rms_norm_kernel[grid](
         x,
@@ -162,6 +180,7 @@ def _rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, epsilon: float):
         epsilon,
         blk_size,
         USE_BLOCKED,
+        **launch_kwargs,
     )
 
     return y, rsigma
