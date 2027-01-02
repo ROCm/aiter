@@ -114,8 +114,7 @@ SOL_ATTN_PACKED_FORMATS = tuple(
 def _e8m0_dequantize(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Apply an E8M0 1x32 scale image to its data, in fp32.
 
-    The scale carries one exponent per 32 channels of the last axis, so it is expanded back over
-    that axis before multiplying.
+    Broadcast one exponent per group of 32 channels without copying the scales.
     """
     if data.shape[-1] != scale.shape[-1] * _E8M0_GROUP:
         raise ValueError(
@@ -123,7 +122,8 @@ def _e8m0_dequantize(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
             f"{data.shape[-1]} channels"
         )
     factor = torch.exp2(scale.float() - _E8M0_BIAS)
-    return data.float() * factor.repeat_interleave(_E8M0_GROUP, dim=-1)
+    grouped = data.float().unflatten(-1, (scale.shape[-1], _E8M0_GROUP))
+    return (grouped * factor.unsqueeze(-1)).flatten(-2)
 
 
 def _e8m0_quantize(

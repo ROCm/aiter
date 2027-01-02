@@ -512,11 +512,13 @@ def test_error_router_takes_a_device_scale():
 
 
 def _block_variance(x):
-    batch, seqlen, heads, d = x.shape
-    blocks = x.float().reshape(
-        batch, seqlen // SOL_ATTN_TS_KV, SOL_ATTN_TS_KV, heads, d
+    return torch.stack(
+        [
+            block.var(dim=1, unbiased=False)
+            for block in x.float().split(SOL_ATTN_TS_KV, dim=1)
+        ],
+        dim=1,
     )
-    return blocks.var(dim=2, unbiased=False)
 
 
 def _e8m0_image(x, low=122, octaves=3):
@@ -621,8 +623,9 @@ def test_k_variance_of_an_integer_k_is_its_codes_over_512_in_e4m3():
     assert torch.equal(prep["block_bitmap"], plain["block_bitmap"])
 
 
-def test_k_variance_of_a_block_scaled_k_is_the_dequantized_block_variance():
-    q, k, v = _operands(1, 512, 2 * SOL_ATTN_TS_KV, 2, 2)
+@pytest.mark.parametrize("seqlen_k", [2 * SOL_ATTN_TS_KV, 2 * SOL_ATTN_TS_KV - 17])
+def test_k_variance_of_a_block_scaled_k_is_the_dequantized_block_variance(seqlen_k):
+    q, k, v = _operands(1, 512, seqlen_k, 2, 2)
     # Per-token, per-group exponents spread across a few octaves, so pooling really has to dequantize.
     k_scale = (
         122 + torch.randint(0, 6, (*k.shape[:3], k.shape[3] // 32), device="cuda")
@@ -632,10 +635,7 @@ def test_k_variance_of_a_block_scaled_k_is_the_dequantized_block_variance():
     assert data.dtype == k.dtype and data.shape == prep["mean_k"].shape
     assert scale.dtype == torch.uint8 and scale.shape == prep["mean_k_scale"].shape
     factor = torch.exp2(scale.float() - 127.0).repeat_interleave(32, dim=-1)
-    dequantized_k = k.float() * torch.exp2(k_scale.float() - 127.0).repeat_interleave(
-        32, dim=-1
-    )
-    expected = _block_variance(dequantized_k)
+    expected = _block_variance(_e8m0_apply(k, k_scale))
     # One e4m3 rounding: within 1/16 of a normal value, and within half the 2^-9 subnormal step of
     # the group's scale for the small values sharing a group with a large one.
     bound = expected / 16.0 + factor * 2.0**-10
