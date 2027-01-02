@@ -13,6 +13,10 @@ from typing import NamedTuple
 
 import torch
 
+from aiter.ops.qsa_sparse_paged_mqa import (
+    qsa_sparse_paged_mqa,
+    qsa_sparse_paged_mqa_supported,
+)
 from aiter.ops.topk import top_k_per_row_prefill
 from aiter.ops.triton.attention.qsa import (
     FP4_GROUP,
@@ -487,6 +491,8 @@ __all__ = [
     "qsa_paged_mqa_logits",
     "qsa_select_paged_tokens",
     "qsa_sparse_paged_gqa",
+    "qsa_sparse_paged_mqa",
+    "qsa_sparse_paged_mqa_supported",
     "qsa_sparse_prefill",
     "qsa_sparse_prefill_available",
     "qsa_sparse_prefill_problem",
