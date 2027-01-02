@@ -266,6 +266,39 @@ def test_op(
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
 
 
+@pytest.mark.parametrize(
+    "m, n, k",
+    [
+        # gfx942 tuned table, Qwen3.5-397B:
+        # m=64 -> block_m=32, m=128 -> block_m=64, m=256 -> block_m=128
+        (64, 4096, 128),
+        (128, 256, 4096),
+        (128, 2048, 4096),
+        (128, 4096, 1024),
+        (256, 256, 4096),
+        (256, 2048, 4096),
+        (256, 4096, 128),
+        (256, 4096, 1024),
+    ],
+)
+def test_op_qwen35_shapes(m, n, k):
+    # The first call of an MoE layer gathers and applies SwiGLU, the second scatters.
+    first = k == 4096
+    test_op(
+        m,
+        n,
+        k,
+        do_gather=first,
+        do_scatter=not first,
+        has_y_gammas=not first,
+        apply_swiglu=first,
+        n_expts_tot=2,
+        n_expts_act=1,
+        hbm_swizzling=False,
+        backend=None,
+    )
+
+
 def _ep_setup(
     m, n, k, n_expts_tot, n_expts_act, ep_size, ep_rank, do_gather, do_scatter
 ):

@@ -24,7 +24,10 @@ logger = AiterTritonLogger()
 
 this_dir = os.path.dirname(os.path.abspath(__file__))
 AITER_TRITON_OPS_PATH = os.path.abspath(f"{this_dir}/../")
-AITER_TRITON_CONFIGS_PATH = os.path.abspath(f"{this_dir}/../configs")
+# Set the environment variable of this name to read another copy of the configs.
+AITER_TRITON_CONFIGS_PATH = os.path.abspath(
+    os.environ.get("AITER_TRITON_CONFIGS_PATH") or f"{this_dir}/../configs"
+)
 
 # This flag should be set to True, unless it is being used for debugging.
 # When False, config JSON files are re-read on every call, so live edits to
