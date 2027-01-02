@@ -649,8 +649,11 @@ class K5BvTuner(TunerCommon):
         if args.run_config and run_config_file:
             tunedf = self.get_tuned_gemm_list(run_config_file)
             if not tunedf.empty and self.keys[0] in tunedf.columns:
-                self.untunedf = tunedf.drop_duplicates(subset=self.keys).reset_index(
-                    drop=True
+                # ``us`` is only comparable on the device that tuned the row.
+                self.untunedf = (
+                    self._rows_for_device(self._normalize_tuned_identity(tunedf))
+                    .drop_duplicates(subset=self.keys)
+                    .reset_index(drop=True)
                 )
 
         if args.run_config:

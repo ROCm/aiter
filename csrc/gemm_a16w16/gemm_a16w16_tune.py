@@ -103,6 +103,19 @@ def _default_tol(outdtype):
     return tol, tol
 
 
+def _split_k_atol(atol, ref, split_k):
+    """Widen ``atol`` to the rounding of a split-K row that sums in BF16.
+
+    The partial sums are added in BF16 in no fixed order, and each addition
+    rounds by up to 2**-8 of a partial as large as a typical output. An output
+    that cancels to near zero keeps that error, which rtol does not cover.
+    """
+    if ref.dtype != dtypes.bf16 or split_k <= 1:
+        return atol
+    rms = ref.float().square().mean().sqrt().item()
+    return max(atol, split_k * 2**-8 * rms)
+
+
 # ---------------------------------------------------------------------------
 # Data generation & reference
 # ---------------------------------------------------------------------------
@@ -630,6 +643,9 @@ class GemmA16W16Tuner(GemmCommonTuner):
                     eval(outdtype),
                 )
                 _rtol, _atol = _default_tol(eval(outdtype))
+                split_k = pd.to_numeric(row.get("splitK"), errors="coerce")
+                if pd.notna(split_k):
+                    _atol = _split_k_atol(_atol, ref, int(split_k))
                 err_ratio = checkAllclose(
                     out, ref, atol=_atol, rtol=_rtol, msg=f"run_config {shape_str}"
                 )

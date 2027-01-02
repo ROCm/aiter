@@ -243,7 +243,8 @@ class TestInputSize(unittest.TestCase):
         x = torch.ones(1024, device="cuda")
         view = x[:16]
         args = ([view, {"again": view}],)
-        kwargs = {"nested": (x[16:32], torch.ones(16))}
+        # Explicit: importing some tuners makes CUDA the default device.
+        kwargs = {"nested": (x[16:32], torch.ones(16, device="cpu"))}
         self.assertEqual(
             test_common._device_tensor_bytes(args, kwargs), 2 * view.nbytes
         )

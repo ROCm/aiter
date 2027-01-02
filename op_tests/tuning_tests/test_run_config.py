@@ -308,6 +308,8 @@ TUNER_FAMILIES = {
         "script": "csrc/ck_gemm_a8w8_bpreshuffle/gemm_a8w8_bpreshuffle_tune.py",
         "csv_pattern": "a8w8_bpreshuffle_tuned_gemm",
         "exclude_patterns": ["blockscale"],
+        # A full gfx950 device has ~3000 rows, most with a FlyDSL kernel to compile.
+        "timeout": 7200,
         "config_property": "AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE",
     },
     "a8w8_blockscale": {
@@ -375,6 +377,8 @@ TUNER_FAMILIES = {
         "script": "csrc/mqa_logits/mqa_logits_tune.py",
         "csv_pattern": "tuned_mqa_logits",
         "exclude_patterns": ["untuned"],
+        # Same counts as the tuner: 2/5 is too noisy for these short runs.
+        "extra_args": ["--warmup", "5", "--iters", "101"],
         "config_property": "AITER_CONFIG_MQA_LOGITS_FILE",
     },
     "gradlib_bf16": {
@@ -400,6 +404,8 @@ TUNER_FAMILIES = {
         "script": "csrc/paged_mqa_logits/paged_mqa_logits_tune.py",
         "csv_pattern": "paged_mqa_logits_tuned",
         "exclude_patterns": ["untuned"],
+        # Same counts as the tuner: 2/5 reads these short runs up to 26% slower.
+        "extra_args": ["--warmup", "5", "--iters", "101"],
         "config_property": "AITER_CONFIG_PAGED_MQA_LOGITS_FILE",
     },
 }

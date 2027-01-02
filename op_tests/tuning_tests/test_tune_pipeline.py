@@ -485,7 +485,8 @@ class TestTunePipeline(unittest.TestCase):
                     ),
                 ],
                 "keys": ["M", "N", "K"],
-                "timeout": 900,
+                # Two shapes with about 5000 candidates, nearly all JIT-compiled.
+                "timeout": 3600,
                 "timeout_mp1": 1800,
             },
             "gradlib_bf16": {

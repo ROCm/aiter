@@ -117,7 +117,7 @@ jobs:
     if: ${{ github.event_name == 'schedule' || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'tune_pipeline' }}
     name: README Level 2 Pipeline
     runs-on: linux-aiter-do-mi350x-dpx-1
-    timeout-minutes: 75
+    timeout-minutes: 180
     needs: ci_config
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
@@ -167,6 +167,16 @@ jobs:
             -w /workspace \
             tuning_tests_pipeline \
             bash -lc "BUILD_TRITON=0 ./.github/scripts/build_aiter_triton.sh"
+
+      - name: Prebuild CK tuner modules
+        run: |
+          set -ex
+          docker exec \
+            -e GPU_ARCHS="${GPU_ARCHS}" \
+            -e PYTHONUNBUFFERED=1 \
+            -w /workspace \
+            tuning_tests_pipeline \
+            bash -lc "python3 -m op_tests.tuning_tests.prebuild_tuner_modules"
 
       - name: Run README level 2 GPU suite
         run: |

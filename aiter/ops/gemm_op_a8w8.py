@@ -2282,6 +2282,50 @@ def _batch_invariant_ck_operand(tensor: Tensor, name: str) -> Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
+def _cktile_row_block(row_bytes: int) -> int:
+    """Rows one CK-Tile blockscale launch takes: its A and C must each stay
+    below 2 GiB. Whole multiples of 768 keep every M tile (64 to 256 rows)
+    full in all blocks but the last."""
+    rows = ((1 << 31) - 1) // max(1, row_bytes)
+    return rows // 768 * 768 or rows
+
+
+def _blockscale_cktile_by_rows(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    splitK: int,
+    kernelName: str,
+) -> Tensor:
+    """Run a CK-Tile blockscale row, in row blocks when A or C reaches 2 GiB.
+
+    CK-Tile rejects such a tensor. Rows are independent and x_scale has one row
+    per row of A, so each block is the same GEMM on fewer rows.
+    """
+    m = XQ.shape[0]
+    block = _cktile_row_block(
+        max(XQ.stride(0) * XQ.element_size(), Out.stride(0) * Out.element_size())
+    )
+    if m <= block or block < 1:
+        return gemm_a8w8_blockscale_cktile(
+            XQ, WQ, x_scale, w_scale, Out, splitK=splitK, kernelName=kernelName
+        )
+    for s in range(0, m, block):
+        e = min(m, s + block)
+        gemm_a8w8_blockscale_cktile(
+            XQ[s:e],
+            WQ,
+            x_scale[s:e],
+            w_scale,
+            Out[s:e],
+            splitK=splitK,
+            kernelName=kernelName,
+        )
+    return Out
+
+
 @replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"), **GEMM_REPLAY)
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
@@ -2422,7 +2466,7 @@ def _gemm_a8w8_blockscale_native(
                 kernelName=kernelName,
             )
         elif libtype == "cktile":
-            return gemm_a8w8_blockscale_cktile(
+            return _blockscale_cktile_by_rows(
                 XQ,
                 WQ,
                 x_scale,

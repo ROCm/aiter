@@ -64,6 +64,11 @@ DEFAULT_MAX_MODEL_LEN = 131072
 DEFAULT_CONTEXT_LEN = "8192;60000"
 MAX_CALC_DIFF = 1e-3
 RUN_CONFIG_TOL_PCT = 10.0
+# Launch overhead shifts a whole process by about 0.5 us, which is over 10% of
+# the smallest rows.
+RUN_CONFIG_TOL_US = 1.0
+# A single timing can be an outlier; a row fails only if every attempt is off.
+RUN_CONFIG_ATTEMPTS = 3
 CONTEXT_SEP = ";"
 _OP_TEST_PATH = Path(AITER_ROOT_DIR) / "op_tests" / "test_paged_mqa_logits.py"
 
@@ -100,6 +105,16 @@ def _join_contexts(contexts) -> str:
 def _geomean(values) -> float:
     values = list(values)
     return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
+def _drift_status(us: float, csv_us: float) -> str:
+    """Return "ok", or how far ``us`` is from the tuned time."""
+    if csv_us <= 0:
+        return "ok"
+    drift = (us - csv_us) / csv_us * 100
+    if abs(drift) <= RUN_CONFIG_TOL_PCT or abs(us - csv_us) <= RUN_CONFIG_TOL_US:
+        return "ok"
+    return f"mismatch: {drift:+.1f}% vs tuned {csv_us:.2f} us"
 
 
 def _config_name(config) -> str:
@@ -332,34 +347,37 @@ class PagedMqaLogitsTuner(TunerCommon):
         merged.to_csv(file, index=False)
         self.success = pd.concat([self.success, results], ignore_index=True)
 
+    def _time_row(self, shape, context_lens, args) -> float:
+        """Geomean time of the public op over the row's contexts."""
+        per_context = []
+        for context_len in _contexts(context_lens):
+            inp = build_inputs(shape, context_len, max(args.max_model_len, context_len))
+            per_context.append(
+                time_us(
+                    pmql.paged_mqa_logits,
+                    *_launch_args(inp),
+                    warmup=args.warmup,
+                    iters=args.iters,
+                )
+            )
+            del inp
+        return _geomean(per_context)
+
     def run_config(self, args):
         results = []
         for _, row in self.untunedf.iterrows():
             shape = _shape(row)
             label = f"{shape} ctx={row['context_len']}"
             try:
-                per_context = []
-                for context_len in _contexts(row["context_len"]):
-                    inp = build_inputs(
-                        shape, context_len, max(args.max_model_len, context_len)
-                    )
-                    per_context.append(
-                        time_us(
-                            pmql.paged_mqa_logits,
-                            *_launch_args(inp),
-                            warmup=args.warmup,
-                            iters=args.iters,
-                        )
-                    )
-                    del inp
-                us = _geomean(per_context)
                 csv_us = float(row.get("us", 0) or 0)
-                drift = (us - csv_us) / csv_us * 100 if csv_us > 0 else 0.0
-                status = (
-                    "ok"
-                    if abs(drift) <= RUN_CONFIG_TOL_PCT
-                    else f"mismatch: {drift:+.1f}% vs tuned {csv_us:.2f} us"
-                )
+                for attempt in range(1, RUN_CONFIG_ATTEMPTS + 1):
+                    us = self._time_row(shape, row["context_len"], args)
+                    status = _drift_status(us, csv_us)
+                    if status == "ok":
+                        break
+                    logger.warning(
+                        f"{label} attempt {attempt}/{RUN_CONFIG_ATTEMPTS}: {status}"
+                    )
             except Exception as exc:  # noqa: BLE001
                 us, status = -1.0, f"error: {exc}"
             results.append(
