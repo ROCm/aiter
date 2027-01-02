@@ -1,0 +1,30 @@
+{
+  "bfloat16_K128_V128_T1": {
+    "min_seqs": 2,
+    "num_warps": 1,
+    "num_stages": 1,
+    "fast_bf16": true,
+    "use_pipelined_body": true
+  },
+  "bfloat16_K128_V128_T2": {
+    "min_seqs": 2,
+    "num_warps": 1,
+    "num_stages": 1,
+    "fast_bf16": true,
+    "use_pipelined_body": true
+  },
+  "bfloat16_K128_V128_T4": {
+    "min_seqs": 2,
+    "num_warps": 1,
+    "num_stages": 1,
+    "fast_bf16": true,
+    "use_pipelined_body": true
+  },
+  "bfloat16_K64_V64_T1": {
+    "min_seqs": 1,
+    "num_warps": 1,
+    "num_stages": 1,
+    "fast_bf16": true,
+    "use_pipelined_body": true
+  }
+}
