@@ -1108,8 +1108,12 @@ namespace aiter {
                     #pragma unroll
                     for(int u = 0; u < gemm_split_unroll; u++) {
                         const int s = split_base + u * reduce_splits_per_round;
-                        v_tmp[u] = load<4>(buffer_gemm_out_mul,
-                                           s * m * gemm_out_mul_stride + row_off);
+                        // Unrolled lanes past the last split read nothing: their
+                        // offsets could pass 2^32 bytes and wrap into real partials.
+                        v_tmp[u] = s < n_splits
+                                       ? load<4>(buffer_gemm_out_mul,
+                                                 s * m * gemm_out_mul_stride + row_off)
+                                       : fp32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
@@ -2238,8 +2242,12 @@ namespace aiter {
                     #pragma unroll
                     for(int u = 0; u < gemm_split_unroll; u++) {
                         const int s = split_base + u * reduce_splits_per_round;
-                        v_tmp[u] = load<4>(buffer_gemm_out_mul,
-                                           s * m * gemm_out_mul_stride + row_off);
+                        // Unrolled lanes past the last split read nothing: their
+                        // offsets could pass 2^32 bytes and wrap into real partials.
+                        v_tmp[u] = s < n_splits
+                                       ? load<4>(buffer_gemm_out_mul,
+                                                 s * m * gemm_out_mul_stride + row_off)
+                                       : fp32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
@@ -2597,7 +2605,10 @@ namespace aiter {
     constexpr int hc_mult3_threads = num_rows * hc_mult3 / 4; \
     int reduce_splits_per_round = block_size / hc_mult3_threads; \
     size_t layer_input_smem_bytes = static_cast<size_t>(num_rows) * static_cast<size_t>(hidden_size) * out.element_size(); \
-    size_t hc_partial_smem_bytes = static_cast<size_t>(reduce_splits_per_round) * static_cast<size_t>(num_rows) * static_cast<size_t>(hc_mult3) * sizeof(float); \
+    int warp_num_pow2 = 1; \
+    while (warp_num_pow2 < num_warps) { warp_num_pow2 *= 2; } \
+    /* The split-K partials sit after the per-warp RMS scratch in the same buffer. */ \
+    size_t hc_partial_smem_bytes = (static_cast<size_t>(num_rows) * static_cast<size_t>(warp_num_pow2) + static_cast<size_t>(reduce_splits_per_round) * static_cast<size_t>(num_rows) * static_cast<size_t>(hc_mult3)) * sizeof(float); \
     size_t smem_bytes = layer_input_smem_bytes > hc_partial_smem_bytes ? layer_input_smem_bytes : hc_partial_smem_bytes; \
     dim3 grid(m_blocks); \
     dim3 block(block_size); \
@@ -2726,7 +2737,8 @@ namespace aiter {
         float norm_eps = 1e-6,
         float hc_post_mult_value = 1.0,
         int sinkhorn_repeat = 20,
-        int res_preshuffle = 0
+        int res_preshuffle = 0,
+        int fixed_rows = 0
     )
     {
         int m = residual.size(0);
@@ -2744,6 +2756,7 @@ namespace aiter {
         const hipStream_t stream = aiter::getCurrentHIPStream();
         const int cu_num = get_num_cu_func();
         
+        AITER_CHECK(!(fixed_rows && res_preshuffle), "fixed_rows needs res_preshuffle 0");
         if (res_preshuffle) {
             if (hidden_size == 4096) {
                 MHC_PRE_BIG_FUSE_RM_SHUFFLED_DISPATCH(4096);
@@ -2755,7 +2768,12 @@ namespace aiter {
         }
         // Fall back to the default configuration, retaining res_preshuffle.
         // Both dispatches launch kernels that support the requested layout.
-        MHC_PRE_BIG_FUSE_RM_KERNEL_DISPATCH(m);
+        // The configuration (rows per block, norm block width) sets the order of
+        // the RMSNorm's sums, so a fixed choice keeps a row's bits independent of
+        // m: fixed_rows 1 or 2 takes that configuration at every m.
+        AITER_CHECK(fixed_rows >= 0 && fixed_rows <= 2, "fixed_rows must be 0, 1 or 2");
+        const int dispatch_m = fixed_rows == 1 ? 0 : fixed_rows == 2 ? 4 * cu_num : m;
+        MHC_PRE_BIG_FUSE_RM_KERNEL_DISPATCH(dispatch_m);
     }
 #undef MHC_PRE_BIG_FUSE_RM_SHUFFLED_DISPATCH
 

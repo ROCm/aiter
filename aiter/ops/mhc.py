@@ -113,6 +113,7 @@ def mhc_pre_big_fuse_rmsnorm(
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
     res_preshuffle: int = 0,
+    fixed_rows: int = 0,
 ) -> None: ...
 
 
@@ -352,6 +353,30 @@ def mhc_res_unshuffle(shuffled: torch.Tensor, ks: int | None = None) -> torch.Te
     if ks is None:
         ks = mhc_res_ks(shuffled.size(0), shuffled.size(-1))
     return mhc_res_unshuffle_flydsl(shuffled, ks)
+
+
+# Fused-RMSNorm launch configuration in deterministic mode (1: the one-row-per-block
+# configuration the default uses below 4 x CUs tokens, now at every token count).
+_DETERMINISTIC_FUSED_NORM_ROWS = 1
+
+
+@functools.lru_cache(maxsize=1024)
+def _mhc_pre_deterministic_splitk(hc_hidden_size: int) -> tuple[int, int]:
+    """(split_k, tile_k) from the shape alone. Prefers tile_k=128 over 64 at each
+    power-of-two split-K up to 64 (picking (64, 128) at hc_mult 4, hidden 4096,
+    matching the default at small M; (64, 64) at hidden 5120 and 7168)."""
+    prefetch_stages = 2
+    for splitk in (64, 32, 16, 8, 4, 2, 1):
+        for tile_k in (128, 64):
+            if (
+                hc_hidden_size % (splitk * tile_k) == 0
+                and hc_hidden_size // splitk >= tile_k * prefetch_stages
+            ):
+                return splitk, tile_k
+    raise NotImplementedError(
+        f"mhc_pre(deterministic=True): hc_mult * hidden ({hc_hidden_size}) must be a "
+        f"multiple of 64 and at least {64 * prefetch_stages}"
+    )
 
 
 @functools.lru_cache(maxsize=1024)
@@ -783,6 +808,7 @@ def mhc_pre_fake(
     large_m_splitk: bool = False,
     w_preshuffle_bf16: int = 0,
     res_preshuffle: bool = False,
+    deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     m = residual.size(0)
     hc_mult = residual.size(1)
@@ -794,8 +820,10 @@ def mhc_pre_fake(
     return post_mix, comb_mix, layer_input
 
 
+# v2 adds ``deterministic``. v1 is not superseded: a v1 provider handed
+# deterministic=True would pick its split-K by token count.
 @torch_compile_guard(mutates_args=[], gen_fake=mhc_pre_fake)
-@_route(op="mhc_pre", version=1)
+@_route(op="mhc_pre", version=2)
 def mhc_pre(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -811,6 +839,7 @@ def mhc_pre(
     large_m_splitk: bool = False,
     w_preshuffle_bf16: int = 0,  # 1: fn is pre-packed BF16 hi/lo from mhc_shuffle_fn
     res_preshuffle: bool = False,
+    deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The pre half of MHC: normalise, score the heads, and mix.
 
@@ -818,6 +847,12 @@ def mhc_pre(
     tensors. Nothing is written through the arguments, which is what the
     ``mutates_args=[]`` on the guard above already declares; a provider
     serving this contract allocates its own outputs and returns them.
+
+    ``deterministic=True`` gives a token's outputs the same bits whatever the
+    batch it is in: the split-K is fixed by the shape alone, never by the token
+    count. The fused RMSNorm (``norm_weight``) keeps one configuration at
+    every token count there. gfx950 and a bf16 residual only; the large-M and
+    packed-weight / packed-residual variants are refused.
 
     ``sinkhorn_repeat=0`` runs the pre step for the hc head only.
     ``w_preshuffle_bf16`` and ``res_preshuffle`` say that ``fn`` and
@@ -836,7 +871,32 @@ def mhc_pre(
     hc_hidden_size = hc_mult * hidden_size
     # The tuned packed-weight policy targets the standard four-stream pre GEMM.
     packed_config = bool(w_preshuffle_bf16) and hc_mult == 4 and hc_mult3 == 24
-    if large_m_splitk:
+    if deterministic:
+        unsupported = [
+            why
+            for bad, why in (
+                (large_m_splitk, "large_m_splitk"),
+                (bool(w_preshuffle_bf16), "w_preshuffle_bf16"),
+                (bool(res_preshuffle), "res_preshuffle"),
+                (residual.dtype != dtypes.bf16, f"residual dtype {residual.dtype}"),
+                # Elsewhere the non-norm kernel still picks its configuration
+                # by token count.
+                (get_gfx_runtime() != "gfx950", f"arch {get_gfx_runtime()}"),
+            )
+            if bad
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                "mhc_pre(deterministic=True) does not support: "
+                + ", ".join(unsupported)
+            )
+        selected_splitk, selected_tile_k = _mhc_pre_deterministic_splitk(hc_hidden_size)
+        # The kernel addresses the split-K partials with a 32-bit byte size.
+        if selected_splitk * m * ((hc_mult3 + 31) // 32 * 32) * 4 >= 2**32:
+            raise NotImplementedError(
+                f"mhc_pre(deterministic=True): {m} tokens in one call; split the call"
+            )
+    elif large_m_splitk:
         selected_splitk, selected_tile_k = get_mhc_pre_splitk_large_m(
             m, hc_hidden_size, w_preshuffle_bf16=packed_config
         )
@@ -883,6 +943,9 @@ def mhc_pre(
             norm_eps,
             hc_post_mult_value,
             sinkhorn_repeat,
+            # The fused RMSNorm's configuration depends on m; deterministic mode
+            # keeps one at every token count.
+            fixed_rows=_DETERMINISTIC_FUSED_NORM_ROWS if deterministic else 0,
         )
     else:
         mhc_pre_big_fuse(
