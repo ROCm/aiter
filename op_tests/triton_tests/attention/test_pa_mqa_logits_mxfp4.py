@@ -875,6 +875,11 @@ def test_candidate_gather(num_heads, block):
     got, cu = build_candidate_gather(ids, ends, bt, st["cache"], num_heads, 128, block)
     assert torch.equal(got["slots"], ref["slots"]), "slots differ"
     assert torch.equal(got["positions"].long(), pos_r) and torch.equal(cu, cu_r)
+    pages, cu_p = build_candidate_gather(
+        ids, ends, bt, st["cache"], num_heads, 128, block, page_rows=block
+    )
+    assert torch.equal(pages["pages"], ref["slots"] // block), "pages differ"
+    assert torch.equal(pages["positions"], got["positions"]) and torch.equal(cu_p, cu)
 
 
 @pytest.mark.parametrize("num_heads", [32, 64])

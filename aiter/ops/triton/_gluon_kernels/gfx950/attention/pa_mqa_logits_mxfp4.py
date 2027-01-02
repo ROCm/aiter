@@ -188,8 +188,11 @@ def _prepare_candidates_kernel(
     K: tl.constexpr,
     C: tl.constexpr,
     PAGE: tl.constexpr,
+    ID_ROWS: tl.constexpr = 1,
 ):
     """Ranked block ids -> the walk's candidate list, one row per program.
+
+    A stored id names ID_ROWS consecutive slots: 1 stores slots, more stores page ids.
 
     The rank emits by score. Position order puts the causal-edge block last,
     where cu trims it, and lets one request's rows walk the same pages
@@ -215,7 +218,7 @@ def _prepare_candidates_kernel(
     tl.store(cu_ptr + row, tl.where(n_valid > 0, (n_valid - 1) * C + tail, 0))
 
     page = tl.load(bt_ptr + row * stride_bt + pos // PAGE)
-    tl.store(slots_ptr + row * K + cols, page * PAGE + pos % PAGE)
+    tl.store(slots_ptr + row * K + cols, (page * PAGE + pos % PAGE) // ID_ROWS)
 
 
 @gluon.jit
