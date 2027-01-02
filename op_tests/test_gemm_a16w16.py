@@ -822,6 +822,81 @@ def test_asm_last_tile_at_allocation_end():
                 )
 
 
+def test_asm_out_row_stride():
+    """out is N columns of a wider row-major tensor, for every kernel in the
+    table and both out dtypes: its rows land at out's row stride and the other
+    columns of the wider tensor stay unwritten. Row stride 284 starts a bf16
+    row 8 bytes off a 16-byte boundary, as in an [M, 6284] output split at
+    6144; 286 also puts fp32 rows 8 bytes off; one slice starts at column 2.
+    bf16 split-K partial sums miss the fp32 tolerance, so that path is
+    compared with the same kernel and split writing a contiguous out.
+    Also a single row whose row stride is not N, and the layouts that raise."""
+    n, k = 256, 128
+    for split_k in (False, True):
+        split = 2 if split_k else 1
+        for otype in (dtypes.bf16, dtypes.fp32):
+            for kn in _asm_kernels(split_k):
+                name, bpre = kn.knl_name, bool(kn.bPreshuffle)
+                m = 2 * kn.tileM + 1
+                x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
+                w = torch.randn(n, k, dtype=dtypes.bf16, device="cuda")
+                if split_k and otype == dtypes.bf16:
+                    ref = torch.empty(m, n, dtype=otype, device="cuda")
+                    wk = shuffle_weight(w, layout=(16, 16)) if bpre else w
+                    aiter.gemm_a16w16_asm(x, wk, ref, None, split, name, bpre)
+                for pad, c0 in ((28, 0), (30, 0), (28, 2)):
+                    wide = torch.full(
+                        (m, n + pad), float("nan"), dtype=otype, device="cuda"
+                    )
+                    out = wide[:, c0 : c0 + n]
+                    case = f"out row stride {n + pad} col {c0} {(m, n, k)} {otype}"
+                    if split_k and otype == dtypes.bf16:
+                        aiter.gemm_a16w16_asm(x, wk, out, None, split, name, bpre)
+                        assert torch.equal(
+                            out, ref
+                        ), f"asm {name} {case}: != contiguous"
+                        aiter.logger.info(f"asm {name} {case}: exact")
+                    else:
+                        _check_asm_exact(x, w, out, name, bpre, split, case)
+                    wide[:, c0 : c0 + n] = float("nan")
+                    assert wide.isnan().all(), f"asm {name} {case}: wrote outside out"
+                if otype == dtypes.fp32 or not split_k:
+                    # one row whose row stride is 1, not N: torch calls it contiguous
+                    row = torch.empty(n, 1, dtype=otype, device="cuda").t()
+                    _check_asm_exact(
+                        x[:1], w, row, name, bpre, split, "1 row, stride 1"
+                    )
+
+    m = 64
+    x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
+    w = torch.randn(n, k, dtype=dtypes.bf16, device="cuda")
+    bf = torch.empty(m * (n + 29) + 1, dtype=dtypes.bf16, device="cuda")
+    for case, out in (
+        # [M, N, 2], strides (N, 1, M * N): only dim() == 2 refuses it
+        (
+            "3-D",
+            torch.empty(2, m, n, dtype=dtypes.bf16, device="cuda").permute(1, 2, 0),
+        ),
+        ("[M, N - 16]", bf[: m * (n + 28)].view(m, n + 28)[:, : n - 16]),
+        ("[M - 1, N]", bf[: (m - 1) * n].view(m - 1, n)),  # M rows still fit in bf
+        (
+            "column stride 2",
+            torch.empty(m, 2 * n, dtype=dtypes.bf16, device="cuda")[:, ::2],
+        ),
+        ("transposed", torch.empty(n, m, dtype=dtypes.bf16, device="cuda").t()),
+        ("row stride 0", bf[:n].expand(m, n)),
+        ("row stride < N", bf.as_strided((m, n), (n // 2, 1))),
+        ("bf16 row stride N + 29", bf[: m * (n + 29)].view(m, n + 29)[:, :n]),
+        ("bf16 base 2 bytes off", bf[1 : 1 + m * n].view(m, n)),
+    ):
+        try:
+            aiter.gemm_a16w16_asm(x, w, out, None, 1)
+        except RuntimeError as e:
+            aiter.logger.info(f"asm out {case}: raises ({e})")
+        else:
+            raise AssertionError(f"asm out {case}: did not raise")
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of a16w16_gemm_test",
@@ -831,16 +906,17 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
-    default=["normal", "asm_4g"],
+    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g", "asm_stride"],
+    default=["normal", "asm_4g", "asm_stride"],
     help="""Select test to run.
-    e.g.: -t normal asm_4g    # default
+    e.g.: -t normal asm_4g asm_stride    # default
           or -t skinny
           or -t out    # tgemm.mm(out=) on every backend
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
-                          # an allocation with a 1-row last tile""",
+                          # an allocation with a 1-row last tile
+          or -t asm_stride    # asm with out a column slice of a wider tensor""",
 )
 parser.add_argument(
     "-d",
@@ -935,6 +1011,8 @@ for test in args.test:
     elif test == "asm_4g":
         test_asm_last_tile_at_allocation_end()
         test_asm_4gib_operands()
+    elif test == "asm_stride":
+        test_asm_out_row_stride()
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("gemm_a16w16 summary (markdown):\n%s", df_md)

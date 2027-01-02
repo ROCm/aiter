@@ -28,6 +28,7 @@ from .base import Params, Segment
 from .flydsl import (
     _flydsl_route_output_nbytes,
     _flydsl_stage1_wrapper,
+    _is_a8w4_gfx942_stage1,
     _is_flydsl_stage2,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
@@ -49,15 +50,29 @@ def _e8m0_view(w, scale):
 
 
 class ActivationArgs(NamedTuple):
-    """The activation parameters of a `per_1x32` call, for `Stage1.stage1_args`:
-    `situ_beta`, `situ_linear_beta` and `swiglu_limit` as the MXFP4 kernels configure
-    them (`_normalize_mxfp4_activation_params`); `silu_limit`: the finite SiLU limit
-    of a Silu call, or None."""
+    """The activation parameters of a call, for `Stage1.stage1_args`: `situ_beta`,
+    `situ_linear_beta` and `swiglu_limit` as the MXFP4 kernels configure them
+    (`_normalize_mxfp4_activation_params`); `silu_limit`: the finite SiLU limit of a
+    Silu call, or None."""
 
     situ_beta: float | None
     situ_linear_beta: float | None
     swiglu_limit: float | None
     silu_limit: float | None
+
+
+def _activation_args(c) -> ActivationArgs:
+    activation, swiglu_limit = c.activation, c["swiglu_limit"]
+    return ActivationArgs(
+        *_normalize_mxfp4_activation_params(
+            activation, c["beta"], c["linear_beta"], swiglu_limit
+        ),
+        (
+            normalize_swiglu_limit(swiglu_limit)
+            if swiglu_limit and activation == ActivationType.Silu
+            else None
+        ),
+    )
 
 
 class Stage1(Segment):
@@ -68,9 +83,15 @@ class Stage1(Segment):
     whole buffer)."""
 
     def stage1_args(self, run, activation: ActivationArgs) -> dict:
-        """For `per_1x32`: the arguments this family's kernel takes beyond the standard
-        ones, `call_args` and the bias."""
+        """The arguments this family's kernel takes beyond the standard ones (for
+        `per_1x32`, beyond `call_args` and the bias too), passed last, as legacy
+        `fused_moe_2stages` passes its `extra_stage1_args`."""
         return {}
+
+    def raw_input(self, c):
+        """For `per_1x32`, a stage 1 covering `QUANT_A1`: the caller's activations as it
+        reads them."""
+        return c["hidden_states"]
 
     def routing_args(self, run) -> dict:
         """For `per_1x32`: the arguments a stage 1 that writes the sort's outputs itself
@@ -121,6 +142,7 @@ class Stage1(Segment):
             a1_scale=a1_scale,
             w1_scale=_e8m0_view(w1, c["w1_scale"]),
             sorted_weights=routing.weights if c["doweight_stage1"] else None,
+            **self.stage1_args(run, _activation_args(c)),
         )
         hooks.record_kernel("stage1", _stage1_call)
         run.held.append(_stage1_call)
@@ -137,25 +159,15 @@ class Stage1(Segment):
         metadata, q_dtype_a = run.metadata, run.q_dtype_a
         w1 = c["w1"]
         dtype, topk, inter_dim = run.dtype, c.topk, c.inter_dim
-        activation, swiglu_limit = c.activation, c["swiglu_limit"]
-        activation_args = ActivationArgs(
-            *_normalize_mxfp4_activation_params(
-                activation, c["beta"], c["linear_beta"], swiglu_limit
-            ),
-            (
-                normalize_swiglu_limit(swiglu_limit)
-                if swiglu_limit and activation == ActivationType.Silu
-                else None
-            ),
-        )
+        activation_args = _activation_args(c)
         routing = run.values["sorted"]
         if self.covers[0] <= Op.QUANT_A1:
             # It quantizes the caller's activations itself.
-            a1, a1_scale = c["hidden_states"], None
+            a1, a1_scale = self.raw_input(c), None
         else:
             a1, a1_scale = run.values["tokens"]
-        # The a16w4 FlyDSL stage 1 and the fused-quant stage 1 kernels allocate their
-        # own output.
+        # The a16w4 and gfx942 a8w4 FlyDSL stage 1 and the fused-quant stage 1 kernels
+        # allocate their own output.
         is_a16w4_port = (
             dtype in (dtypes.bf16, dtypes.fp16)
             and w1.dtype == dtypes.fp4x2
@@ -164,7 +176,9 @@ class Stage1(Segment):
         )
         a2 = (
             None
-            if is_a16w4_port or metadata.fuse_quant
+            if is_a16w4_port
+            or _is_a8w4_gfx942_stage1(metadata.stage1)
+            or metadata.fuse_quant
             else torch.empty(
                 (run.token_num, topk, inter_dim), dtype=dtype, device=run.device
             )
@@ -172,6 +186,8 @@ class Stage1(Segment):
         stage2 = run.plan.starting(Op.GEMM2)
         extra_stage1_args = {**self.routing_args(run), **self.call_args(c)}
         extra_stage2_args = stage2.segment.call_args(c)
+        if routing.zeroed_routes is not None:
+            extra_stage2_args["zeroed_routes"] = routing.zeroed_routes
         if _needs_swiglu_bias_support(dtype, c.quant_type):
             if metadata.has_bias:
                 extra_stage1_args["bias1"] = _normalize_bias_for_kernel(c["bias1"])

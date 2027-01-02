@@ -1,0 +1,11 @@
+{
+ "model_configs/gptoss_fp8fp4_tuned_fmoe.csv": {
+  "a8w4: dispatch declines the row: no segments run kernelName1=cktile_a8w4_bm32, kernelName2=cktile_a8w4_bm32 (cells kept) (a replaced row)": 14
+ },
+ "model_configs/qwen3_6_35b_a3b_bf16_tuned_fmoe_gfx1201.csv": {
+  "no path takes the key": 14
+ },
+ "model_configs/qwen3_6_35b_a3b_fp8_tuned_fmoe_gfx1201.csv": {
+  "no path takes the key": 22
+ }
+}
