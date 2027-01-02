@@ -44,3 +44,12 @@ Two cautions for a gfx1250 runner:
   ring-wraparound test (#8078) does this intermittently and is not selected;
   the runner's one-process-per-file isolation keeps such a crash from hiding
   other files' results.
+
+## gfx1151 (Strix Halo) manifest
+
+`gfx1151.txt` selects cheap nodes of the ops with a gfx1151 code path (the
+tuned Triton configs under `aiter/ops/triton/configs/gfx1151/` and the Triton
+kernels with RDNA branches). Every node passed on gfx1151
+with the ROCm and PyTorch versions that `.github/workflows/gfx1151-test.yaml`
+installs; the manifest header lists what was left out and why. To cover a new
+gfx1151 op, add its passing node IDs here.
