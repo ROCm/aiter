@@ -5,6 +5,7 @@
 import argparse
 import itertools
 import os
+from functools import partial
 from unittest.mock import patch
 
 import torch
@@ -17,6 +18,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.test_common import (
     assertAllclose,
     benchmark,
+    check_same_under_gemm_load,
     checkAllclose,
     run_perftest,
 )
@@ -1615,6 +1617,22 @@ def test_mhc_post_pre_gram_table(
     return ret
 
 
+def mhc_gram_load_cases():
+    """One case for each producer kernel that the table of the Gram route can choose."""
+    from aiter.ops.mhc import MHC_GRAM_CONFIG_GFX950_256
+
+    cases = {
+        (hidden_size, packed, split_k): m
+        for (hidden_size, packed), rows in MHC_GRAM_CONFIG_GFX950_256.items()
+        for _, m, split_k, _ in rows
+    }
+    for (hidden_size, packed, split_k), m in cases.items():
+        inputs, kwargs, _ = mhc_gram_case(m, hidden_size, 4, packed, dtypes.bf16, 0)
+        kwargs["w_preshuffle_bf16"] = packed
+        launch = partial(aiter.mhc_fused_post_pre, *inputs, **kwargs)
+        yield f"mhc gram {m=} {hidden_size=} {packed=} {split_k=}", launch
+
+
 @benchmark()
 def test_mhc_post_pre_prefill_dispatch(
     m, hidden_size, hc_mult, dtype=dtypes.bf16, seed=0
@@ -2298,6 +2316,7 @@ if not args.hc_head:
                     )
                 )
         print_json_table("mhc_post_pre gram table summary", df)
+        check_same_under_gemm_load(mhc_gram_load_cases())
     else:
         aiter.logger.warning(
             "skip mhc_post_pre gram dispatch cases: unmasked 256-CU gfx950 only"

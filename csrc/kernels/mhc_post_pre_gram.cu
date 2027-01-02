@@ -138,6 +138,10 @@ __global__ __launch_bounds__(256, 1) void produce(float* __restrict__ partials,
         // Gram products and the projection. The sum has the operation order of mhc_post as
         // compiled for gfx950 (the product of stream 0 rounded, then x * post and streams
         // 1..3 fused), spelled out so that next_residual has the bits mhc_post stores.
+        // The mix has to be the first factor. The compiler packs two elements into one FP32
+        // op, and the low half can take the mix from the high VGPR of a pair (op_sel). On
+        // gfx950 it can then read 0 if the mix is the second operand, in lanes 48..63 while
+        // another wave on the SIMD runs MFMA (ROCm/TheRock#10109).
         FV rounded[HC];
         BV rounded_bf16[HC];
 #pragma unroll
@@ -147,11 +151,11 @@ __global__ __launch_bounds__(256, 1) void produce(float* __restrict__ partials,
 #pragma unroll
             for(int e = 0; e < VEC; ++e)
             {
-                float value = static_cast<float>(rv[0][e]) * comb_v[dest][0];
-                value       = __builtin_fmaf(static_cast<float>(xv[e]), post_v[dest], value);
+                float value = comb_v[dest][0] * static_cast<float>(rv[0][e]);
+                value       = __builtin_fmaf(post_v[dest], static_cast<float>(xv[e]), value);
 #pragma unroll
                 for(int h = 1; h < HC; ++h)
-                    value = __builtin_fmaf(static_cast<float>(rv[h][e]), comb_v[dest][h], value);
+                    value = __builtin_fmaf(comb_v[dest][h], static_cast<float>(rv[h][e]), value);
                 stored[e]        = opus::fp32_to_bf16(value);
                 rounded[dest][e] = static_cast<float>(stored[e]);
             }
