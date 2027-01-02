@@ -5,6 +5,11 @@
         "BLOCK_K": 128,
         "NUM_BUFFERS": 2,
         "num_warps": 4,
-        "kernel_type": "bandwidth_bound"
+        "waves_per_eu": 0,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     }
 }
