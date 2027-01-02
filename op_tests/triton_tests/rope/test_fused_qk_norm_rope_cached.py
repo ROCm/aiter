@@ -58,6 +58,25 @@ def test_matches_norm_then_rope(dtype, T, H, D, R):
     torch.testing.assert_close(gk.float(), wk.float(), atol=tol, rtol=tol)
 
 
+@pytest.mark.parametrize(
+    "dtype,H,D,R",
+    [
+        (torch.bfloat16, 24, 72, 72),
+        (torch.bfloat16, 24, 120, 90),
+        (torch.float32, 8, 120, 120),
+    ],
+)
+def test_partner_is_read_before_it_is_overwritten(dtype, H, D, R):
+    """Head widths whose rows Triton splits over warps: no warp may store before
+    all warps have read their partners. Keep the token count high: with 16 tokens
+    gfx1151 gave no wrong value."""
+    q, k, qw, kw, cache = make(2048, H, D, R, dtype)
+    wq, wk = reference(*(t.float() for t in (q, k, qw, kw, cache)), 1e-5)
+    gq, gk = fused_qk_norm_rope_cached(q, k, qw, kw, cache, eps=1e-5)
+    torch.testing.assert_close(gq.float(), wq, atol=1e-4, rtol=4e-3)
+    torch.testing.assert_close(gk.float(), wk, atol=1e-4, rtol=4e-3)
+
+
 def test_q_and_k_use_their_own_weights():
     """A kernel that applied q_weight to both would pass every symmetric test."""
     q, k, qw, kw, cache = make(16, 4, 128, 96, torch.float32)
