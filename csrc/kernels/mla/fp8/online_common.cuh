@@ -9,7 +9,7 @@
 #define STREAM_PV_VGPR 1
 #define STREAM_PV_IMMEDIATE 1
 #define HEAD32_ORDER 2
-#define KV_CHUNK_PAD 16
+#define KV_CHUNK_PAD 64
 #define BANK_QK_ADDRESS 1
 #define BANK_PV_ADDRESS 0
 namespace sparse_mla_fp8::online {
@@ -598,7 +598,7 @@ stage_async(Params p, uint8_t* kv, int* selected, int start, int end, int tile)
     for(int i = 0; i < (BlockK / 2) / Waves; ++i)
     {
         const int chunk = wave + i * Waves, r = (chunk % (BlockK / 16)) * 16 + lane / 4;
-        const int col = (chunk / (BlockK / 16)) * 64 + ((lane % 4) * 16 ^ ((r & 3) * 16));
+        const int col = (chunk / (BlockK / 16)) * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(r));
         const int id  = (Waves == 4 && (i & 1)) ? id1 : id0;
         if(id >= 0)
             direct_load(kv + chunk * KV_CHUNK_STRIDE, p.kv + int64_t(id) * 512 + col);
@@ -635,7 +635,7 @@ stage_iddirect(Params p, uint8_t* kv, int* selected, int start, int end, int til
     for(int i = 0; i < (BlockK / 2) / Waves; ++i)
     {
         const int chunk = wave + i * Waves;
-        const int col   = i * 64 + ((lane % 4) * 16 ^ ((row & 3) * 16));
+        const int col   = i * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(row));
         if(id >= 0)
             direct_load(kv + chunk * KV_CHUNK_STRIDE, p.kv + int64_t(id) * 512 + col);
         else
