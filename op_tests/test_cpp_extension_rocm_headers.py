@@ -59,19 +59,19 @@ class RocmExecutableTestCase(unittest.TestCase):
                 self.tools, "_find_rocm_sdk_core", return_value=str(core)
             ) as find_core:
                 self.assertEqual(
-                    self.tools.executable_path("rocminfo"), str(tool.resolve())
+                    self.tools.executable_path("rocminfo"), str(tool)
                 )
                 find_home.assert_not_called()
                 which.return_value = None
                 self.assertEqual(
                     self.tools.executable_path("rocminfo"),
-                    str((home / "bin" / "rocminfo").resolve()),
+                    str(home / "bin" / "rocminfo"),
                 )
                 find_core.assert_not_called()
                 find_home.return_value = None
                 self.assertEqual(
                     self.tools.executable_path("rocminfo"),
-                    str((core / "bin" / "rocminfo").resolve()),
+                    str(core / "bin" / "rocminfo"),
                 )
                 with self.assertRaisesRegex(AssertionError, "hipconfig"):
                     self.tools.executable_path("hipconfig")
@@ -93,7 +93,7 @@ class RocmExecutableTestCase(unittest.TestCase):
                     tool = root / "bin" / ("hipconfig" + suffix)
                     tool.touch()
                     self.assertEqual(
-                        self.tools.executable_path("hipconfig"), str(tool.resolve())
+                        self.tools.executable_path("hipconfig"), str(tool)
                     )
 
 
