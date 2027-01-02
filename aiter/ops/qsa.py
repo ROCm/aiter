@@ -45,6 +45,7 @@ try:
         flydsl_qsa_sparse_prefill,
         flydsl_qsa_sparse_prefill_available,
         flydsl_qsa_sparse_prefill_supports_selection,
+        flydsl_qsa_sparse_prefill_supports_shape,
     )
     from aiter.ops.flydsl.qsa_sparse_prefill import (
         qsa_sparse_prefill_problem as _flydsl_qsa_sparse_prefill_problem,
@@ -240,6 +241,19 @@ def qsa_sparse_prefill_supports_selection(rows: int, width: int) -> bool:
     are still checked by the call."""
     return qsa_sparse_prefill_available() and (
         flydsl_qsa_sparse_prefill_supports_selection(rows, width)
+    )
+
+
+def qsa_sparse_prefill_supports_shape(
+    num_heads: int, num_kv_heads: int, head_dim: int
+) -> bool:
+    """Whether ``qsa_sparse_prefill`` runs on this GPU with the given head geometry:
+    the op is available (``qsa_sparse_prefill_available()``), query and KV head
+    counts are positive and divisible with 1..16 query heads per KV head, and head
+    dimension is 256. Lets a caller pick its path before building the selection;
+    selection layout, dtypes, strides and lengths remain separate constraints."""
+    return qsa_sparse_prefill_available() and (
+        flydsl_qsa_sparse_prefill_supports_shape(num_heads, num_kv_heads, head_dim)
     )
 
 
@@ -491,6 +505,7 @@ __all__ = [
     "qsa_sparse_prefill_available",
     "qsa_sparse_prefill_problem",
     "qsa_sparse_prefill_supports_selection",
+    "qsa_sparse_prefill_supports_shape",
     "qsa_sparse_prefill_warmup",
     "qsa_sparse_prefill_widths",
     "qsa_store_quantized_rows",

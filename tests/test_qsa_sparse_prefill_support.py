@@ -11,8 +11,9 @@ device, since a module imported in the same session may set a default device. Me
 texts are written out here, not taken from the code under test.
 
 The support query (``qsa_sparse_prefill_available``, ``qsa_sparse_prefill_widths``,
-``qsa_sparse_prefill_supports_selection``) has to answer exactly what the entry
-accepts: FlyDSL, gfx942 or gfx950, the widths 4T + 3,
+``qsa_sparse_prefill_supports_selection``, ``qsa_sparse_prefill_supports_shape``) has
+to answer exactly what the entry accepts: FlyDSL, gfx942 or gfx950, positive divisible
+head counts with 1..16 Q heads per KV head at D256, the widths 4T + 3,
 T = 256/512/768/1024, and an int32 selection under 2**31 bytes.
 op_tests/test_flydsl_qsa_sparse_prefill.py exercises the kernels themselves.
 """
@@ -797,6 +798,7 @@ def test_other_gpus_support_nothing(monkeypatch, gfx):
     assert not op.flydsl_qsa_sparse_prefill_available()
     assert qsa.qsa_sparse_prefill_widths() == ()
     assert not qsa.qsa_sparse_prefill_supports_selection(8, 2051)
+    assert not qsa.qsa_sparse_prefill_supports_shape(16, 2, 256)
 
 
 @pytest.mark.parametrize("gfx", ["gfx90a", "gfx1250"])
@@ -819,6 +821,7 @@ def test_the_op_is_unavailable_where_the_gpu_cannot_be_probed(monkeypatch, error
     assert qsa._HAS_FLYDSL_PREFILL
     assert not qsa.qsa_sparse_prefill_available()
     assert not qsa.qsa_sparse_prefill_supports_selection(8, 2051)
+    assert not qsa.qsa_sparse_prefill_supports_shape(16, 2, 256)
     with pytest.raises(error, match="injected probe failure"):
         qsa.qsa_sparse_prefill_widths()
 
@@ -828,3 +831,39 @@ def test_without_flydsl_nothing_is_supported(supported_gfx, monkeypatch):
     assert qsa.qsa_sparse_prefill_widths() == ()
     assert not qsa.qsa_sparse_prefill_supports_selection(8, 2051)
     assert not qsa.qsa_sparse_prefill_available()
+    assert not qsa.qsa_sparse_prefill_supports_shape(16, 2, 256)
+
+
+@pytest.mark.parametrize(
+    "num_heads,num_kv_heads,head_dim,supported",
+    [
+        (1, 1, 256, True),
+        (16, 1, 256, True),
+        (16, 2, 256, True),
+        (24, 2, 256, True),
+        (32, 2, 256, True),
+        (17, 1, 256, False),
+        (5, 2, 256, False),
+        (0, 1, 256, False),
+        (8, 0, 256, False),
+        (-1, 1, 256, False),
+        (8, -1, 256, False),
+        (8, 1, 128, False),
+    ],
+)
+def test_head_geometry_boundaries(
+    supported_gfx, monkeypatch, num_heads, num_kv_heads, head_dim, supported
+):
+    assert (
+        qsa.qsa_sparse_prefill_supports_shape(num_heads, num_kv_heads, head_dim)
+        is supported
+    )
+    if num_heads >= 0 and num_kv_heads >= 0 and head_dim > 0:
+        monkeypatch.setattr(op, "_on_rocm_device", lambda q: True)
+        args = {
+            "q": zeros(ROWS, num_heads, head_dim),
+            "k": zeros(ROWS, num_kv_heads, head_dim),
+            "v": zeros(ROWS, num_kv_heads, head_dim),
+            "indices": zeros(ROWS, WIDTH, dtype=torch.int32),
+        }
+        assert (qsa.qsa_sparse_prefill_problem(**args) is None) is supported

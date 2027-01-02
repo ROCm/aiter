@@ -41,6 +41,7 @@ __all__ = [
     "flydsl_qsa_sparse_prefill",
     "flydsl_qsa_sparse_prefill_available",
     "flydsl_qsa_sparse_prefill_supports_selection",
+    "flydsl_qsa_sparse_prefill_supports_shape",
     "qsa_sparse_prefill_problem",
     "qsa_sparse_prefill_warmup",
 ]
@@ -62,6 +63,8 @@ _MAX_KV_STRIDE = 2**28
 SELECTION_WIDTHS = tuple(4 * topk + 3 for topk in (256, 512, 768, 1024))
 # The selection is addressed at signed 32-bit byte offsets.
 _MAX_SELECTION_BYTES = 2**31 - 1
+_HEAD_DIM = 256
+_MAX_GROUP_SIZE = 16
 
 
 def flydsl_qsa_sparse_prefill_available() -> bool:
@@ -77,6 +80,24 @@ def flydsl_qsa_sparse_prefill_supports_selection(rows: int, width: int) -> bool:
     are checked by the call itself.
     """
     return width in SELECTION_WIDTHS and 0 <= rows * width * 4 <= _MAX_SELECTION_BYTES
+
+
+def flydsl_qsa_sparse_prefill_supports_shape(
+    num_heads: int, num_kv_heads: int, head_dim: int
+) -> bool:
+    """Whether ``flydsl_qsa_sparse_prefill`` accepts this Q/K/V head geometry:
+    positive divisible head counts with 1..16 Q heads per KV head at D256.
+    Only the head geometry is answered; the GPU is answered by
+    ``flydsl_qsa_sparse_prefill_available`` and selection layout, tensor dtypes,
+    strides and lengths are checked by their queries or by the call itself.
+    """
+    return (
+        num_heads > 0
+        and num_kv_heads > 0
+        and head_dim == _HEAD_DIM
+        and num_heads % num_kv_heads == 0
+        and num_heads // num_kv_heads <= _MAX_GROUP_SIZE
+    )
 
 
 def _union_min_rows(group, fp8=None):
@@ -522,7 +543,7 @@ def _check_call(
             tensor.dtype != dtype
             or tensor.device != q.device
             or tensor.layout != torch.strided
-            or tensor.shape[-1] != 256
+            or tensor.shape[-1] != _HEAD_DIM
         ):
             return _Rejected(ValueError, SHAPE)
         if tensor.data_ptr() % 16:
@@ -546,7 +567,7 @@ def _check_call(
             "K/V rows must hold dense [heads, 256] values one 16-byte aligned stride "
             ">= heads x 256 and < 2**28 elements apart, the same for K and V",
         )
-    if q.shape[1] // k.shape[1] > 16:
+    if not flydsl_qsa_sparse_prefill_supports_shape(q.shape[1], k.shape[1], q.shape[2]):
         return _Rejected(
             ValueError, "At most 16 Q heads per KV head fit the direct fallback wave"
         )

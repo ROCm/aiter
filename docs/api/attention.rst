@@ -122,6 +122,39 @@ Attention with variable-length sequences using page tables.
 
 * **output** (*torch.Tensor*) - Attention output
 
+QSA sparse prefill capability queries
+------------------------------------
+
+Import QSA operators and capability queries from ``aiter.ops.qsa``. Before
+building a selection, callers can query the live GPU and per-rank head geometry:
+
+.. code-block:: python
+
+   from aiter.ops.qsa import (
+       qsa_sparse_prefill_supports_selection,
+       qsa_sparse_prefill_supports_shape,
+   )
+
+   can_prefill = (
+       qsa_sparse_prefill_supports_shape(16, 2, 256)
+       and qsa_sparse_prefill_supports_selection(2112, 2051)
+   )
+
+The shape query requires an available FlyDSL prefill backend on gfx942 or gfx950,
+positive divisible query and KV head counts, 1 through 16 query heads per KV
+head, and head dimension 256. The query and the kernel entry share the backend's
+head-geometry rule. Selection widths and byte spans are checked separately;
+full operand validation is available via ``qsa_sparse_prefill_problem`` and
+enforced by ``qsa_sparse_prefill``.
+
+.. autofunction:: aiter.ops.qsa.qsa_sparse_prefill_available
+
+.. autofunction:: aiter.ops.qsa.qsa_sparse_prefill_supports_shape
+
+.. autofunction:: aiter.ops.qsa.qsa_sparse_prefill_supports_selection
+
+.. autofunction:: aiter.ops.qsa.qsa_sparse_prefill_widths
+
 Supported Architectures
 ------------------------
 
