@@ -222,8 +222,10 @@ __device__ inline auto make_layout_o(int warp_id, int lane_id, int stride_o_h) {
         opus::unfold_p_coord(o_block_dim, opus::tuple{lane_id % T::W_M, warp_id, lane_id / T::W_M}));
 }
 
-template<typename T, typename V, typename S>
-__device__ inline typename T::D_ACC attn_row_max(const V& v_s, S& s_m, int warp_id, int lane_id) {
+// Row max over this wave's scores (lanes with equal lane % 16 hold the same row).
+template <typename T, typename V>
+__device__ inline typename T::D_ACC attn_wave_row_max(const V& v_s)
+{
     using D_ACC = typename T::D_ACC;
     constexpr opus::index_t s_len = opus::vector_traits<V>::size();
     D_ACC row_max = opus::numeric_limits<D_ACC>::lowest();
@@ -235,18 +237,7 @@ __device__ inline typename T::D_ACC attn_row_max(const V& v_s, S& s_m, int warp_
     row_max = max(std::bit_cast<float>(res32.x), std::bit_cast<float>(res32.y));
     // swap lanes 16 apart (i <-> i+16).
     opus::vector_t<opus::u32_t, 2> res16 = __builtin_amdgcn_permlane16_swap(std::bit_cast<opus::u32_t>(row_max), std::bit_cast<opus::u32_t>(row_max), false, true);
-    row_max = max(std::bit_cast<float>(res16.x), std::bit_cast<float>(res16.y));
-
-    // cross-warp reduction using shared memory
-    int row_idx = lane_id % T::W_M;
-    store(s_m, row_max, row_idx * T::T_N + (warp_id % T::T_N));
-    s_waitcnt_lgkmcnt(0_I);
-    __builtin_amdgcn_s_barrier();
-    auto max_warps = opus::load<T::T_N>(s_m, row_idx * T::T_N);
-    opus::static_for<T::T_N>([&](auto i) {
-        row_max = max(row_max, max_warps[i.value]);
-    });
-    return row_max;
+    return max(std::bit_cast<float>(res16.x), std::bit_cast<float>(res16.y));
 }
 
 template<typename T, typename V>
@@ -302,68 +293,116 @@ __device__ inline void attn_mask_oob_score(V& v_s, int valid_kv_len, int kv_tile
     });
 }
 
-// Returns the rescale of the previous l.
-template<class T, class VS, class VO>
-__device__ __attribute__((always_inline)) typename T::D_ACC attn_softmax(
-        VS& v_s, VO& v_o, typename T::D_ACC& m_row, typename T::D_ACC temperature_scale, char* smem_ml,
-        int valid_kv_len, int tile_idx, int warp_id, int lane_id) {
-    using D_ACC = typename T::D_ACC;
-    constexpr D_ACC RESCALE_THRESHOLD = D_ACC(8.0f);
-    auto s_m = opus::make_smem(reinterpret_cast<D_ACC*>(smem_ml));
-    attn_mask_oob_score<T>(v_s, valid_kv_len, tile_idx, warp_id, lane_id);
-    const D_ACC tile_max = attn_row_max<T>(v_s, s_m, warp_id, lane_id) * temperature_scale;
-    D_ACC rescale_m = D_ACC(1.0f);
-    if (__builtin_expect(__builtin_amdgcn_ballot_w64(tile_max - m_row <= RESCALE_THRESHOLD) != __builtin_amdgcn_read_exec(), 0)) {
-        const D_ACC row_max = max(m_row, tile_max);
-        rescale_m = __builtin_amdgcn_exp2f(m_row - row_max);
-        m_row = row_max;
-        scale_output_tile<T>(v_o, rescale_m);
-    }
-    attn_row_scale_sub<T>(v_s, temperature_scale, m_row);
-    attn_exp2_slice<T, 0, opus::vector_traits<VS>::size()>(v_s);
-    return rescale_m;
-}
-
-template<class T, class VS, class VO>
-__device__ __attribute__((always_inline)) void attn_pv(
-        const VS& v_s, VO& v_o, typename T::D_ACC& l_row, typename T::D_ACC rescale_m, char* smem_kv, char* smem_p,
-        int warp_id, int lane_id) {
+// Online softmax, then O += P·V, with one exchange barrier. Each wave exponentiates against the
+// running max m_row, which every wave holds alike, and publishes its tile row max next to its P.
+// After the exchange every wave sees the same four maxima and takes the same branch: when no row
+// max moved past RESCALE_THRESHOLD (the common case) P is final; otherwise m_row moves as in the
+// two-barrier softmax and P is redone and exchanged again.
+template <class T, class VS, class VO>
+__device__ __attribute__((always_inline)) void attn_softmax_pv(VS& v_s,
+                                                               VO& v_o,
+                                                               typename T::D_ACC& m_row,
+                                                               typename T::D_ACC& l_row,
+                                                               typename T::D_ACC temperature_scale,
+                                                               char* smem_ml,
+                                                               char* smem_kv,
+                                                               char* smem_p,
+                                                               int valid_kv_len,
+                                                               int tile_idx,
+                                                               int warp_id,
+                                                               int lane_id)
+{
     using namespace opus;
-    using D_PV  = typename T::D_PV;
-    using D_ACC = typename T::D_ACC;
-    constexpr index_t s_len = vector_traits<VS>::size();
-    auto s_p  = make_smem(reinterpret_cast<D_PV*>(smem_p));
-    auto s_kv = make_smem(reinterpret_cast<D_PV*>(smem_kv));
+    using D_PV                        = typename T::D_PV;
+    using D_ACC                       = typename T::D_ACC;
+    constexpr D_ACC RESCALE_THRESHOLD = D_ACC(8.0f);
+    constexpr index_t s_len           = vector_traits<VS>::size();
+    auto s_m                          = make_smem(reinterpret_cast<D_ACC*>(smem_ml));
+    auto s_p                          = make_smem(reinterpret_cast<D_PV*>(smem_p));
 
-    auto mma1 = make_tiled_mma<D_PV, D_PV, D_ACC>(
-        seq<T::GEMM1_E_M, T::GEMM1_E_N, T::GEMM1_E_K>{},
-        seq<T::T_M, T::T_N, T::T_K>{},
-        seq<T::W_M, T::W_N, T::W_K_PV>{},
-        mfma_adaptor_swap_ab{});
+    auto mma1 = make_tiled_mma<D_PV, D_PV, D_ACC>(seq<T::GEMM1_E_M, T::GEMM1_E_N, T::GEMM1_E_K>{},
+                                                  seq<T::T_M, T::T_N, T::T_K>{},
+                                                  seq<T::W_M, T::W_N, T::W_K_PV>{},
+                                                  mfma_adaptor_swap_ab{});
     // Row sums of P by MFMA against ones.
     auto mfma_sum = make_mfma<D_PV, D_PV, D_ACC>(
         number<T::W_M>{}, number<T::W_N>{}, number<T::W_K_PV>{}, mfma_adaptor_swap_ab{});
-    typename decltype(mma1)::vtype_a v_p;
-    auto v_p_warps = reinterpret_cast<vector_t<D_PV, s_len>*>(&v_p);
-    store<s_len>(s_p, cast<D_PV>(v_s), warp_id * T::W_M * T::W_N + lane_id * s_len);
+
+    attn_mask_oob_score<T>(v_s, valid_kv_len, tile_idx, warp_id, lane_id);
+    const VS v_score  = v_s; // for the rare redo
+    const int row_idx = lane_id % T::W_M;
+    store(s_m, attn_wave_row_max<T>(v_s), row_idx * T::T_N + (warp_id % T::T_N));
+    attn_row_scale_sub<T>(v_s, temperature_scale, m_row);
+    attn_exp2_slice<T, 0, s_len>(v_s);
+    const int p_offset = warp_id * T::W_M * T::W_N + lane_id * s_len;
+    store<s_len>(s_p, cast<D_PV>(v_s), p_offset);
     s_waitcnt_lgkmcnt(0_I);
     __builtin_amdgcn_s_barrier();
-    static_for<T::NUM_WARPS>([&](auto i) {
-        v_p_warps[i.value] = load<s_len>(s_p, i.value * T::W_M * T::W_N + lane_id * s_len);
-    });
+
+    typename decltype(mma1)::vtype_a v_p;
+    auto v_p_warps = reinterpret_cast<vector_t<D_PV, s_len>*>(&v_p);
+    auto load_p    = [&]() {
+        static_for<T::NUM_WARPS>([&](auto i) {
+            v_p_warps[i.value] = load<s_len>(s_p, i.value * T::W_M * T::W_N + lane_id * s_len);
+        });
+    };
+    const auto max_warps = load<T::T_N>(s_m, row_idx * T::T_N);
+    load_p(); // speculative: final unless a row max moved
+    D_ACC tile_max = max_warps[0];
+    static_for<T::T_N - 1>([&](auto i) { tile_max = max(tile_max, max_warps[i.value + 1]); });
+    tile_max *= temperature_scale;
+
+    D_ACC rescale_m = D_ACC(1.0f);
+    if(__builtin_expect(__builtin_amdgcn_ballot_w64(tile_max - m_row <= RESCALE_THRESHOLD) !=
+                            __builtin_amdgcn_read_exec(),
+                        0))
+    {
+        const D_ACC row_max = max(m_row, tile_max);
+        rescale_m           = __builtin_amdgcn_exp2f(m_row - row_max);
+        m_row               = row_max;
+        scale_output_tile<T>(v_o, rescale_m);
+        v_s = v_score;
+        attn_row_scale_sub<T>(v_s, temperature_scale, m_row);
+        attn_exp2_slice<T, 0, s_len>(v_s);
+        // Rewriting a P block other waves may still be reading speculatively is harmless: they
+        // discard it and read again after this barrier, by which every wave's earlier reads have
+        // completed.
+        store<s_len>(s_p, cast<D_PV>(v_s), p_offset);
+        s_waitcnt_lgkmcnt(0_I);
+        __builtin_amdgcn_s_barrier();
+        load_p();
+    }
+
     typename decltype(mfma_sum)::vtype_b ones;
     static_for<vector_traits<decltype(ones)>::size()>([&](auto i) { ones[i.value] = D_PV(1.0f); });
     vector_t<D_ACC, T::W_M * T::W_N / T::WARP_SIZE> sum_acc;
     clear(sum_acc);
     static_for<T::GEMM1_E_K>([&](auto ks) {
-        sum_acc = mfma_sum(reinterpret_cast<const typename decltype(mfma_sum)::vtype_a*>(&v_p)[ks.value], ones, sum_acc);
+        sum_acc =
+            mfma_sum(reinterpret_cast<const typename decltype(mfma_sum)::vtype_a*>(&v_p)[ks.value],
+                     ones,
+                     sum_acc);
     });
     l_row = l_row * rescale_m + sum_acc[0];
 
-    typename decltype(mma1)::vtype_b v_v = tr_load<T::VEC_TR_V>(s_kv, make_layout_rv<T>(warp_id, lane_id));
-    s_waitcnt_lgkmcnt(0_I);
-    __builtin_amdgcn_sched_barrier(0);
+    // V by the ds_read_tr builtin rather than tr_load's inline asm: the compiler tracks each read,
+    // so each PV MFMA waits only for its own reads and the rest of the V tile streams in under the
+    // MFMAs.
+    typename decltype(mma1)::vtype_b v_v;
+    {
+        using bf16x4    = vector_t<D_PV, T::VEC_TR_V>;
+        const auto offs = layout_to_offsets<T::VEC_TR_V>(make_layout_rv<T>(warp_id, lane_id));
+        auto* v_lds =
+            reinterpret_cast<OPUS_LDS_ADDR char*>(reinterpret_cast<__UINTPTR_TYPE__>(smem_kv));
+        auto* v_v4 = reinterpret_cast<bf16x4*>(&v_v);
+        static_for<vector_traits<decltype(v_v)>::size() / T::VEC_TR_V>([&](auto i) {
+            v_v4[i.value] = __builtin_amdgcn_ds_read_tr16_b64_v4bf16(
+                reinterpret_cast<OPUS_LDS_ADDR bf16x4*>(v_lds + offs[i.value] * sizeof(D_PV)));
+        });
+    }
     v_o = mma1(v_p, v_v, v_o);
+    // The next tile overwrites the V and P tiles: every read of this one must have landed first.
+    s_waitcnt_lgkmcnt(0_I);
     __builtin_amdgcn_s_barrier();
 }
 
@@ -419,8 +458,10 @@ __device__ __attribute__((always_inline)) void attention(
     };
     const int page0 = kv_page;
     kv_page = page_of(1);
-    auto v_k   = global_load<T::VEC_KV>(k_row(0, page0), u_rk);
+    // The scales first: every QK MFMA needs them and loads complete in order, so issued after K
+    // they would hold the first MFMA until all of K has landed.
     auto v_scl = global_load<T::D_SCALE_SIZE>(scl_row(0, page0), 0);
+    auto v_k   = global_load<T::VEC_KV>(k_row(0, page0), u_rk);
 
     for (int tile_idx = 0; tile_idx < num_kv_tiles; ++tile_idx) {
         // Before the K loads, so a wait forced by a broadcast v_pk_* operand pairing with it leaves them in flight.
@@ -456,13 +497,22 @@ __device__ __attribute__((always_inline)) void attention(
                              sk_offs[p.value], lane_id);
         });
 
-        v_k   = global_load<T::VEC_KV>(k_row(tile_idx + 1, next_page), u_rk);
         v_scl = global_load<T::D_SCALE_SIZE>(scl_row(tile_idx + 1, next_page), 0);
+        v_k   = global_load<T::VEC_KV>(k_row(tile_idx + 1, next_page), u_rk);
 
         // ──── Online softmax, then O += P·V ────
-        const D_ACC rescale_m = attn_softmax<T>(v_s, v_o, m_row, temperature_scale, smem_ml, seg(tile_idx).len, tile_idx,
-                                                warp_id, lane_id);
-        attn_pv<T>(v_s, v_o, l_row, rescale_m, smem_kv, smem_p, warp_id, lane_id);
+        attn_softmax_pv<T>(v_s,
+                           v_o,
+                           m_row,
+                           l_row,
+                           temperature_scale,
+                           smem_ml,
+                           smem_kv,
+                           smem_p,
+                           seg(tile_idx).len,
+                           tile_idx,
+                           warp_id,
+                           lane_id);
     }
 }
 
