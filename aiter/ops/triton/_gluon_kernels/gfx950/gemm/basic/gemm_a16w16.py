@@ -503,9 +503,10 @@ def _gemm_a16w16_compute_bound_kernel(
     if ADD_BIAS:
         # The kernel adds bias[N] in fp32 before the downcast. It loads the bias
         # here, so that the load latency overlaps the last MFMAs.
+        # 64-bit column offsets: a strided bias can span more than 2**31 elements in a tile.
         bias_base = bias_ptr + (pid_n * BLOCK_N).to(gl.int64) * stride_bias
-        bias_l_ptrs = bias_base + (offs_cn + n_left) * stride_bias
-        bias_r_ptrs = bias_base + (offs_cn + n_right) * stride_bias
+        bias_l_ptrs = bias_base + (offs_cn + n_left).to(gl.int64) * stride_bias
+        bias_r_ptrs = bias_base + (offs_cn + n_right).to(gl.int64) * stride_bias
         if EVEN_N:
             bias_l = gl.load(bias_l_ptrs).to(gl.float32)
             bias_r = gl.load(bias_r_ptrs).to(gl.float32)

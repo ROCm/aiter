@@ -21,7 +21,7 @@ from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16 import (
 from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16_persistent import (
     gemm_a16w16_persistent_kernel_ as _triton_persistent_kernel,
 )
-from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_cdna4
 from aiter.ops.triton.utils.common_utils import deserialize_str, serialize_dict
 from aiter.ops.triton.utils.device_info import get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import (
@@ -366,7 +366,7 @@ def _gemm_a16w16_native(
         torch.bfloat16,
     ), f"Weights (w) must be fp16 or bf16, got {w.dtype}"
 
-    if backend == "gluon" and not persistent and "gfx950" in get_arch():
+    if backend == "gluon" and not persistent and is_cdna4():
         return _gemm_a16w16_gluon_gfx950(
             x, w, bias, dtype, y, config, activation, skip_reduce, kernel_type
         )

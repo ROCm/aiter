@@ -31,9 +31,9 @@ def _skip_unsupported_gluon(
     """Skip gluon cases that no gluon kernel on this architecture covers."""
     if backend != "gluon":
         return
-    from aiter.ops.triton.utils._triton.arch_info import get_arch
+    from aiter.ops.triton.utils._triton.arch_info import is_cdna4
 
-    if "gfx950" in (get_arch() or ""):
+    if is_cdna4():
         # The gfx950 config selects the compute_bound kernel, for the TN layout only.
         if layout != "TN":
             pytest.skip("gfx950 gluon a16w16 supports the TN layout only")
@@ -563,18 +563,29 @@ def test_gemm_a16_w16_gluon_compute_bound_ragged(M, N, K, bias):
     torch.testing.assert_close(out, torch_out, atol=1e-1, rtol=1e-2)
 
 
-def test_gemm_a16_w16_gluon_strided_bias():
-    """A bias view with a stride of 2 gives the right result."""
-    from aiter.ops.triton.utils._triton.arch_info import get_arch
+@pytest.mark.parametrize(
+    "N, stride",
+    [
+        (512, 2),
+        # A 4 GiB buffer: bias[255] is more than 2**31 elements after bias[0].
+        (256, 8421512),
+    ],
+)
+def test_gemm_a16_w16_gluon_strided_bias(N, stride):
+    """A strided bias view gives the right result. With the large stride, the offset
+    of the last bias element in a 256-wide tile needs more than 32 bits."""
+    from aiter.ops.triton.utils._triton.arch_info import is_cdna4
 
-    if "gfx950" not in (get_arch() or ""):
+    if not is_cdna4():
         pytest.skip("this checks the gfx950 path")
-    M, N, K = 256, 512, 512
+    M, K = 256, 512
     _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
     x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(
         M, N, K, torch.bfloat16, output=False
     )
-    b = torch.randn((2 * N,), dtype=torch.bfloat16, device="cuda")[::2]
+    b = torch.empty(((N - 1) * stride + 1,), dtype=torch.bfloat16, device="cuda")
+    b = b[::stride]
+    b.copy_(torch.randn((N,), dtype=torch.bfloat16, device="cuda"))
     out = gemm_a16w16(x, w, b, out_dtype, None, backend="gluon")
     torch.testing.assert_close(out, _gluon_ref(x, w, b), atol=1e-1, rtol=1e-2)
 
@@ -582,9 +593,9 @@ def test_gemm_a16_w16_gluon_strided_bias():
 def test_gemm_a16_w16_gluon_tile_span_2gib():
     """The kernel uses 32-bit offsets in a tile. An x whose 256-row tile spans just
     under 2 GiB gives the right result."""
-    from aiter.ops.triton.utils._triton.arch_info import get_arch
+    from aiter.ops.triton.utils._triton.arch_info import is_cdna4
 
-    if "gfx950" not in (get_arch() or ""):
+    if not is_cdna4():
         pytest.skip("only the gfx950 kernel has this limit")
     M = N = K = 256
     _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
