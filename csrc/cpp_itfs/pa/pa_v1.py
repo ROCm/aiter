@@ -3,6 +3,7 @@ import math
 
 from jinja2 import Template
 
+from csrc.cpp_itfs.pa.pa import validate_pa_archs
 from csrc.cpp_itfs.utils import AITER_CORE_DIR, compile_template_op, str_to_bool
 
 MD_NAME = "pa_v1"
@@ -32,6 +33,7 @@ def compile(
             f"paged_attention_v1: GQA ratio {gqa_ratio} is not supported; "
             "ratios above 16 must be a multiple of ceil(ratio / 16)"
         )
+    validate_pa_archs("pa_v1")
     return compile_template_op(
         src_template,
         MD_NAME,
@@ -140,6 +142,7 @@ def paged_attention_v1(
 
     from csrc.cpp_itfs.torch_utils import torch_to_c_types
 
+    validate_pa_archs("pa_v1", check_runtime=True)
     warpSize = torch.cuda.get_device_properties(out.device).warp_size
     if kv_cache_dtype == "auto":
         if query.dtype == torch.bfloat16:
