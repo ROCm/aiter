@@ -26,12 +26,14 @@ def fused_indexed_gated_residual_layernorm_adaln(
     out: torch.Tensor | None = None,
     h_out: torch.Tensor | None = None,
     round_intermediate: bool = False,
+    rms_norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gated residual add, LayerNorm and a table-indexed adaLN modulation, in one pass.
+    """Gated residual add, normalization and table-indexed adaLN in one kernel.
 
         h[m]   = residual[m] + gate[indices[m]] * x[m]
-        out[m] = layernorm(h[m], weight, bias) * (1 + scale[indices[m]]) + shift[indices[m]]
+        out[m] = norm(h[m]) * (1 + scale[indices[m]]) + shift[indices[m]]
 
+    Use LayerNorm by default or RMSNorm for MiniMax-H3.
     This is the step between two branches of a diffusion transformer block: it
     closes one branch into the residual stream (``fused_indexed_gated_residual``)
     and opens the next one (``fused_layernorm_indexed_adaln``), for example
@@ -49,8 +51,10 @@ def fused_indexed_gated_residual_layernorm_adaln(
     - gate: [G, N] gate table, one row per index value, or None for a gate of 1
     - shift, scale: [G, N] modulation tables, same dtype as residual
     - indices: [M] int32/int64, one table row per token
-    - eps: LayerNorm epsilon
-    - weight, bias: optional [N] LayerNorm affine parameters
+    - eps: normalization epsilon
+    - weight: optional [N] gain for either norm
+    - bias: optional [N] offset for LayerNorm only
+    - rms_norm: use RMSNorm without mean subtraction instead of LayerNorm
     - out: optional [M, N] destination of the modulated output
     - h_out: optional [M, N] destination of the new residual stream; may be
       ``residual`` (in-place update)
@@ -58,7 +62,7 @@ def fused_indexed_gated_residual_layernorm_adaln(
       like the unfused expression does, trading accuracy for bit-comparability
 
     h is rounded to the output dtype, as the unfused residual stream is, and the
-    LayerNorm statistics are of the rounded values, in fp32.
+    normalization statistics are of the rounded values, in fp32.
 
     All operands are on one GPU and need unit stride along N; rows may be
     strided. The output buffers must have disjoint memory ranges.
@@ -72,6 +76,7 @@ def fused_indexed_gated_residual_layernorm_adaln(
         tuple(scale.shape),
         tuple(indices.shape),
     )
+    assert not rms_norm or bias is None, "RMSNorm does not use bias"
     assert residual.ndim == 2, f"residual must be 2-D, got {tuple(residual.shape)}"
     assert residual.dtype in (
         torch.bfloat16,
@@ -164,6 +169,7 @@ def fused_indexed_gated_residual_layernorm_adaln(
         ROUND_INTERMEDIATE=round_intermediate and gate is not None,
         HAS_WEIGHT=weight is not None,
         HAS_BIAS=bias is not None,
+        RMS_NORM=rms_norm,
         **config,
         # With fusion the compiler may contract the rounded product back into an
         # fma, which silently drops round_intermediate.

@@ -4,6 +4,7 @@
 import triton
 import triton.language as tl
 
+from aiter.ops.triton._triton_kernels.common.rmsnorm import _inverse_rms
 from aiter.ops.triton._triton_kernels.fusions.indexed_table import (
     _gather_indexed_rows,
     _load_block_indices,
@@ -25,6 +26,9 @@ _fused_indexed_gated_residual_layernorm_adaln_repr = make_kernel_repr(
         "ROUND_INTERMEDIATE",
         "HAS_WEIGHT",
         "HAS_BIAS",
+        "RMS_NORM",
+        "num_warps",
+        "waves_per_eu",
     ],
 )
 
@@ -124,13 +128,14 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
     ROUND_INTERMEDIATE: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    RMS_NORM: tl.constexpr,
 ):
     """h[m]   = residual[m] + gate[idx[m]] * x[m]          (gate = 1 without HAS_GATE)
-    out[m] = layernorm(h[m]) * (1 + scale[idx[m]]) + shift[idx[m]]
+    out[m] = norm(h[m]) * (1 + scale[idx[m]]) + shift[idx[m]]
 
     One program owns BLOCK_M rows. The first pass computes h tile by tile,
     stores it (rounded to the output dtype, as the unfused residual stream is)
-    and accumulates the LayerNorm statistics of the stored values. The second
+    and accumulates the LayerNorm or RMSNorm statistics of the stored values. The second
     pass normalises and modulates h: from registers when the row is a single
     tile (SINGLE_TILE), otherwise re-read from h, which this program has just
     written and is still in cache.
@@ -145,9 +150,6 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
         idx_ptr, row_block, rows, row_mask, BLOCK_M
     )
 
-    # Mean and variance per column tile, merged with Chan's formula. The
-    # statistics are of h - ref, the mean of the first tile, so a large mean
-    # does not cost precision (as in fused_layernorm_indexed_adaln).
     cols = tl.arange(0, BLOCK_N)
     col_mask = cols < N
     h = _store_residual_tile(
@@ -172,12 +174,21 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
         ROUND_INTERMEDIATE,
     )
     h0 = h.to(tl.float32)
-    count = tl.minimum(N, BLOCK_N).to(tl.float32)
-    ref = tl.sum(tl.where(col_mask[None, :], h0, 0.0) / count, axis=1)
-    d = tl.where(col_mask[None, :], h0 - ref[:, None], 0.0)
-    mean = tl.sum(d, axis=1) / count
-    centered = tl.where(col_mask[None, :], d - mean[:, None], 0.0)
-    m2 = tl.sum(centered * centered, axis=1)
+    if RMS_NORM:
+        if SINGLE_TILE:
+            rstd = _inverse_rms(h0, N, eps, False)
+        else:
+            m2 = tl.sum(h0 * h0, axis=1)
+    else:
+        # Mean and variance per column tile, merged with Chan's formula. The
+        # statistics are of h - ref, the mean of the first tile, so a large mean
+        # does not cost precision (as in fused_layernorm_indexed_adaln).
+        count = tl.minimum(N, BLOCK_N).to(tl.float32)
+        ref = tl.sum(tl.where(col_mask[None, :], h0, 0.0) / count, axis=1)
+        d = tl.where(col_mask[None, :], h0 - ref[:, None], 0.0)
+        mean = tl.sum(d, axis=1) / count
+        centered = tl.where(col_mask[None, :], d - mean[:, None], 0.0)
+        m2 = tl.sum(centered * centered, axis=1)
 
     if not SINGLE_TILE:
         for start in tl.range(BLOCK_N, N, BLOCK_N):
@@ -204,17 +215,23 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
                 HAS_GATE,
                 ROUND_INTERMEDIATE,
             )
-            d = tl.where(col_mask[None, :], h.to(tl.float32) - ref[:, None], 0.0)
-            n_tile = tl.minimum(N - start, BLOCK_N).to(tl.float32)
-            tile_mean = tl.sum(d, axis=1) / n_tile
-            centered = tl.where(col_mask[None, :], d - tile_mean[:, None], 0.0)
-            tile_m2 = tl.sum(centered * centered, axis=1)
-            total = count + n_tile
-            delta = tile_mean - mean
-            mean += delta * (n_tile / total)
-            m2 += tile_m2 + delta * delta * (count * n_tile / total)
-            count = total
-    rstd = tl.rsqrt(m2 / N + eps)
+            if RMS_NORM:
+                # Masked columns are zero in the stored residual tile.
+                hf = h.to(tl.float32)
+                m2 += tl.sum(hf * hf, axis=1)
+            else:
+                d = tl.where(col_mask[None, :], h.to(tl.float32) - ref[:, None], 0.0)
+                n_tile = tl.minimum(N - start, BLOCK_N).to(tl.float32)
+                tile_mean = tl.sum(d, axis=1) / n_tile
+                centered = tl.where(col_mask[None, :], d - tile_mean[:, None], 0.0)
+                tile_m2 = tl.sum(centered * centered, axis=1)
+                total = count + n_tile
+                delta = tile_mean - mean
+                mean += delta * (n_tile / total)
+                m2 += tile_m2 + delta * delta * (count * n_tile / total)
+                count = total
+    if not RMS_NORM or not SINGLE_TILE:
+        rstd = tl.rsqrt(m2 / N + eps)
 
     for start in tl.range(0, N, BLOCK_N):
         cols = start + tl.arange(0, BLOCK_N)
@@ -228,7 +245,10 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
                 mask=mask,
                 other=0.0,
             ).to(tl.float32)
-        normed = ((hf - ref[:, None]) - mean[:, None]) * rstd[:, None]
+        if RMS_NORM:
+            normed = hf * rstd[:, None]
+        else:
+            normed = ((hf - ref[:, None]) - mean[:, None]) * rstd[:, None]
         if HAS_WEIGHT:
             w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
             normed = normed * w[None, :]

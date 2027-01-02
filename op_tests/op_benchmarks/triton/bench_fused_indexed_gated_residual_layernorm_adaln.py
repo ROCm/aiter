@@ -2,10 +2,9 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """
-Benchmark for the fused gated residual + LayerNorm + indexed adaLN kernel.
-Where fused_layernorm_indexed_adaln is
-available, also benchmark the two-kernel path (fused_indexed_gated_residual, then
-fused_layernorm_indexed_adaln).
+Time the fused DiT block transition against two Triton calls where available.
+Use --rms-norm -G 9 -M 4144 -N 5376 for MiniMax-H3. --round-intermediate rounds the
+gated product before the residual add in both providers.
 """
 
 import functools
@@ -19,6 +18,9 @@ from aiter.ops.triton.fusions.fused_indexed_gated_residual import (
 )
 from aiter.ops.triton.fusions.fused_indexed_gated_residual_layernorm_adaln import (
     fused_indexed_gated_residual_layernorm_adaln,
+)
+from aiter.ops.triton.fusions.fused_rmsnorm_indexed_adaln import (
+    fused_rmsnorm_indexed_adaln,
 )
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
@@ -44,9 +46,13 @@ try:
 except ImportError:
     fused_layernorm_indexed_adaln = None
 
-_PROVIDERS = ("fused",) + (
-    ("two_kernels",) if fused_layernorm_indexed_adaln is not None else ()
-)
+
+def _providers(rms_norm):
+    if rms_norm or fused_layernorm_indexed_adaln is not None:
+        return ("fused", "two_kernels")
+    return ("fused",)
+
+
 # [M, N] arrays moved: fused reads residual and x and writes h and out; the
 # two-kernel path also re-reads h.
 _ARRAYS = {"fused": 4, "two_kernels": 5}
@@ -64,18 +70,38 @@ _SHAPES = (
 _OUT_VAL_KEYS = ["residual", "x", "gate", "shift", "scale", "indices"]
 
 
-def _generate_pool_inputs(M, N, G, scattered):
-    return make(M, N, G, torch.bfloat16, "cuda", runs=not scattered)
+def _generate_pool_inputs(M, N, args):
+    inputs = make(M, N, args.G, torch.bfloat16, "cuda", runs=not args.scattered)
+    if args.rms_norm:
+        weight = torch.randn(N, dtype=torch.bfloat16, device="cuda")
+        return (*inputs, weight)
+    return inputs
 
 
-def _fused_fn(residual, x, gate, shift, scale, indices, **_):
+def _fused_fn(residual, x, gate, shift, scale, indices, *, weight=None, rounded):
     return fused_indexed_gated_residual_layernorm_adaln(
-        residual, x, gate, shift, scale, indices
+        residual,
+        x,
+        gate,
+        shift,
+        scale,
+        indices,
+        eps=1e-5 if weight is not None else 1e-6,
+        weight=weight,
+        rms_norm=weight is not None,
+        round_intermediate=rounded,
     )
 
 
-def _two_kernels_fn(residual, x, gate, shift, scale, indices, **_):
-    h = fused_indexed_gated_residual(residual, x, gate, indices)
+def _two_kernels_fn(residual, x, gate, shift, scale, indices, *, weight=None, rounded):
+    h = fused_indexed_gated_residual(
+        residual, x, gate, indices, round_intermediate=rounded
+    )
+    if weight is not None:
+        return (
+            fused_rmsnorm_indexed_adaln(h, weight, shift, scale, indices, eps=1e-5),
+            h,
+        )
     return fused_layernorm_indexed_adaln(h, shift, scale, indices), h
 
 
@@ -83,11 +109,14 @@ _FNS = {"fused": _fused_fn, "two_kernels": _two_kernels_fn}
 
 
 def bench_fn_impl(bencher, M, N, provider, metric, args):
-    _p_gen = functools.partial(_generate_pool_inputs, M, N, args.G, args.scattered)
-    rot_bufs = bencher.build_pool([_p_gen], [_OUT_VAL_KEYS])
+    gen = functools.partial(_generate_pool_inputs, M, N, args)
+    keys = _OUT_VAL_KEYS + (["weight"] if args.rms_norm else [])
+    rot_bufs = bencher.build_pool([gen], [keys])
     mem = _ARRAYS[provider] * M * N * rot_bufs[0]["residual"].element_size()
 
-    ms = bencher.bench(_FNS[provider])
+    ms = bencher.bench(
+        functools.partial(_FNS[provider], rounded=args.round_intermediate)
+    )
     if metric == "time":
         return ms * 1000  # us
     if metric == "bandwidth":
@@ -96,7 +125,9 @@ def bench_fn_impl(bencher, M, N, provider, metric, args):
 
 
 def run_benchmark(args):
-    providers = _PROVIDERS if args.provider == "all" else (args.provider,)
+    providers = (
+        _providers(args.rms_norm) if args.provider == "all" else (args.provider,)
+    )
     metrics = ("time", "bandwidth") if args.metric == "all" else (args.metric,)
     line_vals = [f"{p}_{m}" for m in metrics for p in providers]
     if args.M:
@@ -122,6 +153,8 @@ def run_benchmark(args):
         ][: len(line_vals)],
         ylabel="",
         plot_name=get_caller_name_no_ext()
+        + ("_rms" if args.rms_norm else "")
+        + ("_rounded" if args.round_intermediate else "")
         + ("_scattered" if args.scattered else "_runs"),
         args={},
     )
@@ -140,6 +173,12 @@ def run_benchmark(args):
 
 def parse_args():
     parser = get_parser(kernel_name="fused indexed gated residual layernorm adaln")
+    parser.add_argument("--rms-norm", action="store_true", help="Use weighted RMSNorm")
+    parser.add_argument(
+        "--round-intermediate",
+        action="store_true",
+        help="Round the gated product before the add",
+    )
     parser.add_argument("-M", type=int, default=None, help="Number of tokens")
     parser.add_argument("-N", type=int, default=None, help="Hidden size")
     parser.add_argument("-G", type=int, default=1, help="Table rows")
@@ -152,7 +191,7 @@ def parse_args():
         "--provider",
         type=str,
         default="all",
-        choices=[*_PROVIDERS, "all"],
+        choices=["fused", "two_kernels", "all"],
         help="fused kernel, two-kernel path, or all",
     )
     override_parser_action(
@@ -190,6 +229,10 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.provider == "two_kernels" and args.provider not in _providers(
+        args.rms_norm
+    ):
+        raise SystemExit("The two-kernel LayerNorm provider is unavailable")
     if args.M and not args.N:
         raise SystemExit("-M needs -N")
     if args.print_vgpr:

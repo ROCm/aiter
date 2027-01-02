@@ -19,7 +19,7 @@ def _has_config():
 
 
 _requires_config = pytest.mark.skipif(
-    not _has_config(), reason="Missing fused LayerNorm config"
+    not _has_config(), reason="Missing gated residual normalization config"
 )
 
 
@@ -34,6 +34,7 @@ def reference(
     weight=None,
     bias=None,
     round_intermediate=False,
+    rms_norm=False,
 ):
     """The unfused expression, with h rounded to the output dtype as it is when
     stored between the two steps."""
@@ -43,13 +44,18 @@ def reference(
         if round_intermediate:
             gated = gated.to(x.dtype).float()
     h = (residual.float() + gated).to(residual.dtype)
-    normed = F.layer_norm(
-        h.float(),
-        (h.shape[1],),
-        None if weight is None else weight.float(),
-        None if bias is None else bias.float(),
-        eps,
-    )
+    if rms_norm:
+        normed = F.rms_norm(
+            h.float(), (h.shape[1],), None if weight is None else weight.float(), eps
+        )
+    else:
+        normed = F.layer_norm(
+            h.float(),
+            (h.shape[1],),
+            None if weight is None else weight.float(),
+            None if bias is None else bias.float(),
+            eps,
+        )
     out = (
         normed * (1 + scale.index_select(0, indices).float())
         + shift.index_select(0, indices).float()
@@ -308,3 +314,38 @@ def test_strided_rows():
     check(got, want)
     torch.testing.assert_close(out_wide[:, :N], torch.zeros_like(want[0]))
     torch.testing.assert_close(h_wide[:, N:], torch.zeros_like(want[1]))
+
+
+@pytest.mark.parametrize("round_intermediate", [False, True])
+@pytest.mark.parametrize("runs", [False, True])
+@pytest.mark.parametrize("N", [5376, 8192, 12000])
+@_requires_config
+def test_gated_rmsnorm(N, runs, round_intermediate):
+    """MiniMax-H3 and a multi-tile row. The six tables share a projection."""
+    M, G = 65, 9
+    dtype = torch.bfloat16
+    residual, x, _, _, _, indices = make(M, N, G, dtype, "cuda", runs=runs)
+    table = torch.randn(G, 6 * N, dtype=dtype, device="cuda")
+    _, _, gate, shift, scale, _ = table.chunk(6, dim=-1)
+    weight, _ = affine(N, dtype, "cuda")
+    args = (residual, x, gate, shift, scale, indices)
+    kwargs = {
+        "rms_norm": True,
+        "round_intermediate": round_intermediate,
+        "weight": weight,
+        "eps": 1e-5,
+    }
+    want = reference(*args, **kwargs)
+    got = fused_indexed_gated_residual_layernorm_adaln(*args, h_out=residual, **kwargs)
+    check(got, want)
+
+
+@_requires_config
+def test_rmsnorm_without_gate_or_weight():
+    args = make(17, 3073, 3, torch.bfloat16, "cuda")
+    residual, x, _, shift, scale, indices = args
+    x[0].zero_()
+    residual[0].zero_()
+    args = (residual, x, None, shift, scale, indices.int())
+    got = fused_indexed_gated_residual_layernorm_adaln(*args, rms_norm=True)
+    check(got, reference(*args, rms_norm=True))
