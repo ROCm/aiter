@@ -87,6 +87,9 @@ FNUZ_ARCHS = ("gfx942",)
 FP8_ARCHS = ("gfx950",)
 FP8_SCALAR_ARCHS = ("gfx942", "gfx950")
 FNUZ_DSV32_ARCHS = ("gfx942",)
+# Archs whose fp8 dots keep the softmax tail, weights near 1e-4 of a row's top one,
+# for index lists without -1. Callers probe it.
+FP8_TAIL_ARCHS = ("gfx942", "gfx950")
 
 # The packed caches (fp8_dsv4_mla, fp8_g64) and the SWA+top-k two-loop do not
 # run outside PACKED_ARCHS. An fp8_scalar two-loop would launch the kernel below
@@ -675,9 +678,10 @@ def _sparse_mla_fwd_gfx950_fp8(
         BLOCK_H=block_h,
         ROPE_TAIL=rope,
         # how far (log2) a score may beat the running max before the max moves;
-        # most tiles then skip the accumulator rescale. 0 is the exact max, for an
-        # error not above the generic kernel's.
-        LAZY_LOG2=0 if unaligned else 8,
+        # most tiles then skip the accumulator rescale. The e4m3 weights lose as
+        # much of their range: they flush to 0 below 2**(LAZY_LOG2 - 18.8) of the
+        # top one. 0 is the exact max, for an error not above the generic kernel's.
+        LAZY_LOG2=0 if unaligned else 2,
         ADDR64=addr64,
         MAIN_BLOCK_LOG2=main[2],
         EXTRA_BLOCK_LOG2=extra[2],

@@ -580,14 +580,17 @@ def test_sparse_mla_fp8_two_caches(one_alloc, gap, inv_rope, mxfp8, splits):
     ), f"{one_alloc=} {gap=} {inv_rope=} {mxfp8=} {splits=}: rel-err {e:.3e}"
 
 
-def test_fp8_dots_keep_the_softmax_tail():
-    """Tail probabilities near 1e-4 must survive fp8 PV dots on the generic kernel.
+@pytest.mark.parametrize("has_invalid", [True, False], ids=["generic", "fp8_kernel"])
+def test_fp8_dots_keep_the_softmax_tail(has_invalid):
+    """Tail probabilities near 1e-4 must survive fp8 PV dots.
 
     has_invalid keeps gfx950 off its custom fp8 kernel.
     """
     arch = arch_info.get_arch()
     if arch not in FP8_SCALAR_ARCHS:
         pytest.skip(f"no fp8 dots on {arch}")
+    if not has_invalid:
+        _skip_unless_fp8_kernel()
     C, H, topk, pool = 4, 16, 2048, 1 << 13
     sm = KV_LORA**-0.5
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -620,11 +623,11 @@ def test_fp8_dots_keep_the_softmax_tail():
         kv_scale=ks,
         qk_rope_head_dim=0,
         dot_precision="fp8",
-        has_invalid=True,
+        has_invalid=has_invalid,
         kv_splits=1,
     )
     e = rel_err(out, ref)
-    if arch in FNUZ_ARCHS:
+    if arch in FNUZ_ARCHS or not has_invalid:
         assert e < 5e-2, f"softmax tail: rel-err {e:.3e}"
     else:
         # p * 1 underflows in OCP e4m3, so the tail's share of the output is
