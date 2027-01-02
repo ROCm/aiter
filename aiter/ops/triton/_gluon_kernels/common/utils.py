@@ -9,12 +9,18 @@ from triton.language.extra.hip import libdevice
 from triton.language.target_info import current_target
 
 from aiter.ops.triton._triton_kernels.rope.rope import _get_gptj_rotated_x
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 # Triton main renamed shared_memory_descriptor._reinterpret to reinterpret
 # (triton-lang/triton#11131); older Tritons, such as the ROCm 3.8 wheel, have
 # only _reinterpret. Kernels call reinterpret; give older Tritons that name too.
 if not hasattr(gl.shared_memory_descriptor, "reinterpret"):
     gl.shared_memory_descriptor.reinterpret = gl.shared_memory_descriptor._reinterpret
+
+
+def fp4_wmma_rows():
+    """M rows of the FP4 WMMA: gfx1250-strict has no 32x16x128 one, so it runs the 16x16x128 f8f6f4 one."""
+    return 16 if get_arch() == "gfx1250-strict" else 32
 
 
 @gluon.constexpr_function

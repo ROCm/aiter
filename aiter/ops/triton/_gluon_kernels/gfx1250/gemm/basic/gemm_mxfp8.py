@@ -6,6 +6,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import depreshuffle_b
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
@@ -147,32 +148,6 @@ _gemm_mxfp8_preshuffle_compute_bound_repr = make_kernel_repr(
     "_gemm_mxfp8_preshuffle_gfx1250_compute_bound_kernel",
     _PRESHUFFLE_GLUON_REPR_KEYS,
 )
-
-
-@gluon.jit
-def depreshuffle_b(
-    smem_b_raw,
-    BLOCK_SIZE_N: gl.constexpr,
-    BLOCK_SIZE_K: gl.constexpr,
-):
-    """Unshuffle a preshuffled weight tile in shared memory.
-
-    Host shuffle (aiter.ops.shuffle.shuffle_weight, layout=(16, 16)):
-        (N//16, 16, K//32, 2, 16) -> permute(0, 2, 3, 1, 4) -> (N//16, K*16)
-    Inverse:
-        (N//16, K//32, 2, 16, 16) -> permute(0, 3, 1, 2, 4)
-        -> (N, K) then transpose to (K, N)
-
-    Elements are 1 byte for fp8, so the element and byte views coincide and this
-    is identical to the a8w8 blockscale unshuffle. Pure reindexing of the LDS
-    view -- no data movement.
-    """
-    return (
-        smem_b_raw.reshape((BLOCK_SIZE_N // 16, BLOCK_SIZE_K // 32, 2, 16, 16))
-        .permute((0, 3, 1, 2, 4))
-        .reshape((BLOCK_SIZE_N, BLOCK_SIZE_K))
-        .permute((1, 0))
-    )
 
 
 @gluon.jit
