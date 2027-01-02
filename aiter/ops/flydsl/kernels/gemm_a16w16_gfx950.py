@@ -17,6 +17,7 @@ from aiter.aot.flydsl.aot_launch import aot_factory, bind_aot
 from aiter.jit.utils.chip_info import get_num_xcds
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
+from .dpp_utils import update_dpp_i32
 from .gemm_a16w16_gfx950_utils import (
     GFX950_DMA_BYTES,
     GFX950_WAVE_SIZE,
@@ -31,7 +32,8 @@ from .gemm_a16w16_gfx950_utils import (
     wait_lds_and_barrier,
     wait_vmcnt_and_barrier,
 )
-from .kernels_common import set_slp_vectorize_once_used
+from .kernels_common import ceildiv, set_slp_vectorize_once_used
+from .quant_utils import emit_mxfp8_quant_bf16_words
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
@@ -76,6 +78,7 @@ class GemmA16W16Gfx950Param:
     a_is_transposed: fx.Constexpr[bool]
     b_is_transposed: fx.Constexpr[bool]
     has_bias: fx.Constexpr[bool]
+    mxfp8_col: fx.Constexpr[int]
     mma_m: fx.Constexpr[int]
     mma_n: fx.Constexpr[int]
     mma_k: fx.Constexpr[int]
@@ -141,11 +144,26 @@ def make_gemm_a16w16_gfx950_param(
     k_stagger: int = 0,
     b_non_temporal: bool = False,
     bpreshuffle: bool = False,
+    mxfp8_col: int = -1,
 ) -> GemmA16W16Gfx950Param:
     if bpreshuffle and (not b_is_transposed or in_dtype_id != GEMM_A16W16_DTYPE_BF16):
         raise ValueError("AITER preshuffle requires transposed BF16 B")
     if bpreshuffle and (use_half_tile_interleaved or split_k != 1 or k_waves != 1):
         raise ValueError("AITER preshuffle currently requires unsplit full-tile GEMM")
+    if mxfp8_col >= 0 and (
+        in_dtype_id != GEMM_A16W16_DTYPE_BF16
+        or out_dtype_id != GEMM_A16W16_DTYPE_FP32
+        or use_half_tile_interleaved
+        or has_bias
+        or split_k != 1
+        or k_waves != 1
+        or mxfp8_col % 32
+        or block_n % 32
+    ):
+        raise ValueError(
+            "mxfp8_col needs a BF16 full-tile GEMM with FP32 output, no bias, "
+            "split_k=k_waves=1 and whole groups of 32 columns"
+        )
     if in_dtype_id not in (GEMM_A16W16_DTYPE_BF16, GEMM_A16W16_DTYPE_FP16):
         raise ValueError(f"unsupported in_dtype_id={in_dtype_id}")
     if out_dtype_id not in (in_dtype_id, GEMM_A16W16_DTYPE_FP32):
@@ -325,6 +343,7 @@ def make_gemm_a16w16_gfx950_param(
         a_is_transposed=a_is_transposed,
         b_is_transposed=b_is_transposed,
         has_bias=has_bias,
+        mxfp8_col=mxfp8_col,
         async_load_bytes=GFX950_DMA_BYTES,
         in_data_bytes=in_dbytes,
         out_data_bytes=out_dbytes,
@@ -362,6 +381,8 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
     name += "_phti" if param.use_half_tile_interleaved else "_pft"
+    if param.mxfp8_col >= 0:
+        name += f"_mxfp8c{param.mxfp8_col}"
     return name
 
 
@@ -582,6 +603,72 @@ def write_cshuffle_vec_to_global(
             fx.copy_atom_call(atomic_atom, pair_frag, pair_dst)
     else:
         fx.ptr_store(c_vec, fx.get_iter(out) + global_offset)
+
+
+@flyc.jit
+def store_fp32_and_mxfp8(
+    out, y_fp8, y_scale, smem_c, tid, m, n, block_m_offset, block_n_offset, param
+):
+    """Store one tile of FP32 results in two formats.
+
+    Columns below ``param.mxfp8_col`` go to ``out`` as FP32. The other columns are
+    rounded to BF16 and go out as MXFP8: one E4M3 byte per column to ``y_fp8`` (Int32
+    words) and one E8M0 byte per 32 columns to ``y_scale``. The bytes are those of
+    ``per_1x32_mx_quant_hip`` for the BF16 result.
+    """
+    split = param.mxfp8_col
+    block_m, block_n = param.block_m, param.block_n
+    threads = param.block_threads
+
+    if block_n_offset < split:
+        vectors_x = block_n // 4
+        for i in range_constexpr(ceildiv(block_m * vectors_x, threads)):
+            idx = threads * i + tid
+            local_row = idx // vectors_x
+            local_col = idx % vectors_x * 4
+            row, col = block_m_offset + local_row, block_n_offset + local_col
+            if (local_row < block_m) and (row < m) and (col < split):
+                value = fx.ptr_load(
+                    smem_c + local_row * block_n + local_col,
+                    result_type=fx.Vector.make_type(4, fx.Float32),
+                )
+                fx.ptr_store(value, fx.get_iter(out) + (fx.Int64(row) * split + col))
+
+    def pair_amax(amax):
+        # A lane holds half a group. DPP quad_perm [1, 0, 3, 2] gets the other half.
+        bits = amax.bitcast(fx.Int32)
+        other = fx.Int32(update_dpp_i32(bits, bits, 0xB1, 0xF, 0xF, True))
+        return fx.maxnumf(amax, other.bitcast(fx.Float32))
+
+    if block_n_offset + block_n > split:
+        halves_x = block_n // 16
+        for i in range_constexpr(ceildiv(block_m * halves_x, threads)):
+            idx = threads * i + tid
+            local_row = idx // halves_x
+            half = idx % halves_x
+            row, col = block_m_offset + local_row, block_n_offset + half * 16
+            if (local_row < block_m) and (row < m) and (col >= split) and (col < n):
+                words = []
+                for q in range_constexpr(4):
+                    value = fx.ptr_load(
+                        smem_c + local_row * block_n + half * 16 + q * 4,
+                        result_type=fx.Vector.make_type(4, fx.Float32),
+                    )
+                    pairs = value.to(fx.BFloat16).bitcast(fx.Int32)
+                    words += [pairs[0], pairs[1]]
+                codes, scale = emit_mxfp8_quant_bf16_words(words, reduce_amax=pair_amax)
+                fp8_offset = fx.Int64(row) * ((n - split) // 4) + (col - split) // 4
+                fx.ptr_store(
+                    fx.Vector.from_elements(codes, fx.Int32),
+                    fx.get_iter(y_fp8) + fp8_offset,
+                )
+                if half % 2 == 0:
+                    scale_offset = fx.Int64(row) * ((n - split) // 32)
+                    scale_offset = scale_offset + (col - split) // 32
+                    fx.ptr_store(
+                        fx.Vector.from_elements([fx.Uint8(scale)], fx.Int8),
+                        fx.get_iter(y_scale) + scale_offset,
+                    )
 
 
 @flyc.kernel
@@ -975,6 +1062,22 @@ def gemm_a16w16_gfx950_kernel(
                             is_split_k,
                             param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
                         )
+    if const_expr(param.mxfp8_col >= 0):
+        # This variant has no bias and no split-K semaphore. The two arguments carry
+        # the MXFP8 outputs, so the kernel signature stays the same for all variants.
+        store_fp32_and_mxfp8(
+            out,
+            bias,
+            semaphore,
+            smem_c,
+            tid,
+            m,
+            n,
+            block_m_offset,
+            block_n_offset,
+            param,
+        )
+        cshuffle_iters = 0
     for i in range_constexpr(0 if lane_contig_atomics else cshuffle_iters):
         vector_idx = block_threads * i + tid
         if vector_idx < cshuffle_vectors:
@@ -1982,3 +2085,51 @@ def gemm_a16w16(
             specialization_key=(device,),
         )
     return out
+
+
+def gemm_a16w16_fused_mxfp8_quant(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    y_fp8: torch.Tensor,
+    y_scale: torch.Tensor,
+    user_kwargs: dict,
+    stream: torch.cuda.Stream | None = None,
+) -> None:
+    """Compute C[M, N] = A[M, K] @ B[K, N] and store it in two formats in one launch.
+
+    The first S columns go to ``out`` [M, S] as FP32. The other columns go out as
+    MXFP8: ``y_fp8`` [M, N - S] and ``y_scale`` [M, (N - S) / 32]. A and B are BF16,
+    B is column-major (``w.t()`` of a row-major weight), all outputs are contiguous.
+    """
+    stream = torch.cuda.current_stream() if stream is None else stream
+    (m, k), n, split = a.shape, b.shape[1], out.shape[1]
+    assert a.dtype == b.dtype == torch.bfloat16 and out.dtype == torch.float32
+    assert out.shape[0] == m and out.is_contiguous()
+    assert y_fp8.shape == (m, n - split) and y_fp8.is_contiguous()
+    assert y_scale.shape == (m, (n - split) // 32) and y_scale.is_contiguous()
+    kwargs = {
+        **user_kwargs,
+        "in_dtype_id": GEMM_A16W16_DTYPE_BF16,
+        "out_dtype_id": GEMM_A16W16_DTYPE_FP32,
+        "split_k": 1,
+        "use_half_tile_interleaved": False,
+        "num_xcds": get_num_xcds(device_index=a.device.index),
+        "mxfp8_col": split,
+    }
+    assert_no_k_tail(k, kwargs)
+    param = make_gemm_a16w16_param_and_validate(m, n, k, kwargs)
+    assert param is not None, "unsupported gemm_a16w16_gfx950 shape/config"
+    _run_compiled(
+        gemm_a16w16_gfx950,
+        _dynamic_tensor_arg(out, 1),
+        _dynamic_tensor_arg(a, 1),
+        _dynamic_tensor_arg(b, 0),
+        _dynamic_tensor_arg(y_fp8.view(torch.int32), 1),
+        _dynamic_tensor_arg(y_scale.view(torch.int8), 1),
+        get_split_k_buffers(stream, a.device, 1)[1],
+        1,
+        param,
+        stream,
+        specialization_key=(_PARAM_ITEMS[id(param)], a.device),
+    )
