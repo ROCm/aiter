@@ -3573,7 +3573,7 @@ def mha_v4(
     )
 
     # Every quantized K path fuses the subtraction into its rotation kernel, except INT8, whose
-    # quantizer is still Triton and so needs a materialised K.
+    # per-tensor quantizer has no rotation path and so needs a materialised K.
     k_mean = _k_mean(k, recipe.kind)
     # INT8 materialises the subtraction below and drops k_mean, so keep it for the LSE correction.
     k_mean_lse = k_mean
