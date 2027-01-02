@@ -8,7 +8,10 @@ from functools import lru_cache
 import torch
 from flydsl.expr import BFloat16, Float16, Float32
 
-from ..kernels.topk.topk_launch import run_topk_launcher
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+from ..kernels.tensor_shim import _launcher_on, _run_compiled
+from ..kernels.topk.topk_launch import _launch_key
 from ..kernels.topk.topk_per_row_argmax import (
     VEC_BY_ELEM,
     build_topk_per_row_argmax_module,
@@ -50,6 +53,41 @@ def topk_per_row_argmax_serves(k: int) -> str | None:
     return None
 
 
+@lru_cache(maxsize=32)
+def _argmax_wave32(device):
+    return get_gfx_runtime_for_device(device) == "gfx1250"
+
+
+@lru_cache(maxsize=1024)
+def _argmax_geometry(rows, width, elem, full_rows, wave32):
+    vec = VEC_BY_ELEM[elem]
+    splits = topk_per_row_argmax_splits(rows, width, vec, wave32=wave32)
+    # The count goes in as an argument, not as a build parameter: it follows the
+    # row count, so keying the build on it is keying it on the batch size.
+    exact_rows = full_rows and topk_per_row_argmax_rows_are_exact(width, vec)
+    packed_row = (
+        wave32 and exact_rows and elem is BFloat16 and splits > 1 and width <= 65536
+    )
+    slice_launch, fold_launch = build_topk_per_row_argmax_module(
+        splits == 1,
+        elem,
+        wave32=wave32,
+        full_rows=full_rows,
+        exact_rows=exact_rows,
+        packed_row=packed_row,
+    )
+    return splits, packed_row, slice_launch, fold_launch
+
+
+def _run_argmax_launchers(slice_launch, fold_launch, *args):
+    # Both launches see the same tensors: compute their full layout key once.
+    # Compiled handles still retain the existing per-device specialization.
+    key, device = _launch_key(args), torch._C._cuda_getDevice()
+    _run_compiled(_launcher_on(slice_launch, device), *args, specialization_key=key)
+    if fold_launch is not None:
+        _run_compiled(_launcher_on(fold_launch, device), *args, specialization_key=key)
+
+
 def topk_per_row_argmax(
     scores: torch.Tensor, row_lens: torch.Tensor | None, indices: torch.Tensor
 ) -> None:
@@ -79,16 +117,9 @@ def topk_per_row_argmax(
             f"got {scores.dtype}"
         )
     rows, width = scores.shape
-    vec = VEC_BY_ELEM[elem]
-    splits = topk_per_row_argmax_splits(rows, width, vec)
-    # The count goes in as an argument, not as a build parameter: it follows the
-    # row count, so keying the build on it is keying it on the batch size.
     full_rows = row_lens is None
-    slice_launch, fold_launch = build_topk_per_row_argmax_module(
-        splits == 1,
-        elem,
-        full_rows=full_rows,
-        exact_rows=full_rows and topk_per_row_argmax_rows_are_exact(width, vec),
+    splits, packed_row, slice_launch, fold_launch = _argmax_geometry(
+        rows, width, elem, full_rows, _argmax_wave32(scores.device)
     )
     stream = torch.cuda.current_stream(scores.device)
     len_slot = row_len_slot(row_lens, scores.device)
@@ -97,8 +128,9 @@ def topk_per_row_argmax(
         # One split writes the answer directly; the partials are unread, so pass
         # the output buffer in their place rather than allocating a pair to
         # ignore.
-        run_topk_launcher(
+        _run_argmax_launchers(
             slice_launch,
+            None,
             scores,
             len_slot,
             indices,
@@ -115,20 +147,9 @@ def topk_per_row_argmax(
     # rather than kept, the way `get_topk_scratch_workspace` argues for -- a kept
     # buffer would be shared across streams.
     part_key = torch.empty((rows, splits), dtype=torch.int32, device=scores.device)
-    part_col = torch.empty_like(part_key)
-    run_topk_launcher(
+    part_col = part_key if packed_row else torch.empty_like(part_key)
+    _run_argmax_launchers(
         slice_launch,
-        scores,
-        len_slot,
-        indices,
-        part_key,
-        part_col,
-        width,
-        splits,
-        rows,
-        stream,
-    )
-    run_topk_launcher(
         fold_launch,
         scores,
         len_slot,

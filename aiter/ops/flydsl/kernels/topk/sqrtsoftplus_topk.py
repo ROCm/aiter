@@ -37,7 +37,7 @@ from flydsl.expr import Float32, Int32, Int64, Uint32, const_expr, range_constex
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels.kernels_common import kernel_signature
-from aiter.ops.flydsl.kernels.tensor_shim import ptr_buf_tensor
+from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
 
 WAVE = 64
 # (experts, top-k) verified against topk_gating_kernel_opt
@@ -95,6 +95,100 @@ def _sqrt_normal_nonnegative(x):
     result = (lo_residual <= Float32(0.0)).select(lower, y)
     result = (hi_residual > Float32(0.0)).select(upper, result)
     return result
+
+
+def _score(xv):
+    xv = (xv > Float32(_FLT_MAX)).select(Float32(_FLT_MAX), xv)
+    sp = _hw(
+        Float32(1.0) + _hw(xv * Float32(1.4426950408889634), "llvm.amdgcn.exp2.f32"),
+        "llvm.amdgcn.log.f32",
+    ) * Float32(0.6931471805599453)
+    sp = (xv > Float32(20.0)).select(xv, sp)
+    return _sqrt_normal_nonnegative(sp)
+
+
+def _factor(ow, topk, scale, renorm):
+    total = Float32(0.0)
+    for k in range_constexpr(topk):
+        weight = Int32(
+            fx.rocdl.readlane(T.i32, ow.bitcast(Int32).ir_value(), Int32(k).ir_value())
+        ).bitcast(Float32)
+        total = total + weight
+    factor = scale
+    if const_expr(renorm):
+        factor = factor / fx.maxnumf(total, Float32(1e-20))
+    return factor
+
+
+def _sorted_pair_lists(x_buf, bias_buf, row, x_stride, lane):
+    """Issue the six BF16/FP32 pairs before evaluating either virtual lane."""
+    logits, biases = [], []
+    for chunk in range_constexpr(6):
+        expert = lane * 2 + 64 * chunk
+        logits.append(
+            buf_copy_load(x_buf, row * x_stride + expert, fx.BFloat16, unit_elems=2)
+        )
+        biases.append(buf_copy_load(bias_buf, expert, Float32, unit_elems=2))
+    lists = []
+    for group in range_constexpr(2):
+        values, indices, original = [], [], []
+        for chunk in range_constexpr(6):
+            score = _score(logits[chunk][group].to(Float32))
+            values.append(
+                fx.maxnumf(score + biases[chunk][group], Float32(float("-inf")))
+            )
+            indices.append(lane * 2 + group + 64 * chunk)
+            original.append(fx.isnan(score).select(Float32(0.0), score))
+        for p, q in _SORT6:
+            swap = values[p] < values[q]
+            values[p], values[q] = swap.select(values[q], values[p]), swap.select(
+                values[p], values[q]
+            )
+            indices[p], indices[q] = swap.select(indices[q], indices[p]), swap.select(
+                indices[p], indices[q]
+            )
+            original[p], original[q] = swap.select(
+                original[q], original[p]
+            ), swap.select(original[p], original[q])
+        lists.append((values, indices, original))
+    return lists[0], lists[1]
+
+
+def _select_wave32(x_buf, bias_buf, row, x_stride, lane, scale, renorm):
+    """Merge two adjacent virtual lanes per physical lane for 384 experts."""
+    left_data, right_data = _sorted_pair_lists(x_buf, bias_buf, row, x_stride, lane)
+    left, left_ids, left_original = left_data
+    right, right_ids, right_original = right_data
+    selected = Int32(0)
+    weight = Float32(0.0)
+    for rank in range_constexpr(6):
+        use_right = right[0] > left[0]
+        best = use_right.select(right[0], left[0])
+        winner = use_right.select(right_ids[0], left_ids[0])
+        local_best = best
+        for offset in (1, 2, 4, 8, 16):
+            best = fx.maxnumf(best, best.shuffle_xor(offset, 32))
+        mask = Int32(fx.rocdl.ballot(T.i32, (local_best == best).ir_value()))
+        first = Int32(fx.cttz(mask))
+        winner = Int32(fx.rocdl.readlane(T.i32, winner.ir_value(), first.ir_value()))
+        selected = (lane == rank).select(winner, selected)
+        raw_weight = use_right.select(right_original[0], left_original[0])
+        raw_weight = Int32(
+            fx.rocdl.readlane(
+                T.i32, raw_weight.bitcast(Int32).ir_value(), first.ir_value()
+            )
+        ).bitcast(Float32)
+        weight = (lane == rank).select(raw_weight, weight)
+        for values, indices, originals in (
+            (left, left_ids, left_original),
+            (right, right_ids, right_original),
+        ):
+            won = indices[0] == winner
+            for slot in range_constexpr(5):
+                values[slot] = won.select(values[slot + 1], values[slot])
+                indices[slot] = won.select(indices[slot + 1], indices[slot])
+                originals[slot] = won.select(originals[slot + 1], originals[slot])
+    return weight, selected, _factor(weight, 6, scale, renorm)
 
 
 def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, renorm):
@@ -259,6 +353,8 @@ def build_sqrtsoftplus_topk_module(
     renorm: bool,
     place: bool = False,
     record: bool = False,
+    wave32: bool = False,
+    waves_per_block: int = 1,
 ):
     """The launcher of one configuration. Arguments: gating (bf16 [rows, experts],
     row stride ``x_stride``), bias (fp32 [experts]), weights (fp32) and ids (int32),
@@ -278,6 +374,14 @@ def build_sqrtsoftplus_topk_module(
         raise ValueError(f"unsupported sqrtsoftplus top-k shape {(experts, topk)}")
     if record and not place:
         raise ValueError("record counts physical slots: it needs place")
+    if wave32:
+        if place or record:
+            raise ValueError("wave32 does not support expert placement")
+        return _build_sqrtsoftplus_wave32(
+            experts, topk, has_valid, renorm, waves_per_block
+        )
+    if waves_per_block != 1:
+        raise ValueError("grouped rows require wave32")
 
     @fx.struct
     class RawScores:
@@ -490,6 +594,75 @@ def build_sqrtsoftplus_topk_module(
                 disp, cnt, l2p, load, rec_on, num_replicas, num_physical,
                 dp_size, dp_rank,
             ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)  # fmt: skip
+
+    launch.func.__name__ = f"launch_{name}"
+    return launch
+
+
+def _build_sqrtsoftplus_wave32(experts, topk, has_valid, renorm, waves_per_block):
+    """Keep the gfx950 placement path separate from the gfx1250 plain router."""
+    if (experts, topk) != (384, 6) or waves_per_block not in (1, 4):
+        raise ValueError("wave32 requires 384 experts, top-6 and 1 or 4 waves")
+    threads = 32 * waves_per_block
+    name = "sqrtsoftplus_topk_" + kernel_signature(
+        e=experts, k=topk, nv=has_valid, rn=renorm, threads=threads
+    )
+
+    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
+    def sqrtsoftplus_topk_wave32_kernel(
+        x: Int64,
+        bias: Int64,
+        out_w: Int64,
+        out_i: Int64,
+        nvr: Int64,
+        x_stride: Int32,
+        out_stride: Int32,
+        scale: Float32,
+        rows: Int32,
+    ):
+        _flush_fp32_denormals()
+        x_buf = ptr_buf_tensor(x, elem=fx.BFloat16, unit_elems=2, unit_stride=1)
+        bias_buf = ptr_buf_tensor(bias, elem=Float32, unit_elems=2, unit_stride=1)
+        w_buf = ptr_buf_tensor(out_w, elem=Float32)
+        i_buf = ptr_buf_tensor(out_i, elem=Int32)
+        lane = fx.thread_idx.x % 32
+        row = fx.block_idx.x * waves_per_block + fx.thread_idx.x // 32
+        live = row < rows
+        if const_expr(has_valid):
+            live = live & (row < ptr_buf_tensor(nvr, elem=Int32)[0])
+        out_at = row * out_stride + lane
+        if live:
+            weight, index, factor = _select_wave32(
+                x_buf, bias_buf, row, x_stride, lane, scale, renorm
+            )
+            if lane < topk:
+                w_buf[out_at] = weight * factor
+                i_buf[out_at] = index
+        else:
+            if (lane < topk) & (row < rows):
+                w_buf[out_at] = Float32(0.0)
+                i_buf[out_at] = Int32(-1)
+
+    @flyc.jit
+    def launch(
+        x: Int64,
+        bias: Int64,
+        out_w: Int64,
+        out_i: Int64,
+        nvr: Int64,
+        x_stride: Int32,
+        out_stride: Int32,
+        scale: Float32,
+        rows: Int32,
+        stream: fx.Stream,
+    ):
+        sqrtsoftplus_topk_wave32_kernel(
+            x, bias, out_w, out_i, nvr, x_stride, out_stride, scale, rows
+        ).launch(
+            grid=((rows + waves_per_block - 1) // waves_per_block, 1, 1),
+            block=(threads, 1, 1),
+            stream=stream,
+        )
 
     launch.func.__name__ = f"launch_{name}"
     return launch

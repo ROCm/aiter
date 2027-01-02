@@ -34,7 +34,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.flydsl import flydsl_fp8_paged_mqa_logits
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -442,6 +442,91 @@ def _time_candidates(candidates, ref, flops, nbytes, msg):
         ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} err"] = err
     return ret
+
+
+def test_gfx1250_rowwise_query_quant():
+    """Check distinct row scales, the zero floor and tail rows against torch."""
+    from aiter.ops.flydsl.rowwise_fp8_quant import try_rowwise_fp8_quant
+
+    for rows, width in itertools.product((1, 7, 257), (32, 64, 128)):
+        query = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+        query *= torch.arange(1, rows + 1, device=query.device)[:, None]
+        query[0].zero_()
+        values = torch.empty_like(query, dtype=torch.float8_e4m3fn)
+        values.view(torch.uint8).fill_(127)
+        scales = torch.full((rows, 1), float("nan"), device=query.device)
+        expected_scale = (
+            query.float().abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448
+        )
+        assert try_rowwise_fp8_quant(values, query, scales)
+        assert checkAllclose(expected_scale, scales, rtol=1e-6, atol=0) == 0
+        # E4M3 rounds to at most half an ULP: 1/16 relative for normal values,
+        # or 2^-10 absolute in normalized units for its smallest subnormals.
+        assert (
+            checkAllclose(
+                query.float() / expected_scale, values.float(), rtol=0.07, atol=2**-10
+            )
+            == 0
+        )
+
+
+@benchmark()
+def test_gfx1250_decode_waves(batch, kv_block_size, kv_len):
+    """Grade the tuned default against torch and time the four-wave baseline."""
+    from aiter.ops.flydsl.kernels.mqa_logits.fp8_paged_mqa_logits_gfx1250 import (
+        _default_waves,
+    )
+
+    inp = _build_inputs(
+        batch, 1, HEADS, HEAD_DIM, kv_len, _E4M3_NATIVE, block_size=kv_block_size
+    )
+    packed, output = _kernel_inputs(inp, batch, 1, HEAD_DIM)
+    reference = run_torch(
+        inp.q,
+        inp.kv_cache_fp8,
+        inp.weights,
+        inp.context_lens,
+        inp.block_tables,
+        inp.max_model_len,
+        inp.fp8_dtype,
+        block_size=kv_block_size,
+    )
+    expected_waves = (
+        8
+        if (
+            (batch, kv_block_size, kv_len)
+            in ((512, 8, 2048), (512, 8, 8192), (256, 16, 8192))
+        )
+        else 4
+    )
+    assert (
+        _default_waves(batch, inp.max_model_len, kv_block_size, HEADS, 1)
+        == expected_waves
+    )
+    candidates = {}
+    for name, waves in (("four_waves", 4), ("default", None)):
+        buffer = output.clone()
+        buffer[:, :kv_len].fill_(float("nan"))
+
+        def launch(buffer=buffer, waves=waves):
+            return flydsl_fp8_paged_mqa_logits(
+                inp.q_fp8,
+                packed,
+                inp.weights,
+                buffer,
+                inp.context_lens,
+                inp.block_tables,
+                inp.max_model_len,
+                Preshuffle=True,
+                KVBlockSize=kv_block_size,
+                Waves=waves,
+            )
+
+        candidates[name] = launch, buffer
+    flops, nbytes = _roofline(
+        batch, 1, kv_len, inp.context_lens, inp.q_fp8, inp.weights, output
+    )
+    return _time_candidates(candidates, reference, flops, nbytes, "decode waves")
 
 
 def _context_lens_arg(context_lens, next_n, layout):
@@ -1068,6 +1153,15 @@ def main():
     test_fp8_paged_mqa_logits_mixed_context_lens()
     test_fp8_paged_mqa_logits_bad_context_lens()
     if get_gfx() == "gfx1250":
+        test_gfx1250_rowwise_query_quant()
+        _summarize(
+            "fp8_paged_mqa_logits_decode_waves",
+            [
+                test_gfx1250_decode_waves(batch, page, context)
+                for batch, page in ((512, 8), (256, 16))
+                for context in (1024, 2048)
+            ],
+        )
         test_fp8_paged_mqa_logits_padded_rows()
     if compact:
         _summarize("fp8_paged_mqa_logits", compact)

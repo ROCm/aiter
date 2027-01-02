@@ -27,8 +27,10 @@ registers for the whole workgroup), the N side 16 tokens. The f32 result puts
 token ``lane % 16`` and heads ``8 * (lane // 16) + [0, 8)`` in each lane, so
 the head reduction is eight in-lane FMAs plus one ``permlanex16``.
 
-Work split: one workgroup (4 waves by default) per ``(sequence, split)``. A
-sequence's 16-token tiles are divided evenly over ``SplitKV`` workgroups, so
+Work split: one workgroup per ``(sequence, split)``, normally with 4 waves.
+Single-token, 32-head decode uses 8 waves only for page=8, batch=512 and
+max_model_len in {4096, 16384}, or page=16, batch=256 and max_model_len=16384.
+A sequence's 16-token tiles are divided evenly over ``SplitKV`` workgroups, so
 split boundaries are multiples of the 16-column tile whatever the page size,
 and no two workgroups write the same column. The waves of a workgroup take
 interleaved tiles, ``Unroll`` each per step, in a two-stage register pipeline:
@@ -188,6 +190,7 @@ def _build_kernel(
         kv_rsrc = kv_t.rsrc
         kv_base = buf_base_i64(KV_cache)
         table_rsrc = table_t.rsrc
+        table_address = buf_base_i64(kv_indices)
 
         nn = (has_next_n_lens != 0).select(
             _imin(fx.Int32(nn_t[pid_batch]), fx.Int32(next_n)), fx.Int32(next_n)
@@ -208,7 +211,12 @@ def _build_kernel(
             return _imin(tile * TILE + lane16, last_token)
 
         def _load_physical(tile):
-            slot = udiv(_token_of(tile), block_size)
+            if const_expr(block_size == TILE):
+                slot = _imin(tile, tile_count - 1)
+                address = table_address + fx.Int64(table_base + slot) * 4
+                return fx.Int32(_global_load(address, 1, T.i32))
+            else:
+                slot = udiv(_token_of(tile), block_size)
             return fx.Int32(
                 buffer_ops.buffer_load(
                     table_rsrc, table_base + slot, vec_width=1, dtype=T.i32
@@ -216,7 +224,10 @@ def _build_kernel(
             )
 
         def _load_key(tile, physical):
-            in_page = umod(_token_of(tile), block_size)
+            if const_expr(block_size == TILE):
+                in_page = lane16
+            else:
+                in_page = umod(_token_of(tile), block_size)
             byte = (
                 udiv(in_page, bn) * (bn * HEAD_DIM)
                 + half * (bn * 16)
@@ -446,6 +457,16 @@ def default_split_kv(batch_size, max_model_len, total_cu):
     return max(1, min(target, tiles // 12))
 
 
+def _default_waves(batch_size, max_model_len, block_size, heads, next_n):
+    """Select eight waves only in the measured winning metadata regimes."""
+    if next_n == 1 and heads == 32:
+        if block_size == 8 and batch_size == 512 and max_model_len in (4096, 16384):
+            return 8
+        if block_size == 16 and batch_size == 256 and max_model_len == 16384:
+            return 8
+    return DEFAULT_WAVES
+
+
 def flydsl_fp8_paged_mqa_logits_gfx1250(
     q_fp8,
     kv_cache,
@@ -461,7 +482,7 @@ def flydsl_fp8_paged_mqa_logits_gfx1250(
     SplitKV=None,
     TotalCuCount=None,
     Unroll=DEFAULT_UNROLL,
-    Waves=DEFAULT_WAVES,
+    Waves=None,
     _wide_cache=False,
     stream=None,
     **_ignored,
@@ -551,6 +572,8 @@ def flydsl_fp8_paged_mqa_logits_gfx1250(
     else:
         split_kv = int(SplitKV)
 
+    if Waves is None:
+        Waves = _default_waves(batch_size, max_model_len, block_size, heads, next_n)
     launcher = _build_kernel(
         heads,
         next_n,

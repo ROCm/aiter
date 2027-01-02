@@ -1,27 +1,38 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""``topk_gating(score_func="sqrtsoftplus")`` on gfx950 for the DeepSeek-V4 / V4.1
-router shapes (384 experts top-6, 128 experts top-3), through the FlyDSL kernel
-in ``kernels/topk/sqrtsoftplus_topk.py``. Without a placement, the outputs are
-bit for bit those of the HIP ``topk_gating_kernel_opt``. One wave a row: on
-MI355X in a CUDA graph a call takes 2.4 instead of 2.9 us (384 / 6) and 2.0
-instead of 2.5 us (128 / 3) at 8..256 rows, and is also faster up to 16384 rows.
+"""FlyDSL ``topk_gating(score_func="sqrtsoftplus")`` for gfx950 and gfx1250.
+
+gfx950 serves 384 experts/top-6 and 128 experts/top-3 with one wave per row.
+gfx1250 serves 384/top-6 with wave32 blocks: one wave below 256 rows and four
+waves at 256..257 rows. Its default route covers 65..257 rows; the temporary
+``AITER_V41_FLYDSL_TOPK`` opt-in also permits 1..64 rows for comparison.
+Larger gfx1250 calls keep the existing backend until their timing is validated.
+Without a placement, outputs match HIP ``topk_gating_kernel_opt`` bit for bit.
 
 With an expert placement (``ExpertPlacement``, or ``aiter.topk_gating_placed``)
 the same launch also writes physical slot ids instead of logical expert ids and
 can count them; the selection, its order and the weights stay bit for bit
 those of the unplaced kernel, and so of HIP."""
 
+import os
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 
 from ...jit.utils.chip_info import get_gfx_runtime
-from .kernels.tensor_shim import _run_compiled, current_stream_arg
+from .kernels.tensor_shim import _launcher_on, _run_compiled, current_stream_arg
 from .kernels.topk.sqrtsoftplus_topk import (
     SQRTSOFTPLUS_TOPK_SHAPES,
     build_sqrtsoftplus_topk_module,
+)
+
+_V41_WAVE32 = os.getenv("AITER_V41_FLYDSL_TOPK", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
 )
 
 
@@ -97,7 +108,30 @@ def sqrtsoftplus_topk_supported(
         or not num_valid_rows.is_contiguous()
     ):
         return False
-    return get_gfx_runtime() == "gfx950"
+    arch = get_gfx_runtime()
+    return arch == "gfx950" or (
+        arch == "gfx1250"
+        and (experts, topk) == (384, 6)
+        and rows <= 257
+        and (_V41_WAVE32 or rows >= 65)
+    )
+
+
+@lru_cache(maxsize=1024)
+def _router_launcher(device, experts, topk, rows, has_valid, renorm):
+    # Cache only metadata and the per-device launcher, never tensors or scratch.
+    wave32 = get_gfx_runtime() == "gfx1250"
+    launcher = build_sqrtsoftplus_topk_module(
+        experts,
+        topk,
+        has_valid,
+        renorm,
+        wave32=wave32,
+        waves_per_block=(
+            4 if wave32 and (experts, topk) == (384, 6) and rows >= 256 else 1
+        ),
+    )
+    return _launcher_on(launcher, device)
 
 
 @dataclass(frozen=True)
@@ -148,6 +182,9 @@ def placement_tables_supported(
     contiguous, plain (``_plain_tensors``) and on its device; ``record_on``
     (>= 1 element) with ``load``; ``dp_size`` / ``dp_rank`` Python ints with
     0 <= dp_rank < dp_size < 2**31. Metadata only, nothing is read."""
+    if gating_output.is_cuda and get_gfx_runtime() == "gfx1250":
+        # Only the plain wave32 router is supported; keep placement on gfx950.
+        return False
     tables = (dispatch, replica_count, replicas)
     if load is not None:
         tables += (load, record_on)
@@ -252,13 +289,13 @@ def sqrtsoftplus_topk(
         return
     rows, experts = gating_output.shape
     topk = topk_indices.shape[1]
-    launcher = build_sqrtsoftplus_topk_module(
-        experts, topk, num_valid_rows is not None, bool(need_renorm)
+    exe = _router_launcher(
+        device, experts, topk, rows, num_valid_rows is not None, bool(need_renorm)
     )
     # Unread without a count; any device tensor stands in for the argument.
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias
     _run_compiled(
-        launcher,
+        exe,
         gating_output.data_ptr(),
         correction_bias.data_ptr(),
         topk_weights.data_ptr(),

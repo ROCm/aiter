@@ -1114,7 +1114,11 @@ def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
     """aiter.topk_gating (the FlyDSL kernel on these shapes) against the HIP
     topk_gating_kernel_opt it replaces: ids, weights and pad rows must be equal
     bit for bit, with and without num_valid_rows, scale and renorm swept."""
-    from aiter.ops.flydsl.sqrtsoftplus_topk import sqrtsoftplus_topk_supported
+    from unittest import mock
+
+    from aiter.ops.flydsl import sqrtsoftplus_topk as router
+
+    sqrtsoftplus_topk_supported = router.sqrtsoftplus_topk_supported
 
     logits = _sqrtsoftplus_logits(kind, num_experts, num_tokens)
     g = torch.Generator(device="cuda").manual_seed(num_tokens)
@@ -1144,16 +1148,21 @@ def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
         taken &= sqrtsoftplus_topk_supported(
             w_fly, i_fly, logits, bias, renorm, scale, "sqrtsoftplus", 0, nvr
         )
-        aiter.topk_gating(
-            w_fly,
-            i_fly,
-            logits,
-            bias,
-            need_renorm=renorm,
-            routed_scaling_factor=scale,
-            score_func="sqrtsoftplus",
-            num_valid_rows=nvr,
-        )
+        assert taken, "unsupported input reached the FlyDSL-only sweep"
+        with mock.patch.object(
+            router, "_run_compiled", wraps=router._run_compiled
+        ) as launch:
+            aiter.topk_gating(
+                w_fly,
+                i_fly,
+                logits,
+                bias,
+                need_renorm=renorm,
+                routed_scaling_factor=scale,
+                score_func="sqrtsoftplus",
+                num_valid_rows=nvr,
+            )
+        assert launch.call_count == 1, "sqrtsoftplus silently used another backend"
         topk_gating_fwd(
             w_hip, i_hip, logits, bias, renorm, scale, "sqrtsoftplus", 0, nvr
         )
@@ -1193,14 +1202,24 @@ _FLYDSL_SQRTSOFTPLUS_SCALES = (
 )
 
 
-def _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device):
+def _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device, num_tokens):
     from aiter.ops.flydsl.kernels.tensor_shim import _launcher_on
     from aiter.ops.flydsl.kernels.topk.sqrtsoftplus_topk import (
         build_sqrtsoftplus_topk_module,
     )
 
     exe = _launcher_on(
-        build_sqrtsoftplus_topk_module(num_experts, topk, False, renorm), device
+        build_sqrtsoftplus_topk_module(
+            num_experts,
+            topk,
+            False,
+            renorm,
+            wave32=get_gfx_runtime() == "gfx1250",
+            waves_per_block=(
+                4 if get_gfx_runtime() == "gfx1250" and num_tokens >= 256 else 1
+            ),
+        ),
+        device,
     )
     return exe, getattr(exe, "_cf", None), len(getattr(exe, "_mem_cache", {}))
 
@@ -1209,6 +1228,10 @@ def bench_topk_gating_flydsl_sqrtsoftplus_scale(num_experts, topk, num_tokens, r
     """Every routed_scaling_factor in _FLYDSL_SQRTSOFTPLUS_SCALES against HIP, bit
     for bit (NaN weights compared as bits), and the FlyDSL build is the same
     compiled kernel before and after the sweep."""
+    from unittest import mock
+
+    from aiter.ops.flydsl import sqrtsoftplus_topk as router
+
     logits = _sqrtsoftplus_logits("special", num_experts, num_tokens)
     g = torch.Generator(device="cuda").manual_seed(num_tokens + 1)
     bias = torch.randn(num_experts, device="cuda", generator=g) * 0.1
@@ -1219,21 +1242,30 @@ def bench_topk_gating_flydsl_sqrtsoftplus_scale(num_experts, topk, num_tokens, r
         w_fly = torch.full((num_tokens, topk), 7.0, device="cuda")
         i_fly = torch.full((num_tokens, topk), 7, dtype=torch.int32, device="cuda")
         w_hip, i_hip = w_fly.clone(), i_fly.clone()
-        aiter.topk_gating(
-            w_fly,
-            i_fly,
-            logits,
-            bias,
-            need_renorm=renorm,
-            routed_scaling_factor=scale,
-            score_func="sqrtsoftplus",
-        )
+        assert router.sqrtsoftplus_topk_supported(
+            w_fly, i_fly, logits, bias, renorm, scale, "sqrtsoftplus", 0, None
+        ), "scale sweep must exercise FlyDSL"
+        with mock.patch.object(
+            router, "_run_compiled", wraps=router._run_compiled
+        ) as launch:
+            aiter.topk_gating(
+                w_fly,
+                i_fly,
+                logits,
+                bias,
+                need_renorm=renorm,
+                routed_scaling_factor=scale,
+                score_func="sqrtsoftplus",
+            )
+        assert launch.call_count == 1, "scale sweep silently used another backend"
         topk_gating_fwd(
             w_hip, i_hip, logits, bias, renorm, scale, "sqrtsoftplus", 0, None
         )
         bad += not torch.equal(i_fly, i_hip)
         bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
-        exe, cf, n_mem = _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device)
+        exe, cf, n_mem = _flydsl_sqrtsoftplus_build(
+            num_experts, topk, renorm, device, num_tokens
+        )
         builds.add((id(exe), id(cf), n_mem))
     return {
         "E": num_experts,
@@ -1243,6 +1275,41 @@ def bench_topk_gating_flydsl_sqrtsoftplus_scale(num_experts, topk, num_tokens, r
         "builds": len(builds),
         "bad": bad,
     }
+
+
+def test_flydsl_sqrtsoftplus_routes():
+    """The default, temporary opt-in and unvalidated-row fallback use their routes."""
+    from unittest import mock
+
+    from aiter.ops.flydsl import sqrtsoftplus_topk as router
+
+    for enabled, rows in itertools.product((False, True), (1, 65, 257, 258)):
+        logits = _sqrtsoftplus_logits("random", 384, rows)
+        bias = torch.zeros(384, device=logits.device)
+        weights = torch.empty(rows, 6, device=logits.device)
+        indices = torch.empty(rows, 6, dtype=torch.int32, device=logits.device)
+        expected_weights, expected_indices = weights.clone(), indices.clone()
+        expected_route = rows <= 257 and (enabled or rows >= 65)
+        with mock.patch.object(router, "_V41_WAVE32", enabled), mock.patch.object(
+            router, "_run_compiled", wraps=router._run_compiled
+        ) as launch:
+            aiter.topk_gating(weights, indices, logits, bias, True, 1.0, "sqrtsoftplus")
+        assert launch.call_count == int(expected_route), (enabled, rows)
+        topk_gating_fwd(
+            expected_weights,
+            expected_indices,
+            logits,
+            bias,
+            True,
+            1.0,
+            "sqrtsoftplus",
+            0,
+            None,
+        )
+        assert torch.equal(indices, expected_indices)
+        assert torch.equal(
+            weights.view(torch.int32), expected_weights.view(torch.int32)
+        )
 
 
 def bench_topk_gating_flydsl_sqrtsoftplus_device(num_experts, topk, num_tokens):
@@ -2285,18 +2352,34 @@ def main():
             print(errors.to_string(index=False))
             failed_sections.append("unaligned")
 
-    # -- FlyDSL sqrtsoftplus router vs HIP, bit for bit (gfx950 only) --------
-    # Fixed shapes: the two router geometries the FlyDSL kernel serves.
+    # gfx1250 serves 384/top-6, including a ragged four-wave workgroup.
+    flydsl_plain_shapes = (
+        ((384, 6),) if arch == "gfx1250" else _FLYDSL_SQRTSOFTPLUS_SHAPES
+    )
+    flydsl_plain_tokens = _FLYDSL_SQRTSOFTPLUS_TOKENS
+    flydsl_scale_tokens = (1, 18, 256)
+    if arch == "gfx1250":
+        from aiter.ops.flydsl.sqrtsoftplus_topk import _V41_WAVE32
+
+        flydsl_plain_tokens = tuple(
+            rows
+            for rows in (*flydsl_plain_tokens, 65, 257)
+            if rows <= 257 and (_V41_WAVE32 or rows >= 65)
+        )
+        flydsl_scale_tokens = (1, 18, 65, 256, 257) if _V41_WAVE32 else (65, 256, 257)
+        if {"flydsl-sqrtsoftplus", "flydsl-sqrtsoftplus-scale"}.intersection(sections):
+            test_flydsl_sqrtsoftplus_routes()
+    # -- FlyDSL sqrtsoftplus router vs HIP, bit for bit ---------------------
     if "flydsl-sqrtsoftplus" in sections:
-        if get_gfx_runtime() != "gfx950":
-            print("SKIP: flydsl-sqrtsoftplus needs gfx950")
+        if arch not in ("gfx950", "gfx1250"):
+            print("SKIP: flydsl-sqrtsoftplus needs gfx950 or gfx1250")
         else:
             df = pd.DataFrame(
                 [
                     bench_topk_gating_flydsl_sqrtsoftplus(E, k, T, kind)
                     for (E, k), T, kind in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES,
-                        _FLYDSL_SQRTSOFTPLUS_TOKENS,
+                        flydsl_plain_shapes,
+                        flydsl_plain_tokens,
                         ("random", "ties", "special"),
                     )
                 ]
@@ -2313,14 +2396,14 @@ def main():
 
     # -- FlyDSL sqrtsoftplus router: special routed_scaling_factor, one build --
     if "flydsl-sqrtsoftplus-scale" in sections:
-        if get_gfx_runtime() != "gfx950":
-            print("SKIP: flydsl-sqrtsoftplus-scale needs gfx950")
+        if arch not in ("gfx950", "gfx1250"):
+            print("SKIP: flydsl-sqrtsoftplus-scale needs gfx950 or gfx1250")
         else:
             df = pd.DataFrame(
                 [
                     bench_topk_gating_flydsl_sqrtsoftplus_scale(E, k, T, renorm)
                     for (E, k), T, renorm in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 18, 256), (True, False)
+                        flydsl_plain_shapes, flydsl_scale_tokens, (True, False)
                     )
                 ]
             )
