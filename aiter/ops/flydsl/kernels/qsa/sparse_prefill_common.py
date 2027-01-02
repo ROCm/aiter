@@ -401,12 +401,8 @@ PLATFORMS = {
 }
 # The part each gfx model's entries are tuned on.
 TUNED_PARTS = {"gfx942": "MI308X", "gfx950": "MI355X"}
-# FP8 K/V (sparse_prefill_*_fp8, gfx942 only, by K/V scale layout): route terms fitted
-# on the FP8 kernels' phase timings, synthetic and SGLang-captured selections (median
-# error 3%); the per-tile ratio is the sweep's best with the global route on. Past the
-# packed-KV budget, FP8 direct packs up to 320 tokens per query row (its raw K/V reads
-# cost more than BF16's). Union and minimum-row thresholds otherwise follow the BF16
-# entry.
+# Routing terms of the FP8 attention kernels (gfx942 only), by K/V scale layout.
+# gfx950 converts FP8 K/V to BF16 and uses the BF16 terms.
 FP8_ROUTES = {
     ("gfx942", 80): {
         "tensor": {
