@@ -1576,3 +1576,82 @@ def test_s1f_uses_bound_ep_group_only(monkeypatch):
     cfg.geometry.world_size = 1
     assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
     assert calls == [(1, group)]
+
+
+def test_megakernel_min_experts_gate(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import config as mm_cfg
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mc
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.delenv("AITER_MOE_LOC", raising=False)
+    monkeypatch.delenv("AITER_MEGAKERNEL_MIN_EXPERTS", raising=False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+
+    assert mm_cfg.read_megakernel_min_experts() == 0
+    for blank in ("", "   ", "0"):
+        monkeypatch.setenv("AITER_MEGAKERNEL_MIN_EXPERTS", blank)
+        assert mm_cfg.read_megakernel_min_experts() == 0
+    monkeypatch.setenv("AITER_MEGAKERNEL_MIN_EXPERTS", " 384 ")
+    assert mm_cfg.read_megakernel_min_experts() == 384
+    for bad in ("-1", "abc"):
+        monkeypatch.setenv("AITER_MEGAKERNEL_MIN_EXPERTS", bad)
+        with pytest.raises(ValueError):
+            mm_cfg.read_megakernel_min_experts()
+
+    monkeypatch.delenv("AITER_MEGAKERNEL_MIN_EXPERTS", raising=False)
+    for num_exp in (128, 384, 448):
+        assert mm_cfg.megakernel_admits_experts(num_exp)
+    monkeypatch.setenv("AITER_MEGAKERNEL_MIN_EXPERTS", "384")
+    assert not mm_cfg.megakernel_admits_experts(128)
+    assert not mm_cfg.megakernel_admits_experts(383)
+    assert mm_cfg.megakernel_admits_experts(384)
+    assert mm_cfg.megakernel_admits_experts(448)
+
+    def _cfg(experts: int):
+        return MM.MegaMoEConfig(
+            recipe=MM.MegaMoERecipe(
+                dispatch=D.COMPACT,
+                combine=C.FUSED_SCATTER,
+                dispatch_wire="fp4",
+                combine_wires=("bf16",),
+            ),
+            geometry=MM.MegaMoEGeometry(
+                rank=0,
+                world_size=16,
+                model_dim=5120,
+                inter_dim=2304,
+                experts=experts,
+                topk=6,
+                max_tokens_per_rank=512,
+            ),
+        )
+
+    monkeypatch.delenv("AITER_MEGAKERNEL_MIN_EXPERTS", raising=False)
+    for num_exp in (128, 384, 448):
+        cfg = _cfg(num_exp)
+        assert mc.slots_reason(cfg) is None
+        assert mc.compact_reason(cfg) is None
+        assert mc.slots_regions(cfg)
+        assert mc.compact_regions(cfg)
+
+    monkeypatch.setenv("AITER_MEGAKERNEL_MIN_EXPERTS", "384")
+    draft = _cfg(128)
+    want_draft = "experts=128 below AITER_MEGAKERNEL_MIN_EXPERTS=384"
+    assert mc.slots_reason(draft) == want_draft
+    assert mc.compact_reason(draft) == want_draft
+    assert mc.slots_regions(draft) == {}
+    assert mc.compact_regions(draft) == {}
+
+    for num_exp in (384, 448):
+        cfg = _cfg(num_exp)
+        assert mc.slots_reason(cfg) is None
+        assert mc.compact_reason(cfg) is None
+        assert mc.slots_regions(cfg)
+        assert mc.compact_regions(cfg)
+
+    # Boundary E == min_exp - 1 on both slots_reason and compact_reason.
+    monkeypatch.setenv("AITER_MEGAKERNEL_MIN_EXPERTS", "385")
+    edge = _cfg(384)
+    want_edge = "experts=384 below AITER_MEGAKERNEL_MIN_EXPERTS=385"
+    assert mc.slots_reason(edge) == want_edge
+    assert mc.compact_reason(edge) == want_edge

@@ -10,7 +10,11 @@ from __future__ import annotations
 import os
 
 from ..config import _WAVE_SIZE as WAVE
-from ..config import read_megakernel
+from ..config import (
+    megakernel_admits_experts,
+    read_megakernel,
+    read_megakernel_min_experts,
+)
 from .protocol import (
     COMPACT_SCRATCH_MAX,
     SEG_BITS,
@@ -496,6 +500,12 @@ def slots_reason(config) -> str | None:
     """Why this MegaMoE cannot run the slots megakernel, or None if it can."""
     if not read_megakernel() or SLOTS_RECV <= 0:
         return "AITER_MEGAKERNEL is off"
+    experts = config.geometry.experts
+    if not megakernel_admits_experts(experts):
+        return (
+            f"experts={experts} below "
+            f"AITER_MEGAKERNEL_MIN_EXPERTS={read_megakernel_min_experts()}"
+        )
     from ..s1f_ctl import iod_placement_reason
 
     tile = slots_tile(config)
@@ -511,6 +521,12 @@ def compact_reason(config) -> str | None:
     """Why this MegaMoE cannot run the compact megakernel, or None if it can."""
     if not read_megakernel():
         return "AITER_MEGAKERNEL is off"
+    experts = config.geometry.experts
+    if not megakernel_admits_experts(experts):
+        return (
+            f"experts={experts} below "
+            f"AITER_MEGAKERNEL_MIN_EXPERTS={read_megakernel_min_experts()}"
+        )
     geo = config.geometry
     if geo.max_tokens_per_rank > 0xFFFF:
         return "X1 holds a source's rows of an expert in 16 bits"
