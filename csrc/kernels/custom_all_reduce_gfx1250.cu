@@ -666,6 +666,11 @@ void init_lamport_ar_rms(fptr_t _fa, const std::vector<int64_t>& all_ptrs, int64
     fa->init_lamport_ar_rms(all_ptrs, max_bytes);
 }
 
+std::vector<int> lamport_grid_capacities(fptr_t _fa)
+{
+    return reinterpret_cast<aiter::CustomAllreduce*>(_fa)->lamport_grid_capacities();
+}
+
 // out is FP8 when scale_out is not null, with the `quant` epilogue
 static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
                                              const aiter_tensor_t& inp,

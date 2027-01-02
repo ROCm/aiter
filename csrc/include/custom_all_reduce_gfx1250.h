@@ -83,6 +83,7 @@ void fused_allreduce_rmsnorm_quant(fptr_t _fa,
 // the largest input a call takes.
 int64_t lamport_ar_rms_buffer_size(int64_t world_size, int64_t max_bytes);
 void init_lamport_ar_rms(fptr_t _fa, const std::vector<int64_t>& all_ptrs, int64_t max_bytes);
+std::vector<int> lamport_grid_capacities(fptr_t _fa);
 void fused_allreduce_rmsnorm_lamport(fptr_t _fa,
                                      const aiter_tensor_t& inp,
                                      const aiter_tensor_t& res_inp,
