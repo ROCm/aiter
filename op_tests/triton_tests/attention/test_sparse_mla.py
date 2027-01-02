@@ -61,14 +61,14 @@ def quantize_flat_fp8(kv):
     return q8.view(torch.uint8), scale.to(torch.float32)
 
 
-def pack_ds_mla(kv, block_size=64):
+def pack_ds_mla(kv, block_size=64, *, fp8_dtype=FP8_DTYPE):
     """vLLM fp8_ds_mla: 656 B rows [512 fp8 | 4 x f32 per-128 | 64 bf16 rope]."""
     T = kv.shape[0]
     nb = (T + block_size - 1) // block_size
     cache = torch.zeros(nb * block_size, 656, dtype=torch.uint8, device=kv.device)
     x = kv[:, :KV_LORA].float().reshape(T, 4, 128)
-    scale = (x.abs().amax(-1) / FP8_MAX).clamp_min(1e-30)
-    q8 = (x / scale[..., None]).to(FP8_DTYPE).view(torch.uint8)
+    scale = (x.abs().amax(-1) / torch.finfo(fp8_dtype).max).clamp_min(1e-30)
+    q8 = (x / scale[..., None]).to(fp8_dtype).view(torch.uint8)
     cache[:T, :KV_LORA] = q8.reshape(T, KV_LORA)
     cache[:T, 512:528].view(torch.float32).copy_(scale)
     cache[:T, 528:].view(torch.bfloat16).copy_(kv[:, KV_LORA:])
@@ -79,9 +79,9 @@ def dequant_flat_fp8(u8, scale):
     return u8.view(FP8_DTYPE).float() * scale
 
 
-def dequant_ds_mla(cache):
+def dequant_ds_mla(cache, *, fp8_dtype=FP8_DTYPE):
     flat = cache.reshape(-1, 656)
-    x = flat[:, :KV_LORA].view(FP8_DTYPE).float().reshape(-1, 4, 128)
+    x = flat[:, :KV_LORA].view(fp8_dtype).float().reshape(-1, 4, 128)
     sc = flat[:, 512:528].view(torch.float32)
     nope = (x * sc[..., None]).reshape(-1, KV_LORA)
     rope = flat[:, 528:].view(torch.bfloat16).float()
