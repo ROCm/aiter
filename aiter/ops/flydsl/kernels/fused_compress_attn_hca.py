@@ -1008,9 +1008,9 @@ def flydsl_hca_compress_attn(
     production tuning used by ATOM's compressor.
     """
     # ---- gfx1250 dispatch (wave32) ----
-    from aiter.jit.utils.chip_info import get_gfx as _get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if _get_gfx() in ("gfx1250", "gfx1250-strict"):
+    if get_gfx_runtime() in ("gfx1250", "gfx1250-strict"):
         from .fused_compress_attn_hca_gfx1250 import flydsl_hca_compress_attn_gfx1250
 
         return flydsl_hca_compress_attn_gfx1250(
@@ -1258,9 +1258,9 @@ def flydsl_hca_compress_forward(
     first; that bf16 round-trip is lossless relative to the final FP8 output).
     Returns the (allocated or caller-supplied) ``kv_compressed`` fp32 tensor.
     """
-    from aiter.jit.utils.chip_info import get_gfx as _get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if _get_gfx() in ("gfx1250", "gfx1250-strict"):
+    if get_gfx_runtime() in ("gfx1250", "gfx1250-strict"):
         raise NotImplementedError(
             "flydsl_hca_compress_forward standalone pool: gfx1250 path not wired"
         )

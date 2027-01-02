@@ -2365,9 +2365,9 @@ def flydsl_fused_compress_attn(
     # straight to the builders, which derive quant/quant_fp4/nm_asm from it.
 
     # ---- gfx1250 dispatch (wave32) ----
-    from aiter.jit.utils.chip_info import get_gfx as _get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    arch = _get_gfx()
+    arch = get_gfx_runtime()
     if _mode in ("fp4_gfx950_flydsl", "fp4_gfx950_opus") and arch != "gfx950":
         raise ValueError(f"quant_mode={_mode!r} requires gfx950, got {arch}")
     if arch in ("gfx1250", "gfx1250-strict"):

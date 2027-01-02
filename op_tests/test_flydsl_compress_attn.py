@@ -4,7 +4,7 @@
 """Tests for flydsl ``fused_compress_attn`` kernels (V4-Pro / V4-Flash).
 
 Single test for every arch: the ``flydsl_fused_compress_attn`` /
-``flydsl_hca_compress_attn`` wrappers dispatch internally by ``get_gfx()`` --
+``flydsl_hca_compress_attn`` wrappers dispatch internally by ``get_gfx_runtime()`` --
 wave64 on the gfx9 family (gfx942/gfx950) and wave32 on gfx1250 -- so we drive
 the public wrapper and never import an arch-specific kernel directly. gfx1250
 uses the linear FP8 layout, so ``preshuffle`` is forced off there.
@@ -33,7 +33,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.fused_compress_attn import (
     csa_ksplit_num_waves,
     flydsl_fused_compress_attn,
@@ -109,7 +109,7 @@ def _build_inputs(shape, bs, mtp, mode, *, context_len=PREFILL_CONTEXT_LEN):
     """
     _label, D, RD, ratio, overlap, quant_mode, ue8m0, preshuffle = shape
     quant = quant_mode in ("fp8_per_row", "fp8_group", "fp4", "fp4_gfx950_opus")
-    if get_gfx() == "gfx1250":
+    if get_gfx_runtime() == "gfx1250":
         preshuffle = False  # gfx1250 (wave32) uses the linear FP8 layout
     dim_full = (2 if overlap else 1) * D
     K_pool = (2 if overlap else 1) * ratio
@@ -203,7 +203,7 @@ def _build_inputs(shape, bs, mtp, mode, *, context_len=PREFILL_CONTEXT_LEN):
         kv_cache = torch.zeros(total_blocks, 4, K_PER_BLOCK, 16, dtype=torch.uint8)
         cache_scale = torch.zeros(total_blocks, 2, 32, 4, dtype=torch.uint8)
     elif quant_mode == "fp4":
-        if get_gfx() == "gfx1250":
+        if get_gfx_runtime() == "gfx1250":
             # OPUS natural rows: 64 packed bytes + four e8m0 bytes for D=128.
             kv_cache = torch.zeros(total_blocks, K_PER_BLOCK, D // 2, dtype=torch.uint8)
             cache_scale = torch.zeros(
@@ -258,7 +258,7 @@ def _build_inputs(shape, bs, mtp, mode, *, context_len=PREFILL_CONTEXT_LEN):
         "quant": quant,
         "quant_mode": (
             "fp4_gfx950_flydsl"
-            if quant_mode == "fp4" and get_gfx() == "gfx950"
+            if quant_mode == "fp4" and get_gfx_runtime() == "gfx950"
             else quant_mode
         ),
         "use_ue8m0": ue8m0,
@@ -377,7 +377,7 @@ def test_flydsl_compress_attn(shape_label, bs, mtp, mode, path):
     """One case. ``mode`` ? {'decode','prefill'}, ``path`` ? {'single','2kernel'}."""
     shape = _shape_by_label(shape_label)
     _, D, RD, ratio, overlap, quant_mode, ue8m0, _preshuffle = shape
-    if quant_mode == "fp4_gfx950_opus" and get_gfx() != "gfx950":
+    if quant_mode == "fp4_gfx950_opus" and get_gfx_runtime() != "gfx950":
         return {}
     quant = quant_mode in ("fp8_per_row", "fp4", "fp4_gfx950_opus")
     use_2kernel = path == "2kernel"
@@ -452,7 +452,7 @@ def test_flydsl_compress_attn(shape_label, bs, mtp, mode, path):
             msg=f"{msg} kv_cache(bf16)",
         )
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "us_kernel": us_kernel,
         "TB/s": inp["nbytes"] / us_kernel / 1e6,
         "err_pct": err,
@@ -624,7 +624,7 @@ def test_flydsl_hca_fp8(bs, ratio=128, D=512, RD=64, G=64):
         + rot_dim * fly_rope.element_size()
     )
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "us_kernel": us_kernel,
         "TB/s": nbytes / us_kernel / 1e6,
         "err_pct": e_nope,
@@ -732,7 +732,7 @@ def test_flydsl_csa_nm_asm_fp8(bs, mtp=0):
         fly_pe.float(), ref_pe.float(), atol=0.02, rtol=0.02, msg=f"{msg} rope(bf16)"
     )
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "us_kernel": us_kernel,
         "TB/s": inp["nbytes"] / us_kernel / 1e6,
         "err_pct": e_nope,
@@ -755,15 +755,19 @@ def test_flydsl_csa_indexer_ksplit(shape_label, bs=2, mtp=0):
       2. validates that the auto (K-split) cache matches the pure-torch reference;
       3. validates the forced-legacy (NW=1) cache matches the reference too when
          that path is supported, so the two wave layouts are cross-checked
-         against a common oracle. gfx1250 natural FP4 intentionally requires
-         K-split and therefore skips only this legacy sub-check.
+         against a common oracle.
+
+    On gfx1250, quant_mode="fp4" always runs the one-wave FP4 kernel
+    (``_build_kernel_fp4``) and ignores ``k_split_num_waves``, so for
+    ``csa_indexer_fp4`` this test checks that kernel against the reference and
+    skips the legacy sub-check.
     """
-    if get_gfx() == "gfx942":
+    if get_gfx_runtime() == "gfx942":
         aiter.logger.info("gfx942 unsupported for fp8/fp4 indexer scatter")
         return {}
     shape = _shape_by_label(shape_label)
     _, D, RD, ratio, overlap, quant_mode, ue8m0, _ = shape
-    if quant_mode == "fp4_gfx950_opus" and get_gfx() != "gfx950":
+    if quant_mode == "fp4_gfx950_opus" and get_gfx_runtime() != "gfx950":
         return {}
     assert quant_mode in (
         "fp8_per_row",
@@ -863,9 +867,8 @@ def test_flydsl_csa_indexer_ksplit(shape_label, bs=2, mtp=0):
     )
 
     # (3) Forced-legacy (NW=1, single-wave) on fresh inputs vs the same ref.
-    # Natural FP4 on gfx1250 is K-split-only: its single-wave reduction is not
-    # a supported production path, so retain the oracle check without forcing it.
-    if not (get_gfx() == "gfx1250" and quant_mode == "fp4"):
+    # gfx1250 FP4 has one kernel, so there is no second wave layout to check.
+    if not (get_gfx_runtime() == "gfx1250" and quant_mode == "fp4"):
         leg_inp = dict(inp)
         leg_inp["kv_cache"] = torch.zeros_like(inp["kv_cache"])
         leg_inp["cache_scale"] = torch.zeros_like(inp["cache_scale"])
@@ -879,7 +882,7 @@ def test_flydsl_csa_indexer_ksplit(shape_label, bs=2, mtp=0):
         )
 
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "plan_capacity": plan_capacity,
         "auto_nw": nw,
         "us_kernel": us_kernel,
@@ -895,7 +898,7 @@ def test_flydsl_opus_cache_permutation(waves):
     the 63/64 page boundary. Nonidentity page tables and untouched guard pages
     catch writes to logical instead of physical pages and sentinel writes.
     """
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         return {}
     inp = _build_inputs(
         _shape_by_label("csa_indexer_fp4_opus"), 2, 0, "prefill", context_len=512
@@ -1044,15 +1047,148 @@ def test_flydsl_compress_attn_masked_nan(kind, k_split_num_waves=None):
         out, ref, rtol=1e-2, atol=2e-2, tol_err_ratio=0.02, msg=f"{msg} kv_cache(bf16)"
     )
     assert err <= 0.02, f"{msg}: {err:.1%} of kv_cache elements differ from reference"
-    return {"gfx": get_gfx(), "err_pct": err}
+    return {"gfx": get_gfx_runtime(), "err_pct": err}
+
+
+# gfx1250 FP4 cases: (label, rope_head_dim, state row step, last input row of seq 0,
+# state rows of seq 0).
+# state_history: decode rows that read real state-ring entries across the wrap.
+# strided_state: state rows every second backing row (general FP4 path).
+# rope32: a geometry outside the one-wave FP4 kernel (general FP4 path).
+# input_past_2gib: an input window that starts at byte 2**31 of kv_in.
+# no_state_slot: a row that reads only input rows, of a sequence with slot -1.
+FP4_CASES = [
+    ("state_history", 64, 1, 0, 7),
+    ("strided_state", 64, 2, 0, 7),
+    ("rope32", 32, 1, 0, 7),
+    ("input_past_2gib", 64, 1, 4_194_311, 7),
+    ("no_state_slot", 64, 1, 7, 0),
+]
+
+
+def _build_fp4_case_inputs(rope_head_dim, state_step, last_row, state_rows):
+    """Two decode rows with history: seq 0 plan [last_row, 0, 11, 7] reads 7 ring
+    entries (positions 4..10, ring 4..7 then 0..2) and one input row; seq 1 plan
+    [last_row + 3, 1, 13, 5] reads 5 ring entries and 3 input rows. Every other
+    input row is NaN, so a read outside the window shows up in the output.
+    With state_rows 0, seq 0 reads 8 input rows and has no state slot."""
+    D, ratio, state_size, num_slots = 128, 4, 8, 6
+    dim_full = 2 * D
+    rows = [[last_row, 0, 11, state_rows], [last_row + 3, 1, 13, 5]]
+    first_row = last_row - (state_size - 1 - state_rows)
+    num_real = last_row + 4 - first_row
+    num_tokens = last_row + 4 + CG_TOKEN_PAD
+    g = torch.Generator(device="cuda").manual_seed(SEED)
+    kv_in = torch.full((num_tokens, dim_full), float("nan"), dtype=torch.bfloat16)
+    score_in = torch.full_like(kv_in, float("nan"))
+    kv_in[first_row : last_row + 4] = (
+        torch.randn(num_real, dim_full, dtype=torch.bfloat16, generator=g) * 0.1
+    )
+    score_in[first_row : last_row + 4] = (
+        torch.randn(num_real, dim_full, dtype=torch.bfloat16, generator=g) * 0.5
+    )
+    backing = torch.randn(2, num_slots, state_size * state_step, dim_full, generator=g)
+    backing[0] *= 0.1
+    backing[1] *= 0.5
+    kv_state = backing[0, :, ::state_step]
+    score_state = backing[1, :, ::state_step]
+    plan = torch.full((len(rows) + SENTINEL_PAD, 4), -1, dtype=torch.int32)
+    plan[: len(rows)] = torch.tensor(rows, dtype=torch.int32)
+    cos_cache, sin_cache = _hca_cos_sin(64, rope_head_dim)
+    return {
+        "kv_in": kv_in,
+        "score_in": score_in,
+        "kv_state": kv_state,
+        "score_state": score_state,
+        "state_slot_mapping": torch.tensor(
+            [2 if state_rows else -1, 4], dtype=torch.int32
+        ),
+        "plan_gpu": plan,
+        "ape": torch.randn(ratio, dim_full, generator=g) * 0.1,
+        "rms_weight": torch.rand(D, generator=g) * 0.5 + 0.5,
+        "rms_eps": RMS_EPS,
+        "cos_cache": cos_cache,
+        "sin_cache": sin_cache,
+        "kv_cache": torch.zeros(2, K_PER_BLOCK, D // 2, dtype=torch.uint8),
+        "block_tables": torch.tensor([[0], [1]], dtype=torch.int32),
+        "k_per_block": K_PER_BLOCK,
+        "ratio": ratio,
+        "head_dim": D,
+        "rope_head_dim": rope_head_dim,
+    }
+
+
+@benchmark()
+def test_flydsl_fp4_cases(case):
+    """gfx1250 FP4 cases outside the shape sweep (see FP4_CASES), vs the torch
+    reference. Also checks which kernel ran: the one-wave FP4 kernel for the CSA
+    indexer geometry and layouts it reads, the general FP4 path otherwise."""
+    import aiter.ops.flydsl.kernels.fused_compress_attn_gfx1250 as fca_gfx1250
+
+    case_args = next(c for c in FP4_CASES if c[0] == case)[1:]
+    inp = _build_fp4_case_inputs(*case_args)
+    cache_scale = torch.zeros(2, K_PER_BLOCK, 4, dtype=torch.uint8)
+    ref_cache = inp["kv_cache"].clone()
+    ref_scale = cache_scale.clone()
+
+    launches = []
+    launch_fp4 = fca_gfx1250._launch_fp4
+
+    def counted_launch_fp4(**kw):
+        launches.append(case)
+        launch_fp4(**kw)
+
+    fca_gfx1250._launch_fp4 = counted_launch_fp4
+    try:
+        flydsl_fused_compress_attn(
+            **inp,
+            overlap=True,
+            quant=True,
+            quant_mode="fp4",
+            cache_scale=cache_scale,
+            use_ue8m0=True,
+            preshuffle=False,
+        )
+    finally:
+        fca_gfx1250._launch_fp4 = launch_fp4
+    fused_compress_attn_reference(
+        **{**inp, "kv_cache": ref_cache},
+        overlap=True,
+        quant=True,
+        quant_mode="fp4",
+        cache_scale=ref_scale,
+        use_ue8m0=True,
+        preshuffle=False,
+    )
+    one_wave = case in ("state_history", "input_past_2gib", "no_state_slot")
+    assert len(launches) == int(one_wave), f"{case}: wrong FP4 kernel ran"
+    # Row 2 of block 0 and row 3 of block 1: too few for the whole-cache tolerance.
+    written = ([0, 1], [2, 3])
+    assert (ref_cache[written] != 0).any(dim=-1).all(), f"{case}: wrong written rows"
+    err = _check_fp4_cache(
+        inp["kv_cache"][written],
+        cache_scale[written],
+        ref_cache[written],
+        ref_scale[written],
+        f"fp4/{case} written rows",
+    )
+    unwritten = torch.ones(2, K_PER_BLOCK, dtype=torch.bool)
+    unwritten[written] = False
+    assert torch.equal(
+        inp["kv_cache"][unwritten], ref_cache[unwritten]
+    ), f"{case}: a row outside the plan was written"
+    _check_fp4_cache(
+        inp["kv_cache"], cache_scale, ref_cache, ref_scale, f"fp4/{case} whole cache"
+    )
+    return {"gfx": get_gfx_runtime(), "one_wave_fp4": one_wave, "err_pct": err}
 
 
 def main():
     # The wrappers dispatch wave64/wave32 by arch; skip cleanly on anything
     # outside the validated set.
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "flydsl compress_attn unsupported on %s; skipping", get_gfx()
+            "flydsl compress_attn unsupported on %s; skipping", get_gfx_runtime()
         )
         return
 
@@ -1174,7 +1310,7 @@ def main():
     # The fp8 nm-asm cross-checks have their own arg shape, so each gets its own
     # table (forcing them into the main table would just scatter NaN columns).
     # They are wave64-only (never validated on gfx1250/wave32).
-    if get_gfx() == "gfx1250":
+    if get_gfx_runtime() == "gfx1250":
         aiter.logger.warning("gfx1250: skipping wave64-only fp8 nm-asm cross-checks")
     else:
         # --- Table 2: HCA fp8 (flydsl 2-kernel fp8 vs pure-torch reference) ---
@@ -1217,6 +1353,13 @@ def main():
             for nw in MASKED_NAN_NW[kind]
         ],
     )
+
+    # --- Table 6: gfx1250 FP4 cases (state history, fallbacks, input past 2 GiB) ---
+    if get_gfx_runtime() == "gfx1250" and "csa_indexer_fp4" in args.shapes:
+        summarize(
+            "flydsl_fp4_cases",
+            [test_flydsl_fp4_cases(case[0]) for case in FP4_CASES],
+        )
 
 
 if __name__ == "__main__":
