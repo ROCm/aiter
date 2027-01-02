@@ -520,6 +520,9 @@ def _runtime_gfx() -> str | None:
 #            region (see _init_ipc), so a pool of N would cost about 3N per
 #            rank (16 GiB -> ~48 GiB). A cutoff above what the pool holds is
 #            capped there, and inputs above the cap fall back to RCCL.
+# AITER_CAR_POOL_BYTES temporarily overrides CudaCommunicator's max_size
+# (default 1 GiB); _read_size_env handles unset/empty/invalid/negative values.
+# It does not replace the independent per-op cutoffs or the architecture caps.
 _DEFAULT_CAR_MAX_SIZE = 8192 * 8192
 _DEFAULT_CRS_MAX_SIZE = 8192 * 8192
 # First-dim split on gfx950. Timed on MI355X, bf16, up to 256 MiB: the eager
@@ -1495,6 +1498,10 @@ class CustomAllreduce:
         # Lamport fused AR + RMSNorm size cap and plain all-reduce's; 0 until
         # their inbox is set up.
         self._lamport_max_bytes = 0
+        self._flydsl_gather = None
+        self._flydsl_packet_peers = None
+        self._flydsl_packet_dispatch = None
+        self._flydsl_peer_auto = os.getenv("AITER_FLYDSL_PEER_GATHER") is None
         self._lamport_ar_max_bytes = 0
         # pushed two-shot AR + RMSNorm (gfx1250): context, 0 until set up
         self._ar2s_ctx = 0
@@ -2298,20 +2305,121 @@ class CustomAllreduce:
         _COARSE_GRAIN = 2 * 1024 * 1024
         size = ops.lamport_ar_rms_buffer_size_gfx1250(world_size, max_bytes)
         size = (size + _COARSE_GRAIN - 1) // _COARSE_GRAIN * _COARSE_GRAIN
-        ptrs = self._alloc_lamport_inbox(world_size, size)
+        gather_bytes = 0
+        # The measured TP4 BF16 matrix is automatic. The temporary override
+        # enables the bounded TP2/TP4 validation range, or selects native.
+        automatic_peer = (
+            self._flydsl_peer_auto and world_size == 4 and rms_max == 8 * 1024 * 1024
+        )
+        if (
+            rms_max
+            and world_size in (2, 4)
+            and (automatic_peer or env_flag("AITER_FLYDSL_PEER_GATHER"))
+        ):
+            gather_bytes = rms_max + 128
+            if world_size == 4 and rms_max == 8 * 1024 * 1024:
+                from aiter.ops.flydsl.kernels.peer_gather import (
+                    lamport_packet_region_bytes,
+                )
+
+                # Keep the classic bit-exact gather and both packet layouts in
+                # separate regions; their generation counters are incompatible.
+                gather_bytes += 2 * lamport_packet_region_bytes()
+            gather_bytes = (
+                (gather_bytes + _COARSE_GRAIN - 1) // _COARSE_GRAIN * _COARSE_GRAIN
+            )
+        ptrs = self._alloc_lamport_inbox(world_size, size + gather_bytes)
         if ptrs is None:
             return
         ops.init_lamport_ar_rms_gfx1250(self._ptr, ptrs, max_bytes)
+        if gather_bytes:
+            from .vmm_allocator import load_hip_runtime
+
+            addresses = [int(pointer) + size for pointer in ptrs]
+            if world_size == 4 and rms_max == 8 * 1024 * 1024:
+                # Preserve the allocation base for packet0. Classic staging
+                # follows both isolated packet regions.
+                stride = lamport_packet_region_bytes()
+                addresses = [address + 2 * stride for address in addresses]
+            runtime = load_hip_runtime()
+            with torch.cuda.device(self.device):
+                stream = torch.cuda.current_stream(self.device)
+                status = runtime.hipMemsetAsync(
+                    ctypes.c_void_p(addresses[self.rank]),
+                    0,
+                    128,
+                    ctypes.c_void_p(stream.cuda_stream),
+                )
+                if status:
+                    raise RuntimeError(f"Cannot initialize gather flags: {status}")
+                self._flydsl_gather = (
+                    torch.tensor(addresses, device=self.device, dtype=torch.int64),
+                    torch.zeros(1, device=self.device, dtype=torch.int64),
+                )
+                if world_size == 4 and rms_max == 8 * 1024 * 1024:
+                    import flydsl.expr as fx
+
+                    from aiter.ops.flydsl.kernels.peer_gather import (
+                        build_lamport_peer_gather,
+                        lamport_packet_region_bytes,
+                        preload_lamport_peer_gather,
+                    )
+                    from aiter.ops.flydsl.kernels.tensor_shim import (
+                        _run_compiled,
+                        current_stream_arg,
+                        ptr_arg,
+                    )
+
+                    self._flydsl_packet_dispatch = (
+                        build_lamport_peer_gather,
+                        _run_compiled,
+                        current_stream_arg,
+                        ptr_arg,
+                        fx.Int32,
+                    )
+
+                    stride = lamport_packet_region_bytes()
+                    counter_bytes = rms_max // (16 * 32) * 4
+                    # Counters follow three world-sized payload slots.
+                    counter_offset = 3 * world_size * rms_max
+                    first = tuple(address - 2 * stride for address in addresses)
+                    second = tuple(address + stride for address in first)
+                    self._flydsl_packet_peers = (first, second)
+                    for region in self._flydsl_packet_peers:
+                        pointer = ctypes.c_void_p(region[self.rank])
+                        status = runtime.hipMemsetAsync(
+                            pointer, 255, stride, ctypes.c_void_p(stream.cuda_stream)
+                        )
+                        if not status:
+                            status = runtime.hipMemsetAsync(
+                                ctypes.c_void_p(region[self.rank] + counter_offset),
+                                0,
+                                counter_bytes,
+                                ctypes.c_void_p(stream.cuda_stream),
+                            )
+                        if status:
+                            raise RuntimeError(
+                                f"Cannot initialize packet gather: {status}"
+                            )
+                    preload_lamport_peer_gather(
+                        self.device,
+                        self.rank,
+                        self._flydsl_packet_peers,
+                        current_stream_arg(self.device),
+                    )
+                stream.synchronize()
         # every rank's 0xff memset must land before any rank's first push
         dist.barrier(group=self.group)
         self._lamport_max_bytes = rms_max
         self._lamport_ar_max_bytes = ar_max
         logger.info(
             "Custom allreduce gfx1250 Lamport inbox: AR + RMSNorm up to %d bytes, "
-            "all-reduce up to %d (inbox %d bytes per rank)",
+            "all-reduce up to %d (native inbox %d, gather regions %d, total %d bytes per rank)",
             rms_max,
             ar_max,
             size,
+            gather_bytes,
+            size + gather_bytes,
         )
 
     def _alloc_lamport_inbox(self, world_size: int, size: int) -> list[int] | None:
@@ -3098,8 +3206,10 @@ class CustomAllreduce:
 
         Shapes, dtypes and the size cap only, never the input's address, so
         every rank decides the same: the kernel waits for its peers, a rank
-        taking another path would hang them. lamport_all_gather copies an
-        unaligned input into the registered pool instead.
+        taking another path would hang them. Native gathers stage an unaligned
+        input in the registered pool; FlyDSL uses a fresh aligned tensor.
+        With FlyDSL enabled, custom_all_gather also chunks an oversized last-axis
+        gather when each row fits the cap. This predicate describes one chunk.
         """
         if self.disabled or self._lamport_max_bytes <= 0 or inp.dim() == 0:
             return False
@@ -3112,23 +3222,144 @@ class CustomAllreduce:
             and 0 < nbytes <= self._lamport_max_bytes
         )
 
+    def _use_flydsl_peer_gather(self, inp: torch.Tensor, dim: int) -> bool:
+        """Keep automatic dispatch within the measured TP4 BF16 matrix."""
+        if self._flydsl_gather is None:
+            return False
+        if not self._flydsl_peer_auto:
+            return True
+        return (
+            inp.dtype == torch.bfloat16
+            and inp.ndim == 2
+            and inp.shape[0] == 64
+            and inp.shape[1] == 32320
+            and dim in (-1, 1)
+        )
+
     def lamport_all_gather(
-        self, inp: torch.Tensor, dim: int = 0, out: torch.Tensor | None = None
+        self,
+        inp: torch.Tensor,
+        dim: int = 0,
+        out: torch.Tensor | None = None,
+        *,
+        _input_validated: bool = False,
     ) -> torch.Tensor:
         """Lamport one-shot all-gather on the AR + RMSNorm inbox (see
         lamport_ag_gfx1250). Needs no registered input, so it runs the same
         eager, in warmup and in a captured graph. Check should_lamport_ag first.
 
-        Bit for bit, except that a 0xffff half-word of an fp16/bf16 input comes
-        out 0x7fff on every rank, a NaN either way: the codec follows the dtype,
-        and other dtypes take the exact one. Integer or packed data viewed as
-        fp16/bf16 can hold a 0xffff that is not a NaN, so gather it in a dtype
-        of its own (int16, uint8, ...).
+        Native and FlyDSL packet gathers map a 0xffff half-word of an fp16/bf16
+        input to 0x7fff on every rank, a NaN either way. FlyDSL classic staging
+        preserves every input bit, as do the other dtypes on every path.
+        Integer or packed data must use its own dtype (int16, uint8, ...) to
+        preserve half-words when a packet gather is selected.
         """
+        provided_output = out is not None
         if out is None:
             out = torch.empty(
                 self._allgather_out_shape(inp, dim), dtype=inp.dtype, device=inp.device
             )
+        if (
+            self._flydsl_packet_peers is not None
+            and self._use_flydsl_peer_gather(inp, dim)
+            and inp.dtype in (torch.bfloat16, torch.float16)
+            and (dim == 0 or inp.size(-1) == 32320)
+        ):
+            build_lamport_peer_gather, run, stream_arg, pointer, word_type = (
+                self._flydsl_packet_dispatch
+            )
+
+            if (
+                not _input_validated and not self.should_lamport_ag(inp, dim)
+            ) or inp.device != self.device:
+                raise ValueError("Invalid peer gather input")
+            if provided_output and (
+                out.device != inp.device
+                or out.dtype != inp.dtype
+                or not out.is_contiguous()
+                or out.shape != self._allgather_out_shape(inp, dim)
+            ):
+                raise ValueError("Invalid peer gather output")
+            input_start, output_start = inp.data_ptr(), out.data_ptr()
+            overlaps_output = (
+                input_start < output_start + out.numel() * out.element_size()
+                and output_start < input_start + inp.numel() * inp.element_size()
+            )
+            # Peer stores may otherwise overwrite a pack before another wave
+            # loads it. Stage overlap before launch, including during capture.
+            source = inp.clone() if input_start % 16 or overlaps_output else inp
+            target = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
+            size = source.numel() * source.element_size() // 4
+            width = size if dim == 0 else inp.size(-1) * inp.element_size() // 4
+
+            exe = build_lamport_peer_gather(
+                self.device.index,
+                self.rank,
+                self.world_size,
+                dim == 0,
+                size,
+                0 if dim == 0 else width,
+            )
+            launch_args = (
+                pointer(source, word_type),
+                *self._flydsl_packet_peers[exe._lamport_region],
+                pointer(target, word_type),
+                size,
+                width,
+                stream_arg(self.device),
+            )
+            if torch.cuda.current_device() == self.device.index:
+                run(exe, *launch_args)
+            else:
+                with torch.cuda.device(self.device):
+                    run(exe, *launch_args)
+            if target is not out:
+                out.copy_(target)
+            return out
+        if self._use_flydsl_peer_gather(inp, dim):
+            from aiter.ops.flydsl.kernels.peer_gather import build_peer_gather
+            from aiter.ops.flydsl.kernels.tensor_shim import (
+                _run_compiled,
+                current_stream_arg,
+            )
+
+            if not self.should_lamport_ag(inp, dim) or inp.device != self.device:
+                raise ValueError("Invalid peer gather input")
+            if (
+                out.device != inp.device
+                or out.dtype != inp.dtype
+                or not out.is_contiguous()
+                or out.shape != self._allgather_out_shape(inp, dim)
+            ):
+                raise ValueError("Invalid peer gather output")
+            with torch.cuda.device(self.device):
+                source = inp.flatten()
+                if source.data_ptr() % 4:
+                    source = source.clone()
+                target = out if out.data_ptr() % 4 == 0 else torch.empty_like(out)
+                words = source.view(torch.int32)
+                width = (
+                    words.numel()
+                    if dim == 0
+                    else inp.shape[-1] * inp.element_size() // 4
+                )
+                _run_compiled(
+                    build_peer_gather(
+                        self.device.index,
+                        self.rank,
+                        self.world_size,
+                        rank_major=dim == 0,
+                    ),
+                    words,
+                    *self._flydsl_gather,
+                    target.flatten().view(torch.int32),
+                    words.numel(),
+                    width,
+                    current_stream_arg(self.device),
+                )
+                if target is not out:
+                    out.copy_(target)
+            return out
         pool = self._pool["input"]
         ops.all_gather_lamport_gfx1250(
             self._ptr, inp, out, dim, pool.data_ptr, pool.max_size
@@ -3677,7 +3908,27 @@ class CustomAllreduce:
         # in warmup and in capture. In the input's own dtype: an int16 viewed
         # as fp16 would take the 0xffff -> 0x7fff codec (see lamport_all_gather).
         if self.should_lamport_ag(inp, dim):
+            if self._flydsl_packet_peers is not None:
+                return self.lamport_all_gather(inp, dim, _input_validated=True)
             return self.lamport_all_gather(inp, dim)
+        if (
+            self._use_flydsl_peer_gather(inp, dim)
+            and inp.ndim >= 2
+            and dim in (-1, inp.ndim - 1)
+            and inp.numel() * inp.element_size() > self._lamport_max_bytes
+            and inp.is_contiguous()
+        ):
+            rows = inp.view(-1, inp.size(-1))
+            if self.should_lamport_ag(rows[:1], -1):
+                chunk = self._lamport_max_bytes // (inp.size(-1) * inp.element_size())
+                output = inp.new_empty(self._allgather_out_shape(inp, dim))
+                gathered = output.view(rows.size(0), -1)
+                for start in range(0, rows.size(0), chunk):
+                    end = start + chunk
+                    self.lamport_all_gather(
+                        rows[start:end], -1, gathered[start:end], _input_validated=True
+                    )
+                return output
         orig_dtype = inp.dtype
         view_dtype = self._INT_TO_FP_VIEW.get(orig_dtype) or orig_dtype
 
