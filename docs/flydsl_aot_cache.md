@@ -206,6 +206,11 @@ waits for it, and looks the entry up again; a key the replay does not cover
 is built at its launch, as before. The serving process never enters
 `COMPILE_ONLY`. On unless `AITER_FLYDSL_AOT_WARM_UP=0`.
 
+- **Attention.** A configured `AITER_FLYDSL_AOT_FMHA_SHAPES` list runs
+  first and is included in the module warm-up stamp. A remaining miss
+  triggers call replay for dense forward, varlen or batch prefill. The
+  [FMHA instructions](../aiter/aot/flydsl/README.md#dense-varlen-and-batch-prefill)
+  cover the offline model suite, shape expansion and worker preload.
 - **What it builds.** The module's whole job list for this device, not only
   what the launch asked for: the rows of its tuned table for this GPU's arch
   and CU count (the table the runtime reads: the merged table of every model
@@ -265,6 +270,16 @@ defined with `@replayed_entry(name, tokens=..., ...)` (a class:
 `fused_moe_router`, moev2 `fused_moe`, and `fused_moe_op` / `fhmoe_op`
 beneath the `fused_moe_` / `fhmoe_` custom ops), `MegaMoEV2`, and the FlyDSL
 GEMM entries beneath their routed custom ops.
+
+- **Coupled attention shapes.** The gfx942 and gfx950 FlyDSL forward
+  wrappers declare `variants` in place of `tokens`. Their signature retains
+  all dimensions, including total Q and both maximum sequence lengths.
+  The replay names the captured call first. For common inference layouts
+  it then samples Q, KV and batch sizes together up to 32K tokens per
+  sequence (or a smaller `AITER_FLYDSL_AOT_WARM_UP_MAX_M`). It uses the
+  original dtype, scale, head counts and page layout. The workers build
+  each missing entry once. Other supported signatures replay just the
+  captured call. A cache hit skips signature capture and replay.
 - **torch.compile.** A wrapper does nothing while dynamo traces it (no frame,
   no read of the module's state, so no guard or graph break), so an entry the
   compiled region calls in Python is not warmed up there. What runs at the
@@ -274,10 +289,10 @@ GEMM entries beneath their routed custom ops.
   they note nothing, the outer call's replay covering what they launch.
 
 - **Signature** (`call_signature.py`): every parameter of the entry by
-  name, defaults applied, except the token count M, plus the device. The
-  device is the arch, CU count and name of the GPU. When its tuned lookups
-  use the rows of the full chip too (`chip_info.get_tuned_cu_nums`), it
-  also has the partition count. The replay's dry run takes that count
+  name, defaults applied, except a declared token count M, plus the device.
+  The device is the arch, CU count and name of the GPU. When its tuned
+  lookups use the rows of the full chip too (`chip_info.get_tuned_cu_nums`),
+  it also has the partition count. The replay's dry run takes that count
   (`dry_run(partitions=)`). Tensors
   are recorded by shape (token dimension blanked), dtype, layout, address
   alignment and the weight tags of `TENSOR_ATTRS`, never by data. A value
@@ -372,7 +387,7 @@ GEMM entries beneath their routed custom ops.
   and a WARNING says so once. Far more would mean a parameter follows M
   without being declared a token one.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
-  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (GEMM, MoE and MegaMoE call warm-up
+  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (FMHA, GEMM, MoE and MegaMoE call warm-up
   off),
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, `_TIMEOUT` (1800 s), `_RETRY` (3600 s),
   `_JOBS` (workers, default half the CPUs up to 32),
@@ -393,9 +408,8 @@ GEMM entries beneath their routed custom ops.
   and devices, and tuples of those (hashable: the key also looks the kernel up in memory). The disk digest uses a
   normalized form (`_normalize_key`): dtypes become strings, a device becomes
   only its type, since one `.o` serves every GPU. A device in `key` thus
-  separates entries in memory only, which the JIT path needs (§4.3). Anything
-  else raises, because its `repr` may hold a memory address and would give
-  every process a different digest.
+  separates entries in memory only. Anything else raises, because its `repr`
+  may hold a memory address and would give every process a different digest.
 - **Scalar types** come from the ABI in the object metadata, so a hit never
   builds `exe`. That matters: running the `compile_preshuffle_gemm(...)`
   factory alone costs about 230 ms of AST rewriting, and importing a kernel
@@ -596,9 +610,14 @@ cause is usually the same. Nothing raises and the launch runs. Caller bugs
 a bound launcher with such a `specialization_key` takes the JIT path, §6) and
 `verify` failures
 raise instead. On this path a handle only launches on the device it was
-compiled on (FlyDSL issue 4 in §7), so a wrapper whose factory is cached per
-device puts the device in `key`, as `gemm_a8w8_blockscale` does. A loaded
-entry works on every device.
+compiled on (FlyDSL issue 4 in §7), so `_run_compiled` keeps one launcher and
+its handles per GPU: the first GPU uses the launcher itself, each further GPU a
+copy with empty in-process caches, which reloads the build from FlyDSL's disk
+cache (`tensor_shim._launcher_on`). `_compile_and_keep` compiles the same
+launchers, and its callers keep one function per GPU. Both launch on the
+current GPU, so the caller makes the tensors' GPU current. A device in `key`,
+as `gemm_a8w8_blockscale` has, is not needed for this. A loaded entry works on
+every device.
 
 **The stream argument.** `torch.cuda.current_stream()` builds a Python
 stream object and costs about 5 us, more than half of a launch. Wrappers
@@ -737,8 +756,8 @@ Also verified (`AITER_FLYDSL_AOT_CACHE_DIR` fresh each time):
 - One entry launched on all 8 GPUs of one process gives identical results.
   `load_module` creates a HIP context only on the current device; another
   device loads the module on its first call there.
-- Alternating `cuda:0` and `cuda:1` in one process is correct. (Through the
-  JIT path, mode `0`, this fails at HEAD as well; see FlyDSL issue 4.)
+- Alternating `cuda:0` and `cuda:1` in one process is correct, and so it is
+  through the JIT path (§4.3).
 - `verify` mode passes on good entries and raises on a tampered `.o`.
 - Editing an unrelated kernel file still hits; editing
   `kernels/preshuffle_gemm.py` or the wrapper rebuilds only these entries,
@@ -827,6 +846,7 @@ launches through this cache:
 | `mxfp4_moe_gemm1` | a4w4 stage 1 | `aot_factory` |
 | `mxmoe_gemm2` | MX stage 2 (`mxmoe_dispatcher.get_g2`) | `bind_aot` under `get_g2`'s own key |
 | `moe_reduction` | stage-2 reduce | `aot_factory` |
+| `moe_clear_incomplete_rows` | A4W4 reduce scratch preparation (`moe_kernels._clear_incomplete_rows`) | `aot_factory` keyed by topk, row length in 32-bit words, local token count mode and device |
 | `moe_silu_and_mul_fq`, `moe_swiglu_and_mul` | the fused gate activation (+ quant + scale sort) of split-K stage 1 and of the CK-Tile stage 1 of an interleaved a8w4 call | `aot_factory` on the builders (`kernels/silu_and_mul_fq.py`, `kernels/swiglu_and_mul.py`); `moe_kernels._get_compiled_silu_fused` / `_get_compiled_swiglu` return `builder.lazy(...)` |
 
 Their call sites are unchanged, except the HGEMM, which launched through its
@@ -866,7 +886,7 @@ built on every call:
 The HGEMM row is a launcher of the HGEMM's argument shape run on gfx942; it
 gives the same results on both paths for row- and column-major tensors.
 
-### 5.5 gfx942 / gfx950: the planner, GDN, conv and FP8 attention replays
+### 5.5 gfx942 / gfx950: the planner, GDN, conv and attention replays
 
 The replays no build runs (`aiter/aot/flydsl/sources.py`, `WARM_UP_MODULES`;
 they run at first use, §4) build these launchers, which now launch through this cache on gfx942
@@ -880,6 +900,10 @@ and gfx950:
 | `gdn_fused_prefill` | gfx950 | `gdn_fused_prefill` | `kernels/gdn/gdn_fused_prefill.py:compile_gdn_fused_prefill` | `aot_factory` + `.lazy` |
 | `conv` | gfx950 | `conv3d_implicit_gfx950` | `kernels/conv/conv3d_implicit_gfx950.py:compile_conv3d_implicit` | `bind_aot`, keyed by the fields of its `Conv3dImplicitParam`; a variable-resolution kernel leaves `d`/`h`/`w` out and keys the constants it closes over (`_dyn_hw_closure_key`); rerouted |
 | `conv` | gfx950 | `conv3d_transpose_ncdhw_ndhwc` | `kernels/conv/conv3d_transpose.py:compile_transpose_ncdhw_ndhwc` | `bind_aot` under `(n, c, BIG)`: `s` is a launch argument, and the kernel bakes only whether `n*c*s` needs 64-bit offsets; rerouted |
+| `fmha` | gfx942, gfx950 | `fmha_dense_fwd` | `kernels/fmha_dense_fwd.py:build_dense_fwd` | `aot_factory` + `.lazy`, including the selected tile, layout and feature flags |
+| `fmha` | gfx950 | `fmha_dense_long_gfx950` | `kernels/fmha_dense_long_gfx950.py:build_long_fwd` | `aot_factory` + `.lazy` for aligned unmasked long BF16 |
+| `fmha` | gfx942, gfx950 | `fmha_varlen_fwd` | `kernels/fmha_varlen_fwd.py:build_varlen_fwd` | `aot_factory` + `.lazy`, including KV layout, tile, split count and flags |
+| `fmha` | gfx942, gfx950 | `fmha_batch_prefill_fwd` | `kernels/fmha_batch_prefill_fwd.py:build_batch_prefill` | `aot_factory` + `.lazy`, including page layout, tile, split count and flags |
 | `fmha_fp8` | gfx950 | `flash_attn_fp8_gfx950` | `kernels/flash_attn_func_fp8_gfx950.py:_build_fp8` | `bind_aot` of the builder's `@flyc.jit` launcher (now `_launch.launcher`) under `_build_fp8`'s arguments |
 
 Each cache declares the files its builder runs as sources (the conv plans in
@@ -1044,11 +1068,29 @@ FlyDSL kernels those rows reach launch through these caches:
 |---|---|---|
 | `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
 | `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
+| `iod_pack_gfx1250` | `iod_locality.pack` and the gfx1250 MXFP4 MoE replay | `build_pack.lazy()`, device key in memory only. Addresses, E, column and K-block counts, and gate interleaving are runtime arguments. |
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
 | `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
 | `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe_route_maps.py` | `aot_factory` on the builder |
 | `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
 | `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
+
+The gfx1250 MXFP4 MoE replay also builds the IOD weight packer. Its
+placeholder arguments are used only for compilation. To build just this
+entry in a configured gfx1250 build environment, run the following command
+with the same cache directory and compiler settings as the serving process.
+
+```bash
+COMPILE_ONLY=1 AITER_FLYDSL_AOT_CACHE=1 python -c '
+import torch
+from aiter.ops.flydsl.kernels.iod.pack import preload_iod_pack
+preload_iod_pack(torch.device("cuda"))'
+```
+
+The first pack in a new process loads the object. To move that load
+before weight preparation, call `preload_iod_pack` with the indexed
+device of the destination tensor outside graph capture. The disk entry
+is shared across devices with the same fingerprint.
 
 The other helper builders stay on the JIT path: no replay reaches them. They
 run only on the non-compact EP path (`moe_g2l_lut`, the g2l routing,
@@ -1123,15 +1165,18 @@ that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 
 | Cache | Launcher | How |
 |---|---|---|
-| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
+| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps, x_bias, large_batch)`; `specialization_key` is the device |
 | `layernorm_add` | `kernels/layernorm.py:build_fused_add_layernorm_module`, launched by `layernorm.py:layernorm_add_rows` for `layernorm2d_fwd_with_add` | `aot_factory` on `_layernorm_add_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
-| `layernorm_smoothquant` | `kernels/layernorm.py:build_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_smoothquant` | `aot_factory` on `_layernorm_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
-| `layernorm_add_smoothquant` | `kernels/layernorm.py:build_fused_add_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_add_smoothquant` | `aot_factory` on `_layernorm_add_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
+| `layernorm_smoothquant` | `kernels/layernorm.py:build_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_smoothquant` and `layernorm2d_fwd_with_dynamicquant` | `aot_factory` on `_layernorm_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
+| `layernorm_add_smoothquant` | `kernels/layernorm.py:build_fused_add_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_add_smoothquant` and `layernorm2d_fwd_with_add_dynamicquant` | `aot_factory` on `_layernorm_add_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
 
 The row length, the dtype, `eps`, whether there is an `x_bias` operand and,
 for the smoothquant kernels, the output type (`quant`: `"i8"` or `"fp8"`) are
 compile-time constants of the kernels, so each combination is one entry; the
-row count and each tensor's row stride are launch arguments. Every operand
+row count and each tensor's row stride are launch arguments. On gfx950,
+plain 4096-wide rows without input bias use a second cache entry for batches
+of at least 1024 rows (`large_batch=True`). This selects two waves per row.
+Smaller batches keep four waves per row. Every operand
 is a bare pointer, so a launcher knows no layout or dtype: the wrappers check
 that each of the `[M, N]` rows is contiguous, the parameters contiguous `[N]`
 and the dtypes the ones the key names (an fp8 output is written as bytes)
@@ -1276,7 +1321,8 @@ module global), which an entry on disk would not reflect.
 FlyDSL-side issues found with an earlier `flyc.load_module`. Issues 1-3 are
 fixed by the `load_module` FlyDSL ships (0.5.0.dev1039 here: first load about
 9 ms with no subprocess, one HIP context, a hit's host time below the JIT
-path's). Issue 4 is in the JIT path and remains.
+path's). Issue 4 is in the JIT path and remains in FlyDSL; `_run_compiled`
+works around it (§4.3).
 
 1. **The first load runs `rocm_agent_enumerator`** (~145 ms). It resolves the
    runtime libraries through `get_backend()`, which detects the target arch;
@@ -1296,7 +1342,8 @@ path's). Issue 4 is in the JIT path and remains.
    `JitFunction._mem_cache` is keyed without the device, so `flyc.compile` on
    another device returns a handle whose module is not loaded there:
    `hipErrorInvalidDevice`, printed, not raised. A loaded `.o` is not
-   affected.
+   affected. Code that calls `flyc.compile` itself and keeps the handle still
+   meets this, also with the device in its own key.
 
 - Nothing garbage-collects old fingerprint directories or source variants
   yet. Build directories (`.tmp-*`) left by a crashed process are removed

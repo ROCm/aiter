@@ -46,12 +46,6 @@ def _g1u0_outside_fmoe_1stage(problem):
     return not problem.layout.g1u1 and not _fmoe_1stage(problem)
 
 
-def _bypass_tuned():
-    from aiter.moev2.dispatch.overrides import bypass_tuned
-
-    return bypass_tuned() != 0
-
-
 def _no_1stage_kernel_for(problem):
     return bool(
         problem.features & {"bias1", "bias2"}
@@ -127,8 +121,23 @@ KNOWN = (
         frozenset({"a16w4"}),
         r"CK 2-stage a16w4 is not ported$",
         lambda p: True,
-        "not ported: needs a16w4 caps on ck.gemm1/2 (bf16 x fp4 in their module key)",
-        triage="port",
+        "legacy runs CK on bf16 activations for SiTUv2 (routed weights in stage 1 or "
+        "weights not preshuffled) and gate-only Relu2 (gfx942); CK has no bf16 x fp4 "
+        "instance, so its dispatch raises at launch (a GPU probe), on gfx942 its "
+        "fp4-weight instances have no code at all (#ifndef __gfx942__ in "
+        "gen_instances.py), and SiTUv2 raises earlier in legacy's a16w4 guard: a "
+        "legacy bug",
+        triage="legacy bug",
+    ),
+    Known(
+        "a16w4 GELU on CK-Tile split-K (5.151)",
+        frozenset({"a16w4"}),
+        r"CK-Tile split-K GELU is not ported$",
+        lambda p: True,
+        "legacy hands CK-Tile split-K the MXFP4 activations it quantizes for GELU; "
+        "CK-Tile has no instance for them and raises at launch (a GPU probe): a "
+        "legacy bug",
+        triage="legacy bug",
     ),
     Known(
         "CK 2-stage, padding ignored (1e.2, 5.10)",
@@ -143,19 +152,12 @@ KNOWN = (
         frozenset({"a4w4"}),
         r"CK-Tile split-K MXFP4 or CK 2-stage SiTUv2 is not ported$",
         lambda p: True,
-        "not ported: SiTUv2 outside FlyDSL and MXMOE (reached without the MXMOE "
-        "fallback: AITER_BYPASS_TUNE_CONFIG, AITER_MXMOE_FALLBACK=0 or a shape it "
-        "rejects); CK has no SiTUv2 instance",
-        triage="port",
-    ),
-    Known(
-        "a bypassed tuned row turns the MXMOE fallback off (1e.2)",
-        frozenset({"a4w4"}),
-        r"the next branch \(a tuned row is bypassed\) is not ported$",
-        lambda p: True,
-        "under AITER_BYPASS_TUNE_CONFIG legacy's MXMOE SiTUv2 fallback needs no tuned "
-        "row, so a kept row sends the call to the next branch; not ported",
-        triage="port",
+        "SiTUv2 past the MXMOE and FlyDSL fallbacks (doweight_stage1, weights not "
+        "preshuffled, gate/up interleaved on separated weights, a shape MXMOE rejects): "
+        "legacy plans CK-Tile split-K or CK 2-stage, which have no SiTUv2 kernel, and "
+        "raises when it runs the plan (CK-Tile: no split-K instance for the "
+        "activation; CK: its module does not build for SiTUv2)",
+        triage="legacy bug",
     ),
     Known(
         "padded keys on rows of kernels without padding (5.10)",
@@ -176,57 +178,25 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
-        "FHMoE on MXMOE rows (5.28)",
-        frozenset({"fhmoe"}),
-        r"^no segments run kernelName1=flydsl_mxmoe_",
-        lambda p: p.shared is not None,
-        "legacy discards the row (MXMOE rows the aux kernels do not cover) and runs the "
-        "FlyDSL heuristic; path fhmoe has no MXMOE segment to apply the discard checks",
-        triage="port",
-    ),
-    Known(
-        "FHMoE under AITER_BYPASS_TUNE_CONFIG (5.28)",
-        frozenset({"fhmoe"}),
-        r"^no segments? runs? ",
-        lambda p: p.shared is not None and _bypass_tuned(),
-        "legacy ignores the row after its discard checks and runs the FlyDSL "
-        "heuristic; path fhmoe has no segment of the row's family to apply them",
-        triage="port",
-    ),
-    Known(
-        "padded a8w4 keys on Opus rows (1h.2)",
-        frozenset({"a8w4"}),
-        r"^no segments run kernelName1=\S+, kernelName2=opus_moe2_",
-        _padded,
-        "the Opus stages declare a8w4 caps without padding, which legacy passes to "
-        "the Opus kernels; not ported",
-        triage="port",
-    ),
-    Known(
-        "MXMOE a8w4 stage 1 with an Opus stage 2 (5.103)",
-        frozenset({"a8w4"}),
-        r"^no segments run kernelName1=flydsl_mxmoe_g1_a8w4_\S+, kernelName2=opus_moe2_",
-        lambda p: True,
-        "upstream dsv4 rows pair the two; no v2 plan joins them; not ported",
-        triage="port",
+        "CK-Tile alias rows for a16w4 GELU (5.12, 5.151)",
+        frozenset({"a16w4"}),
+        r"^no segments run kernelName1=swiglu_mxfp4_bf16_cktile, ",
+        lambda p: p.activation.kind == "gelu",
+        "a GELU call reaches the Swiglu alias row through the activation-agnostic "
+        "lookup, and legacy runs ASM stage 1 under its name, which names no GELU "
+        "kernel: the wrong activation (a legacy bug); the CK-Tile segments take no "
+        "GELU",
+        triage="legacy bug",
     ),
     Known(
         "1-stage rows for calls the 1-stage kernels cannot serve (5.101)",
-        frozenset({"a4w4", "a16w4", "a8w8_ptok", "a8w8_blockscale"}),
+        frozenset({"a4w4", "a16w4", "a8w4", "a8w8_ptok", "a8w8_blockscale"}),
         r"^no segment runs 1-stage ",
         _no_1stage_kernel_for,
         "legacy runs the row without the call's bias or padding, or retargets it to a "
         "Gelu kernel that may not exist (a legacy bug); under AITER_BYPASS_TUNE_CONFIG "
         "legacy runs 2-stage, and v2 still declines the row first",
         triage="legacy bug",
-    ),
-    Known(
-        "post-reduction tuned rows (5.100)",
-        frozenset({"a4w4", "fhmoe"}),
-        r"^post-reduction tuned row$",
-        lambda p: True,
-        "kept gap: v2 has no host sort into an empty buffer and reduce into the output",
-        triage="port",
     ),
     Known(
         "a bf16 clamp off CK and the untuned FlyDSL kernels (5.157)",
@@ -318,7 +288,8 @@ KNOWN = (
         r"^no segments run kernelName1=flydsl_",
         _interleaved,
         "legacy runs separated-layout fp4 FlyDSL kernels on interleaved weights (a "
-        "legacy bug); the FlyDSL segments decline the interleaved gate mode",
+        "legacy bug; for SiTUv2 legacy raises first); the FlyDSL segments "
+        "decline the interleaved gate mode",
         triage="legacy bug",
     ),
     Known(
@@ -332,21 +303,68 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
-        "per_1x32 calls with activation scales or num_local_tokens (5.103)",
-        _MXFP4_PATHS,
+        "a16w4 SiTUv2 with doweight_stage1",
+        frozenset({"a16w4"}),
         _NO_PLAN_OR_ROW,
-        lambda p: bool(p.features & {"act_scales", "num_local_tokens"}),
-        "the MXFP4 segments' caps leave out caller activation scales (a1_scale, "
-        "a2_scale, also with fp8 hidden states) and num_local_tokens; not ported",
-        triage="port",
+        lambda p: "doweight_stage1" in p.features and p.activation.kind == "situv2",
+        "legacy's a16w4 SiTUv2 guard (`_fused_moe_impl`) raises for every such call "
+        "before the dispatch the snapshot records (CK 2-stage or CK-Tile); no a16w4 "
+        "segment takes doweight_stage1 (the entry below)",
+        triage="legacy bug",
     ),
     Known(
-        "a16wi4 with doweight_stage1 (5.103)",
-        frozenset({"a16wi4"}),
-        _NO_PLAN,
+        "a16w4 with doweight_stage1 (5.5, 5.70)",
+        frozenset({"a16w4"}),
+        _NO_PLAN_OR_ROW,
         lambda p: "doweight_stage1" in p.features,
-        "no a16wi4 segment applies the routing weights in stage 1; not ported",
-        triage="port",
+        "legacy runs CK-Tile, whose stage 2 multiplies by the routing weights legacy "
+        "leaves to stage 1 and passes as a null pointer (GPU probe: a memory fault on "
+        "split-K, unshuffled and interleaved gate/up, 5.5), or tuned a16w-mix FlyDSL "
+        "rows, which never apply them (GPU probe: all zeros, or 1.06 to 1.25 off the "
+        "call without doweight_stage1, 5.70)",
+        triage="legacy bug",
+    ),
+    Known(
+        "a16wi4 with doweight_stage1 (5.70, 5.103)",
+        frozenset({"a16wi4"}),
+        _NO_PLAN_OR_ROW,
+        lambda p: "doweight_stage1" in p.features,
+        "legacy runs the a16w-mix FlyDSL stages, which never apply the routing "
+        "weights (stage 1 takes none, stage 2 gets none with doweight_stage1); GPU "
+        "probe: all zeros, or 2 to 7 times off the call without doweight_stage1",
+        triage="legacy bug",
+    ),
+    Known(
+        "gfx942 a8w4 on prequantized fp8 activations",
+        frozenset({"a8w4"}),
+        r"^no segments run ",
+        lambda p: p.arch == "gfx942" and "a1_scale" in p.features,
+        "legacy runs its tuned `_g942` rows on fp8 activations the caller quantized "
+        "(with their a1_scale); the `_g942` segments take no caller scales (not "
+        "ported; whether the `_g942` stage 1 reads the scale is not probed yet)",
+        triage="pending",
+    ),
+    Known(
+        "gfx942 a8w4 with a stage-1 bias",
+        frozenset({"a8w4"}),
+        _NO_PLAN_OR_ROW,
+        lambda p: p.arch == "gfx942" and "bias1" in p.features,
+        "legacy's `_g942` FlyDSL stage 1 raises NotImplementedError for any bias "
+        '("gfx942 a8w4 stage1: ... no bias only"); its a16w4 stage 2 takes bias2, '
+        "as v2 does (a legacy bug)",
+        triage="legacy bug",
+    ),
+    Known(
+        "fp8 activations into MXFP4 weights on gfx942 off the gfx942 kernels",
+        frozenset({"a8w4"}),
+        r"(: CK or CK-Tile a8w4 on gfx942 is not ported|^no feasible plan)$",
+        lambda p: p.arch == "gfx942",
+        "only tuned rows of the gfx942 kernels run them there (the `_g942` FlyDSL "
+        "stage 1, MI325X only, the SiTUv2 1-stage ASM), which apply no stage-1 "
+        "routing weights; elsewhere legacy runs CK, whose fp4 instances are compiled "
+        "out of the gfx942 code (`#ifndef __gfx942__`), or CK-Tile split-K, which "
+        "builds no fp8 x fp4 instance off gfx950 (a legacy bug)",
+        triage="legacy bug",
     ),
 )
 

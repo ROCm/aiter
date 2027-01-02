@@ -23,19 +23,14 @@ pytestmark = pytest.mark.skipif(
     ARCH not in ("gfx1250", "gfx1250-strict", "gfx950"),
     reason=f"chunk KDA gluon needs gfx1250 or gfx950, got {ARCH}",
 )
-STATE_DTYPES = [
-    torch.float32,
-    pytest.param(
-        torch.bfloat16,
-        marks=pytest.mark.skipif(ARCH != "gfx950", reason="bf16 state requires gfx950"),
-    ),
-]
+STATE_DTYPES = [torch.float32, torch.bfloat16]
 
 DEVICE = "cuda"
 D = 128
 LOWER_BOUND = -5.0
 RATIO = 0.008
 POISON = 1e30
+H_TEST = 16
 K3_H = 24
 K3_PAGE = 442368
 K3_STATE_OFF = 13824
@@ -311,6 +306,42 @@ def test_chunk_kda_paged(padded, state_dtype):
     assert (
         raw[~written] == POISON
     ).all(), "cache memory outside the used slots was written"
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_chunk_kda_bf16_state(paged):
+    """A bf16 state runs the fp32 walk on the widened values: o is bit-exact against an
+    fp32 state of the same values, and the final state is its round to nearest even."""
+    seqlens, H = [1, 64, 130, 1000, 65], H_TEST
+    N = len(seqlens)
+    inp = make_inputs(seqlens, H, seed=8)
+    h0 = torch.randn(N, H, D, D, dtype=torch.bfloat16, device=DEVICE)
+    has_init = torch.tensor([True, True, False, True, True], device=DEVICE)
+    slots = (2 * torch.randperm(N, device=DEVICE) + 1).int()
+    o, s = {}, {}
+    for dtype in (torch.float32, torch.bfloat16):
+        if paged:
+            cache = torch.full((2 * N, H, D, D), POISON, dtype=dtype, device=DEVICE)
+            cache[slots.long()] = h0.to(dtype)
+            o[dtype], _ = run_kernel(
+                inp, state_cache=cache, state_indices=slots, has_initial_state=has_init
+            )
+            s[dtype] = cache[slots.long()]
+            assert (cache[0::2] == POISON).all(), "a row outside the slots was written"
+        else:
+            o[dtype], s[dtype] = run_kernel(
+                inp, initial_state=h0.to(dtype), output_final_state=True
+            )
+    assert s[torch.bfloat16].dtype == torch.bfloat16
+    assert torch.equal(o[torch.bfloat16], o[torch.float32]), "o depends on the dtype"
+    assert torch.equal(
+        s[torch.bfloat16], s[torch.float32].to(torch.bfloat16)
+    ), "the bf16 final state is not the rounded fp32 one"
+    if paged:
+        h0 = torch.where(has_init[:, None, None, None], h0, 0.0)
+    o_ref, s_ref = run_ref(inp, h0)
+    assert_close("o", o_ref, o[torch.bfloat16])
+    assert_close("final_state", s_ref, s[torch.bfloat16])
 
 
 def test_chunk_kda_fused_norm():

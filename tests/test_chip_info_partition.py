@@ -28,6 +28,7 @@ def gpus(monkeypatch, tmp_path):
     monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
     monkeypatch.setattr(chip_info, "load_hip_runtime", lambda: pytest.fail("HIP"))
     monkeypatch.setattr(chip_info, "_gpu_info_output", lambda: pytest.fail("rocminfo"))
+    monkeypatch.setattr(chip_info, "_hip_visible_gpus", lambda: pytest.fail("HIP"))
     unreadable = set()
 
     def kfd_open(path, *args, **kwargs):
@@ -182,6 +183,10 @@ def test_bad_kfd_node_counts_as_hidden(gpus, properties, mode, xccs, count):
 def test_aot_replay_has_no_partitions(gpus, monkeypatch):
     gpus("DPX", [4] * 2)
     monkeypatch.setenv("AITER_AOT_REPLAY", "1")
+    monkeypatch.setenv("GPU_ARCHS", "gfx942;gfx950")
+    with pytest.raises(RuntimeError, match="GPU_ARCHS"):
+        chip_info.get_num_compute_partitions()
+    monkeypatch.setenv("GPU_ARCHS", "gfx942")
     assert chip_info.get_num_compute_partitions() is None
 
 

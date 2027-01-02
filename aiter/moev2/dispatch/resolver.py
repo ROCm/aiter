@@ -30,6 +30,7 @@ from aiter.ops.flydsl.moe_common import (
     _mxfp4_intermediate_enabled,
 )
 from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
+from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 
 from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..problem import GROUP_1X32
@@ -62,7 +63,7 @@ from ..segments.whole_graph import (
     gfx942_blockscale,
     resolve_fused_moe_impl,
 )
-from . import kernel_names, overrides, ranking, tuned_table
+from . import kernel_names, online, overrides, ranking, tuned_table
 from .buf import CALL_INPUT
 from .ops import Op, chain
 from .plan import MoePlan, SegmentChoice
@@ -318,6 +319,11 @@ def _selected(problem, logs, found=None):
             )
             logs.append((INFO, line))
             selected = tuned_table.Found(cells=fp8_cfg, tier=fp8_tier, exact=True)
+    if selected.cells is None and overrides.online_tune():
+        online.tune(problem)
+        selected = tuned_table.lookup(problem)
+        if selected.cells is None:
+            logs.append((WARNING, f"Fmoe tuning not support for {keys}"))
     pad = problem.layout.intermediate_pad
     if (
         selected.cells is None
@@ -466,13 +472,26 @@ def _runs_at_another_clamp(problem, segments, row) -> bool:
     return False
 
 
+# `match_row`'s reasons for a 1-stage or 2-stage row whose kernels no segment runs.
+_UNOWNED_ROW = ("no segment runs 1-stage ", "no segments run kernelName1=")
+
+
+def _unowned_row_checker(segments, matched):
+    """The segment of `segments` that checks a tuned row whose kernels none of them
+    runs (`Segment.check_unowned_row`), where `matched` (`match_row`'s) is such a row;
+    else None."""
+    if not isinstance(matched, str) or not matched.startswith(_UNOWNED_ROW):
+        return None
+    return next((s for s in segments if s.checks_unowned_rows), None)
+
+
 def match_row(problem, plans, row):
     """The plan structure that runs tuned `row` for `problem`, or a decline reason
     (str). Where several 2-stage structures run it, the one with the fewest segments:
     a row naming a fused kernel asks for the fused path, and its unfused fallback runs
-    the row where the call cannot run the fused one."""
-    if row.get("flat", AsmMoeMode.SORTED) == AsmMoeMode.POST_REDUCE:
-        return "post-reduction tuned row"
+    the row where the call cannot run the fused one. A 1-stage row runs on the sort
+    of its `flat` mode: `sort.flat` without a host sort, `sort.post_reduce` for the
+    post-reduction kernels, else `sort`."""
     k1 = _owned_kernel(row.get("kernelName1", ""))
     if isinstance(k1, str):
         return k1
@@ -491,15 +510,18 @@ def match_row(problem, plans, row):
         except (TypeError, ValueError):  # legacy raises on the cell
             return f"1-stage row with xbf16={row.get('xbf16')!r}"
         flat = not mode.requires_host_sort
+        post_reduce = mode is AsmMoeMode.POST_REDUCE
         for structure in plans:
             one_stage = _one_stage(structure)
             if (
                 one_stage is not None
                 and one_stage.owns(k1)
                 and getattr(structure[0], "flat", False) == flat
+                and getattr(structure[0], "post_reduce", False) == post_reduce
             ):
                 return structure
-        return f"no segment runs 1-stage {k1}{' (FLAT)' if flat else ''}"
+        sort = " (FLAT)" if flat else " (post-reduction)" if post_reduce else ""
+        return f"no segment runs 1-stage {k1}{sort}"
     if k1 is not None and k1.family == kernel_names.IMPL:
         for structure in plans:
             if len(structure) == 1 and structure[0].owns(k1):
@@ -658,6 +680,22 @@ def _two_stage_plan(
     return plan, metadata
 
 
+def _bypassed_row_route(cfg, structure) -> dict:
+    """The route bucket fields legacy adds to a plan it builds without tuned row `cfg`
+    (AITER_BYPASS_TUNE_CONFIG keeps the row past its checks) when the row names an Opus
+    a8w4 stage 2: to its 1-stage, CK and ASM plans, not to the others (CK-Tile, the
+    FlyDSL heuristic)."""
+    if not _opus_a8w4.is_opus_a8w4_stage2_kernel(cfg.get("kernelName2", "")):
+        return {}
+    gemm1 = next((s for s in structure if _stage1(s)), None)
+    if _one_stage(structure) is None and not (
+        gemm1 is not None
+        and {kernel_names.CK2STAGES, kernel_names.ASM} & set(gemm1.prefixes)
+    ):
+        return {}
+    return _opus_a8w4.route_bucket_metadata(cfg)
+
+
 def _require_shuffled_ck_fp8(problem, logs, explain, emit):
     """Raise as the legacy code does, after the lines it has logged by then."""
     try:
@@ -734,6 +772,14 @@ def _resolve(
     if not plans:
         return declined("no feasible plan")
     keys = problem.log_keys()
+    # Legacy runs these before its dispatch, so it reads no tuned row for the call
+    # and ranks nothing.
+    ahead = next(
+        (_names(s) for s in plans if len(s) == 1 and s[0].ahead_of_dispatch), None
+    )
+    requested = default_structure is not None
+    if not requested:
+        default_structure = ahead
     if row is not None or default_structure is not None:
         found = None
     elif cells is None:
@@ -777,6 +823,8 @@ def _resolve(
         # A tuner's row is keyed on the call's activation.
         cfg = dict(row)
         selected = tuned_table.Found(cells=cfg, tier=problem.shape.m, exact=True)
+    if selected is not None and selected.pad:
+        keys += (selected.pad,)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -880,7 +928,21 @@ def _resolve(
         matched = None
         if cfg is not None:
             matched = match_row(problem, plans, cfg)
-            if isinstance(matched, str):
+            checker = _unowned_row_checker(segments, matched)
+            if checker is not None:
+                rejection = checker.check_unowned_row(problem, cfg)
+                if isinstance(rejection, str):
+                    return declined(rejection)
+                if rejection is not None:
+                    logs.append((WARNING, rejection.warning))
+                    note(f"tuned row discarded: {rejection.warning}")
+                    cfg = None
+                elif row is not None or not overrides.bypass_tuned():
+                    return declined(matched)
+                else:
+                    note(f"tuned row bypassed: {matched}")
+                matched = None
+            elif isinstance(matched, str):
                 if not _runs_at_another_clamp(problem, segments, cfg):
                     return declined(matched)
                 clamp = problem.activation.swiglu_limit
@@ -927,7 +989,12 @@ def _resolve(
         full_impl = None
     if full_impl is not None:
         rejection = matched[0].check_row(
-            problem, cfg, kernel_name1, fallback=blockscale_pair, exact=selected.exact
+            problem,
+            cfg,
+            kernel_name1,
+            fallback=blockscale_pair,
+            exact=selected.exact,
+            keys=keys,
         )
         if rejection is not None:
             if rejection.warning is not None:
@@ -968,7 +1035,7 @@ def _resolve(
     q_type = problem.quant_type
     if cfg is None or bypass_tuned_config:
         if default_structure is not None:
-            region = "requested"
+            region = "requested" if requested else "ahead of the dispatch"
             structure = next((s for s in plans if _names(s) == default_structure), None)
             if structure is None:
                 return declined("the structure is not feasible here")
@@ -1088,6 +1155,8 @@ def _resolve(
         if isinstance(built, str):
             return declined(f"the chosen kernels disagree: {built}")
         plan, metadata = built
+        if source == "override":
+            metadata = replace(metadata, **_bypassed_row_route(cfg, structure))
         note(f"selected {plan.describe()}")
         return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
     gemm1 = next(s for s in structure if _stage1(s))
@@ -1128,6 +1197,8 @@ def _resolve(
     if isinstance(built, str):
         return declined(f"the chosen kernels disagree: {built}")
     plan, metadata = built
+    if source == "override":
+        metadata = replace(metadata, **_bypassed_row_route(cfg, structure))
     note(f"selected {plan.describe()}")
     return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
 
@@ -1163,6 +1234,7 @@ def _with_fused_decode_fp8(problem, plan, metadata):
         stage1_is_ck=getattr(metadata.stage1, "func", metadata.stage1) is ck_moe_stage1,
         hidden_pad=problem.layout.hidden_pad,
         ksplit=metadata.ksplit,
+        arch=problem.arch,
     ):
         return plan
     return _fuse_sort_and_quant(problem, plan, SORT_QUANT_A1_FP8)
