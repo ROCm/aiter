@@ -983,6 +983,19 @@ def _get_config(
         # pathology on this backend (e.g. ~3x slower at d64). Using num_stages=3
         # recovers performance and is numerically verified for these dims, but
         # regresses d128 and miscompiles d<=16, so only 16 < d <= 64 uses this path.
+        large = fwd_cfg.get("small_head_large_grid")
+        if (
+            large is not None
+            and head_dim_v == 64
+            and dtype in (torch.float16, torch.bfloat16)
+            and not causal
+            and max_seqlen_q is not None
+            and max_seqlen_q == max_seqlen_k
+            and large["min_seqlen"] <= max_seqlen_q <= large["max_seqlen"]
+            and batch_heads is not None
+            and batch_heads >= large["min_batch_heads"]
+        ):
+            return large["config"]
         return fwd_cfg["small_head"]
     elif (
         head_dim_v is not None
