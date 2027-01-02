@@ -53,8 +53,13 @@ rules are in [`configs/AGENTS.md`](configs/AGENTS.md).
 14. Use `autotune_configs()` for every `@triton.autotune` config list.
 15. Put `kpack` only in gfx942 configs.
 
-[PA decode](configs/AGENTS.md#pa-decode) can select separate MHA and GQA
-dispatch rules. Both use the shared rule for a KV dtype with no override.
+PA decode uses `mha_dispatch` for equal query and KV head counts and
+`gqa_dispatch` otherwise. If the selected table has no rule for the KV
+dtype, the shared `dispatch` rule for that dtype applies. The wrapper
+selects a whole rule. It does not merge fields. A `split_shapes` entry
+matches query heads, KV heads, head size and page size. MHA requires an
+explicit match to use smaller partitions. GQA also supports rules without
+a shape list.
 
 ### Tests and benchmarks
 

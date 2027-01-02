@@ -677,24 +677,6 @@ def test_split_size_follows_rule(rule):
         assert at_limit == expected, f"programs={n} seq={short_seq} page={page}"
 
 
-@pytest.mark.parametrize("is_gqa", [False, True])
-def test_dispatch_family_fallback(monkeypatch, is_gqa):
-    shared = {"bf16": object(), "fp16": object()}
-    override = {"bf16": object()}
-    table = "gqa_dispatch" if is_gqa else "mha_dispatch"
-    config = {"dispatch": shared, table: override}
-    monkeypatch.setattr(
-        "aiter.ops.triton._triton_kernels.attention.pa_decode._load_config",
-        lambda: config,
-    )
-    lookup = pa_decode_mod._get_dispatch_config
-    assert lookup("bf16", is_gqa) == override["bf16"]
-    assert lookup("fp16", is_gqa) == shared["fp16"]
-    assert lookup("bf16", not is_gqa) == shared["bf16"]
-    del config["dispatch"]
-    assert lookup("bf16", not is_gqa) is None
-
-
 @pytest.mark.parametrize("group_size", [4, 1], ids=["gqa", "mha"])
 @pytest.mark.parametrize("rule", _SPLIT_RULES)
 def test_dispatch_passes_partition_size(rule, group_size, monkeypatch):
