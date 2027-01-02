@@ -50,6 +50,13 @@ def needs_int64_offsets(*tensors: torch.Tensor | None) -> bool:
     return any(max_addressable_bytes(t) > 2**31 - 1 for t in tensors if t is not None)
 
 
+def tdm_aligned(t: torch.Tensor, dims: tuple[int, ...]) -> bool:
+    """True when the base and the strides of dims are 16-byte aligned (TDM)."""
+    return t.data_ptr() % 16 == 0 and all(
+        t.stride(d) * t.element_size() % 16 == 0 for d in dims
+    )
+
+
 def serialize_dict(d: dict) -> str:
     return json.dumps(d)
 

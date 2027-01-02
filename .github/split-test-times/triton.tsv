@@ -71,6 +71,7 @@ op_tests/triton_tests/fusions/test_fused_mul_add.py	7
 op_tests/triton_tests/fusions/test_fused_qk_concat.py	8
 op_tests/triton_tests/fusions/test_fused_qk_norm_rope_group_quant.py	1
 op_tests/triton_tests/fusions/test_fused_reduce_qk_norm_rope_swa_write.py	25
+op_tests/triton_tests/fusions/test_fused_rmsnorm_add.py	2
 op_tests/triton_tests/fusions/test_fused_rmsnorm_indexed_adaln.py	3
 op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py	1
 op_tests/triton_tests/fusions/test_fused_silu_mul.py	1
@@ -137,7 +138,6 @@ op_tests/triton_tests/moe/test_sonicmoe.py	10
 op_tests/triton_tests/normalization/test_channel_rmsnorm.py	1
 op_tests/triton_tests/normalization/test_fused_add_rmsnorm_pad.py	6
 op_tests/triton_tests/normalization/test_fused_reduce_add_rmsnorm.py	10
-op_tests/triton_tests/normalization/test_fused_rmsnorm_add.py	2
 op_tests/triton_tests/normalization/test_fused_rmsnorm_add_rmsnorm.py	1
 op_tests/triton_tests/normalization/test_group_norm.py	30
 op_tests/triton_tests/normalization/test_layernorm.py	99
